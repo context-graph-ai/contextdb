@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent / "crates"
 ALLOWED = {
     ("contextdb/src/types/format.rs", "contextdb store format {number} marked by contextdb {release}"),
     ("contextdb/src/types/principal.rs", " (on behalf of {subject})"),
-    ("contextdb/src/reader/channel.rs", "writer request"),
+    ("contextdb/src/reader/writer_sock.rs", "writer request"),
     ("contextdb/src/settings.rs", "{verb} {name}"),
     ("contextdb/src/sql/parser/select.rs", "{other} JOIN"),
 }

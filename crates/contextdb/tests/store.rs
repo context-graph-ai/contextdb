@@ -41,7 +41,7 @@ fn a_fresh_store_is_one_folder_and_works_with_no_configuration() {
     assert_eq!(support::listing(&around), ["notes"]);
     assert_eq!(
         support::listing(&folder),
-        ["data", "lock", "readers", "room", "writer"],
+        ["data", "disk_usage", "lock", "readers", "writer"],
         "the store is its data, the writer's lock, the readers' files, the folder's two numbers \
          and the writer's mark"
     );
@@ -253,7 +253,7 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     db.export_snapshot(&dest).expect("export every record kind");
     assert_eq!(support::watermark(&db), before);
     assert!(!dest.join("identity.key").exists());
-    // A reader that moves rows to `work/` may be the first to open the copy.
+    // A reader that moves rows to `spill/` may be the first to open the copy.
     let spilling = "SELECT d.id FROM docs d JOIN payloads p ON p.id = 1 \
                     ORDER BY p.body, d.id DESC LIMIT 1 OFFSET 2000";
     let first = support::open_reader(&dest, Some(16 << 20));

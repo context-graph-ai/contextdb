@@ -747,7 +747,7 @@ fn a_partition_a_full_disk_stalled_is_told_apart_from_one_at_the_disk_limit() {
     db.step_background_work()
         .expect("a seal refused for room is recorded, and the cycle goes on");
     armed.store(false, SeqCst);
-    // Told the same once the open store's folder is moved, as its `space` file is read
+    // Told the same once the open store's folder is moved, as its `refused_maintenance` file is read
     // through the folder the store holds open.
     let moved = support::folder("full-disk-not-limit-moved");
     for at in [&folder, &moved] {
@@ -834,24 +834,24 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         // not clear what the second process is told.
         support::run(&db, "UPDATE other SET n = 1 WHERE id = 1");
         told("after an unrelated commit");
-        // A PURGE of the stalled partition's rows leaves its key value nowhere in the space file.
+        // A PURGE of the stalled partition's rows leaves its key value nowhere in `refused_maintenance`.
         db.set_disk_limit(DiskLimit::Unlimited).unwrap();
         support::run(&db, &format!("PURGE FROM docs WHERE ctx = '{first}'"));
         support::close(db);
-        let space = std::fs::read(folder.join("space")).unwrap();
+        let space = std::fs::read(folder.join("refused_maintenance")).unwrap();
         let key = [4, first.as_bytes()[0], 0, 0];
         assert!(
             !space.windows(4).any(|w| w == key),
-            "the space file keeps the key"
+            "refused_maintenance keeps the key"
         );
     }
 }
 
-/// The retry the folder's `space` file keeps: after its version byte, the release mark it was
+/// The retry the folder's `refused_maintenance` file keeps: after its version byte, the release mark it was
 /// decided under (two u64s), the next candidate's ordinal (a u32) and whether nothing smaller
 /// is left to try (a byte); none while the file is missing.
 fn retry(folder: &std::path::Path) -> Option<(Vec<u8>, u32, u8)> {
-    let space = std::fs::read(folder.join("space")).ok()?;
+    let space = std::fs::read(folder.join("refused_maintenance")).ok()?;
     let k = u32::from_le_bytes(space.get(17..21)?.try_into().unwrap());
     Some((space.get(1..17)?.to_vec(), k, *space.get(21)?))
 }
@@ -859,7 +859,7 @@ fn retry(folder: &std::path::Path) -> Option<(Vec<u8>, u32, u8)> {
 #[test]
 fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_commits() {
     // A tidy-up step refused for room at commit leaves the next poll to try the next page
-    // alone, kept in the `space` file under the release mark, so a store opened for one cycle at
+    // alone, kept in the `refused_maintenance` file under the release mark, so a store opened for one cycle at
     // a time still gets past the refusal instead of trying the same step forever.
     let folder = support::folder("retry-across-opens");
     let db = support::open(&folder);

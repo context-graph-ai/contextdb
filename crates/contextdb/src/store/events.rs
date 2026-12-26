@@ -46,12 +46,12 @@ use super::failure::Stored;
 use super::old_events::DeletingOldEvents;
 use super::write::{remove_slices, save_slices};
 use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record};
+use crate::byte_reader;
 use crate::memory::Lease;
 use crate::types::event::{
     AccessDenialRule, Change, Commit, CommitCause, CommitSummary, Event, EventId, EventType,
     NameList, Principal, PrincipalRef, RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
 };
-use crate::types::event::{take_bytes, take_text};
 use crate::types::{
     Ceiling, ColumnDef, ColumnType, ContextId, Damage, Error, Result, RowOperation, TxId, Uuid,
     Value,
@@ -873,14 +873,14 @@ pub(crate) struct RowHeader<'a> {
 
 /// The routes saved in a header, already checked whole by `split_head`.
 fn saved_routes(mut rest: &[u8]) -> impl Iterator<Item = EventRoute<'_>> {
-    let count = take::<4>(&mut rest).map_or(0, |count| u32::from_le_bytes(*count));
+    let count = byte_reader::array::<4>(&mut rest).map_or(0, u32::from_le_bytes);
     (0..count).map_while(move |_| take_route(&mut rest))
 }
 
 /// The count and routes at the start of `rest`, checked whole and lent from it.
 fn take_routes<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     let routes = *rest;
-    let count = u32::from_le_bytes(*take(rest)?);
+    let count = u32::from_le_bytes(byte_reader::array(rest)?);
     for _ in 0..count {
         take_route(rest)?;
     }
@@ -890,9 +890,9 @@ fn take_routes<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 /// One route of a row's or tick's header, as `put_routes` writes it.
 fn take_route<'a>(bytes: &mut &'a [u8]) -> Option<EventRoute<'a>> {
     Some(EventRoute {
-        sink: take_text(bytes)?,
-        event_type: take_text(bytes)?,
-        route: take_text(bytes)?,
+        sink: byte_reader::text_after_u32_le(bytes)?,
+        event_type: byte_reader::text_after_u32_le(bytes)?,
+        route: byte_reader::text_after_u32_le(bytes)?,
     })
 }
 
@@ -962,7 +962,7 @@ pub(super) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
         }
         PLAIN => Body::Plain(rest),
         PACKED => Body::Packed {
-            len: u32::from_le_bytes(*take(&mut rest)?),
+            len: u32::from_le_bytes(byte_reader::array(&mut rest)?),
             block: rest,
         },
         SLICED | SLICED_PACKED if matches!(head, Head::Row(..)) => {
@@ -980,44 +980,44 @@ pub(super) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
 
 /// A record read as far as its body: its form, its header, and the bytes after the header.
 fn split_head(mut rest: &[u8]) -> Option<(u8, Head<'_>, &[u8])> {
-    let [form, code] = *take::<2>(&mut rest)?;
+    let [form, code] = byte_reader::array::<2>(&mut rest)?;
     let head = match EventType::from_code(code)? {
         EventType::Commit => {
-            let at = i64::from_le_bytes(*take(&mut rest)?);
-            let cause = match *take::<1>(&mut rest)? {
+            let at = i64::from_le_bytes(byte_reader::array(&mut rest)?);
+            let cause = match byte_reader::array::<1>(&mut rest)? {
                 [0] => None,
                 [1] => {
-                    let event_id = EventId::from_le_bytes(*take(&mut rest)?);
-                    let depth = u32::from_le_bytes(*take(&mut rest)?);
+                    let event_id = EventId::from_le_bytes(byte_reader::array(&mut rest)?);
+                    let depth = u32::from_le_bytes(byte_reader::array(&mut rest)?);
                     Some(CommitCause::checked(event_id, depth)?)
                 }
                 _ => return None,
             };
             Head::Commit(at, take_principal(&mut rest)?, cause)
         }
-        EventType::SettingSet => Head::Setting(take_text(&mut rest)?),
+        EventType::SettingSet => Head::Setting(byte_reader::text_after_u32_le(&mut rest)?),
         schema @ (EventType::SchemaCreate | EventType::SchemaAlter | EventType::SchemaDrop) => {
-            let [object] = *take(&mut rest)?;
+            let [object] = byte_reader::array(&mut rest)?;
             Head::Schema(
                 SchemaOp::of(schema)?,
                 SchemaObject::from_code(object)?,
-                take_text(&mut rest)?,
+                byte_reader::text_after_u32_le(&mut rest)?,
             )
         }
-        EventType::AccessDenied => Head::AccessDenied(take_text(&mut rest)?),
+        EventType::AccessDenied => Head::AccessDenied(byte_reader::text_after_u32_le(&mut rest)?),
         kind @ (EventType::RowInsert
         | EventType::RowUpdate
         | EventType::RowDelete
         | EventType::RowPurge) => {
-            let table = TableId(u32::from_le_bytes(*take(&mut rest)?));
-            let table_name = take_text(&mut rest)?;
-            let key = take_bytes(&mut rest)?;
-            let [flags] = *take(&mut rest)?;
+            let table = TableId(u32::from_le_bytes(byte_reader::array(&mut rest)?));
+            let table_name = byte_reader::text_after_u32_le(&mut rest)?;
+            let key = byte_reader::slice_after_u32_le(&mut rest)?;
+            let [flags] = byte_reader::array(&mut rest)?;
             let access = take_access(flags & !8, &mut rest)?;
             let access_before = match (flags & 8 != 0, kind) {
                 (false, _) => None,
                 (true, EventType::RowUpdate) => {
-                    let [before] = *take(&mut rest)?;
+                    let [before] = byte_reader::array(&mut rest)?;
                     Some(take_access(before, &mut rest)?)
                 }
                 (true, _) => return None,
@@ -1037,11 +1037,11 @@ fn split_head(mut rest: &[u8]) -> Option<(u8, Head<'_>, &[u8])> {
         | EventType::SinkSuspended
         | EventType::ScheduleSuspended
         | EventType::ScheduleMissed) => {
-            let name = take_text(&mut rest)?;
+            let name = byte_reader::text_after_u32_le(&mut rest)?;
             let count = if kind == EventType::ScheduleDue {
                 0
             } else {
-                u64::from_le_bytes(*take(&mut rest)?)
+                u64::from_le_bytes(byte_reader::array(&mut rest)?)
             };
             if matches!(
                 kind,
@@ -1067,25 +1067,25 @@ fn take_access<'a>(flags: u8, bytes: &mut &'a [u8]) -> Option<Access<'a>> {
     }
     let mut access = Access::default();
     if flags & 1 != 0 {
-        access.context = Some(ContextId(Uuid::from_bytes(*take(bytes)?)));
+        access.context = Some(ContextId(Uuid::from_bytes(byte_reader::array(bytes)?)));
     }
     if flags & 2 != 0 {
-        access.label = Some(take_text(bytes)?);
+        access.label = Some(byte_reader::text_after_u32_le(bytes)?);
     }
     if flags & 4 != 0 {
-        access.grant = Some(Uuid::from_bytes(*take(bytes)?));
+        access.grant = Some(Uuid::from_bytes(byte_reader::array(bytes)?));
     }
     Some(access)
 }
 
 fn take_principal<'a>(bytes: &mut &'a [u8]) -> Option<PrincipalRef<'a>> {
-    let [tag] = *take(bytes)?;
+    let [tag] = byte_reader::array(bytes)?;
     let actor = take_subject(tag & !ON_BEHALF, bytes)?;
     if tag & ON_BEHALF == 0 {
         return Some(Principal::of(actor));
     }
     // The one acted for has a plain tag: with its high bit set it is no known tag.
-    let [tag] = *take(bytes)?;
+    let [tag] = byte_reader::array(bytes)?;
     Some(Principal::delegated(actor, take_subject(tag, bytes)?))
 }
 
@@ -1094,8 +1094,8 @@ fn take_subject<'a>(tag: u8, bytes: &mut &'a [u8]) -> Option<Subject<&'a str>> {
         HOST => Some(Subject::Host),
         SYSTEM => Some(Subject::System),
         ID => {
-            let issuer = take_text(bytes)?;
-            let name = take_text(bytes)?;
+            let issuer = byte_reader::text_after_u32_le(bytes)?;
+            let name = byte_reader::text_after_u32_le(bytes)?;
             Subject::id_ref(issuer, name).ok()
         }
         _ => None,
@@ -1301,7 +1301,7 @@ fn read_row_values<'a>(
 }
 
 fn take_names<'a>(bytes: &mut &'a [u8]) -> Option<NameList<'a>> {
-    NameList::take_stored(u32::from_le_bytes(*take(bytes)?), bytes)
+    NameList::take_stored(u32::from_le_bytes(byte_reader::array(bytes)?), bytes)
 }
 
 /// The change from a header and its plain body; `None` when the body does not hold exactly
@@ -1309,7 +1309,7 @@ fn take_names<'a>(bytes: &mut &'a [u8]) -> Option<NameList<'a>> {
 fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
     let change = match head {
         Head::Commit(..) => {
-            let row_count = u64::from_le_bytes(*take(&mut body)?);
+            let row_count = u64::from_le_bytes(byte_reader::array(&mut body)?);
             let tables = take_names(&mut body)?;
             Change::CommitSummary(CommitSummary::new(row_count, tables))
         }
@@ -1343,8 +1343,8 @@ fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
             _ => return None,
         },
         Head::AccessDenied(target) => {
-            let rule = AccessDenialRule::from_code(take::<1>(&mut body)?[0])?;
-            let count = u64::from_le_bytes(*take(&mut body)?);
+            let rule = AccessDenialRule::from_code(byte_reader::array::<1>(&mut body)?[0])?;
+            let count = u64::from_le_bytes(byte_reader::array(&mut body)?);
             if count == 0 {
                 return None;
             }
@@ -1360,22 +1360,16 @@ fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
 }
 
 fn take_setting(bytes: &mut &[u8]) -> Option<SettingValue> {
-    let [kind] = *take(bytes)?;
+    let [kind] = byte_reader::array(bytes)?;
     Some(match kind {
         DEFAULT => SettingValue::Default,
         UNLIMITED => SettingValue::Unlimited,
-        WHOLE => SettingValue::Whole(u64::from_le_bytes(*take(bytes)?)),
+        WHOLE => SettingValue::Whole(u64::from_le_bytes(byte_reader::array(bytes)?)),
         // A ratio is a fraction from 0 to 1, as `SET` takes it; any other number is damage.
         RATIO => {
-            let ratio = f64::from_bits(u64::from_le_bytes(*take(bytes)?));
+            let ratio = f64::from_bits(u64::from_le_bytes(byte_reader::array(bytes)?));
             SettingValue::Ratio(Some(ratio).filter(|ratio| (0.0..=1.0).contains(ratio))?)
         }
         _ => return None,
     })
-}
-
-fn take<'a, const N: usize>(bytes: &mut &'a [u8]) -> Option<&'a [u8; N]> {
-    let (taken, rest) = bytes.split_first_chunk::<N>()?;
-    *bytes = rest;
-    Some(taken)
 }

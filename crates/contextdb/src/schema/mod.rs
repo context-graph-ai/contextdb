@@ -320,7 +320,7 @@ impl Table {
     pub(crate) fn retention_entry(&self, row: &Row) -> Option<Entry> {
         let shape = &self.shapes.get(self.meta.indexes.len())?.0;
         let null = |at| *self.cell(row, at) == Cell::Here(Value::Null);
-        let s = i64::from(row.written.unwrap_or(0));
+        let s = i64::from(row.schema_version.unwrap_or(0));
         self.rules.expires_column.is_none_or(null).then_some(())?;
         shape.entry(&[Value::Int64(s)]).ok()
     }

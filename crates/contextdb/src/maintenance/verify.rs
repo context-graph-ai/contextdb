@@ -29,7 +29,7 @@ use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{
     Cell, CountId, Entry, EventScratch, IndexId, Key, PendingState, Read, Record, Row,
     SinkPosition, SinkRecord, StoredEvent, TableId, VectorId, VectorRecord, View, event_bill,
-    read_record, reading,
+    read_record, set_ivf_being_read,
 };
 use crate::types::event::{EventId, EventType};
 use crate::types::excerpt;
@@ -143,7 +143,7 @@ impl<'a> Walk<'a> {
                 held.grow(64)?;
                 let owners =
                     crate::vector::owners(view, column, table.dimension(column).get(), &mut held);
-                reading(None);
+                set_ivf_being_read(None);
                 vectors.insert(column.id, (at, column, owners?));
             }
         }
@@ -335,7 +335,7 @@ impl<'a> Walk<'a> {
             value,
             &mut self.cover,
         );
-        reading(None);
+        set_ivf_being_read(None);
         checked?;
         let size = &mut self.report.tables[*at];
         if block {

@@ -100,13 +100,13 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     );
     assert_eq!(page, [[Value::Int64(45)], [Value::Int64(44)]]);
     // Forty-five bodies are 22.5 MiB, which the limit cannot hold: the sort moves its rows to a
-    // store in `work/`, answers in order, and leaves no store behind, whatever its keys are.
-    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rows-pass-through/work");
+    // store in `spill/`, answers in order, and leaves no store behind, whatever its keys are.
+    let spill = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rows-pass-through/spill");
     let long = "SELECT id FROM big ORDER BY body DESC LIMIT 40 OFFSET 5";
     assert_eq!(support::ids(&db, long), (4..=43).rev().collect::<Vec<_>>());
     assert!(
-        support::listing(&work).is_empty(),
-        "a sort left a store in work/"
+        support::listing(&spill).is_empty(),
+        "a sort left a store in spill/"
     );
     let by_sum = "SELECT body FROM big ORDER BY id + 1 DESC LIMIT 3 OFFSET 40";
     let heads = |db: &Database| -> Vec<String> {
@@ -119,12 +119,12 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     };
     assert_eq!(heads(&db), ["big-08", "big-07", "big-06"]);
     assert!(
-        support::listing(&work).is_empty(),
-        "a sort left a store in work/"
+        support::listing(&spill).is_empty(),
+        "a sort left a store in spill/"
     );
     // With no room on the disk for the store the sort is refused for the disk, keeping nothing
     // there; once the limit is raised the same sort answers.
-    db.set_disk_limit(support::data_file(work.parent().unwrap()))
+    db.set_disk_limit(support::data_file(spill.parent().unwrap()))
         .unwrap();
     let refused = db.execute(by_sum, &params! {}).unwrap_err();
     assert!(
@@ -138,21 +138,21 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
         "{refused:?}"
     );
     assert!(
-        support::listing(&work).is_empty(),
-        "a refused sort left a store in work/"
+        support::listing(&spill).is_empty(),
+        "a refused sort left a store in spill/"
     );
     db.set_disk_limit(u64::MAX).unwrap();
     assert_eq!(heads(&db), ["big-08", "big-07", "big-06"]);
     // Writes come before spills: the last tenth of a disk limit (at most 16 MiB) is kept for
     // `data`. A read whose spill fits under the limit but not under that reserve is refused for
     // the disk, and a write still commits into the reserve.
-    let folder = work.parent().unwrap();
+    let folder = spill.parent().unwrap();
     let used = |db: &Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
         Value::Int64(used) => used as u64,
         ref other => panic!("{other:?}"),
     };
     let reader = support::open_reader(folder, Some(16 << 20));
-    // A cursor's answer is built, and held in `work/`, by its first fetch.
+    // A cursor's answer is built, and held in `spill/`, by its first fetch.
     let all = "SELECT body FROM big ORDER BY id + 1 DESC";
     let fetched = || -> contextdb::Result<_> {
         let mut cursor = reader.open_cursor(all, &params! {})?;
@@ -165,9 +165,10 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     let limit = with_spill + (1 << 20);
     assert!(
         limit > before + (2 << 20),
-        "the cursor holds a store in work/: {before}, {limit}"
+        "the cursor holds a store in spill/: {before}, {limit}"
     );
-    // A writer commit refused while a spilled cursor is live reports data + work/ in current_bytes.
+    // A writer commit refused while a spilled cursor is live reports data + spill/ in
+    // current_bytes.
     db.set_disk_limit(with_spill).unwrap();
     let mut raw = Vec::with_capacity(250_000);
     let mut seed = 0x1234_5678_9abc_def0_u64;
@@ -303,8 +304,8 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
         assert_eq!(support::rows(&db, sql), rows, "{sql}");
     }
     assert!(
-        support::listing(&work).is_empty(),
-        "a statement left a store in work/"
+        support::listing(&spill).is_empty(),
+        "a statement left a store in spill/"
     );
 }
 
@@ -443,8 +444,8 @@ fn distinct_holds_one_entry_for_each_different_value() {
     assert_eq!(support::rows(&all, grouped), rows);
     let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("distinct-of-every-value");
     assert!(
-        support::listing(&work.join("work")).is_empty(),
-        "a statement left a store in work/"
+        support::listing(&work.join("spill")).is_empty(),
+        "a statement left a store in spill/"
     );
 }
 
@@ -684,7 +685,7 @@ fn union_arms_and_with_names_in_a_long_statement_are_read_or_refused_on_a_small_
 
 #[test]
 fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_equal() {
-    // One reader holds every row in memory, the other moves them to `work/`. TEXT that reads as
+    // One reader holds every row in memory, the other moves them to `spill/`. TEXT that reads as
     // a UUID or a VECTOR equals it in SQL but is written apart on disk: the reader on disk gives
     // the answer the reader in memory gives, or refuses, and never another answer.
     let folder = support::folder("equal-across-types");

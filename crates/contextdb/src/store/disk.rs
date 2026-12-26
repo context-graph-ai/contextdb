@@ -91,7 +91,7 @@ const FIRST_SETTING_KEY: u64 = 3;
 pub(super) const PUBLICATION_OWED: u64 = 7 << 32;
 
 /// Where a table's row count is kept among the numbers.
-pub(super) fn count_of(table: u32) -> u64 {
+pub(super) fn row_count_key(table: u32) -> u64 {
     (1 << 32) | u64::from(table)
 }
 
@@ -182,7 +182,7 @@ pub(crate) struct CommittedTables {
     pub(super) versions: ReadOnlyTable<&'static [u8], &'static [u8]>,
     pub(super) commit: TxId,
     pub(super) folder: Arc<Path>,
-    /// The store folder held open, so `work/` and `room` are found in it wherever it moves.
+    /// The store folder held open, so `spill/` and `disk_usage` are found in it wherever it moves.
     pub(super) dir: Arc<std::fs::File>,
     pub(super) backend: std::sync::Weak<dyn super::StorageBackend>,
     pub(super) _pin: Option<super::Pin>,
@@ -259,7 +259,7 @@ impl CommittedTables {
 
     /// The writer's process has met no I/O failure and no purge has cut this moment off.
     fn valid(&self) -> Result<()> {
-        if (self._pin.as_ref()).is_some_and(|(_, maps, ..)| maps.2.io.get().is_some()) {
+        if (self._pin.as_ref()).is_some_and(|(_, state, ..)| state.2.io.get().is_some()) {
             return Err(failed(&self.folder, "read", redb::StorageError::PreviousIo));
         }
         if self
@@ -507,7 +507,7 @@ impl Read for View {
     }
 
     fn count(&self, table: TableId) -> Result<u64> {
-        self.number(count_of(table.0))
+        self.number(row_count_key(table.0))
     }
 
     fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value> {
@@ -563,7 +563,7 @@ impl Read for View {
 thread_local!(static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) });
 
 /// Marks the vector group this thread reads, so damage met there names it.
-pub(crate) fn reading(at: Option<(VectorId, u32)>) {
+pub(crate) fn set_ivf_being_read(at: Option<(VectorId, u32)>) {
     READING.set(at);
 }
 
@@ -723,9 +723,9 @@ impl View {
         }
         Ok(slack as f64 / (held + slack).max(1) as f64)
     }
-    /// The folder's `space` file, read through the folder this view opened.
-    pub(crate) fn space(&self) -> super::Space {
-        super::Space::read(&self.tables.dir)
+    /// The folder's `refused_maintenance` file, read through the folder this view opened.
+    pub(crate) fn refused_maintenance(&self) -> super::RefusedMaintenance {
+        super::RefusedMaintenance::read(&self.tables.dir)
     }
     /// The bytes of `data`, from the active backend when held, else read through this view's folder.
     pub(crate) fn file_bytes(&self) -> Result<u64> {
@@ -737,11 +737,11 @@ impl View {
         let bytes = data.and_then(|data| Ok(data.metadata()?.len()));
         bytes.map_err(|e| failed(self.folder(), "read", e))
     }
-    /// The bytes the store folder holds, measured: `data` and every store in `work/`.
+    /// The bytes the store folder holds, measured: `data` and every store in `spill/`.
     pub(crate) fn folder_bytes(&self) -> Result<u64> {
-        use super::perishable::{Sweep, sweep};
-        let work = sweep(&self.tables.dir, None, Sweep::Measure);
-        Ok(self.file_bytes()? + work.map_err(|e| failed(self.folder(), "read", e))?)
+        use super::spill::{Sweep, sweep};
+        let spill = sweep(&self.tables.dir, None, Sweep::Measure);
+        Ok(self.file_bytes()? + spill.map_err(|e| failed(self.folder(), "read", e))?)
     }
     pub(crate) fn free_bytes(&self) -> Result<u64> {
         // The disk `data` is on, which is another than the folder's when `data` is a link.
@@ -775,7 +775,7 @@ impl View {
         let a = self.told(record::decode_record(a.value(), &mut cover))?;
         let mut second = quota.peak_lease("compare row")?;
         let b = other.told(record::decode_record(b.value(), &mut second))?;
-        Ok(a.written == b.written
+        Ok(a.schema_version == b.schema_version
             && a.cells.len() == b.cells.len()
             && a.cells.iter().zip(&b.cells).all(|(a, b)| match (a, b) {
                 (super::Cell::Here(a), super::Cell::Here(b)) => eq(a, b),

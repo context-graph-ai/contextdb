@@ -532,7 +532,7 @@ pub(super) fn damage(folder: &Path, sound: Sound, fault: Fault) {
     use Sound::{Count, Declared, Entry, InRow, JsonInRow, Packed, PlainRow};
     if let Declared("numbers", _) = sound {
         return tamper(folder, NUMBERS, |t| {
-            t.insert(super::super::disk::count_of(1), 2).unwrap();
+            t.insert(super::super::disk::row_count_key(1), 2).unwrap();
         });
     }
     let (table, at) = match sound {

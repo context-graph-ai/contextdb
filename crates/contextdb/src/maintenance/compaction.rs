@@ -83,7 +83,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         false => JobState::Waits(vec![WaitsFor::DiskLimit]),
     };
     let mark = open.store.compaction_mark()?;
-    let (at, k, terminal) = open.store.space().retry;
+    let (at, k, terminal) = open.store.refused_maintenance().retry;
     let (k, terminal) = if at == mark {
         (k, terminal)
     } else {
@@ -159,7 +159,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
                     drop(held);
                     let terminal = terminal || k == u32::MAX;
                     open.store
-                        .remember(|space| space.retry = (mark, k.saturating_add(1), terminal));
+                        .remember(|refused| refused.retry = (mark, k.saturating_add(1), terminal));
                     return Ok(match asked && !readers {
                         true if terminal => JobState::Done,
                         true => JobState::MoreToDo,
@@ -188,7 +188,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let readers = open.store.readers_hold()?;
     drop(held);
     open.store
-        .remember(|space| space.retry = Default::default());
+        .remember(|refused| refused.retry = Default::default());
     if packed.moved > 0 {
         state.released.store(false, Relaxed);
     }

@@ -7,8 +7,8 @@
 //!
 //! A holder moves to disk while the session can still afford it: after an entry, once the
 //! session has less free than twice what the move takes and two of its largest entries. The
-//! move takes a store's opening when the statement has none in `work/` yet, and only a batch
-//! once another of its holders opened it (see `store::perishable`). The entries stay in memory
+//! move takes a store's opening when the statement has none in `spill/` yet, and only a batch
+//! once another of its holders opened it (see `store::spill`). The entries stay in memory
 //! until all are written, so a move refused loses nothing. On disk a holder has a table of its
 //! own in the statement's store, removed with the holder: a sort's rows and keyed entries in
 //! `sort_order`'s order of their keys, rows under the number of their arrival.
@@ -21,7 +21,7 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use super::select::{To, hand_on};
 use super::sort::Key;
 use crate::memory::Lease;
-use crate::store::{Perishable, Working};
+use crate::store::{SpillTable, StatementSpill};
 use crate::types::{Error, Result, Uuid, Value};
 
 /// A row, what the statement counts for it, and what for its key and its place.
@@ -99,7 +99,7 @@ impl Form for (Uuid, Uuid, u32) {
 /// Where a holder's entries are: in memory, or in its table in the statement's store.
 enum Kept<T> {
     Memory(T),
-    Disk(Box<Perishable>),
+    Disk(Box<SpillTable>),
 }
 
 /// Entries the statement holds, in memory as a `T` or on disk. What a holder can do is what its
@@ -112,7 +112,7 @@ pub(crate) struct Holder<'k, T> {
     /// refusal names.
     how: (&'k [bool], &'static str),
     /// The statement's room a move goes to; `None` once a move was tried, or never to move.
-    disk: Option<&'k Working<'k>>,
+    disk: Option<&'k StatementSpill<'k>>,
     /// A move refused for the disk, which a later refusal for memory is told as.
     refused: Option<Error>,
     len: usize,
@@ -129,7 +129,7 @@ pub(crate) type Keyed<'k, K, E = Vec<Value>> = Holder<'k, BTreeMap<K, (E, u64)>>
 /// Entries in memory: made empty, written to the holder's table by a move, and handed on.
 pub(crate) trait Entries: Default {
     type Entry: Formed;
-    fn write(&self, store: &mut Perishable) -> Result<()>;
+    fn write(&self, store: &mut SpillTable) -> Result<()>;
     /// The bytes of the places made for entries, charged as they are made.
     fn places(&self) -> u64;
     fn hand_on(self, lease: &mut Lease, to: &mut To<Self::Entry>) -> Result<()>;
@@ -137,7 +137,7 @@ pub(crate) trait Entries: Default {
 
 impl Entries for BinaryHeap<Key<'_, Row>> {
     type Entry = Vec<Value>;
-    fn write(&self, store: &mut Perishable) -> Result<()> {
+    fn write(&self, store: &mut SpillTable) -> Result<()> {
         (self.iter()).try_for_each(|Key(key, _, (row, bytes, _))| store.put(key, row, *bytes))
     }
     fn places(&self) -> u64 {
@@ -151,7 +151,7 @@ impl Entries for BinaryHeap<Key<'_, Row>> {
 
 impl<E: Formed> Entries for Vec<(E, u64)> {
     type Entry = E;
-    fn write(&self, store: &mut Perishable) -> Result<()> {
+    fn write(&self, store: &mut SpillTable) -> Result<()> {
         (self.iter().enumerate())
             .try_for_each(|(n, (row, bytes))| store.put(&[arrival(n)], &row.form(), *bytes))
     }
@@ -169,7 +169,7 @@ impl<E: Formed> Entries for Vec<(E, u64)> {
 
 impl<K: Ord + Form, E: Formed> Entries for BTreeMap<K, (E, u64)> {
     type Entry = E;
-    fn write(&self, store: &mut Perishable) -> Result<()> {
+    fn write(&self, store: &mut SpillTable) -> Result<()> {
         (self.iter())
             .try_for_each(|(key, (entry, bytes))| store.put(&key.form(), &entry.form(), *bytes))
     }
@@ -195,7 +195,7 @@ impl<'k, T: Entries> Holder<'k, T> {
     /// `operation`, which moves to `disk` when the session is short of memory.
     pub(super) fn new(
         lease: &mut Lease,
-        disk: Option<&'k Working<'k>>,
+        disk: Option<&'k StatementSpill<'k>>,
         how: (&'k [bool], &'static str),
     ) -> Self {
         let (kept, lease) = (Kept::Memory(T::default()), lease.split(0));
@@ -228,9 +228,9 @@ impl<'k, T: Entries> Holder<'k, T> {
         Ok(())
     }
 
-    /// Writes every entry to a table in `work/`, once. After a refusal the entries stay in
+    /// Writes every entry to a table in `spill/`, once. After a refusal the entries stay in
     /// memory, where they all still are, as `opened` says.
-    fn spill(&mut self, work: &Working, lease: &mut Lease) -> Result<()> {
+    fn spill(&mut self, work: &StatementSpill, lease: &mut Lease) -> Result<()> {
         self.disk = None;
         let Kept::Memory(entries) = &self.kept else {
             return Ok(());
@@ -546,7 +546,7 @@ fn each<'e, E: 'e>(
 /// Hands `each` the entries of `store` whose keys are `within`, each charged to `lease` while
 /// `each` runs.
 fn read<E: Formed>(
-    store: &Perishable,
+    store: &SpillTable,
     within: (Bound<&[Value]>, Bound<&[Value]>),
     lease: &mut Lease,
     each: &mut Seen<E>,
@@ -567,16 +567,16 @@ pub(super) fn prefer_disk_refusal<T>(done: Result<T>, refused: Option<Error>) ->
 }
 
 /// Whether what holds entries of at most `largest` bytes moves to disk: the session has what a
-/// move to `work` takes, and less than twice that and two such entries.
+/// move to `spill` takes, and less than twice that and two such entries.
 /// Spill-timing guesstimate: `should_spill` triggers when `opening <= free < 2 * (opening + largest)`
 /// (inclusive lower bound so the holder can still afford the move, exclusive upper bound). The
 /// opening/batch bill itself is derived from the spill store's cache, page-map allowance, and
 /// batch; the `2x` factor is a guesstimate balancing earlier spillover against migration safety.
 const SPILL_HEADROOM_FACTOR: u64 = 2;
 
-pub(super) fn should_spill(lease: &Lease, work: &Working, largest: u64) -> bool {
+pub(super) fn should_spill(lease: &Lease, work: &StatementSpill, largest: u64) -> bool {
     let free = lease.free();
-    if free >= SPILL_HEADROOM_FACTOR * (Working::OPENING + largest) {
+    if free >= SPILL_HEADROOM_FACTOR * (StatementSpill::OPENING + largest) {
         return false;
     }
     let opening = work.opening();

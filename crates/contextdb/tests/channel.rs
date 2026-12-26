@@ -50,12 +50,7 @@ fn a_request_is_answered_between_two_processes() {
                 // Told to go, it writes its standard error, a pipe a handler waits on, once the
                 // endpoint's link is gone.
                 support::hear();
-                while role
-                    .folder
-                    .join("writer.channel")
-                    .symlink_metadata()
-                    .is_ok()
-                {
+                while role.folder.join("writer.sock").symlink_metadata().is_ok() {
                     std::thread::yield_now();
                 }
                 std::io::Write::write_all(&mut std::io::stderr(), b"!").unwrap();
@@ -155,7 +150,7 @@ fn connections_are_driven_from_the_handler_its_callbacks_and_a_second_process(fo
             noted,
         )
     };
-    let link = folder.join("writer.channel");
+    let link = folder.join("writer.sock");
     std::fs::create_dir(&link).unwrap();
     let (handler, noted) = reentering(&db);
     assert!(matches!(

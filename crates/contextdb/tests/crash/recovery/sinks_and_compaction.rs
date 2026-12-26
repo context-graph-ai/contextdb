@@ -344,7 +344,7 @@ fn tidied(id: i64) -> String {
 }
 
 /// A closed store at its disk limit whose tidy-up moves pages, releases them, and has a whole
-/// step refused for room at commit, so it writes its retry into `space`: rows of one page
+/// step refused for room at commit, so it writes its retry into `refused_maintenance`: rows of one page
 /// around two large values, packed, with the low large value deleted.
 fn store_to_tidy(name: &str) -> PathBuf {
     let folder = support::folder(name);

@@ -1,5 +1,5 @@
 //! Live job reports and their replaceable copy for a reader beside the writer.
-use super::{Store, View, folder};
+use super::{Store, View, writer_lock};
 use crate::{
     memory::Lease,
     system::{self, Opening},
@@ -93,7 +93,7 @@ impl View {
         let path = || self.folder().to_owned();
         let not_running = || Error::JobsUnknown { path: path() };
         let not_written = || Error::JobsNotWritten { path: path() };
-        let running = || folder::writer_running(dir).unwrap_or(false);
+        let running = || writer_lock::writer_running(dir).unwrap_or(false);
         for attempt in 0..=50 {
             if !running() {
                 return Err(not_running());

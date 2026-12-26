@@ -672,7 +672,7 @@ impl OpenStore {
                 limit_bytes: ceiling,
             });
         }
-        self.store.count_cache_under(next.bytes())
+        self.store.check_memory_limit_covers_use(next.bytes())
     }
 
     /// After the commit of a changed memory limit: puts the committed limit in force.
@@ -682,7 +682,7 @@ impl OpenStore {
 
     /// After the commit of a changed disk limit: puts the committed limit in force.
     pub(super) fn disk_limit_after_commit(&self, next: Ceiling) {
-        self.store.set_disk_ceiling(next);
+        self.store.put_disk_limit_in_force(next);
         *locked(&self.disk) = next;
     }
 }

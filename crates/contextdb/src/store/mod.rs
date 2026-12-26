@@ -8,19 +8,23 @@
 //! Two of the things the parts meet at are defined here: [`Read`], the view to read from, and
 //! [`ChangeSet`], the change set to write with.
 //!
-//! How the disk limit is counted across the folder's files, through `room`, and which of those
-//! files last: `folder`. How a statement moves rows larger than memory to a store in `work/`:
-//! `perishable`.
+//! Which files the folder has and which of them last: `folder`. How the disk limit is counted
+//! across them: `disk_usage`. How a statement moves rows larger than memory to a store in
+//! `spill/`: `spill`.
 
 mod changes;
+mod compaction;
 mod counts;
+mod data;
 mod disk;
+mod disk_usage;
 mod events;
 mod export;
+mod file_lock;
 mod layers;
 mod old_events;
-mod perishable;
 mod sinks;
+mod spill;
 mod through;
 mod write;
 /// Guesstimate for streaming write chunk size (1 MiB): balances transaction write-through memory
@@ -33,13 +37,17 @@ mod failure;
 mod folder;
 mod format;
 mod keys;
-mod reader;
+mod open_for_reading;
+mod open_for_writing;
+mod readers;
 mod record;
 mod recovery;
+mod unfinished_files;
+mod writer_lock;
 pub(crate) use recovery::{DiskMeasurement, DiskUsage};
 mod jobs_file;
 pub(crate) use jobs_file::{JobRow, ReportedJobs};
-mod space;
+mod refused_maintenance;
 #[cfg(test)]
 mod tests;
 
@@ -90,32 +98,38 @@ pub(crate) use changes::RowGuard;
 /// The transaction's row input for trigger dispatch.
 pub(crate) use changes::TriggerRow;
 use changes::*;
+pub(crate) use compaction::COMPACTION_ROOM;
 use disk::{CommittedTables, Tables};
-pub(crate) use disk::{OWED, Record, SCHEDULE, reading};
+pub(crate) use disk::{OWED, Record, SCHEDULE, set_ivf_being_read};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
     Access, ChangedRow, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader, Saved,
     StoredEvent, event_bill, event_omits_column,
 };
 use failure::Stored;
-pub use folder::Create;
-use folder::{Export, Hold, Locked, Removed};
-pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel, writer_id};
-pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
+use file_lock::Locked;
+pub(crate) use folder::{
+    canonical, data_identity, data_len, link_writer_sock, remove_stale_socket, unlink_writer_sock,
+    writer_id, writer_sock_directory,
+};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
 use layers::{overlay, staged_in};
 pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
-pub(crate) use perishable::{Perishable, Working, form};
-pub(crate) use reader::ReadStore;
+pub(crate) use open_for_reading::ReadStore;
+pub use open_for_writing::Create;
+pub(crate) use open_for_writing::WriteOpenOptions;
+use readers::Hold;
+pub(crate) use readers::Stamp;
 pub(crate) use record::{
-    join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
+    join_cells, measure_cells, put_value, read_value, split_cells, value_len, value_prefix,
 };
+pub(crate) use refused_maintenance::{RefusedMaintenance, fnv};
 pub(crate) use sinks::{
     DeliveryFailure, DoneBy, OwnedPendingId, PendingDelivery, PendingId, PendingState,
     SinkPosition, SinkRecord, read_record,
 };
-pub(crate) use space::{COMPACTION_ROOM, Space, fnv};
+pub(crate) use spill::{SpillTable, StatementSpill, form};
 
 /// A reader's room to check one commit: the storage library's longest list, 8 bytes and a bit a
 /// page. A writer checks only at open, with its cache empty, and sets none aside.
@@ -144,14 +158,14 @@ const PAGE_CACHE_BOOKKEEPING_BYTES: u64 = 160;
 
 /// The bytes of pages a page cache of `cache` bytes holds: each 4 KiB page keeps 160 bytes of
 /// bookkeeping inside the cache's bytes, rounded down to whole pages.
-fn pages(cache: u64) -> usize {
+fn bytes_left_for_pages(cache: u64) -> usize {
     (cache / (PAGE_BYTES + PAGE_CACHE_BOOKKEEPING_BYTES) * PAGE_BYTES) as usize
 }
 
 /// A reading store's page cache, kept only to count what it serves.
 #[derive(Clone)]
-pub(crate) struct Pages(Arc<redb::ReadOnlyDatabase>);
-impl Pages {
+pub(crate) struct PageCacheCounts(Arc<redb::ReadOnlyDatabase>);
+impl PageCacheCounts {
     /// Pages found in the cache and pages read from the file, since the store opened.
     pub(crate) fn counts(&self) -> (u64, u64) {
         let stats = self.0.cache_stats();
@@ -345,7 +359,7 @@ impl Key {
 /// One stored row as a read returns it: one cell per column, in the order the row was written.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Row {
-    pub written: Option<u32>,
+    pub schema_version: Option<u32>,
     pub cells: Vec<Cell>,
     pub bytes: u64,
 }
@@ -583,7 +597,7 @@ fn shown(row: &StagedRow, cover: &mut PeakLease) -> Result<Option<Row>> {
     cover.cover(bytes)?;
     Ok(Some(Row {
         cells: join_cells(values.clone(), &row.left),
-        written: row.written,
+        schema_version: row.written,
         bytes,
     }))
 }
@@ -597,7 +611,7 @@ fn split(joined: Result<(Key, Joined)>) -> Result<(Key, Key, Option<usize>)> {
 
 /// The page maps' memory, the record that a failed growth could not be cut back, and what
 /// else the store's process met that leaves it unreadable until it is opened again.
-type MapCover = Arc<(Mutex<PeakLease>, AtomicBool, Failures)>;
+type DataFileState = Arc<(Mutex<PeakLease>, AtomicBool, Failures)>;
 
 /// What a writer met that leaves its store unreadable until it is opened again: a write, sync
 /// or length of its data file that failed, and a commit that unwound once it may have written.
@@ -614,7 +628,7 @@ struct Failures {
 /// What a store holds of its folder however it is held: the page maps' memory, the folder's
 /// path, the quota the page cache is reserved from, and that cache.
 struct Held {
-    maps: MapCover,
+    state: DataFileState,
     folder: Arc<Path>,
     dir: Arc<File>,
     backend: Weak<dyn StorageBackend>,
@@ -628,16 +642,17 @@ pub(crate) trait Viewing {
     fn view_on(&self, standing: &Quota, alone: bool) -> Result<View>;
 }
 
-/// The file of a store an open created and its own `room` page, kept under temporary names
-/// until [`Self::publish_new_file`] renames them to `data` and `room`. Dropped before then, both
-/// are removed, and the `data` and `room` that `Create::Fresh` would replace are left as they
-/// are. It holds nothing for a store that was already there.
-pub(crate) struct Unnamed(Option<folder::Creating>);
+/// The file of a store an open created and its own `disk_usage` page, kept under temporary names
+/// until [`Self::publish_new_file`] renames them to `data` and `disk_usage`. Dropped before then,
+/// both are removed, and the `data` and `disk_usage` that `Create::Fresh` would replace are left as
+/// they are. It holds nothing for a store that was already there.
+pub(crate) struct Unnamed(Option<unfinished_files::Creating>);
 
 impl Unnamed {
-    /// Renames the created file to `data` and its own page, counted since the open, to `room`,
-    /// and flushes the folder, while holding the exclusive lock on the `readers` folder so no
-    /// reader opens the store halfway through. Does nothing for a store that was already there.
+    /// Renames the created file to `data` and its own page, counted since the open, to
+    /// `disk_usage`, and flushes the folder, while holding the exclusive lock on the `readers`
+    /// folder so no reader opens the store halfway through. Does nothing for a store that was
+    /// already there.
     pub(crate) fn publish_new_file(self, store: &Store) -> Result<()> {
         let Some(creating) = self.0 else {
             return Ok(());
@@ -645,7 +660,7 @@ impl Unnamed {
         let failed = |e| failure::failed(&store.held.folder, "open", e);
         let gate = store.dir.open("readers".as_ref(), Folder);
         let gate = gate.and_then(Locked::exclusive).map_err(failed)?;
-        folder::name_created(&store.dir, creating).map_err(failed)?;
+        unfinished_files::name_created(&store.dir, creating).map_err(failed)?;
         gate.release().map_err(failed)
     }
 }
@@ -658,23 +673,23 @@ pub(crate) struct Store {
     pins: Pins,
     _locks: [Locked; 2],
     /// After the locks, so this process's entry goes only once they are let go.
-    here: folder::Here,
+    claim: writer_lock::Claim,
     created: bool,
     dir: crate::system::Folder,
     marks: Marks,
     /// The fewest free pages a commit left itself since the tidy-up last looked.
     surplus: Mutex<Option<u64>>,
-    /// The writer's copy of the folder's `space` file, and whether the file holds it.
-    space: Mutex<(Space, bool)>,
+    /// The writer's copy of the folder's `refused_maintenance` file, and whether the file holds it.
+    refused_maintenance: Mutex<(RefusedMaintenance, bool)>,
     /// The folder's two numbers, once counted.
-    room: Arc<std::sync::OnceLock<folder::Room>>,
+    disk_usage: Arc<std::sync::OnceLock<disk_usage::SharedDiskUsage>>,
     held: Held,
 }
 
 /// One shared token per pinned writer commit; weak entries do not prolong a view's life.
 type Pins = Arc<Mutex<BTreeMap<u64, Weak<AtomicBool>>>>;
 /// A writer's moment holds its pin, its failures, the data file, and the damaged IVFs it met.
-type Pin = (Arc<AtomicBool>, MapCover, Arc<redb::Database>, Marks);
+type Pin = (Arc<AtomicBool>, DataFileState, Arc<redb::Database>, Marks);
 type Marks = Arc<Marked>;
 #[derive(Default)]
 struct Marked {
@@ -689,12 +704,12 @@ impl Store {
 }
 
 /// A read of the storage library and, in a reading process, the file that holds its commit.
-type Fixed = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
+type HeldRead = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
 
 impl Held {
-    /// The moment a fixed read is of. The short lock has gone before a page of it is read.
-    fn view(&self, standing: &Quota, fixed: Stored<Fixed>) -> Result<View> {
-        let opened = fixed.and_then(|(read, hold, pin)| {
+    /// The moment a held read is of. The short lock has gone before a page of it is read.
+    fn view(&self, standing: &Quota, held_read: Stored<HeldRead>) -> Result<View> {
+        let opened = held_read.and_then(|(read, hold, pin)| {
             let (fresh, named) = (&self.quota, "pinned view");
             let roots = (standing.lease(0, named)?, fresh.lease(0, named)?);
             let place = (self.folder.clone(), self.dir.clone(), self.backend.clone());
@@ -714,7 +729,7 @@ impl Held {
 impl Viewing for Store {
     /// Writing views count their pins in memory until dropped.
     fn view_on(&self, standing: &Quota, _alone: bool) -> Result<View> {
-        let fixed = (|| -> Stored<Fixed> {
+        let held_read = (|| -> Stored<HeldRead> {
             let mut held = locked(&self.pins);
             let read = self.data().begin_read()?;
             let commit = read.commit_id();
@@ -732,13 +747,13 @@ impl Viewing for Store {
                 None,
                 Some((
                     pin,
-                    self.held.maps.clone(),
+                    self.held.state.clone(),
                     self.data().clone(),
                     self.marks.clone(),
                 )),
             ))
         })();
-        self.held.view(standing, fixed)
+        self.held.view(standing, held_read)
     }
 }
 
@@ -753,20 +768,20 @@ impl Health {
     pub(crate) fn valid(&self) -> Result<()> {
         self.0
             .upgrade()
-            .map_or(Ok(()), |maps| sound(&maps, &self.1))
+            .map_or(Ok(()), |state| sound(&state, &self.1))
     }
 }
 
-fn sound(maps: &MapCover, at: &Path) -> Result<()> {
-    if maps.2.broken.load(AtomicOrdering::Acquire) {
+fn sound(state: &DataFileState, at: &Path) -> Result<()> {
+    if state.2.broken.load(AtomicOrdering::Acquire) {
         return Err(Error::CommitNotFinished {
             path: at.to_path_buf(),
         });
     }
-    if maps.2.io.get().is_some() {
+    if state.2.io.get().is_some() {
         return Err(failure::failed(at, "read", redb::StorageError::PreviousIo));
     }
-    folder::sound(maps).map_err(|e| failure::failed(at, "read", e))
+    data::sound(state).map_err(|e| failure::failed(at, "read", e))
 }
 
 impl Drop for Store {
@@ -786,18 +801,18 @@ impl Store {
         match Arc::try_unwrap(self.data.take()?) {
             Ok(file) => Some(file),
             Err(_held) => {
-                let _ = self.held.maps.2.closed.set(self.held.folder.to_path_buf());
+                let _ = self.held.state.2.closed.set(self.held.folder.to_path_buf());
                 None
             }
         }
     }
 
     pub(crate) fn valid(&self) -> Result<()> {
-        sound(&self.held.maps, &self.held.folder)
+        sound(&self.held.state, &self.held.folder)
     }
 
     pub(crate) fn health(&self) -> Health {
-        Health(Arc::downgrade(&self.held.maps), self.held.folder.clone())
+        Health(Arc::downgrade(&self.held.state), self.held.folder.clone())
     }
 
     /// Close a file we hold alone. With views outstanding the next open recovers it.
@@ -807,7 +822,7 @@ impl Store {
         };
         let first = self
             .held
-            .maps
+            .state
             .2
             .io
             .get()
@@ -819,8 +834,9 @@ impl Store {
 
     /// The writer's open has returned: a later open of this store from its thread is refused
     /// at once, as one from any other thread with nothing to wait with is.
-    pub(crate) fn admitted(&self) {
-        self.here.admitted();
+    pub(crate) fn finish_opening(&self) {
+        self.claim
+            .set(writer_lock::Local::Holding { admitting: None });
     }
 
     pub(crate) fn created(&self) -> bool {
@@ -831,27 +847,6 @@ impl Store {
         self.data().opened_past_damaged_commit()
     }
 
-    /// Opens the folder for writing, creating the store if the folder is missing or empty.
-    ///
-    /// Waits for the folder's `lock` and holds it for the life of the value.
-    /// Clears what a killed reader or writer left behind.
-    ///
-    /// Reserves the page cache from `quota`: the cache the quota's limit calls for, and with
-    /// no limit there the cache that the limit the store remembers calls for. The caller sets
-    /// the remembered limit on the quota afterwards, and the cache fits under it.
-    ///
-    /// A store the open creates keeps its temporary name until the caller names it with
-    /// [`Unnamed::publish_new_file`], or at once with [`Self::publish_new_file`].
-    pub(crate) fn open_for_writing<'a>(
-        folder: &Path,
-        quota: &Quota,
-        options: impl Into<WriteOpenOptions<'a>>,
-    ) -> Result<(Store, Unnamed)> {
-        let options = options.into();
-        let cache = writer_page_cache_bytes(quota.ceiling().into());
-        folder::writing(folder, quota, &options, cache)
-    }
-
     /// The store just opened, named `data` if the open created it.
     pub(crate) fn publish_new_file((store, unnamed): (Store, Unnamed)) -> Result<Store> {
         unnamed.publish_new_file(&store).map(|()| store)
@@ -860,7 +855,7 @@ impl Store {
     /// Refuses a ceiling below cache, transactions and answers plus the room to commit one
     /// setting, naming the smallest limit. It changes nothing: the caller commits the limit,
     /// which is in force once committed. Cache size changes at next open; UNLIMITED is accepted.
-    pub(crate) fn count_cache_under(&self, limit: Option<u64>) -> Result<()> {
+    pub(crate) fn check_memory_limit_covers_use(&self, limit: Option<u64>) -> Result<()> {
         let smallest = self.held.quota.used() + SETTING_COMMIT_BYTES;
         match limit {
             Some(limit) if limit < smallest => Err(Error::MemoryLimitExceeded {
@@ -889,45 +884,11 @@ impl Store {
         let failed = |e| failure::failed(&self.held.folder, "purge", e);
         let readers = self.dir.open("readers".as_ref(), Folder);
         let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
-        let result = folder::cut_off(&gate, self.dir.1, before);
-        let room = self.room.get();
-        let result = result
-            .and_then(|()| perishable::sweep(&self.dir.0, room, perishable::Sweep::Before(before)));
+        let result = readers::cut_off(&gate, self.dir.1, before);
+        let usage = self.disk_usage.get();
+        let result =
+            result.and_then(|()| spill::sweep(&self.dir.0, usage, spill::Sweep::Before(before)));
         result.and(gate.release()).map_err(failed)
-    }
-
-    /// Copies records through bounded commits into a folder of its own beside `dest`, closes
-    /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. The source's
-    /// purges wait for the move; a failure before it leaves nothing behind.
-    pub(crate) fn copy_view(
-        view: &View,
-        dest: &Path,
-        quota: &Quota,
-        id: StoreId,
-    ) -> Result<(u64, u64)> {
-        let failed = |e| failure::failed(dest, "export", e);
-        let temp = Export::beside(dest).map_err(failed)?;
-        let store = temp.writer(quota, &Default::default())?;
-        let readers = crate::system::open_in(
-            &view.tables.dir,
-            "readers".as_ref(),
-            crate::system::Opening::Folder,
-            true,
-        );
-        let gate = readers.and_then(Locked::shared);
-        let gate = gate.map_err(failed)?;
-        view.valid()?;
-        let published = match view.copy_to(&store, quota, id) {
-            // The copy's page is counted and holds its limit before a reader can find it.
-            Ok(records) => view
-                .setting(crate::settings::DiskLimit as usize)
-                .map(|limit| store.set_disk_ceiling(crate::settings::disk_ceiling(limit)))
-                .and_then(|()| store.publish(temp, dest))
-                .map(|bytes| (records, bytes)),
-            Err(error) => Err(error),
-        };
-        gate.release().map_err(failed)?;
-        published
     }
 
     /// Writes a change set as one commit and waits for the disk.
@@ -954,8 +915,8 @@ impl Store {
                 self.0.store(true, AtomicOrdering::Release);
             }
         }
-        self.fit();
-        let unfinished = Unfinished(&self.held.maps.2.broken);
+        self.refresh_data_size_limit();
+        let unfinished = Unfinished(&self.held.state.2.broken);
         let written = write::write(self.data(), changes.borrow_mut(), &self.surplus);
         std::mem::forget(unfinished);
         match written {
@@ -970,7 +931,10 @@ impl Store {
                     limit_bytes,
                     ..
                 } = &mut error
-                    && let Some((used, limit)) = self.room.get().map(folder::Room::numbers)
+                    && let Some((used, limit)) = self
+                        .disk_usage
+                        .get()
+                        .map(disk_usage::SharedDiskUsage::numbers)
                 {
                     *current_bytes = used;
                     if let crate::types::Ceiling::Bytes(limit) = limit {
@@ -980,28 +944,5 @@ impl Store {
                 Err(error)
             }
         }
-    }
-
-    /// The folder's live atomic `used` counter from `room`, or `None` for an in-memory store.
-    pub(crate) fn room_atomic(&self) -> Option<u64> {
-        self.room.get().map(|room| room.numbers().0)
-    }
-
-    /// Under the readers gate held alone, removes dead `work/` folders, measures active backend
-    /// `data` plus live `work/`, publishes that exact count into `room`, and returns the count
-    /// with the held gate so no spill can reserve or release bytes while `SET DISK_LIMIT` commits.
-    pub(crate) fn reconcile_room(&self) -> Result<Option<(u64, impl Drop)>> {
-        let (Some(room), Some(backend)) = (self.room.get(), self.held.backend.upgrade()) else {
-            return Ok(None);
-        };
-        let fail = |e| failure::failed(&self.held.folder, "read", e);
-        let gate = self.dir.open("readers".as_ref(), Folder).map_err(fail)?;
-        let alone = Locked::exclusive(gate).map_err(fail)?;
-        let work =
-            perishable::sweep(&self.dir.0, None, perishable::Sweep::Dead(None)).map_err(fail)?;
-        let data = backend.len().map_err(fail)?;
-        let total = data + work;
-        room.counted(total);
-        Ok(Some((total, alone)))
     }
 }

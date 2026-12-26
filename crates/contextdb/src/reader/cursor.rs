@@ -1,8 +1,20 @@
 //! Cursor lifetime and admission, sharing the session's query sources and work record.
-use super::*;
-use crate::store::Stamp;
+
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+use super::ReadSession;
+use super::session::{WriterSinks, check_purge_finished, check_still_readable};
+use crate::commit::Core;
+use crate::memory::Quota;
+use crate::query::{self, QueryResult, ReadLimits, ReadProgressObserver, Statements};
+use crate::store::{Health, ReadStore, Stamp, Viewing};
+use crate::system::{self, Clock, locked};
+use crate::types::{Error, Result, Value};
+use crate::user_texts::OpenOption;
 
 /// One pinned read. Fetches move complete pages out of its charged query state.
 pub struct Cursor {
@@ -74,7 +86,8 @@ impl Cursor {
                 )?
                 .newest(&**store, quota)?,
             };
-            published((store, writer), &view)?;
+            writer.map_or(Ok(()), Health::valid)?;
+            check_purge_finished(store, &view)?;
             session.admit(&plan, Some(&catalog))?;
             query::CursorRows::open(
                 (plan, parsing),
@@ -147,12 +160,12 @@ impl Cursor {
             query::Stop::from_now(&self.stop),
             self.observer.as_deref(),
         )
-        .paged(store.pages());
+        .paged(store.page_cache_counts());
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
         let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
         let result = (|| {
-            published((store, writer), &at.view)?;
+            check_still_readable((store, writer), &at.view)?;
             query::check_read_limit(
                 OpenOption::CursorIdle,
                 now.saturating_sub(self.touched),
@@ -170,13 +183,13 @@ impl Cursor {
             work.breaker.check_not_canceled()?;
             at.page((rows, self.limits.cursor_page_bytes), (&work, &reports))
         })();
-        // The host clock is read before the handoff, so an erasure committed meanwhile is
+        // The host clock is read before the check, so an erasure committed meanwhile is
         // refused; then the file holds the next deadline, or none at the end.
         let result = work.completed(result);
         let (result, cost) = work.finish(result, &at.quota);
         self.touched = system::monotonic_millis(&*self.clock);
         let (due, _) = Self::deadline(&self.limits, self.opened, self.touched);
-        let result = handoff((store, writer), Some(&at.view), result);
+        let result = check_still_readable((store, writer), &at.view).and(result);
         let next = (result.is_ok() && at.has_more()).then_some(Stamp::WriteDeadline(due));
         let result = at.view.stamp(next.unwrap_or(Stamp::Inspect)).and(result);
         let (statements, form, so_far) = &mut self.counted;

@@ -312,7 +312,7 @@ impl Drop for Held {
 }
 
 /// Owns the endpoint and its listeners. It is let go only by [`Channel::unlink`], under the
-/// writer's slot lock, then [`Draining::finish`], with no lock held.
+/// writer's slot lock, then [`Draining::end_requests`], with no lock held.
 pub(crate) struct Channel {
     listener: UnixListener,
     endpoint: Endpoint,
@@ -413,7 +413,7 @@ impl Channel {
             };
             self.threads.push(system::launch(None, run).map_err(io)?);
         }
-        crate::store::link_channel(&self.folder, &self.endpoint.directory).map_err(io)
+        crate::store::link_writer_sock(&self.folder, &self.endpoint.directory).map_err(io)
     }
     /// Stops new connections, removes the endpoint and the folder's link to it, and counts the
     /// channel's retirement. It runs no host code and joins nothing, so a new channel may bind
@@ -422,7 +422,7 @@ impl Channel {
         // The listeners wake on the stop pipe, not on the socket's name, which a rename of its
         // directory may have moved; admission then closes before draining.
         let _ = self.stop.write_all(&[0]);
-        crate::store::unlink_channel(&self.folder);
+        crate::store::unlink_writer_sock(&self.folder);
         self.endpoint.unlink();
         Draining {
             listener: self.listener,
@@ -436,7 +436,7 @@ impl Draining {
     /// Cancels the dispatched requests, joins every listener but this thread, which it leaves
     /// to finish its request, and answers the backlog. Its retirement ends when this returns,
     /// or, on a listener that drains its own channel, when that listener exits.
-    pub(crate) fn finish(self) {
+    pub(crate) fn end_requests(self) {
         let Draining {
             listener,
             pool,
@@ -654,7 +654,7 @@ pub fn request_owner(
     }
     let quota = Quota::for_request(memory);
     let _request = charge(&quota, size)?;
-    let directory = crate::store::channel_directory(path.as_ref());
+    let directory = crate::store::writer_sock_directory(path.as_ref());
     let endpoint = Endpoint::new(&directory, path.as_ref()).map_err(|_| Error::OwnerNotRunning)?;
     let stream = endpoint.connect().map_err(|_| Error::OwnerNotRunning)?;
     exchange(stream, namespace, bytes, limits, memory, &quota)

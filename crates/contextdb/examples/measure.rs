@@ -40,7 +40,7 @@
 //!   kill, a camera's day and a find over several Contexts; each function says what it does.
 //! - `measure bound <rows> <store>`: a find with a bound on the distance, on a store `measure
 //!   sightings <rows>` built, beside the same find without it (see `bound`).
-//! - `measure spill <folder>`: statements that move their rows to `work/` because a read
+//! - `measure spill <folder>`: statements that move their rows to `spill/` because a read
 //!   session's memory cannot hold them (see `spill`).
 //! - `measure sinks <count> <slow 0|1> <events> <seconds> <folder>`: the events a second that
 //!   reach connected sinks, and the time of an INSERT beside them (see `sinks`).
@@ -1214,7 +1214,7 @@ fn camera(rate: usize, seconds: u64, period: Option<u64>, folder: &Path) -> Fall
 /// Makes the folder and answers it.
 /// Two tables: `items` (512 rows of 64 KiB, 32 MiB — few large rows) and `small` (200,000 rows of
 /// 128 B, ~25 MiB raw — many small rows). Each case runs under unlimited memory and under 16 MiB
-/// (spilling to `work/`), timed as the middle of three runs after one warmup.
+/// (spilling to `spill/`), timed as the middle of three runs after one warmup.
 fn spill(folder: &Path) -> Fallible<()> {
     const LARGE_ROWS: i64 = 512;
     const SMALL_ROWS: i64 = 200_000;

@@ -280,9 +280,9 @@ fn a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_say
     );
     drop(reader);
     fs::write(folder.join("lock"), std::process::id().to_string()).unwrap();
-    // A `room` cut shorter than a page is never mapped: the reader counts `data` alone, and the
-    // next writer makes it a page again.
-    fs::write(folder.join("room"), b"cut").unwrap();
+    // A `disk_usage` cut shorter than a page is never mapped: the reader counts `data` alone, and
+    // the next writer makes it a page again.
+    fs::write(folder.join("disk_usage"), b"cut").unwrap();
     let reader = support::open_reader(&folder, None);
     let named_here = support::ids(&reader, sql);
     assert_eq!(
@@ -293,9 +293,9 @@ fn a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_say
     drop(reader);
     let db = support::open(&folder);
     assert_eq!(
-        fs::metadata(folder.join("room")).unwrap().len(),
+        fs::metadata(folder.join("disk_usage")).unwrap().len(),
         4096,
-        "room is a page again"
+        "disk_usage is a page again"
     );
     let next = support::ids(&db, sql);
     support::close(db);

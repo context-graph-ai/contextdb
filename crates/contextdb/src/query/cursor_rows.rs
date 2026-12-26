@@ -26,7 +26,7 @@ pub(crate) struct CursorRows {
     walk: select::Walk,
     whole: Option<QueryResult>,
     /// The whole answer of a statement that ends before its first row, its columns, and how
-    /// many of its rows are handed on: in memory or, past it, in a store in `work/`.
+    /// many of its rows are handed on: in memory or, past it, in a store in `spill/`.
     answer: Option<(Vec<String>, Rows<'static>, usize)>,
     pending: Option<(Vec<Value>, u64)>,
     held: Lease,
@@ -150,8 +150,8 @@ impl CursorRows {
             return Ok(QueryResult::answer(columns.clone(), page, held));
         }
         let kept = Kept::new(self.quota.peak_lease("cursor expression")?);
-        // The room in `work/` the statement's holders and its answer share.
-        let room = crate::store::Working::new(&self.view);
+        // The room in `spill/` the statement's holders and its answer share.
+        let room = crate::store::StatementSpill::new(&self.view);
         let mut ctx = EvalContext::new(&self.params, self.now, &kept);
         ctx.disk = Some(&room);
         let given = Given {

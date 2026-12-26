@@ -28,8 +28,6 @@ pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
 pub(crate) use turn::{CommitKind, Draft, Stage};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
-use crate::types::excerpt;
-use crate::user_texts::OpenOption;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -605,62 +603,17 @@ impl OpenStore {
         Arc::strong_count(&self.transactions) - 1
     }
 
-    /// Opens the store in `path` for writing under `options`, with `verify` as its content
-    /// check; its close hook runs first on every later let-go.
-    pub(crate) fn start(
-        path: &Path,
-        options: DatabaseOpenOptions,
-        verify: query::Verify,
-    ) -> Result<(Arc<OpenStore>, Unnamed)> {
-        // The opening option is the session's ceiling, and the only one. A disk limit given is
-        // refused, as `SET DISK_LIMIT` refuses it, before a file is touched or replaced.
-        crate::settings::sized(options.memory_limit, OpenOption::MemoryLimit)?;
-        let given = &options.definitions;
-        let named_before = |at: usize| given[..at].iter().any(|d| d.name == given[at].name);
-        if let Some(at) = (0..given.len()).find(|at| named_before(*at)) {
-            return Err(Error::DefinitionNamedTwice {
-                name: excerpt(&given[at].name),
-            });
-        }
-        if let Some(limit) = options.disk_limit {
-            let unset = [Declared::Default; crate::settings::SETTINGS.len()];
-            crate::settings::check(DiskLimit, limit.into(), &unset)?;
-        }
-        // "You choose" is resolved once the store's remembered limit can be read.
-        let ceiling = match options.memory_limit {
-            crate::types::MemoryLimit::Bytes(b) => Ceiling::Bytes(b),
-            crate::types::MemoryLimit::Default | crate::types::MemoryLimit::Unlimited => {
-                Ceiling::Unlimited
-            }
-        };
-        // A recreate throws the old file away and starts empty.
-        let file = match options.create {
-            Create::Fresh => 0,
-            _ => crate::store::data_len(path).unwrap_or(0),
-        };
-        let cache = crate::memory::writer_page_cache_bytes(options.memory_limit);
-        let baseline = crate::memory::StartupBaseline::new(
-            crate::memory::statement_plan_cache_bytes(ceiling.bytes()),
-            cache,
-            crate::store::writer_file_index_bytes(file),
-        );
-        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline)?;
-        let quota = Quota::new(ceiling)?;
-        let opened = Store::open_for_writing(path, &quota, &options)?;
-        let dropped = opened.0.past_damage();
-        Self::start_on(opened, quota, ceiling.bytes(), path, options, verify)
-            .map_err(|e| e.past_damage(dropped, path))
-    }
-
-    /// The rest of [`OpenStore::start`], on the store it opened.
-    fn start_on(
+    /// Reads the state of the store just opened: its limits, its schema, its newest commit.
+    /// `quota` is unlimited until the limit the store remembers is read here.
+    pub(crate) fn load(
         (store, unnamed): (Store, Unnamed),
         quota: Quota,
-        ceiling: Option<u64>,
-        path: &Path,
         mut options: DatabaseOpenOptions,
+        path: &Path,
+        definitions: &Option<define::ReadDefinitions<'_>>,
         verify: query::Verify,
     ) -> Result<(Arc<OpenStore>, Unnamed)> {
+        let ceiling = quota.ceiling().bytes();
         let mut cache_limit = ceiling;
         let view = crate::store::Viewing::view_on(&store, quota.standing(), false)?;
         let settings = view.settings()?;
@@ -671,12 +624,12 @@ impl OpenStore {
             quota.set_ceiling(memory_ceiling(remembered, || view.file_bytes())?)?;
         }
         let disk_started_under = crate::settings::disk_ceiling(settings[DiskLimit as usize]);
-        store.set_disk_ceiling(disk_started_under);
-        let definitions = std::mem::take(&mut options.definitions);
-        let listed = Self::read_definitions(&definitions, &quota)?;
+        store.put_disk_limit_in_force(disk_started_under);
         let catalog = Arc::new(Catalog::load(&view, &quota)?);
         let triggers = Triggers::new(&quota, std::mem::take(&mut options.code))?;
-        if definitions.is_empty() {
+        // Definitions may drop a trigger. So with definitions, missing code is looked for when they
+        // are rehearsed, for the triggers that are left.
+        if definitions.is_none() {
             triggers.check_callbacks(&catalog)?;
         }
         let live = vector::Totals::load(&view, &catalog)?;
@@ -748,23 +701,6 @@ impl OpenStore {
             newest: Ordered::new(newest),
             store,
         });
-        // On failure, discard the temporary files before giving up writer ownership.
-        let pending = unnamed;
-        drop(open.turn()?);
-        if !definitions.is_empty() && open.rehearse(&listed)? {
-            // Only a raise can help these definitions fit. It takes the turn immediately.
-            if let Some(limit) = options.disk_limit.map(Declared::from)
-                && crate::settings::disk_ceiling(limit) > disk_started_under
-            {
-                open.set_and_delete_old_events(DiskLimit, limit, false)?;
-            }
-            // Jobs start only after the definitions are committed.
-            let turn = open.turn()?.delete_old_events_without_waiting()?;
-            open.define(turn, listed)?;
-        }
-        if open.store.recovery_state()?.finding.is_some() {
-            open.signal.wake();
-        }
-        Ok((open, pending))
+        Ok((open, unnamed))
     }
 }

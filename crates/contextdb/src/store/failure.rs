@@ -13,7 +13,7 @@ pub(super) type Stored<T> = std::result::Result<T, Failed>;
 pub(super) enum Failed {
     Storage(redb::Error),
     Damaged(Damage),
-    Quota(Error),
+    Engine(Error),
 }
 macro_rules! storage_errors {
     ($($error:ty),*) => {$(impl From<$error> for Failed {
@@ -37,7 +37,7 @@ impl From<Damage> for Failed {
 }
 impl From<Error> for Failed {
     fn from(error: Error) -> Self {
-        Self::Quota(error)
+        Self::Engine(error)
     }
 }
 
@@ -51,7 +51,7 @@ pub(super) const DISK_FULL: u64 = u64::MAX - 1;
 pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Failed>) -> Error {
     let path = folder.to_path_buf();
     match error.into() {
-        Failed::Quota(error) => error,
+        Failed::Engine(error) => error,
         Failed::Storage(redb::Error::Io(error))
             if error
                 .get_ref()

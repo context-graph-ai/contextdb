@@ -2,7 +2,7 @@
 //!
 //! A sort, a GROUP BY, a DISTINCT, the right side of a join, a WITH name, an IN list, a graph
 //! walk and a cursor's answer each hold rows while a statement runs. When memory runs short, a
-//! holder writes its rows to a store in the database's `work/` folder. A statement has at most one
+//! holder writes its rows to a store in the database's `spill/` folder. A statement has at most one
 //! such store open at a time: the first holder to move opens it, overlapping holders share it
 //! (each in a table of its own), and its folder and opening charge (page cache, page maps of its
 //! first 4 GiB, and a 64 KiB batch: about 1.06 MiB) are released when the last active holder
@@ -10,17 +10,19 @@
 //! reads its table a bounded piece at a time and keeps no read open between pieces, so one table
 //! can be read while another is written.
 //!
-//! The store lives in `work/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
+//! The store lives in `spill/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
 //! A live store holds its `lock`; open and spill sweep folders without a live owner. A PURGE
 //! truncates older stores under the readers gate, which each step holds shared.
 //! Nothing is synced or recovered. The last holder drops the store and gives back its room.
-//! The disk limit counts `data` and `work/` together.
+//! The disk limit counts `data` and `spill/` together.
 #[cfg(test)]
 mod tests;
 
+use super::data::{DataFile, Plain};
+use super::disk_usage::SharedDiskUsage;
 use super::failure::Failed;
-use super::folder::{DataFile, Plain, Room};
 use super::record::spill_row as row;
+use super::unfinished_files::RemovedUnlessKept;
 use super::*;
 use crate::system::{self, Opening};
 use crate::types::Damage;
@@ -46,19 +48,19 @@ fn at(dir: &File, name: impl AsRef<std::ffi::OsStr>, how: Opening) -> io::Result
     system::open_in(dir, name.as_ref(), how, true)
 }
 
-/// A statement's room in `work/`: its view, and the store its holders move to while one of
+/// A statement's room in `spill/`: its view, and the store its holders move to while one of
 /// them is there, opened by the first to move and removed with the last of their tables.
-pub(crate) struct Working<'v> {
+pub(crate) struct StatementSpill<'v> {
     view: &'v View,
     store: Mutex<Weak<Store>>,
 }
 
-impl<'v> Working<'v> {
+impl<'v> StatementSpill<'v> {
     pub(crate) const OPENING: u64 = OPENING;
 
     pub(crate) fn new(view: &'v View) -> Self {
         let store = Mutex::new(Weak::new());
-        Working { view, store }
+        StatementSpill { view, store }
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Weak<Store>> {
@@ -68,7 +70,7 @@ impl<'v> Working<'v> {
     /// Whether a streaming write may try an early `IN`-list spill: permitted when the disk limit
     /// is unlimited or unreadable, or when a known finite limit has at least `WRITE_RESERVE_CAP`
     /// (16 MiB) remaining (declined if usage cannot be measured). Distinct from
-    /// `folder::write_reserve` (`min(limit / 10, cap)`): on a 40 MiB limit the write reserve is
+    /// `disk_usage::write_reserve` (`min(limit / 10, cap)`): on a 40 MiB limit the write reserve is
     /// 4 MiB while this heuristic still asks for 16 MiB remaining. Neither check guarantees that
     /// the next commit fits.
     pub(crate) fn ample_room(&self) -> bool {
@@ -81,7 +83,7 @@ impl<'v> Working<'v> {
         };
         self.view
             .folder_bytes()
-            .is_ok_and(|used| limit.saturating_sub(used) >= super::folder::WRITE_RESERVE_CAP)
+            .is_ok_and(|used| limit.saturating_sub(used) >= super::disk_usage::WRITE_RESERVE_CAP)
     }
 
     /// What a holder needs free to move: a store's opening, or once it is open, a batch.
@@ -95,7 +97,7 @@ impl<'v> Working<'v> {
         &self,
         lease: &mut Lease,
         (descending, operation): (&[bool], &'static str),
-    ) -> Result<Perishable> {
+    ) -> Result<SpillTable> {
         let mut open = self.store();
         let store = match open.upgrade() {
             Some(store) => store,
@@ -104,7 +106,7 @@ impl<'v> Working<'v> {
         *open = Arc::downgrade(&store);
         // A gate of its own: a table's step may run inside another's, whose lock it must keep.
         let gate = at(&self.view.tables.dir, "readers", Folder);
-        Ok(Perishable {
+        Ok(SpillTable {
             gate: gate.map_err(|e| failure::failed(self.view.folder(), operation, e))?,
             table: store
                 .tables
@@ -121,13 +123,13 @@ impl<'v> Working<'v> {
     }
 }
 
-/// A statement's store in `work/`. Dropped, it removes its folder.
+/// A statement's store in `spill/`. Dropped, it removes its folder.
 struct Store {
     /// The storage transaction, dropped before its store; the file, its page maps' memory, a
     /// flag that closes it to writes, and the folder's page.
     store: Option<(WriteTransaction, redb::Database)>,
     file: DataFile,
-    work: (File, String),
+    folder: (File, String),
     gate: File,
     view: View,
     _lock: Locked,
@@ -138,7 +140,7 @@ struct Store {
 }
 
 /// One holder's table in its statement's store, and the rows it has not yet written there.
-pub(crate) struct Perishable {
+pub(crate) struct SpillTable {
     store: Arc<Store>,
     gate: File,
     table: String,
@@ -156,7 +158,7 @@ pub(crate) struct Perishable {
 }
 
 impl Store {
-    /// A store of its own in `work/` of the folder `view` holds open, made under the readers
+    /// A store of its own in `spill/` of the folder `view` holds open, made under the readers
     /// gate held shared. Its page cache, and the page maps of its first 4 GiB (768 KiB), are
     /// charged to `lease`'s quota. A refusal names `operation`.
     fn open(view: &View, lease: &mut Lease, operation: &'static str) -> Result<Store> {
@@ -164,34 +166,37 @@ impl Store {
         let mut lease = lease.split(0);
         let made = (|| -> Stored<Store> {
             let dir = &view.tables.dir;
-            let (gate, room) = (at(dir, "readers", Folder)?, Room::shared(dir)?);
+            let (gate, usage) = (
+                at(dir, "readers", Folder)?,
+                SharedDiskUsage::open_for_spill(dir)?,
+            );
             // What programs that died left goes first, when no step of any program is running.
             if let Ok(Ok(alone)) = Locked::try_exclusive(&gate) {
                 let backend = view.tables.backend.upgrade();
-                sweep(dir, Some(&room), Sweep::Dead(backend.as_deref()))?;
+                sweep(dir, Some(&usage), Sweep::Dead(backend.as_deref()))?;
                 alone.release()?;
             }
             let held = Locked::shared(&gate)?;
             view.valid()?;
             // One made by another program meanwhile is the same folder.
-            match system::create_dir_in(dir, "work".as_ref(), 0o700) {
+            match system::create_dir_in(dir, "spill".as_ref(), 0o700) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 made => made?,
             }
-            let work = at(dir, "work", Folder)?;
+            let spill = at(dir, "spill", Folder)?;
             let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
             let name = format!("{}-{}-{n}", view.tables.physical, std::process::id());
-            system::create_dir_in(&work, name.as_ref(), 0o700)?;
-            let removed = Removed::within(work.try_clone()?, name.as_ref(), true);
-            let made = at(&work, &name, Folder)?;
+            system::create_dir_in(&spill, name.as_ref(), 0o700)?;
+            let removed = RemovedUnlessKept::within(spill.try_clone()?, name.as_ref(), true);
+            let made = at(&spill, &name, Folder)?;
             let _lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
             let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
             lease.grow(CACHE)?;
-            let maps = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
-            let file = DataFile(plain, maps, Arc::new(room.into()));
+            let state = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
+            let file = DataFile(plain, state, Arc::new(usage.into()));
             let opened = (|| -> Stored<_> {
                 let mut data = redb::Builder::new();
-                let data = data.set_cache_size(super::pages(CACHE));
+                let data = data.set_cache_size(super::bytes_left_for_pages(CACHE));
                 let data = data.create_with_backend(file.clone())?;
                 Ok((data.begin_write()?, data))
             })();
@@ -199,11 +204,11 @@ impl Store {
             removed.keep();
             drop(held);
             let (view, _cache, tables) = (view.clone(), lease, AtomicU32::new(0));
-            let work = (work, name);
+            let folder = (spill, name);
             Ok(Store {
                 store,
                 file,
-                work,
+                folder,
                 gate,
                 view,
                 _lock,
@@ -215,7 +220,7 @@ impl Store {
     }
 }
 
-impl Perishable {
+impl SpillTable {
     /// Puts `row` under `key`, `bytes` being what the statement counts for it. Refused, with
     /// nothing put, for a key whose bytes do not find what SQL calls equal (see `mixes`).
     pub(crate) fn put(&mut self, key: &[Value], row: &[Value], bytes: u64) -> Result<()> {
@@ -477,7 +482,7 @@ fn unordered() -> crate::types::Error {
     crate::types::Error::MixedKeyNotSupported
 }
 
-impl Drop for Perishable {
+impl Drop for SpillTable {
     /// Removes the holder's table, its pages free for the statement's other tables; the last
     /// table goes with its store, which is removed whole.
     fn drop(&mut self) {
@@ -508,19 +513,19 @@ impl Drop for Store {
         self.file.1.1.store(true, AtomicOrdering::Release);
         drop(self.store.take());
         emptied(&self.file);
-        let _ = system::remove_dir_all_in(&self.work.0, self.work.1.as_ref());
+        let _ = system::remove_dir_all_in(&self.folder.0, self.folder.1.as_ref());
     }
 }
 
 /// Cuts a store's file to no bytes and gives them back to the folder's count.
 fn emptied(file: &DataFile) {
     let len = file.0.len().unwrap_or(0);
-    if let (Ok(()), Some(room)) = (file.0.set_len(0), file.2.get()) {
-        room.give(len);
+    if let (Ok(()), Some(usage)) = (file.0.set_len(0), file.2.get()) {
+        usage.give_back(len);
     }
 }
 
-/// What a pass over the stores in `work/` does to each.
+/// What a pass over the stores in `spill/` does to each.
 pub(super) enum Sweep<'a> {
     /// Removes those whose `lock` nobody holds, or that have none, made by a program that died.
     Dead(Option<&'a dyn StorageBackend>),
@@ -530,20 +535,24 @@ pub(super) enum Sweep<'a> {
     Measure,
 }
 
-/// Under the readers gate held alone, but to measure, does `how` to each folder in `work/` named
-/// as a store is, and to no other; gives the bytes taken off to `room`, if any. Answers the
-/// bytes of the folders left. With `room` and no writer growing `data`, `used` is counted again
+/// Under the readers gate held alone, but to measure, does `how` to each folder in `spill/` named
+/// as a store is, and to no other; gives the bytes taken off to `usage`, if any. Answers the
+/// bytes of the folders left. With `usage` and no writer growing `data`, `used` is counted again
 /// from the files, so a growth a dead sort asked for and never made is let go too.
-pub(super) fn sweep(dir: &File, room: Option<&Room>, how: Sweep<'_>) -> io::Result<u64> {
-    let Some(work) = found(at(dir, "work", Folder))? else {
+pub(super) fn sweep(
+    dir: &File,
+    usage: Option<&SharedDiskUsage>,
+    how: Sweep<'_>,
+) -> io::Result<u64> {
+    let Some(spill) = found(at(dir, "spill", Folder))? else {
         return Ok(0);
     };
     let mut left = 0;
-    system::each_name_in(&work, |name| {
+    system::each_name_in(&spill, |name| {
         let text = name.to_str().unwrap_or("");
         let parts: Vec<_> = text.split('-').map(str::parse::<u64>).collect();
         let (&[Ok(moment), Ok(_), Ok(_)], Some(made)) =
-            (&parts[..], found(at(&work, name, Folder))?)
+            (&parts[..], found(at(&spill, name, Folder))?)
         else {
             return Ok(());
         };
@@ -563,7 +572,7 @@ pub(super) fn sweep(dir: &File, room: Option<&Room>, how: Sweep<'_>) -> io::Resu
                 match lock.as_ref().map(Locked::try_exclusive) {
                     Some(Err(_) | Ok(Err(_))) => false,
                     held => {
-                        let gone = system::remove_dir_all_in(&work, name).is_ok();
+                        let gone = system::remove_dir_all_in(&spill, name).is_ok();
                         if let Some(Ok(Ok(held))) = held {
                             held.release()?;
                         }
@@ -572,20 +581,20 @@ pub(super) fn sweep(dir: &File, room: Option<&Room>, how: Sweep<'_>) -> io::Resu
                 }
             }
         };
-        match room.filter(|_| gone) {
-            Some(room) => room.give(len),
+        match usage.filter(|_| gone) {
+            Some(usage) => usage.give_back(len),
             None => left += if gone { 0 } else { len },
         }
         Ok(())
     })?;
-    if let (Some(room), Sweep::Dead(backend)) = (room, how) {
+    if let (Some(usage), Sweep::Dead(backend)) = (usage, how) {
         let data = system::open_in(dir, "data".as_ref(), Opening::Read, false)?;
         if let Ok(Ok(held)) = Locked::try_shared(&data) {
             let len = match backend {
                 Some(backend) => backend.len()?,
                 None => data.metadata()?.len(),
             };
-            room.counted(len + left);
+            usage.set_used_bytes(len + left);
             held.release()?;
         }
     }

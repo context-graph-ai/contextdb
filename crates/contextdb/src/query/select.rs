@@ -24,7 +24,7 @@ use crate::memory::{Lease, Quota};
 use crate::schema::Table;
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, Plan, holds, only_in_a_search};
-use crate::store::{Read, Working};
+use crate::store::{Read, StatementSpill};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt, heap_bytes};
 use crate::user_texts::NotASearch;
 
@@ -89,7 +89,7 @@ pub(crate) fn run(
         return Err(Error::StatementGivesNoRows);
     };
     let kept = Kept::new(quota.peak_lease("expression evaluation")?);
-    let room = Working::new(read.committed());
+    let room = StatementSpill::new(read.committed());
     let mut ctx = EvalContext::new(params, now, &kept);
     ctx.disk = Some(&room);
     let given = Given {
@@ -887,7 +887,7 @@ impl Cut<'_> {
 pub(super) struct Distinct<'s> {
     pub(super) input: Box<dyn Source + 's>,
     /// The view whose folder the rows seen go to when memory is short, if they have one order.
-    pub(super) disk: Option<&'s crate::store::Working<'s>>,
+    pub(super) disk: Option<&'s crate::store::StatementSpill<'s>>,
 }
 
 impl Source for Distinct<'_> {

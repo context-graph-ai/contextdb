@@ -789,7 +789,7 @@ impl<'a> Rules<'a> {
         let before = Row {
             bytes: 0,
             cells,
-            written: None,
+            schema_version: None,
         };
         if let Some(partitions) = partitions
             && !self.partitions.is_empty()
@@ -959,7 +959,7 @@ impl<'a> Rules<'a> {
             // tally looks at.
             let before = was.map(|(_, old)| Row {
                 bytes: 0,
-                written: None,
+                schema_version: None,
                 cells: join_cells(old.to_vec(), &left),
             });
             partitions.note(table, before.as_ref(), Some((&row, &left)), &*changes)?;

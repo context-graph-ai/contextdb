@@ -399,7 +399,7 @@ fn membership_preserves_truth_and_in_memory_index_work() {
         run(ddl);
     }
     let spelling = "550e8400-e29b-41d4-a716-446655440001";
-    // A list of 32-byte values goes to a store in `work/` once it and its three planning copies
+    // A list of 32-byte values goes to a store in `spill/` once it and its three planning copies
     // hold 768 KiB, 6,144 of them, and memory runs short: 10,000 ids under 3 MiB of room are a
     // stored list, and `data` does not grow for it.
     assert_eq!(

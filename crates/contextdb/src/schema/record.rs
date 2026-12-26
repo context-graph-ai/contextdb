@@ -15,6 +15,7 @@ use std::{io::Write, num::NonZeroU32};
 use super::check::MAX_VECTOR_DIMENSIONS;
 use super::rules::{Count, RankPolicy, Reference};
 use super::{Compaction, Kind, Quantization, Rules, Table, VectorColumn};
+use crate::byte_reader;
 use crate::memory::{Lease, PeakLease};
 use crate::sql::ast;
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
@@ -175,9 +176,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     fn bytes(&mut self, count: usize) -> Option<&'a [u8]> {
-        let (taken, rest) = self.bytes.split_at_checked(count)?;
-        self.bytes = rest;
-        Some(taken)
+        byte_reader::slice(&mut self.bytes, count)
     }
 }
 

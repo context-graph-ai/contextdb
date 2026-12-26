@@ -1041,18 +1041,18 @@ fn a_batch_with_no_allowance_left_keeps_the_mark_of_the_slices_it_reaches() {
 fn a_space_file_that_failed_to_be_written_is_written_at_the_next_chance() {
     let folder = fresh_folder("space-written-again");
     let (store, _) = opened(&folder);
-    let read = || super::Space::read(&std::fs::File::open(&folder).unwrap()).full;
+    let read = || super::RefusedMaintenance::read(&std::fs::File::open(&folder).unwrap()).full;
     // A folder where the replacement goes refuses the write, and the file stays as it was.
-    std::fs::create_dir(folder.join("space.tmp")).unwrap();
-    store.remember(|space| space.full = vec![(VectorId(1), 2, 3, true)]);
+    std::fs::create_dir(folder.join("refused_maintenance.tmp")).unwrap();
+    store.remember(|refused| refused.full = vec![(VectorId(1), 2, 3, true)]);
     assert!(read().is_empty());
-    std::fs::remove_dir(folder.join("space.tmp")).unwrap();
+    std::fs::remove_dir(folder.join("refused_maintenance.tmp")).unwrap();
     store.remember(|_| {});
     assert_eq!(read(), [(VectorId(1), 2, 3, true)]);
 
-    store.room.get().unwrap().counted(0);
+    store.disk_usage.get().unwrap().set_used_bytes(0);
     let limit = Ceiling::Bytes(u64::MAX - 2);
-    store.set_disk_ceiling(limit);
+    store.put_disk_limit_in_force(limit);
     assert_eq!(store.recovery_state().unwrap().limit, limit);
 }
 
@@ -1066,12 +1066,12 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
         .map(|n| (VectorId(n), n, u64::from(n), n % 2 == 1))
         .collect();
     let (store, _quota) = opened(&folder);
-    store.remember(|space| (space.retry, space.full) = (((1, 2), 3, true), full.clone()));
-    let read = super::Space::read(&std::fs::File::open(&folder).unwrap());
+    store.remember(|refused| (refused.retry, refused.full) = (((1, 2), 3, true), full.clone()));
+    let read = super::RefusedMaintenance::read(&std::fs::File::open(&folder).unwrap());
     assert_eq!(read.retry, ((1, 2), 3, true), "the retry is never dropped");
     assert!(read.full.len() > 1 << 16 && full.starts_with(&read.full));
     assert!(
-        !folder.join("space.tmp").exists(),
+        !folder.join("refused_maintenance.tmp").exists(),
         "the replacement was moved over the file"
     );
     let around = fresh_folder("export-publish");
@@ -1079,7 +1079,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     let dest = around.join("copy");
     let quota = Quota::new(Ceiling::Unlimited).unwrap();
     let staged = |storage: Option<&super::WrapStorage>, dest: &std::path::Path| {
-        let temp = super::Export::beside(dest).unwrap();
+        let temp = super::export::Export::beside(dest).unwrap();
         let options = super::WriteOpenOptions {
             storage,
             ..Default::default()
@@ -1160,7 +1160,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
             .into_iter()
             .find(|n| n.to_string_lossy().starts_with(".c"))
     };
-    let probe = super::Export::beside(&around.join("probe")).unwrap();
+    let probe = super::export::Export::beside(&around.join("probe")).unwrap();
     let probed = made(&around).unwrap();
     let (name, n) = probed.to_str().unwrap().rsplit_once('-').unwrap();
     let clash = around.join(format!("{name}-{}", n.parse::<u64>().unwrap() + 1));
@@ -1188,20 +1188,20 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     // where it went; the folder now at its old path, holding one of the same name, is untouched.
     let (home, moved) = (around.join("home-2"), around.join("moved-2"));
     std::fs::create_dir(&home).unwrap();
-    let temp = super::Export::beside(&home.join("copy")).unwrap();
+    let temp = super::export::Export::beside(&home.join("copy")).unwrap();
     let other = home.join(made(&home).unwrap());
     std::fs::rename(&home, &moved).unwrap();
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("data"), b"x").unwrap();
     let store = temp.writer(&quota, &Default::default()).unwrap();
-    store.remember(|space| space.retry.1 = 1);
+    store.remember(|refused| refused.retry.1 = 1);
     let changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     store.commit(changes).unwrap();
     let bytes = store.publish(temp, &home.join("copy")).unwrap();
     let copy = moved.join("copy");
     assert_eq!(bytes, std::fs::metadata(copy.join("data")).unwrap().len());
     assert_eq!(
-        super::Space::read(&std::fs::File::open(&copy).unwrap())
+        super::RefusedMaintenance::read(&std::fs::File::open(&copy).unwrap())
             .retry
             .1,
         1
@@ -1230,7 +1230,7 @@ fn a_store_is_opened_through_a_link_and_an_export_opens_nothing_through_one() {
     assert!(std::fs::metadata(elsewhere.join("data")).unwrap().len() > 0);
     // In an export's own folder no file is opened through a link: one planted there is refused
     // and the empty file it points at, which a store would be written into, is left empty.
-    let temp = super::Export::beside(&around.join("copy")).unwrap();
+    let temp = super::export::Export::beside(&around.join("copy")).unwrap();
     let mut names = std::fs::read_dir(&around)
         .unwrap()
         .map(|e| e.unwrap().file_name());
@@ -1326,10 +1326,10 @@ fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary
 fn a_damaged_row_in_a_temporary_file_names_the_store_folder() {
     let folder = fresh_folder("damaged-temporary-row");
     let (store, quota) = opened(&folder);
-    store.set_disk_ceiling(Ceiling::Unlimited);
+    store.put_disk_limit_in_force(Ceiling::Unlimited);
     let view = store.view().unwrap();
     let mut lease = quota.lease(0, "sort").unwrap();
-    let mut rows = super::Working::new(&view)
+    let mut rows = super::StatementSpill::new(&view)
         .table(&mut lease, (&[false], "sort"))
         .unwrap();
     // A truncated row in a two-column sort. SQL cannot write rows of different widths.

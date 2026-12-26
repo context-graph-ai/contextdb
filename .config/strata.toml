@@ -1,7 +1,7 @@
 # The module order of contextdb, checked by cargo-strata in the lint job. Each module may use only
 # the modules above it:
-# user_texts < types < memory < system < settings < store < sql < schema < vector < query < events
-# < stage < commit < maintenance < reader < erase < database
+# user_texts < byte_reader < types < memory < system < settings < store < sql < schema < vector
+# < query < events < stage < commit < maintenance < reader < erase < database
 check_dev = true
 
 [[crate]]
@@ -14,7 +14,11 @@ allow_reexport = ["Uuid", "serde_json"]
 
 [[crate.module]]
 path = "user_texts"
-deny = ["types", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["byte_reader", "types", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+
+[[crate.module]]
+path = "byte_reader"
+deny = ["user_texts", "types", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "types"
@@ -94,7 +98,7 @@ crates = ["contextdb"]
 [[forbid]]
 name = "lib-root-holds-no-code"
 patterns = ["fn", "impl", "struct", "enum", "trait", "const", "static", "type"]
-allow = ["crates/contextdb/src/*/**", "crates/contextdb/src/settings.rs", "crates/contextdb/src/user_texts.rs"]
+allow = ["crates/contextdb/src/*/**", "crates/contextdb/src/byte_reader.rs", "crates/contextdb/src/settings.rs", "crates/contextdb/src/user_texts.rs"]
 crates = ["contextdb"]
 
 # Each outside library is named only by the part that owns it, in the engine, its tests and its
@@ -130,13 +134,13 @@ crates = ["contextdb"]
 dirs = ["."]
 
 # Operating-system calls are made only by the part that owns them: the store folder by store, the
-# reader channel by reader/channel.rs, timing and processor facts by system, CPU intrinsics by
+# reader channel by reader/writer_sock.rs, timing and processor facts by system, CPU intrinsics by
 # vector/binary.rs. Two gaps the stock checker cannot see: a literal store file name such as
-# "writer.channel" written outside store, and a future `pub(crate) static` inside `thread_local!`.
+# "writer.sock" written outside store, and a future `pub(crate) static` inside `thread_local!`.
 [[forbid]]
 name = "fs-only-in-owners"
 patterns = ["fs", "File", "OpenOptions", "DirBuilder", "canonicalize", "read_dir", "try_exists", "is_file", "is_dir"]
-allow = ["crates/contextdb/src/store/**", "crates/contextdb/src/system/**", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/reader/channel/**", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/store/**", "crates/contextdb/src/system/**", "crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/reader/writer_sock/**", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
@@ -152,18 +156,18 @@ patterns = ["TryLockError"]
 allow = ["crates/contextdb/src/store/**", "crates/contextdb/src/system/mod.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
-# A file lock is let go through the guard in store/folder.rs, which also lets it go on unwind.
+# A file lock is let go through the guard in store/file_lock.rs, which also lets it go on unwind.
 [[forbid]]
 name = "unlock-only-in-the-lock-guard"
 patterns = ["unlock"]
-allow = ["crates/contextdb/src/store/folder.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/store/file_lock.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 # Only the channel reads the process environment; types/format.rs names the release by `env!`.
 [[forbid]]
 name = "env-only-in-channel"
 patterns = ["env"]
-allow = ["crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/types/format.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/types/format.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
@@ -194,13 +198,13 @@ crates = ["contextdb"]
 [[forbid]]
 name = "oncelock-only-in-owners"
 patterns = ["OnceLock"]
-allow = ["crates/contextdb/src/memory/mod.rs", "crates/contextdb/src/store/folder.rs", "crates/contextdb/src/store/mod.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/memory/mod.rs", "crates/contextdb/src/store/data.rs", "crates/contextdb/src/store/mod.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
 name = "refcell-only-in-existing-owners"
 patterns = ["RefCell"]
-allow = ["crates/contextdb/src/query/**", "crates/contextdb/src/commit/**", "crates/contextdb/src/erase/mod.rs", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/database/mod.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/query/**", "crates/contextdb/src/commit/**", "crates/contextdb/src/erase/mod.rs", "crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/database/mod.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
@@ -208,5 +212,5 @@ name = "thread-local-only-in-owners"
 patterns = ["thread_local"]
 # ENGINE identifies the open and whether this thread uses a run's share of memory.
 # HELD checks the order of locks on this thread in debug builds.
-allow = ["crates/contextdb/src/memory/limit.rs", "crates/contextdb/src/store/disk.rs", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/commit/observers.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/memory/limit.rs", "crates/contextdb/src/store/disk.rs", "crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/commit/observers.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]

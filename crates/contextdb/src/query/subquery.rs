@@ -17,7 +17,7 @@ use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
 use crate::sql::{
     Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, inside,
 };
-use crate::store::{Read, Working};
+use crate::store::{Read, StatementSpill};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, heap_bytes};
 
 /// A prepared subquery's values or a refusal deferred until it is reached.
@@ -386,7 +386,7 @@ impl Writing<'_> {
     /// and held in `held`.
     pub(crate) fn written(self, plan: &Plan, read: &dyn Read, held: &mut Lease) -> Result<Values> {
         let mut ctx = EvalContext::new(self.params, self.now, self.kept);
-        let room = Working::new(read.committed());
+        let room = StatementSpill::new(read.committed());
         ctx.disk = Some(&room);
         let given = Given {
             params: self.params,

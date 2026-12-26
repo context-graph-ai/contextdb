@@ -4,8 +4,8 @@ use redb::{ReadableDatabase, ReadableTable};
 
 use super::disk::{
     BESIDE, BLOCKS, COMMIT, COUNTS, EVENT, INDEX, NEXT_PLACE, NUMBERS, PUBLICATION_OWED, ROWS,
-    SCHEMA, SCHEMA_COMMIT, SLICE, STORE_ID_HIGH, STORE_ID_LOW, VECTORS, VERSIONS, count_of, number,
-    places, store_id,
+    SCHEMA, SCHEMA_COMMIT, SLICE, STORE_ID_HIGH, STORE_ID_LOW, VECTORS, VERSIONS, number, places,
+    row_count_key, store_id,
 };
 use super::export::Walked::*;
 use super::failure::Stored;
@@ -358,8 +358,8 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
         }
 
         for (table, change) in &changes.counts {
-            let count = number(&numbers, count_of(*table))?.saturating_add_signed(*change);
-            numbers.insert_discard(count_of(*table), count)?;
+            let count = number(&numbers, row_count_key(*table))?.saturating_add_signed(*change);
+            numbers.insert_discard(row_count_key(*table), count)?;
             checkpoint(write)?;
         }
 

@@ -9,7 +9,7 @@ use super::directory::Partition;
 use super::ivf::{Ivf, LEVELS};
 use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
-use crate::store::{Cell, Key, Read, VectorRecord, reading};
+use crate::store::{Cell, Key, Read, VectorRecord, set_ivf_being_read};
 use crate::types::{Damage, Error, Result, Value};
 
 /// What a partition is doing about its IVF, in the order a column's state is taken: the
@@ -24,9 +24,9 @@ pub(crate) enum State {
     Building,
     /// A build is under way and its last step was refused for memory.
     Stalled,
-    /// Its last seal or build step was refused for disk room, as the store folder's `space`
-    /// file says while the partition stays as it was then: true when the disk was full, false
-    /// when the folder was at its limit.
+    /// Its last seal or build step was refused for disk room, as the store folder's
+    /// `refused_maintenance` file says while the partition stays as it was then: true when the
+    /// disk was full, false when the folder was at its limit.
     Full(bool),
 }
 
@@ -77,7 +77,7 @@ pub(crate) fn partitions(
     most: Option<u64>,
     held: &mut Held,
 ) -> Result<Vec<Inspected>> {
-    let mut full = read.committed().space().full;
+    let mut full = read.committed().refused_maintenance().full;
     full.retain(|f| f.0 == column.id);
     full.sort_by_key(|f| (f.1, f.2));
     // Whether an IVF is due depends on the rows with a vector in the whole column.
@@ -247,7 +247,7 @@ pub(crate) fn owners(
     let id = column.id;
     let mut owners = Owners(Default::default());
     for (_, p) in directory::selected(read, column, &[], held)? {
-        reading(p.ivf.map(|grouped| (id, grouped.number)));
+        set_ivf_being_read(p.ivf.map(|grouped| (id, grouped.number)));
         let before = held.bytes();
         let b = Build::read(read, id, p.number, n, held)?;
         let building = b.as_ref().map(|b| b.number);
@@ -311,7 +311,7 @@ pub(crate) fn verify_record(
     let damage = || read.damaged(Damage::VectorOwner);
     let owner = |n| {
         let found = owners.0.get(&n).map(Arc::as_ref).ok_or_else(damage);
-        found.inspect(|(p, _)| reading(p.ivf.map(|g| (column.id, g.number))))
+        found.inspect(|(p, _)| set_ivf_being_read(p.ivf.map(|g| (column.id, g.number))))
     };
     let (id, n) = (column.id, table.dimension(column).get());
     let sound = match record {

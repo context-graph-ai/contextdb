@@ -434,7 +434,7 @@ fn a_condition_naming_no_event_column_is_refused_as_a_select_refuses_it_on_any_l
 fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_and_in_a_cursor() {
     // Directly and in a cursor, a subquery in the condition reads its table as a SELECT's does:
     // `tables_read` names it, a reader limited to other tables is refused it, and an IN list past
-    // the reader's memory spills to the `work/` folder on disk.
+    // the reader's memory spills to the `spill/` folder on disk.
     let db = support::open(&support::folder("show-events-subquery-tables"));
     db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY)",

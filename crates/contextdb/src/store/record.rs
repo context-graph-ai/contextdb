@@ -160,7 +160,7 @@ fn put_cell(out: &mut impl Write, value: &Value, compact: Option<&Compact>) {
 pub(super) fn encode_row<E: From<types::Error>>(
     values: &[Value],
     compact: &[Compact],
-    (written, left): (Option<u32>, &[(usize, Beside)]),
+    (schema_version, left): (Option<u32>, &[(usize, Beside)]),
     cover: &mut PeakLease,
     mut beside: impl FnMut(Large<'_>) -> Result<u64, E>,
 ) -> Result<Vec<u8>, E> {
@@ -169,7 +169,7 @@ pub(super) fn encode_row<E: From<types::Error>>(
         (None, Value::Json(json)) => FRONT + json_len(json),
         (None, _) => value_len(value),
     };
-    let mut size = 5 * usize::from(written.is_some());
+    let mut size = 5 * usize::from(schema_version.is_some());
     let mut largest = 0;
     let mut streaming = false;
     for (at, value) in values.iter().enumerate() {
@@ -188,8 +188,8 @@ pub(super) fn encode_row<E: From<types::Error>>(
     }
     cover.cover((size + largest) as u64)?;
     let mut row = Vec::with_capacity(size);
-    if let Some(written) = written {
-        put(&mut row, WRITTEN, &written.to_le_bytes());
+    if let Some(version) = schema_version {
+        put(&mut row, WRITTEN, &version.to_le_bytes());
     }
     let mut record = Vec::with_capacity(largest);
     for (at, value) in values.iter().enumerate() {
@@ -370,7 +370,7 @@ fn put_long(out: &mut impl Write, tag: u8, bytes: &[u8]) {
 
 /// A stored row's record as it was written, the one way a stored row is read; a block that does
 /// not decode to its length is damage. Its buffer is admitted before expansion.
-pub(super) fn plain<'a>(
+pub(super) fn unpack_row<'a>(
     row: &'a [u8],
     cover: &mut PeakLease,
 ) -> Stored<std::borrow::Cow<'a, [u8]>> {
@@ -398,17 +398,17 @@ pub(super) fn unsqueeze(
 
 /// Reads cells only after their lengths, tags and payloads have been checked.
 pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
-    let row = plain(row, cover)?;
-    let (written, cells) = match row.split_first_chunk::<5>() {
+    let row = unpack_row(row, cover)?;
+    let (schema_version, cells) = match row.split_first_chunk::<5>() {
         Some(([WRITTEN, s @ ..], rest)) => (Some(u32::from_le_bytes(*s)), rest),
         _ => (None, row.as_ref()),
     };
-    let (count, bytes) = super::most(cells).ok_or(Damage::Record)?;
+    let (count, bytes) = super::measure_cells(cells).ok_or(Damage::Record)?;
     let bytes = bytes + row.len() as u64 * u64::from(matches!(row, std::borrow::Cow::Owned(_)));
     cover.cover(bytes)?;
     Ok(Row {
         cells: decode_row(cells, count)?,
-        written,
+        schema_version,
         bytes,
     })
 }
@@ -431,7 +431,7 @@ pub(super) fn decode_row(mut row: &[u8], count: usize) -> Stored<Vec<Cell>> {
 }
 
 /// Walks the framing without allocating, bounding the cells and their decoded heap together.
-pub(crate) fn most(mut row: &[u8]) -> Option<(usize, u64)> {
+pub(crate) fn measure_cells(mut row: &[u8]) -> Option<(usize, u64)> {
     let (mut count, mut bytes) = (0, size_of::<Row>() as u64);
     while !row.is_empty() {
         let cell = row;
@@ -666,7 +666,7 @@ fn read_cell(
         return Ok(None);
     }
     let cell = &cell[..cell.len() - rest.len()];
-    let Some((_, bound)) = most(cell) else {
+    let Some((_, bound)) = measure_cells(cell) else {
         return Ok(None);
     };
     admit(cell, bound)?;

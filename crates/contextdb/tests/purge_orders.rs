@@ -191,7 +191,7 @@ mod index_builds {
     }
 }
 
-/// An answer another program moved to `work/`: the PURGE empties it, whether that program still
+/// An answer another program moved to `spill/`: the PURGE empties it, whether that program still
 /// has its cursor open or was killed before.
 #[test]
 fn a_purge_empties_the_working_rows_of_another_program_alive_or_killed() {
@@ -222,14 +222,14 @@ fn a_purge_empties_the_working_rows_of_another_program_alive_or_killed() {
             child.kill();
         }
         let kept = || {
-            let work = folder.join("work");
+            let work = folder.join("spill");
             let stores = listing(&work).into_iter();
             let read = |name| std::fs::read(work.join(name).join("data")).unwrap_or_default();
             stores.map(read).any(|bytes| has(&bytes, words.as_bytes()))
         };
-        assert!(kept(), "the answer is in work/ before");
+        assert!(kept(), "the answer is in spill/ before");
         run(&db, "PURGE FROM t");
-        assert!(!kept(), "the erased rows stay in work/ (killed: {killed})");
+        assert!(!kept(), "the erased rows stay in spill/ (killed: {killed})");
         if !killed {
             child.tell("go");
             child.expect("cut off");
