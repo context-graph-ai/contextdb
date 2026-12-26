@@ -2509,8 +2509,11 @@ Before a write is refused for the disk, reads give way to it, because a read can
 
 A read that was ended is refused with `ReadEndedForWrite`, which says whether its temporary files or
 the old versions of rows it kept took the space; run it again. This holds for readers in other
-processes too. A `SELECT` or a transaction of the handle that writes is not ended. A single
-statement whose write was refused runs again by itself once room was made. A transaction, or a
-statement whose commit ran code of a trigger or a plug-in, is refused, and the error says to run it
+processes too. A `SELECT` or a transaction of the handle that writes is not ended.
+
+Once room was made, the write goes on in the same call, before any other write, and no code of a
+trigger or a plug-in runs twice for it. Where reads gave way, an `INSERT` or a transaction is written
+again as it is. Everything else runs again from its start, but a statement whose commit ran such
+code, and a transaction for which events were deleted, are refused, and the error says to run them
 again.
 `parse_size` reads a size in bytes as the settings read it.

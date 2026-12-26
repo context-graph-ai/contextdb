@@ -23,6 +23,8 @@ pub(crate) struct Staged {
     pub(crate) source: CommitSource,
     /// The plug-in already approved these definitions before any saved event was deleted.
     pub(super) plug_in_approved: bool,
+    /// A trigger called code of the program: what that did once is not done twice.
+    pub(super) program_code_ran: bool,
     /// How much of `changes.rows_read` the handle's total work already has.
     pub(crate) counted: u64,
     /// The memory limit a `SET MEMORY_LIMIT` resolved and checked, put in force once committed.
@@ -186,6 +188,7 @@ impl Staged {
             number: TxId(0),
             source: CommitSource::AutoCommit,
             plug_in_approved: false,
+            program_code_ran: false,
             counted: 0,
             reader: query::Reader::admin(),
             memory_limit: None,

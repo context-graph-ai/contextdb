@@ -8,10 +8,9 @@
 //! also covers the pages it missed.
 //!
 //! When too few pages are free, the reads give way first, see `policy::READS_GIVE`. When still too
-//! few are free, we delete the oldest events in batches. Each
-//! batch deletes the events that fill the pages needed. We check the free
-//! space after each batch, and stop when the space is there or no event is
-//! eligible to delete.
+//! few are free, we delete the oldest events in batches. Each batch deletes the events that fill
+//! the pages needed. We check the free space after each batch, and stop when the space is there or
+//! no event is eligible to delete.
 //!
 //! The write can still start with fewer than eight pages free. It waits only
 //! when less than 4 KiB is left to grow into and either maintenance is still
@@ -24,22 +23,24 @@
 //! started before the deletion is still open, because that reader may still
 //! read them. A read session or a cursor is ended for the write, unless it is at work and does not
 //! let go in time. The write's own transaction, and what runs on the writing handle, are such
-//! readers too, and are not ended. So a reader that stays
-//! stops the deletion at two points only. Before the first batch, deleting
-//! would free nothing the write could use yet. Once the events deleted fill
-//! the pages needed, the pages exist, and the write's retry can use them once
-//! its transaction ends.
+//! readers too, and are not ended. So a reader that stays stops the deletion at two points only.
+//! Before the first batch, deleting would free nothing the write could use yet. Once the events
+//! deleted fill the pages needed, the pages exist, and the write can use them when it runs again.
 //!
 //! # After a refusal
 //!
-//! A write can run out of space after it starts. The store then ends the reads that hold any and
-//! writes it once more. If that gives no room, the store refuses the write
-//! and names the pages it missed. We delete, in one batch, the oldest events
-//! that fill those pages and the eight kept for any write, and keep them as
-//! the target until they are free. When the machine's own disk is full below the limit, the events
-//! stay. If a read was ended or an event deleted, a statement in its own transaction runs again by
-//! itself, unless code of the program ran in its commit: a trigger's or a plug-in's. That one, and
-//! a transaction, is refused, and the refusal tells the caller to run it again.
+//! A write can run out of space after it starts. The store then refuses it, names the pages it
+//! missed, and reclaims nothing itself. Only here is room made, with the commit lock still held
+//! and no storage transaction open. The reads give way first. If they give no room, we delete, in
+//! one batch, the oldest events that fill those pages and the eight kept for any write, and keep
+//! them as the target until they are free. When the machine's own disk is full below the limit,
+//! the events stay.
+//!
+//! No other write comes between, and no code of the program, a trigger's or a plug-in's, runs
+//! twice. Work held in memory is written again as it is when reads gave way (`save::to_disk`).
+//! Otherwise all of the work is rolled back before room is made, and a statement in its own
+//! transaction runs again from its beginning (`Guard::run_until_it_fits`). One whose commit ran
+//! code, and a transaction, is refused then, and the refusal tells the caller to run it again.
 //!
 //! # Event retention
 //!
@@ -54,7 +55,7 @@
 //! deletion so that the deletion can use the new space.
 
 use super::*;
-use crate::policy::{DeletedFor, DeletedFor::*, Priority, WaitingLimit, keeps_events};
+use crate::policy::{DeletedFor, DeletedFor::*, Priority, READS_GIVE, WaitingLimit, keeps_events};
 use crate::settings::{EventRetentionAge, EventRetentionSize};
 use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
 use crate::types::SinkDecl;
@@ -106,8 +107,8 @@ struct DeletedForRoom {
 
 enum RoomStep {
     Deleted(u64),
-    ReadersEnded,
-    WaitForReaders,
+    ReadsEnded,
+    WaitForReads,
     Done,
 }
 
@@ -118,13 +119,11 @@ impl OpenStore {
     /// oldest saved events, in commits of their own, while the disk is short of room or events
     /// are past retention, and then returns the commit lock to the caller for the write. If there
     /// is still no room, the writer waits outside the commit lock while a job can free space.
-    /// `since` is `deleted_for_room` as the call began.
     pub(super) fn acquire_commit_lock_with_room(
         &self,
-        since: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Guard<'_>> {
-        self.acquire_commit_lock_after_check(since, &|| Ok((false, check()?)))
+        self.acquire_commit_lock_after_check(&|| Ok((false, check()?)))
             .map(|(guard, ())| guard)
     }
 
@@ -132,13 +131,13 @@ impl OpenStore {
     /// immediately so its commit can use the additional room.
     pub(super) fn acquire_commit_lock_after_check<T>(
         &self,
-        since: u64,
         check: &dyn Fn() -> Result<(bool, T)>,
     ) -> Result<(Guard<'_>, T)> {
-        let mut asked = false;
+        let (mut asked, mut events_deleted) = (false, false);
         loop {
-            let mut guard = self.acquire_commit_lock()?;
-            guard.since = since;
+            let guard = self.acquire_commit_lock();
+            let guard = guard.map_err(|error| telling_deleted_events(events_deleted, error))?;
+            guard.events_deleted.set(events_deleted);
             let (immediate, checked) = check()?;
             if immediate {
                 return Ok((guard, checked));
@@ -157,6 +156,7 @@ impl OpenStore {
             {
                 return Err(self.no_room_now(usage)?);
             }
+            events_deleted = guard.events_deleted.get();
             drop(guard);
             self.maintenance_signal
                 .wait(seen, Duration::from_millis(self.interval.load(Relaxed)));
@@ -235,10 +235,13 @@ impl OpenStore {
             let full = room.wait_usage.is_some();
             let step = match deleted_bytes {
                 _ if !room.below_target => RoomStep::Done,
-                bytes if (bytes == 0 || bytes >= filling) && self.store.readers_hold()? => {
-                    match self.store.end_readers_of_old_rows(full)? {
-                        true => RoomStep::ReadersEnded,
-                        false if bytes == 0 => RoomStep::WaitForReaders,
+                0 if guard.end_reads(full)? => RoomStep::ReadsEnded,
+                0 if self.store.readers_hold()? || !full && self.store.temporary_files() => {
+                    RoomStep::WaitForReads
+                }
+                bytes if bytes >= filling && self.store.readers_hold()? => {
+                    match guard.end_reads(full)? {
+                        true => RoomStep::ReadsEnded,
                         false => RoomStep::Done,
                     }
                 }
@@ -246,8 +249,8 @@ impl OpenStore {
             };
             match step {
                 RoomStep::Deleted(0) | RoomStep::Done => self.free_pages_target.store(0, Relaxed),
-                RoomStep::WaitForReaders => {}
-                RoomStep::ReadersEnded => continue,
+                RoomStep::WaitForReads => {}
+                RoomStep::ReadsEnded => continue,
                 RoomStep::Deleted(bytes) => {
                     deleted_bytes += bytes;
                     continue;
@@ -318,7 +321,7 @@ impl OpenStore {
             guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, why, scan);
         let deleted = deleted.map_err(|error| guard.telling_deleted_events(error))? > 0;
         if deleted {
-            self.deleted_for_room.fetch_add(1, Relaxed);
+            guard.events_deleted.set(true);
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
             *locked(&self.old_event_scan) = Retention::default();
@@ -403,14 +406,53 @@ impl OpenStore {
 }
 
 impl Guard<'_> {
-    /// A refusal by a full disk says so when old events went for room since the call began.
-    pub(super) fn telling_deleted_events(&self, mut error: Error) -> Error {
-        if let Error::DiskFull { events, .. } = &mut error
-            && self.open.deleted_for_room.load(Relaxed) != self.since
-        {
-            *events = EventsForRoom::OldestDeleted;
+    /// Ends the reads that hold disk this work is short of, the first of `READS_GIVE` that has any,
+    /// and says whether that gave room. With `wait` it waits for those at work.
+    fn end_reads(&self, wait: bool) -> Result<bool> {
+        // A century is as good as no end, and a clock can hold it.
+        let most = (self.open.callback_wait).min(Duration::from_secs(u32::MAX.into()));
+        let until = || system::machine_clock().now() + most;
+        let until = wait.then(|| *self.waits_until.get_or_init(until));
+        for held in READS_GIVE {
+            if self.ends_reads && self.open.store.end_reads(held, until)? {
+                return Ok(true);
+            }
         }
-        error
+        Ok(false)
+    }
+
+    /// Whether `error` refused a write for want of disk and reads gave way for it now. Nothing may
+    /// be begun in storage.
+    pub(super) fn end_reads_after(&self, error: &Error) -> Result<bool> {
+        let for_disk = matches!(
+            error,
+            Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }
+        );
+        Ok(for_disk && self.end_reads(true)?)
+    }
+
+    /// Makes room for a write that `error` refused, once all of it is rolled back: reads end, and
+    /// where none gives room, the oldest events that fill its `missing_pages` go. When something
+    /// gave way the error says so, and to run the write again.
+    pub(super) fn make_room_after_refusal(
+        &self,
+        error: &mut Error,
+        missing_pages: Option<NonZeroU64>,
+    ) -> Result<bool> {
+        let gave = match missing_pages {
+            _ if self.end_reads_after(error)? => DiskHelp::ReadEnded,
+            Some(pages) if self.open.delete_old_events_for_room(self, pages)? => DiskHelp::RunAgain,
+            _ => return Ok(false),
+        };
+        if let Error::DiskLimitExceeded { help, .. } = error {
+            *help = gave;
+        }
+        Ok(true)
+    }
+
+    /// `error`, which says so when old events went for the room of this work.
+    pub(super) fn telling_deleted_events(&self, error: Error) -> Error {
+        telling_deleted_events(self.events_deleted.get(), error)
     }
 
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
@@ -461,6 +503,16 @@ impl Guard<'_> {
             }
         }
     }
+}
+
+/// A refusal by a full disk says so when old events were `deleted` for the write before it.
+fn telling_deleted_events(deleted: bool, mut error: Error) -> Error {
+    if let Error::DiskFull { events, .. } = &mut error
+        && deleted
+    {
+        *events = EventsForRoom::OldestDeleted;
+    }
+    error
 }
 
 /// Builds the error returned when a write does not fit under the disk limit.

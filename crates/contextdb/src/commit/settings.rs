@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::settings::{MaintenancePollInterval, Setting, disk_ceiling};
+use crate::store::DiskMeasurement;
 use crate::user_texts::DiskHelp;
 
 /// Hard representation bound: `u64::MAX` takes at most 20 ASCII decimal digits.
@@ -42,7 +43,7 @@ fn save_disk_limit_and_answer(
     let most = query::row_overhead(fields.len()) + fields.len() as u64 * MAX_U64_DECIMAL_DIGITS;
     // Asked for before the save: a saved limit must not end in a refusal for its answer's memory.
     let mut held = quota.lease(most + names, "materialize_answer")?;
-    let usage = stage_setting(open, DiskLimit, value)?.commit_measured()?;
+    let usage = stage_and_save(open, DiskLimit, value, OpenStore::commit_measuring_disk)?;
     open.maintenance_signal.wake();
     let usage = usage.expect("a staged setting is always written, and measured");
     let row = query::disk_row(disk_ceiling(value).bytes(), usage);
@@ -55,7 +56,7 @@ fn save_disk_limit_and_answer(
 /// Saves a setting. `SET DISK_LIMIT` does not come here: its answer needs the disk measured.
 pub(crate) fn save(open: &OpenStore, setting: Setting, value: Declared) -> Result<()> {
     // The commit every statement has: in it the new limits come into force.
-    stage_setting(open, setting, value)?.commit(CommitKind::User)?;
+    stage_and_save(open, setting, value, OpenStore::commit_to_store)?;
     if setting == MaintenancePollInterval {
         let interval = value.number().unwrap_or(setting.default());
         open.interval.store(interval, Relaxed);
@@ -66,24 +67,29 @@ pub(crate) fn save(open: &OpenStore, setting: Setting, value: Declared) -> Resul
 
 // ==== Every way in goes on here, before the save. After a refusal the old value stays
 
-/// Stages the setting under the commit lock. A full disk first gives up its oldest saved events,
-/// but for a higher disk limit, whose own commit already uses the new room.
-fn stage_setting(
+/// Stages the setting under the commit lock and saves it. A full disk first gives up its oldest
+/// saved events, but for a higher disk limit, whose own commit already uses the new room. Answers
+/// the disk as the commit left it, when `to_store` measures it.
+fn stage_and_save(
     open: &OpenStore,
     setting: Setting,
     value: Declared,
-) -> Result<StagedUnderLock<'_>> {
+    to_store: ToStore,
+) -> Result<Option<DiskMeasurement>> {
     let (guard, (memory_limit, raised_disk_limit)) =
-        open.acquire_commit_lock_after_check(open.deleted_for_room.load(Relaxed), &|| {
+        open.acquire_commit_lock_after_check(&|| {
             let checked = check_setting(open, setting, value)?;
             Ok((checked.1.is_some(), checked))
         })?;
-    let mut begun = guard.begin()?;
-    let staged = &mut begun.staged;
-    staged.changes.put_setting(setting as usize, value)?;
-    staged.memory_limit = memory_limit;
-    staged.raised_disk_limit = raised_disk_limit;
-    Ok(begun)
+    let saved = guard.run_until_it_fits(|guard| {
+        let mut begun = guard.begin()?;
+        let staged = &mut begun.staged;
+        staged.changes.put_setting(setting as usize, value)?;
+        staged.memory_limit = memory_limit;
+        staged.raised_disk_limit = raised_disk_limit;
+        begun.save_or_roll_back(Ok(()), CommitKind::User, to_store)
+    })?;
+    saved.1.finish_commit()
 }
 
 /// Whether this session may save this value now. It changes nothing. Answers the new memory

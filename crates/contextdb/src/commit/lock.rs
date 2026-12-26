@@ -96,13 +96,12 @@ impl Lock {
             taken = system::wait_at_most(&this.1, taken, left);
         }
         drop(taken);
-        if let Kind::Write = kind {
-            open.store.take_from_reads(Some(open.callback_wait));
-        }
         Ok(Guard {
             open,
             number: mine,
-            since: open.deleted_for_room.load(Relaxed),
+            ends_reads: !job,
+            waits_until: Default::default(),
+            events_deleted: Default::default(),
             _place: place,
         })
     }
@@ -113,14 +112,18 @@ impl Lock {
 pub(crate) struct Guard<'a> {
     pub(super) open: &'a OpenStore,
     number: u64,
-    /// `deleted_for_room` as the call began that holds the lock.
-    pub(super) since: u64,
+    /// Whether reads end when this work is short of disk: not for a job, which waits.
+    pub(super) ends_reads: bool,
+    /// When the waits for the reads that it ends are over, all of them together: `callback_wait`
+    /// after the first began.
+    pub(super) waits_until: std::cell::OnceCell<std::time::SystemTime>,
+    /// Whether old events were deleted for the room of this work.
+    pub(super) events_deleted: std::cell::Cell<bool>,
     _place: crate::memory::Place<1>,
 }
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        self.open.store.take_from_reads(None);
         locked(&self.open.commit_lock.0).leave(self.number);
         self.open.commit_lock.1.notify_all();
     }
@@ -145,8 +148,7 @@ impl OpenStore {
         {
             return self.acquire_commit_lock();
         }
-        let since = self.deleted_for_room.load(Relaxed);
-        self.acquire_commit_lock_with_room(since, &|| self.schema_still_valid(staged))
+        self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))
     }
 
     pub(crate) fn acquire_commit_lock_for_job(&self, priority: Priority) -> Result<Guard<'_>> {

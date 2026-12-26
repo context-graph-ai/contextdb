@@ -48,10 +48,6 @@ pub(crate) struct Triggers {
 }
 
 impl Triggers {
-    /// Whether the program gave code for a trigger.
-    pub(super) fn have_code(&self) -> bool {
-        !self.code.triggers.is_empty()
-    }
     /// The code given at open, charged before any definitions are staged.
     pub(super) fn new(quota: &Quota, code: Code) -> Result<Self> {
         let triggers = code
@@ -463,6 +459,7 @@ pub(super) fn fire(open: &OpenStore, staged: &mut Staged) -> Result<()> {
 fn run_code(open: &OpenStore, save: &InSave<'_>, context: TriggerContext) -> Result<()> {
     let callback = open.triggers.trigger_callback(&context.trigger_name)?;
     set_firing(open, Some(context.trigger_name.clone()));
+    save.staged.borrow_mut().program_code_ran = true;
     let _locks = crate::memory::OuterLocks::take();
     catch_unwind(AssertUnwindSafe(|| callback(save, &context))).map_err(|payload| {
         let text = crate::system::panic_text(&*payload);

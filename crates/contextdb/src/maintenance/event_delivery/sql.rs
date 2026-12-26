@@ -95,7 +95,7 @@ impl EngineJob for SqlSink {
             let state = step.go_on(Saved::Yes, 1);
             return Ok(saved(step, name, delivered, state, false));
         };
-        let failure = ReportedFailure::by_refusal(refusal.into_error())?;
+        let failure = ReportedFailure::by_refusal(refusal)?;
         retried();
         // Time the retry from the refusal, even when saving it waits for another writer.
         let interval = open.interval.load(std::sync::atomic::Ordering::Relaxed);

@@ -14,8 +14,6 @@ pub struct ChangeSet {
     pub(super) base: View,
     /// State retained across the parts of one private storage transaction.
     pub(super) data: Option<Arc<redb::Database>>,
-    /// The disk its store may take, asked again before each part.
-    pub(super) disk_usage: Option<super::data::StoreDiskUsage>,
     pub(super) first: Option<View>,
     pub(super) write: Option<WriteTransaction>,
     pub(super) written: bool,
@@ -238,7 +236,6 @@ impl ChangeSet {
             rows_read: Counter::default(),
             base,
             data: None,
-            disk_usage: None,
             first: None,
             write: None,
             written: false,
