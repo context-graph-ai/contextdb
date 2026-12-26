@@ -124,7 +124,10 @@ pub(super) fn of(
         return Err(Error::SyncSafeWithoutDelivery { table: named() });
     }
     if let Some(machine) = &meta.state_machine {
-        position(table, meta, &machine.column)?;
+        let at = position(table, meta, &machine.column)?;
+        if meta.columns[at].primary_key {
+            return Err(Error::KeyState { table: named() });
+        }
     }
     let machine = meta.state_machine.iter().flat_map(|m| &m.transitions);
     let states = machine.flat_map(|(from, to)| std::iter::once(from).chain(to));

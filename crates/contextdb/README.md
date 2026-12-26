@@ -468,8 +468,9 @@ CREATE TABLE chunks (
   it is set when the row is inserted and never changed.
 - **`STATE MACHINE (column: from -> [to, ...])`**: an `UPDATE` may move the column only along a
   listed arrow. A state with no list is a state a row cannot leave. A new row may start in any
-  state. A state machine over a column that is `IMMUTABLE`, or on a table that is, is refused
-  when the table is declared, since no update could ever move the state.
+  state. A state machine over a column that is `IMMUTABLE` or part of the `PRIMARY KEY`, or on a
+  table that is `IMMUTABLE`, is refused when the table is declared, since no update could ever
+  move the state.
 - **`DAG ('edge_type', ...)`** is for a table of edges, one with `source_id UUID`,
   `target_id UUID` and `edge_type TEXT`: an edge of a listed type that would close a cycle is
   refused, by the statement that writes it and again at commit.

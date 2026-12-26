@@ -560,6 +560,10 @@ macro_rules! user_texts {
              is never changed has no next state")]
     #[help("leave one of the two out")]
     ImmutableState { table: String },
+    #[error("table '{table}' declares a STATE MACHINE over a column of its PRIMARY KEY: a key \
+             cannot be changed, so every change of the state would be refused")]
+    #[help("keep the state in a column of its own")]
+    KeyState { table: String },
     #[error("table '{table}' declares HISTORY CURRENT ONLY on a table that sends its rows out and \
              keeps the first write: another machine would take a newest value as the first")]
     #[help("write SYNC CONFLICT KEEP LATEST or SYNC OFF")]
