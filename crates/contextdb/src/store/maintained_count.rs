@@ -18,7 +18,7 @@ impl ChangeSet {
         delta: i64,
     ) -> Result<()> {
         let bytes = self.counted(&key, 0)?;
-        let counts = self.kept.entry(count.0).or_default();
+        let counts = self.maintained_counts.entry(count.0).or_default();
         let before = counts.get(&key).copied();
         *counts.entry(key.clone()).or_default() += delta;
         self.remember((Undo::Kept(count.0, key, before), bytes))
@@ -38,7 +38,7 @@ pub(super) fn with_staged<'a>(
     span: &Span,
 ) -> Result<MaintainedCountIter<'a>> {
     let stored = changes.base.tables.maintained_count_groups(count.0, span)?;
-    let staged = staged_in(&changes.kept, count.0, span.clone(), false);
+    let staged = staged_in(&changes.maintained_counts, count.0, span.clone(), false);
     let laid = |before: Option<u64>, change: &i64| {
         Ok(Some(before.unwrap_or(0).saturating_add_signed(*change)).filter(|&count| count != 0))
     };

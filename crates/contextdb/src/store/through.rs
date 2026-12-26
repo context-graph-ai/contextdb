@@ -111,7 +111,7 @@ impl ChangeSet {
             self.rows.clear();
             self.index.clear();
             self.counts.clear();
-            self.kept.clear();
+            self.maintained_counts.clear();
             self.schema.clear();
             self.dropped_before.append(&mut self.dropped);
             self.copied = Vec::new();
@@ -416,7 +416,10 @@ impl Read for ChangeSet {
     }
 
     fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64> {
-        let staged = self.kept.get(&count.0).and_then(|kept| kept.get(key));
+        let staged = self
+            .maintained_counts
+            .get(&count.0)
+            .and_then(|kept| kept.get(key));
         let stored = self.base.maintained_count(count, key)?;
         Ok(stored.saturating_add_signed(staged.copied().unwrap_or(0)))
     }

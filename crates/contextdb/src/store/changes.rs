@@ -32,7 +32,7 @@ pub struct ChangeSet {
     /// The change to each table's kept row count.
     pub(super) counts: BTreeMap<u32, i64>,
     /// The change to each record of a kept count, by count and key.
-    pub(super) kept: Staged<i64>,
+    pub(super) maintained_counts: Staged<i64>,
     /// Staged schema records by name: the record, or `None` for a removal.
     pub(super) schema: BTreeMap<String, Option<Vec<u8>>>,
     /// What is to be dropped whole, in the order it was staged.
@@ -246,7 +246,7 @@ impl ChangeSet {
             rows: BTreeMap::new(),
             index: BTreeMap::new(),
             counts: BTreeMap::new(),
-            kept: BTreeMap::new(),
+            maintained_counts: BTreeMap::new(),
             schema: BTreeMap::new(),
             dropped: Vec::new(),
             dropped_before: Vec::new(),
@@ -341,7 +341,11 @@ impl ChangeSet {
                 }
                 Undo::Count(table, before) => put_back(&mut self.counts, table, before),
                 Undo::Kept(count, key, before) => {
-                    put_back(self.kept.entry(count).or_default(), key, before);
+                    put_back(
+                        self.maintained_counts.entry(count).or_default(),
+                        key,
+                        before,
+                    );
                 }
                 Undo::Schema(name, before) => put_back(&mut self.schema, name, before),
                 Undo::Vector(key, before) => put_back(&mut self.vectors, key, before),

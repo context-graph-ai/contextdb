@@ -364,7 +364,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             checkpoint(write)?;
         }
 
-        maintained_count::write(&changes.kept, &mut counts, write)?;
+        maintained_count::write(&changes.maintained_counts, &mut counts, write)?;
 
         // Last, so that a drop takes with it what the transaction staged under its number.
         let mut tables = [
