@@ -211,7 +211,7 @@ enum RowEdit {
 pub(super) enum Undo {
     Row(u32, Key, Option<StagedRow>, Option<RowOperation>),
     Entry(u32, Key, Option<Option<Joined>>),
-    Count(u32, Option<i64>),
+    RowCount(u32, Option<i64>),
     MaintainedCount(u32, Key, Option<i64>),
     Schema(String, Option<Option<Vec<u8>>>),
     Vector(Key, Option<Option<Vec<u8>>>),
@@ -339,7 +339,7 @@ impl ChangeSet {
                 Undo::Entry(index, joined, before) => {
                     put_back(self.index.entry(index).or_default(), joined, before);
                 }
-                Undo::Count(table, before) => put_back(&mut self.row_counts, table, before),
+                Undo::RowCount(table, before) => put_back(&mut self.row_counts, table, before),
                 Undo::MaintainedCount(count, key, before) => {
                     put_back(
                         self.maintained_counts.entry(count).or_default(),
@@ -504,7 +504,7 @@ impl ChangeSet {
         self.write_room(STAGED_BYTES)?;
         let before = self.row_counts.get(&table.0).copied();
         *self.row_counts.entry(table.0).or_default() += delta;
-        self.remember((Undo::Count(table.0, before), STAGED_BYTES))?;
+        self.remember((Undo::RowCount(table.0, before), STAGED_BYTES))?;
         Ok(())
     }
 
