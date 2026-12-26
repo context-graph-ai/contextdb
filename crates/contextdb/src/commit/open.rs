@@ -95,7 +95,7 @@ impl OpenStore {
             changes: ChangeSet::new(view, &quota)?,
             catalog,
             declared: Vec::new(),
-            partitions: Tally::new(&quota)?,
+            partitions: PartitionLimit::new(&quota)?,
             quota,
             number: TxId(0),
             source: CommitSource::AutoCommit,

@@ -45,7 +45,7 @@ pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, ve
 pub(crate) use ivf::build::{
     Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
 };
-pub(crate) use partition_limit::Tally;
+pub(crate) use partition_limit::PartitionLimit;
 pub(crate) use purge::{erase, for_each_departed_key};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
 pub(crate) use ungrouped_blocks::{seal, waiting_partition};

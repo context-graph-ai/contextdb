@@ -47,7 +47,7 @@ use crate::store::{ChangeSet, Create, Read, Store, Unnamed, View, WrapStorage};
 use crate::system::{self, Clock, Ordered, locked, ordered};
 pub use crate::types::CommitSource;
 use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Value};
-use crate::vector::{self, Tally};
+use crate::vector::{self, PartitionLimit};
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
 /// The ceiling a declared memory limit puts in force for a writer; the file's bytes are read
@@ -339,7 +339,7 @@ pub(crate) struct Work<'a> {
     pub(crate) changes: &'a mut ChangeSet,
     pub(crate) catalog: &'a mut Arc<Catalog>,
     pub(crate) passes: &'a mut Option<vector::Committed>,
-    pub(crate) partitions: &'a mut Tally,
+    pub(crate) partitions: &'a mut PartitionLimit,
     pub(crate) erasing: &'a mut Erasure,
     pub(crate) counted: &'a mut u64,
     pub(crate) quota: &'a Quota,
@@ -388,7 +388,7 @@ pub(crate) struct Staged {
     pub(crate) declared: Vec<Declaration>,
     /// The vector partitions its statements have made and emptied, for the limit a statement
     /// is refused by. The commit function does not read it: it counts again.
-    pub(crate) partitions: Tally,
+    pub(crate) partitions: PartitionLimit,
     /// The transaction's number; zero for one that runs no statement of a host.
     pub(crate) number: TxId,
     pub(crate) source: CommitSource,

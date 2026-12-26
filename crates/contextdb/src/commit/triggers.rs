@@ -340,7 +340,7 @@ impl InSave<'_> {
             let result = open.run(plan, text, params, staged, self.reader, generation);
             if result.is_err() {
                 staged.changes.rewind(mark);
-                staged.partitions.forget();
+                staged.partitions.undo_statement();
             }
             result
         })

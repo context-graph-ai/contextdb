@@ -1143,7 +1143,7 @@ impl Transaction<'_> {
             if result.is_err() {
                 let work = draft.work();
                 work.changes.rewind(mark);
-                work.partitions.forget();
+                work.partitions.undo_statement();
             }
             result
         });

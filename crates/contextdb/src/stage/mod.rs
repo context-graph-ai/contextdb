@@ -44,7 +44,7 @@ use crate::types::{
     self, ColumnDefault, ColumnType, Error, Result, SortDirection, TxId, Value, excerpt, listed,
     shown, typed,
 };
-use crate::vector::{Reduced, Tally};
+use crate::vector::{PartitionLimit, Reduced};
 
 /// What a statement that writes rows is run with.
 pub(crate) struct Given<'a> {
@@ -124,7 +124,7 @@ pub(crate) fn apply(
     plan: &Plan,
     given: &Given,
     changes: &mut ChangeSet,
-    partitions: &mut Tally,
+    partitions: &mut PartitionLimit,
 ) -> Result<u64> {
     let (name, ..) = plan.written().expect("an INSERT, UPDATE or DELETE");
     let table = given.gateway.policy().require_table(name)?;
@@ -155,7 +155,7 @@ pub(crate) fn apply(
         other => unreachable!("{other:?} writes no rows"),
     };
     propagate::follow(&rules, changes, partitions)?;
-    partitions.settle(given.gateway.policy())?;
+    partitions.finish_statement(given.gateway.policy())?;
     given.gateway.breaker().last_look()?;
     Ok(rows)
 }
@@ -208,7 +208,7 @@ pub(crate) fn expire_keys(
     gateway: Gateway<'_>,
     quota: &Quota,
     changes: &mut ChangeSet,
-    partitions: &mut Tally,
+    partitions: &mut PartitionLimit,
 ) -> Result<(u64, u64)> {
     let params = HashMap::new();
     let table = gateway.policy().table(name).unwrap();
@@ -386,7 +386,7 @@ impl<'a> Rules<'a> {
         &self,
         plan: &InsertPlan,
         changes: &mut ChangeSet,
-        partitions: &mut Tally,
+        partitions: &mut PartitionLimit,
         visible: &mut Visible,
     ) -> Result<u64> {
         let (table, given) = (self.table, self.given);
@@ -543,7 +543,7 @@ impl<'a> Rules<'a> {
         filter: Option<&Expr>,
         params: &HashMap<String, Value>,
         changes: &mut ChangeSet,
-        partitions: &mut Tally,
+        partitions: &mut PartitionLimit,
         visible: &mut Visible,
     ) -> Result<u64> {
         changes.operation = Some(types::RowOperation::Update);
@@ -723,7 +723,7 @@ impl<'a> Rules<'a> {
         filter: Option<&Expr>,
         keys: Option<(&[Key], bool)>,
         changes: &mut ChangeSet,
-        partitions: &mut Tally,
+        partitions: &mut PartitionLimit,
         visible: &mut Visible,
     ) -> Result<(u64, u64)> {
         // Expiry removes rows by key; only a DELETE statement fires DELETE triggers.
@@ -767,7 +767,7 @@ impl<'a> Rules<'a> {
     pub(crate) fn remove(
         &self,
         changes: &mut ChangeSet,
-        partitions: Option<&mut Tally>,
+        partitions: Option<&mut PartitionLimit>,
         visible: &mut Visible,
         key: &Key,
         cells: Vec<Cell>,
@@ -779,7 +779,7 @@ impl<'a> Rules<'a> {
     fn remove_entries(
         &self,
         changes: &mut ChangeSet,
-        partitions: Option<&mut Tally>,
+        partitions: Option<&mut PartitionLimit>,
         visible: &mut Visible,
         key: &Key,
         cells: Vec<Cell>,
@@ -873,7 +873,7 @@ impl<'a> Rules<'a> {
     fn put(
         &self,
         changes: &mut ChangeSet,
-        partitions: &mut Tally,
+        partitions: &mut PartitionLimit,
         visible: &mut Visible,
         (was, kept): (Option<(&Key, &[Value])>, Option<Lifted<'_>>),
         mut row: Vec<Value>,
