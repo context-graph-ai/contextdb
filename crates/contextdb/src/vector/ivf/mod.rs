@@ -9,6 +9,7 @@
 mod assign;
 pub(super) mod build;
 pub(super) mod grouped_blocks;
+mod measure_search;
 mod train;
 
 use std::cmp::Ordering;

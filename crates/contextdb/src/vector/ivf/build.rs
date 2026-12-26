@@ -7,7 +7,7 @@
 //! one commit. A step is worked out from one committed moment with no lock held, and staged
 //! under the commit lock only if the build has not moved since.
 
-use super::{assign, grouped_blocks, train};
+use super::{assign, grouped_blocks, measure_search, train};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -662,14 +662,14 @@ pub(crate) fn prepare(
         Phase::Train { round } => train::train(&ground, &mut step, round)?,
         Phase::Assign { next } => assign::assign(&ground, &mut step, next)?,
         Phase::Pack { group } => grouped_blocks::pack(&ground, &mut step, group)?,
-        Phase::Measure { done, most } => grouped_blocks::measure(&ground, &mut step, [done, most])?,
+        Phase::Measure { done, most } => measure_search::measure(&ground, &mut step, [done, most])?,
         Phase::Width {
             gap,
             probes,
             done,
             asked,
             kept,
-        } => grouped_blocks::width(&ground, &mut step, ([gap, probes, done, asked], kept))?,
+        } => measure_search::width(&ground, &mut step, ([gap, probes, done, asked], kept))?,
         Phase::Switch { gap, probes, width } => switch(&ground, &mut step, (gap, probes, width))?,
         Phase::Sweep { block } => sweep(&ground, &mut step, block)?,
     }
