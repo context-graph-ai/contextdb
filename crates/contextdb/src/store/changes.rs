@@ -15,7 +15,7 @@ pub struct ChangeSet {
     /// State retained across the parts of one private storage transaction.
     pub(super) data: Option<Arc<redb::Database>>,
     /// The disk its store may take, asked again before each part.
-    pub(super) disk_usage: Option<Arc<std::sync::OnceLock<super::disk_usage::SharedDiskUsage>>>,
+    pub(super) disk_usage: Option<super::data::StoreDiskUsage>,
     pub(super) first: Option<View>,
     pub(super) write: Option<WriteTransaction>,
     pub(super) written: bool,

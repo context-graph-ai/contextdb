@@ -12,13 +12,16 @@ use super::{DataFileState, StorageBackend, WrapStorage};
 use crate::system;
 use crate::types::Error;
 
+/// What a store's files take of the disk, once the writing open has mapped it.
+pub(super) type StoreDiskUsage = Arc<OnceLock<SharedDiskUsage>>;
+
 /// The data file as the storage library reads and writes it: through the host's wrapper when
 /// it gave one, plainly otherwise.
 #[derive(Clone)]
 pub(super) struct DataFile(
     pub(super) Arc<dyn StorageBackend>,
     pub(super) super::DataFileState,
-    pub(super) Arc<OnceLock<SharedDiskUsage>>,
+    pub(super) StoreDiskUsage,
 );
 impl std::fmt::Debug for DataFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

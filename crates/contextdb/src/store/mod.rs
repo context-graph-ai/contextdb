@@ -687,7 +687,7 @@ pub(crate) struct Store {
     /// The writer's copy of the folder's `refused_maintenance` file, and whether the file holds it.
     refused_maintenance: Mutex<(RefusedMaintenance, bool)>,
     /// The folder's two numbers, once counted.
-    disk_usage: Arc<std::sync::OnceLock<disk_usage::SharedDiskUsage>>,
+    disk_usage: data::StoreDiskUsage,
     held: Held,
 }
 
