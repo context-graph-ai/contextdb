@@ -2,12 +2,12 @@
 
 /// A declaration or a write is planned as it was written: `schema` and `write` judge every
 /// clause of it.
-pub use super::ast::{
+pub(crate) use super::ast::{
     CreateIndex as CreateIndexPlan, CreateTable as CreateTablePlan, Insert as InsertPlan,
 };
 /// A SELECT, a select item, a sort key and a table or graph pattern of FROM are planned as
 /// they were written too.
-pub use super::ast::{
+pub(crate) use super::ast::{
     EdgeDirection, EdgeStep, FromItem, GraphTable, NodePattern, OrderByItem as SortKey,
     Select as SelectPlan, SelectColumn as ProjectColumn,
 };

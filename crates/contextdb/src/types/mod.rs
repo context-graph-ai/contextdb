@@ -963,7 +963,7 @@ pub enum Quantization {
 
 /// What a schedule does with ticks missed while it could not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissedTickPolicy {
+pub(crate) enum MissedTickPolicy {
     /// Runs once for all the runs that are due.
     Skip,
     /// Runs once for each missed run in the range, the oldest first.

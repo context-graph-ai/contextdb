@@ -7,7 +7,7 @@ pub use crate::types::{
 };
 
 #[derive(Debug, Clone)]
-pub enum Statement {
+pub(crate) enum Statement {
     CreateTable(CreateTable),
     /// A trigger, an event type, a sink, a route, a schedule or a function, declared under its
     /// name. `CREATE OR REPLACE` is read as [`IfDeclared::Replace`].
@@ -50,7 +50,7 @@ pub enum Statement {
 
 /// A report `SHOW` names. Its wording, access rule and allowed clauses live in `Report::entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Report {
+pub(crate) enum Report {
     VectorIndexes,
     VectorPartitions,
     ContentSize,
@@ -66,7 +66,7 @@ pub enum Report {
 }
 
 #[derive(Debug, Clone)]
-pub struct Show {
+pub(crate) struct Show {
     pub report: Report,
     pub column: Option<(String, String)>,
     /// The condition of `WHERE`, over the report's fields.
@@ -78,7 +78,7 @@ pub struct Show {
 /// One SELECT as it was written. ORDER BY and what follows it are over the whole statement:
 /// over every SELECT of `union` when there is one.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Select {
+pub(crate) struct Select {
     /// The SELECTs named by WITH, in written order.
     pub with: Vec<(String, Select)>,
     /// Positional output names of a derived relation.
@@ -113,7 +113,7 @@ pub struct Select {
 /// What is kept on a statement but is no part of what it says: printed as nothing, so the same
 /// expression written twice prints alike.
 #[derive(Clone, Default, PartialEq)]
-pub struct Note<T>(pub T);
+pub(crate) struct Note<T>(pub T);
 
 impl<T> std::fmt::Debug for Note<T> {
     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -122,14 +122,14 @@ impl<T> std::fmt::Debug for Note<T> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum FromItem {
+pub(crate) enum FromItem {
     Table { name: String, alias: Option<String> },
     Graph(GraphTable),
 }
 
 /// `GRAPH_TABLE(...)`: the rows a pattern matches over an edge table.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct GraphTable {
+pub(crate) struct GraphTable {
     pub edge_table: String,
     pub start: NodePattern,
     pub steps: Vec<EdgeStep>,
@@ -138,14 +138,14 @@ pub struct GraphTable {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct NodePattern {
+pub(crate) struct NodePattern {
     pub alias: Option<String>,
 }
 
 /// One edge of a pattern and the node it leads to, followed at least `min` and at most `max`
 /// times; `max` is never above 10.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EdgeStep {
+pub(crate) struct EdgeStep {
     pub direction: EdgeDirection,
     pub edge_type: Option<String>,
     pub min: u32,
@@ -154,14 +154,14 @@ pub struct EdgeStep {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EdgeDirection {
+pub(crate) enum EdgeDirection {
     Outgoing,
     Incoming,
     Both,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Join {
+pub(crate) struct Join {
     /// LEFT JOIN: a row of the left side with no partner is kept.
     pub left_outer: bool,
     pub item: FromItem,
@@ -170,7 +170,7 @@ pub struct Join {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct SelectColumn {
+pub(crate) struct SelectColumn {
     pub expr: Expr,
     pub alias: Option<String>,
 }
@@ -205,13 +205,13 @@ impl SelectColumn {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct OrderByItem {
+pub(crate) struct OrderByItem {
     pub expr: Expr,
     pub direction: SortDirection,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub(crate) enum Expr {
     Column(ColumnRef),
     Literal(crate::types::Value),
     Parameter(String),
@@ -310,13 +310,13 @@ impl Expr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnRef {
+pub(crate) struct ColumnRef {
     pub table: Option<String>,
     pub column: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinOp {
+pub(crate) enum BinOp {
     Eq,
     Neq,
     Lt,
@@ -328,13 +328,13 @@ pub enum BinOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp {
+pub(crate) enum UnaryOp {
     Not,
     Neg,
 }
 
 #[derive(Debug, Clone)]
-pub struct Insert {
+pub(crate) struct Insert {
     pub table: String,
     /// Empty when the statement names no columns.
     pub columns: Vec<String>,
@@ -344,7 +344,7 @@ pub struct Insert {
 
 /// What to do when an INSERT meets a primary key or UNIQUE rule already held.
 #[derive(Debug, Clone)]
-pub enum OnConflict<C = String, E = Expr> {
+pub(crate) enum OnConflict<C = String, E = Expr> {
     DoNothing(Option<Vec<C>>),
     DoUpdate {
         columns: Vec<C>,
@@ -362,20 +362,20 @@ impl Insert {
 }
 
 #[derive(Debug, Clone)]
-pub struct Delete {
+pub(crate) struct Delete {
     pub table: String,
     pub where_clause: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
-pub struct Update {
+pub(crate) struct Update {
     pub table: String,
     pub assignments: Vec<(String, Expr)>,
     pub where_clause: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
-pub struct CreateTable {
+pub(crate) struct CreateTable {
     pub name: String,
     pub columns: Vec<ColumnDef>,
     /// The columns of each table-level `UNIQUE (...)`, in the order written.
@@ -391,7 +391,7 @@ pub struct CreateTable {
 /// The options written after a table's columns. Each is empty, false or `None` when it was
 /// not written.
 #[derive(Debug, Clone, Default)]
-pub struct TableOptions {
+pub(crate) struct TableOptions {
     pub immutable: bool,
     pub state_machine: Option<StateMachine>,
     /// The edge types of `DAG(...)`.
@@ -410,7 +410,7 @@ pub struct TableOptions {
 }
 
 #[derive(Debug, Clone)]
-pub struct ColumnDef {
+pub(crate) struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
     pub nullable: bool,
@@ -433,7 +433,7 @@ pub struct ColumnDef {
 
 /// `RANK_POLICY (JOIN table ON column, FORMULA '...', SORT_KEY key)`.
 #[derive(Debug, Clone)]
-pub struct RankPolicy {
+pub(crate) struct RankPolicy {
     pub table: String,
     pub column: String,
     pub formula: String,
@@ -442,7 +442,7 @@ pub struct RankPolicy {
 
 /// The clauses a VECTOR column may carry, as they were written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VectorClauses {
+pub(crate) struct VectorClauses {
     /// The columns of `PARTITION_KEY (...)`, in the order written; empty when it was not.
     pub partition_key: Vec<String>,
     /// The number after `MAX_PARTITIONS`, kept as written: `schema` judges it, so that zero, a
@@ -463,7 +463,7 @@ pub struct VectorClauses {
 
 /// `COMPACTION` as it was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompactionClause {
+pub(crate) enum CompactionClause {
     /// `COMPACTION NONE`.
     None,
     /// `COMPACTION (CHANGE_PERCENT = n, TOMBSTONE_PERCENT = n)`: each number as written,
@@ -475,7 +475,7 @@ pub enum CompactionClause {
 }
 
 #[derive(Debug, Clone)]
-pub struct CreateIndex {
+pub(crate) struct CreateIndex {
     pub name: String,
     pub table: String,
     pub columns: Vec<(String, SortDirection)>,
@@ -485,7 +485,7 @@ pub struct CreateIndex {
 }
 
 #[derive(Debug, Clone)]
-pub struct AlterTable {
+pub(crate) struct AlterTable {
     pub table: String,
     pub action: AlterAction,
     /// What the ids of an added column are made from: this statement's own, also when a commit
@@ -495,7 +495,7 @@ pub struct AlterTable {
 
 /// The one thing an ALTER TABLE changes, as it was written.
 #[derive(Debug, Clone)]
-pub enum AlterAction {
+pub(crate) enum AlterAction {
     AddColumn(Box<ColumnDef>),
     DropColumn {
         column: String,
@@ -533,13 +533,13 @@ pub enum AlterAction {
 }
 
 #[derive(Debug, Clone)]
-pub struct DropTable {
+pub(crate) struct DropTable {
     pub name: String,
     pub if_exists: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct DropIndex {
+pub(crate) struct DropIndex {
     pub name: String,
     /// `None` when written without ON and, once resolved, when IF EXISTS found it on no table.
     pub table: Option<String>,
@@ -549,7 +549,7 @@ pub struct DropIndex {
 /// A declaration kept under a kind and a name. The kind's byte also separates its namespace in
 /// the schema store.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NamedDeclaration {
+pub(crate) enum NamedDeclaration {
     Trigger(crate::types::TriggerDecl),
     EventType(crate::types::EventTypeDecl),
     Sink(crate::types::SinkDecl),
