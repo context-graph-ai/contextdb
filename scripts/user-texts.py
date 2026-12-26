@@ -121,7 +121,7 @@ def main():
         print(f"this check does not judge as it should: {code}")
     failed = bool(wrong)
     for crate in ("contextdb", "contextdb-cli"):
-        for path in sorted((ROOT / crate / "src").rglob("*.rs")):
+        for path in sorted((ROOT / crate / "src").resolve(strict=True).rglob("*.rs")):
             name = path.relative_to(ROOT).as_posix()
             if path.name in ("tests.rs", "user_texts.rs") or "/tests/" in name:
                 continue
