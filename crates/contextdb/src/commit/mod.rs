@@ -16,7 +16,7 @@ pub(crate) const RETIRE: u32 = 16;
 pub(crate) const REFUSED: u32 = 32;
 
 mod observers;
-mod open;
+mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
