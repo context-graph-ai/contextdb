@@ -90,7 +90,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
             let more = Some(versions.more);
             output
                 .result(&rows)
-                .and(output.report("row_versions", &versions.rows, more))
+                .and(output.rows("row_versions", &versions.rows, more))
         }
         Command::Inspect { command } => {
             let what = match command {

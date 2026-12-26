@@ -20,10 +20,10 @@ impl Output {
         if r.columns().is_empty() {
             self.rows_affected(r.rows_affected())
         } else {
-            self.report("result", r, None)
+            self.rows("result", r, None)
         }
     }
-    pub fn report(self, key: &str, result: &QueryResult, more: Option<bool>) -> Result<()> {
+    pub fn rows(self, key: &str, result: &QueryResult, more: Option<bool>) -> Result<()> {
         if self.json {
             // A row is written key by key so that its keys come in the order of `columns`.
             let mut rows = String::new();
@@ -168,7 +168,7 @@ impl Output {
         }
     }
     pub fn cursor(self, r: &QueryResult, more: bool) -> Result<()> {
-        self.report("cursor", r, Some(more))
+        self.rows("cursor", r, Some(more))
     }
     /// A statement's tag, as PostgreSQL prints it: `DECLARE CURSOR`, `CLOSE CURSOR`.
     pub fn tag(self, tag: &str) -> Result<()> {
