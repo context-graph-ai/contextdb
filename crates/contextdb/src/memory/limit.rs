@@ -3,13 +3,13 @@ use super::{Arc, Quota, SeqCst};
 use std::sync::{Condvar, Mutex, atomic::AtomicU64};
 thread_local! {
     static ENGINE: std::cell::Cell<(*const Notice,bool)> = const { std::cell::Cell::new((std::ptr::null(), false)) };
-    // In order from 0: staged work, turn, connected code, newest, counters,
+    // In order from 0: staged work, commit lock, connected code, newest, counters,
     // outstanding calls, jobs, change count. Only debug builds keep a count.
     #[cfg(debug_assertions)]
     static HELD: std::cell::Cell<[u16; 8]> = const { std::cell::Cell::new([0; 8]) };
 }
-/// A trigger's code or a plug-in's hook runs in the turn of its store and may use another store,
-/// whose locks have an order of their own.
+/// A trigger's code or a plug-in's hook runs under the commit lock of its store and may use
+/// another store, whose locks have an order of their own.
 pub(crate) struct OuterLocks(#[cfg(debug_assertions)] [u16; 8]);
 impl OuterLocks {
     pub(crate) fn take() -> Self {

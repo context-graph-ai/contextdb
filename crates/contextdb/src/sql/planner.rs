@@ -37,7 +37,7 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
             .try_for_each(in_a_write),
         Statement::Select(select) => select_stands(select),
         Statement::Explain(statement) => stands(statement),
-        // The name alone decides it, so it is refused before the statement takes a writing turn.
+        // The name alone decides it, so it is refused before the statement takes the commit lock.
         Statement::DeclareNamed(super::ast::NamedDeclaration::EventType(declared), _)
             if crate::types::event::EventType::is_reserved(&declared.name) =>
         {

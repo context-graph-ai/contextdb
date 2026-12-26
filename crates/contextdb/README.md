@@ -699,7 +699,7 @@ statement refuses the open with `DefinitionLineRefused`, which holds the name, t
 statement's own error, and text that does not read with `DefinitionRefused`. A refusal for memory, for the disk or by a cancel is its
 own kind. None of the declarations and none of their events is then saved, and a store this open
 would have created is not left behind; with `Create::Fresh`, the store that was there stays. The
-definitions are checked in full before the writer's turn is taken, so a refused one deletes no
+definitions are checked in full before the commit lock is taken, so a refused one deletes no
 old event to make room at the disk limit. When two declarations disagree, the refusal names the
 later one.
 <!-- enforced by: the_camera_walkthrough_runs_from_definitions_with_no_code, a_refused_definition_saves_nothing_and_names_its_file_and_line, declarations_that_depend_on_each_other_are_replaced_together, a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room -->
@@ -760,7 +760,7 @@ values. A revoked grant can hide an event before delivery. A hidden delivery is 
 a call, failure or missed-delivery count, and restoring access does not revive it.
 
 `CREATE SINK name FUNCTION f` delivers by running the SQL function `f` in its own transaction,
-under the writer's turn, with no host code, so it also works in `contextdb --write`. The function
+under the commit lock, with no host code, so it also works in `contextdb --write`. The function
 reads the saved row as `$table.column` and runs with the engine's full authority, as `system`.
 A selecting route carries the text or JSON its function reads, even over the inline limit,
 unless the column declares `NOT IN EVENTS`. Only saved values the function reads are decoded.
@@ -1560,7 +1560,7 @@ table runs independently. A due row stays readable until the batch that removes 
 commits. A reference can keep a parent row past its expiry time.
 <!-- enforced by: each_retained_row_leaves_at_the_second_its_judgement_gives -->
 
-An index build computes each step outside the writer's turn. Other writes can go
+An index build computes each step outside the commit lock. Other writes can go
 through during that work. A search uses the whole IVF in force when the statement
 began, even if the build finishes while the search runs. An exact
 search returns the same rows with the same distances whether or not vectors are sealed; sealed,
