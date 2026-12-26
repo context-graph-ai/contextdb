@@ -45,7 +45,7 @@ impl Viewing for ReadStore {
         drop(readers);
         let held_read = self
             .lines
-            .begun(held_read, |(read, ..)| read, &self.held.folder);
+            .confirm_format(held_read, |(read, ..)| read, &self.held.folder);
         self.held.view(standing, held_read)
     }
 }
@@ -110,7 +110,9 @@ impl ReadStore {
     pub(crate) fn past(&self, view: &View) -> Result<bool> {
         let readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
         let read = self.data.begin_read().map_err(Into::into);
-        let read = self.lines.begun(read, |read| read, &self.held.folder);
+        let read = self
+            .lines
+            .confirm_format(read, |read| read, &self.held.folder);
         drop(readers);
         let read = read.map_err(|e| failure::failed(&self.held.folder, "read", e))?;
         Ok(read.commit_id() > view.tables.physical)

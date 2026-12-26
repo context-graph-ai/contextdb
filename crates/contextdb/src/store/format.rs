@@ -82,7 +82,7 @@ impl Lines {
     /// this release on; an error on a store a later release raised becomes that refusal. They
     /// are read again only for a commit they were not read after: a raise is synced before the
     /// first commit holding anything new.
-    pub(super) fn begun<T>(
+    pub(super) fn confirm_format<T>(
         &self,
         begun: Stored<T>,
         of: fn(&T) -> &redb::ReadTransaction,
