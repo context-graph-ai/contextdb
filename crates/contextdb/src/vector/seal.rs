@@ -4,9 +4,9 @@ use super::build::Work;
 use super::calculation::binary_code::{code_len, codes_of};
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
 use super::calculation::quantized_vector::slot_len;
-use super::directory::{self, Partition};
 use super::ivf;
 use super::pack;
+use super::partition::{self, Partition};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -46,7 +46,7 @@ pub(crate) fn seal(
     let Some((table, column)) = catalog.vector(work.vector) else {
         return Ok(0);
     };
-    let Some(p) = directory::partition(&*changes, column, &work.tuple)? else {
+    let Some(p) = partition::partition(&*changes, column, &work.tuple)? else {
         return Ok(0);
     };
     let limit = changes
@@ -143,7 +143,7 @@ pub(super) fn seal_partition(
     };
     let (mut writer, mut left) = if open {
         let last = VectorRecord::Block(vector, number, block);
-        directory::kept(&*changes, last, begun)?.ok_or_else(|| changes.damaged(Damage::Block))??
+        partition::kept(&*changes, last, begun)?.ok_or_else(|| changes.damaged(Damage::Block))??
     } else {
         BlockWriter::new(dimension, None, &keys)
     };
@@ -158,7 +158,7 @@ pub(super) fn seal_partition(
         }
         writer.push_slot(key, slot);
         let at = [number, block, writer.len() as u32 - 1];
-        directory::hold(changes, (vector, &partition), key, Some(at), held)?;
+        partition::hold(changes, (vector, &partition), key, Some(at), held)?;
         left -= 1;
         changes.delete_vector(VectorRecord::Pending(vector, number, key))?;
     }

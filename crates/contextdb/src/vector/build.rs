@@ -12,9 +12,9 @@ use super::calculation::centroids::{
     DRAWN, Mean, ROUNDS, Round, SAMPLE_TO_A_CENTROID, first_centroids, groups_for, nearest_among,
     sampled,
 };
-use super::directory::{self, Grouped, Partition, kept};
 use super::ivf::{self, LEVELS, Place, centroids_per_record};
 use super::pack;
+use super::partition::{self, Grouped, Partition, kept};
 use super::seal;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
@@ -627,7 +627,7 @@ pub(crate) fn prepare(
     let Some((table, column)) = catalog.vector(vector) else {
         return Ok(None);
     };
-    let Some(partition) = directory::partition(read, column, &work.tuple)? else {
+    let Some(partition) = partition::partition(read, column, &work.tuple)? else {
         return Ok(None);
     };
     if partition.number != work.number {
@@ -702,7 +702,7 @@ pub(crate) fn prepare(
 /// it stages the mean, puts an IVF in force or removes the build's record.
 pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> Result<u64> {
     let (vector, tuple, dimension) = (step.work.vector, &step.work.tuple, step.dimension.get());
-    let found = directory::partition(&*changes, &step.column, tuple)?;
+    let found = partition::partition(&*changes, &step.column, tuple)?;
     let Some(mut partition) = found.filter(|partition| partition.number == step.at.0) else {
         return Ok(0);
     };
@@ -810,7 +810,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         {
             changes.delete_vector(record)?;
             // Its stale slots went with the switch: only those still in a block stay noted.
-            directory::hold(changes, (vector, &partition), key, None, &mut held)?;
+            partition::hold(changes, (vector, &partition), key, None, &mut held)?;
         }
     }
     if !step.centroids.is_empty() {
@@ -845,7 +845,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     }
     // After the switch, so that the slots of what it replaced are let go of.
     for (key, at) in &step.slots {
-        directory::hold(changes, (vector, &partition), key, *at, &mut held)?;
+        partition::hold(changes, (vector, &partition), key, *at, &mut held)?;
     }
     if partition != was {
         changes.put_vector(entry, partition.encode())?;
@@ -925,7 +925,7 @@ pub(crate) fn stage_refusal(
     held: &mut Lease,
 ) -> Result<()> {
     if let Some((t, c)) = catalog.vector(work.vector)
-        && let Some(p) = directory::partition(&*changes, c, &work.tuple)?
+        && let Some(p) = partition::partition(&*changes, c, &work.tuple)?
         && p.number == work.number
         && let Some(mut b) =
             Build::read(&*changes, work.vector, p.number, t.dimension(c).get(), held)?
@@ -948,7 +948,7 @@ pub(crate) fn progress(
     let Some((table, column)) = catalog.vector(work.vector) else {
         return Ok((0, 0, 0));
     };
-    let Some(partition) = directory::partition(read, column, &work.tuple)? else {
+    let Some(partition) = partition::partition(read, column, &work.tuple)? else {
         return Ok((0, 0, 0));
     };
     let build = match Build::read(

@@ -30,10 +30,10 @@ mod calculation {
     pub(super) mod quantized_vector;
 }
 mod build;
-mod directory;
 mod inspect;
 mod ivf;
 mod pack;
+mod partition;
 mod seal;
 mod search;
 mod tally;
@@ -45,8 +45,8 @@ pub(crate) use build::{
     Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
 };
 pub(crate) use calculation::quantized_vector::{Reduced, distance};
-pub(crate) use directory::partition;
 pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
+pub(crate) use partition::partition;
 pub(crate) use seal::{seal, waiting_partition};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
 pub(crate) use tally::Tally;

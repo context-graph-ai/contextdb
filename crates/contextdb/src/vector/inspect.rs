@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::build::{self, Build, Phase};
-use super::directory::Partition;
 use super::ivf::{Ivf, LEVELS};
+use super::partition::Partition;
 use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, reading};
@@ -205,7 +205,7 @@ pub(crate) fn stamp(
     };
     let mut found = None;
     match tuple {
-        Some(tuple) => found = super::directory::partition(read, column, tuple)?,
+        Some(tuple) => found = super::partition::partition(read, column, tuple)?,
         None => build::entries(read, column, None, &mut |_, p| {
             found = (p.number == number).then_some(p);
             Ok(found.is_none())
@@ -243,11 +243,11 @@ pub(crate) fn owners(
     n: usize,
     held: &mut Held,
 ) -> Result<Owners> {
-    use super::directory;
     use super::ivf;
+    use super::partition;
     let id = column.id;
     let mut owners = Owners(Default::default());
-    for (_, p) in directory::selected(read, column, &[], held)? {
+    for (_, p) in partition::selected(read, column, &[], held)? {
         reading(p.ivf.map(|grouped| (id, grouped.number)));
         let before = held.bytes();
         let b = Build::read(read, id, p.number, n, held)?;
@@ -307,8 +307,8 @@ pub(crate) fn verify_record(
     bytes: &[u8],
     cover: &mut crate::memory::PeakLease,
 ) -> Result<()> {
-    use super::directory::{self, kept};
     use super::pack;
+    use super::partition::{self, kept};
     use VectorRecord::*;
     let damage = || read.damaged(Damage::VectorOwner);
     let owner = |n| {
@@ -341,7 +341,7 @@ pub(crate) fn verify_record(
                     let key = data.key(at);
                     // Every slot a row holds is noted in the row's `Slot` record.
                     let here = [number, block, at as u32];
-                    let noted = |v: &[u8]| directory::slots(v).any(|slot| slot == here);
+                    let noted = |v: &[u8]| partition::slots(v).any(|slot| slot == here);
                     if !key.as_bytes().is_empty()
                         && kept(read, Slot(id, p.number, &key), noted)? != Some(true)
                     {

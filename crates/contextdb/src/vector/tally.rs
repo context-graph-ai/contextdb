@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use super::directory;
+use super::partition;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, Key, Read, Row, StagedValues, VectorId, VectorNumber};
@@ -123,7 +123,7 @@ impl Tally {
                 counted.into_mut()
             }
             Entry::Vacant(first) => {
-                let partition = directory::partition(read, col, tuple)?;
+                let partition = partition::partition(read, col, tuple)?;
                 first.insert(partition.map_or(0, |partition| partition.live))
             }
         };

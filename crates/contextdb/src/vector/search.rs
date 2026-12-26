@@ -13,9 +13,9 @@ use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_c
 use super::calculation::block::{BLOCK_BYTES, BlockReader};
 use super::calculation::centroids;
 use super::calculation::quantized_vector::{Screen, slot_len, summed};
-use super::directory::{self, Grouped, Partition};
 use super::ivf::{self, Ivf, LEVELS, Place, level};
 use super::pack;
+use super::partition::{self, Grouped, Partition};
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, reading};
@@ -125,14 +125,14 @@ impl Planned {
 ///
 /// Only partition, pending and IVF records are read; EXACT reads no IVF record and
 /// answers no `probes`. What the list takes is taken from `lease` first and stays taken
-/// until the caller lets it go: [`directory::HELD`], its key tuple and the bytes of a `Planned`
+/// until the caller lets it go: [`partition::HELD`], its key tuple and the bytes of a `Planned`
 /// for each.
 pub(crate) fn plan(
     nearest: &Nearest<'_>,
     read: &dyn Read,
     lease: &mut Lease,
 ) -> Result<Vec<Planned>> {
-    let mut partitions = directory::selected(read, nearest.column, nearest.scope, lease)?;
+    let mut partitions = partition::selected(read, nearest.column, nearest.scope, lease)?;
     partitions.retain(|(tuple, _)| nearest.matching.is_none_or(|can| can(tuple)));
     lease.grow((partitions.len() * size_of::<Planned>()) as u64)?;
     let live = partitions

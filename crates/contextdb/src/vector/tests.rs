@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 use super::build::{Build, Phase, unindexed_work};
 use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter, takes};
-use super::directory::{self, Grouped, Partition, partition};
 use super::ivf::{
     Ivf, LEVELS, MARGIN, MARGIN_FROM, Place, centroids, centroids_per_record, mean,
     nearest as nearest_groups, put_centroids, put_mean,
 };
+use super::partition::{self, Grouped, Partition, partition};
 
 use super::calculation::centroids::{
     Mean, Round, first_centroids, groups_for, nearest, product, sampled,

@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 use super::calculation::block::BLOCK_BYTES;
 use super::calculation::quantized_vector::summed;
-use super::directory::{Grouped, kept};
+use super::partition::{Grouped, kept};
 use crate::memory::Lease;
 use crate::store::{ChangeSet, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Result};

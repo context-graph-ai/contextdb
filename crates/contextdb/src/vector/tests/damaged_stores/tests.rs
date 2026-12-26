@@ -212,7 +212,7 @@ fn loose(folder: &Path, db: Database) -> (usize, usize) {
     let slots = VectorRecord::Slot(column, p.number, &none);
     let ours = |r: &VectorRecord| matches!(r, VectorRecord::Slot(c, n, _) if (*c, *n) == (column, p.number));
     view.vectors(slots, &mut |record, value| {
-        loose += usize::from(ours(&record)) * directory::slots(value).filter(|s| !live(s)).count();
+        loose += usize::from(ours(&record)) * partition::slots(value).filter(|s| !live(s)).count();
         Ok(ours(&record))
     })
     .unwrap();
@@ -481,7 +481,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
             } else {
                 VectorRecord::Pending(declared.id, p.number, &key)
             };
-            let mut bytes = directory::kept(&view, record, <[u8]>::to_vec)
+            let mut bytes = partition::kept(&view, record, <[u8]>::to_vec)
                 .unwrap()
                 .unwrap();
             bytes[at..at + 4].copy_from_slice(&number.to_le_bytes());

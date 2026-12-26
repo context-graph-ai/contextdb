@@ -8,8 +8,8 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use super::build::{self, Build};
 use super::calculation::quantized_vector::{slot_len, write_slot};
-use super::directory::{self, Partition};
 use super::pack;
+use super::partition::{self, Partition};
 use super::seal;
 use super::tally::{position, tuples};
 use crate::memory::{Lease, Quota};
@@ -234,7 +234,7 @@ fn apply_moves<S: AsRef<[u8]>>(
         let fewer = left.live.checked_sub(1);
         left.live = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         let unindexed = VectorRecord::Pending(moved.vector, left.number, &moved.row);
-        if directory::kept(&*changes, unindexed, |_| ())?.is_some() {
+        if partition::kept(&*changes, unindexed, |_| ())?.is_some() {
             changes.delete_vector(unindexed)?;
             left.pending_bytes = left
                 .pending_bytes
@@ -254,7 +254,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             let mut through = (0, 0);
             if let Some((_, source)) = left.building {
                 let at = |v: &[u8]| build::left_at(&*changes, left, v);
-                if let Some([last, before]) = directory::kept(&*changes, record, at)?.transpose()? {
+                if let Some([last, before]) = partition::kept(&*changes, record, at)?.transpose()? {
                     through = if last.1 <= source { last } else { before };
                 }
             }
@@ -304,7 +304,7 @@ fn apply_moves<S: AsRef<[u8]>>(
                     *pending,
                 )?;
                 *entered =
-                    directory::partition(&*changes, column, tuple)?.expect("a sealed partition");
+                    partition::partition(&*changes, column, tuple)?.expect("a sealed partition");
                 Ok(())
             };
         if entered.unindexed > 0 && entered.pending_bytes + more > room {
@@ -539,7 +539,7 @@ fn touch<'a>(
             known
         }
         Entry::Vacant(first) => {
-            let was = directory::partition(read, column, tuple)?;
+            let was = partition::partition(read, column, tuple)?;
             let now = was.unwrap_or_default();
             first.insert(Touched { was, now })
         }
@@ -738,8 +738,8 @@ fn repair(
     let mut slots: Vec<(u32, u32, u32, usize)> = Vec::new();
     for (at, key) in keys.iter().enumerate() {
         let record = VectorRecord::Slot(id, p.number, key);
-        let held = directory::kept(&*changes, record, |v| {
-            for [under, block, slot] in directory::slots(v) {
+        let held = partition::kept(&*changes, record, |v| {
+            for [under, block, slot] in partition::slots(v) {
                 room.room(&mut slots, usize::MAX)?;
                 slots.push((under, block, slot, at));
             }
@@ -755,7 +755,7 @@ fn repair(
     let g = p.ivf;
     let many = g.is_some_and(|g| g.groups > 1);
     let mut ivf = g.map(|g| Ivf::read(&*changes, id, g, room)).transpose()?;
-    let total = |g: directory::Grouped| ivf::total(&*changes, id, g.number, dim, room);
+    let total = |g: partition::Grouped| ivf::total(&*changes, id, g.number, dim, room);
     let mut total = g.filter(|_| many).map(total).transpose()?;
     let groups = g.map_or(0, |g| g.groups as usize);
     let (mut changed, mut moved, mut tail) = (vec![false; groups], false, Vec::new());
@@ -842,7 +842,7 @@ fn repair(
 /// is given no place.
 fn regroup(
     changes: &mut ChangeSet,
-    (id, g, dim): (VectorId, super::directory::Grouped, usize),
+    (id, g, dim): (VectorId, super::partition::Grouped, usize),
     ivf: &mut super::ivf::Ivf,
     changed: &[bool],
     room: &mut Lease,
