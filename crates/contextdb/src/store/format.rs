@@ -36,7 +36,7 @@ pub(super) fn mark(file: &dyn StorageBackend) -> io::Result<()> {
 /// The format the store in `file`, at `folder`, is marked with, or `None` for an empty file a
 /// writer may create in; refuses a store this release did not mark or cannot read, and lines
 /// written and failing their checks as damage.
-pub(super) fn opened(file: &DataFile, folder: &Path) -> Stored<Option<StoreFormat>> {
+pub(super) fn read(file: &DataFile, folder: &Path) -> Stored<Option<StoreFormat>> {
     let len = redb::StorageBackend::len(file)?;
     let mut lines = [0; 2 * LINE];
     let lines = (len >= AT + 2 * LINE as u64)
@@ -91,7 +91,7 @@ impl Lines {
         let checked = *locked(&self.1);
         match begun {
             Ok(read) if Some(of(&read).commit_id()) == checked => Ok(read),
-            begun => opened(&self.0, folder)
+            begun => read(&self.0, folder)
                 .and(begun)
                 .inspect(|read| *locked(&self.1) = Some(of(read).commit_id())),
         }

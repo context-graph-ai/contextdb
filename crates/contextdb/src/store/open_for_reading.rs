@@ -121,7 +121,7 @@ impl ReadStore {
     /// The store format its lines name now.
     pub(crate) fn format(&self) -> Result<StoreFormat> {
         let (folder, path) = (&self.held.folder, self.held.folder.to_path_buf());
-        let format = format::opened(&self.lines.0, folder);
+        let format = format::read(&self.lines.0, folder);
         format
             .map_err(|e| failure::failed(folder, "read", e))?
             .ok_or(Error::StoreMissing { path })
@@ -194,7 +194,7 @@ impl ReadStore {
             .set_verify_on_read(true)
             .set_cache_size(super::bytes_left_for_pages(cache));
         let backend = DataFile::over(file, storage, state)?;
-        if format::opened(&backend, folder)?.is_none() {
+        if format::read(&backend, folder)?.is_none() {
             return Ok(None);
         }
         let lines = Lines(backend.clone(), Mutex::new(None));
@@ -205,7 +205,7 @@ impl ReadStore {
             data.open_beside_writer_with_backend(backend)
         };
         // Read again after the open's read of the newest commit, for a raise landed between
-        let data = format::opened(&lines.0, folder).and(data.map_err(Into::into))?;
+        let data = format::read(&lines.0, folder).and(data.map_err(Into::into))?;
         drop((pinned, alone));
         Ok(Some((lines, Arc::new(data), Mutex::new(readers))))
     }
