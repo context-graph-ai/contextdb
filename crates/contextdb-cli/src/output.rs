@@ -247,10 +247,10 @@ impl Output {
         } else {
             Box::new(stdout())
         };
-        self.draw(kind, value, &mut out)
+        self.write(kind, value, &mut out)
     }
     /// Writes one answer, as JSON or text, to `out`.
-    pub fn draw(self, kind: &str, value: Json, mut out: impl Write) -> Result<()> {
+    pub fn write(self, kind: &str, value: Json, mut out: impl Write) -> Result<()> {
         if self.json {
             return writeln!(out, "{}", json!({kind:value}));
         }

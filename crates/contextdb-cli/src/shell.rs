@@ -378,7 +378,7 @@ impl<'a> Shell<'a> {
     /// Prints an answer about the store, which the limit on the bytes of an answer holds for too.
     fn print_within_result_bytes(&mut self, kind: &str, value: contextdb::Result<Json>) -> Outcome {
         let mut text = Vec::new();
-        let drawn = self.output.draw(kind, value?, &mut text);
+        let drawn = self.output.write(kind, value?, &mut text);
         let (bytes, value) = (text.len() as u64, self.output.result_bytes);
         if drawn.is_ok() && bytes > value {
             let option = OpenOption::ResultBytes;
