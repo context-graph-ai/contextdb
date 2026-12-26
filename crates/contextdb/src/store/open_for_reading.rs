@@ -8,6 +8,7 @@ use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use super::data::DataFile;
 use super::failure::{self, Stored};
 use super::folder::{self, DataFile, Hold, Locked, admit};
 use super::format::{self, Lines};

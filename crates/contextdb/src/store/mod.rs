@@ -14,6 +14,7 @@
 
 mod changes;
 mod counts;
+mod data;
 mod disk;
 mod events;
 mod export;
@@ -766,7 +767,7 @@ fn sound(maps: &MapCover, at: &Path) -> Result<()> {
     if maps.2.io.get().is_some() {
         return Err(failure::failed(at, "read", redb::StorageError::PreviousIo));
     }
-    folder::sound(maps).map_err(|e| failure::failed(at, "read", e))
+    data::sound(maps).map_err(|e| failure::failed(at, "read", e))
 }
 
 impl Drop for Store {

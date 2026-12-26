@@ -9,8 +9,8 @@ use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 
+use super::data::DataFile;
 use super::failure::{Failed, Stored};
-use super::folder::DataFile;
 use super::{StorageBackend, fnv};
 use crate::system::locked;
 use crate::types::{Damage, Error, RELEASE, StoreFormat};
