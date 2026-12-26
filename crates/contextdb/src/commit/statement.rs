@@ -141,7 +141,7 @@ impl OpenStore {
                 // Standalone statements and definitions notified the host before taking the
                 // commit lock. A transaction or callback first has to admit this statement above.
                 if staged.source == CommitSource::User || self.triggers.firing_here() {
-                    self.host(|plugin| plugin.on_ddl(text))?;
+                    self.call_plug_in(|plugin| plugin.on_ddl(text))?;
                 }
                 let mut plan = plan.clone();
                 schema::named(&mut plan, &staged.catalog)?;

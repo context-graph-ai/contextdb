@@ -405,7 +405,7 @@ impl OpenStore {
     /// outranks the hook's.
     pub(crate) fn close(mut self) -> Result<()> {
         let taken = self.closes.take();
-        let hook = taken.map_or(Ok(()), |_| self.host(|plugin| plugin.on_close()));
+        let hook = taken.map_or(Ok(()), |_| self.call_plug_in(|plugin| plugin.on_close()));
         let store = { self }.store;
         store.close().and(hook)
     }

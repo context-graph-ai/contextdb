@@ -636,7 +636,7 @@ impl<A> Database<A> {
     pub fn plugin_health(&self) -> PluginHealth {
         self.inner.writer.enter().map_or_else(
             |e| PluginHealth::Unhealthy(e.to_string()),
-            |open| open.host(|plugin| plugin.health()),
+            |open| open.call_plug_in(|plugin| plugin.health()),
         )
     }
 
@@ -644,7 +644,7 @@ impl<A> Database<A> {
     pub fn plugin_describe(&self) -> serde_json::Value {
         self.inner.writer.enter().map_or_else(
             |_| serde_json::json!({}),
-            |open| open.host(|plugin| plugin.describe()),
+            |open| open.call_plug_in(|plugin| plugin.describe()),
         )
     }
 
@@ -887,7 +887,7 @@ impl<A> Database<A> {
                 let admit = || open.admit_statement(&plan, None, &trial);
                 admit()?;
                 if effect == Effect::Declares {
-                    open.host(|plugin| plugin.on_ddl(sql))?;
+                    open.call_plug_in(|plugin| plugin.on_ddl(sql))?;
                 }
                 if let Some(statement) = alone {
                     events::outside_sink(&open, statement)?;

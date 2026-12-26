@@ -29,7 +29,7 @@ pub(crate) enum Sent {
 }
 pub(crate) type Subscribers = (Vec<(Sent, Lease)>, u64, u64);
 impl OpenStore {
-    pub(crate) fn host<T>(&self, call: impl FnOnce(&dyn DatabasePlugin) -> T) -> T {
+    pub(crate) fn call_plug_in<T>(&self, call: impl FnOnce(&dyn DatabasePlugin) -> T) -> T {
         if self.plugin.is_none() {
             return call(&CorePlugin);
         }
@@ -43,7 +43,7 @@ impl OpenStore {
     }
     pub(crate) fn failed(&self, changes: &ChangeSet, source: CommitSource, error: &Error) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.host(|plugin| plugin.commit_failed(changes, source, error))
+            self.call_plug_in(|plugin| plugin.commit_failed(changes, source, error))
         }));
     }
     pub(crate) fn observed(
@@ -56,7 +56,7 @@ impl OpenStore {
         };
         let start = self.clock.monotonic();
         let result = self
-            .host(|plugin| plugin.on_query(sql))
+            .call_plug_in(|plugin| plugin.on_query(sql))
             .and_then(|()| run());
         let duration = self.clock.monotonic().saturating_sub(start);
         let outcome = match &result {
@@ -68,13 +68,13 @@ impl OpenStore {
             },
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.host(|plugin| plugin.post_query(sql, duration, &outcome))
+            self.call_plug_in(|plugin| plugin.post_query(sql, duration, &outcome))
         }));
         result
     }
     pub(super) fn confirmed(&self, read: Option<&Staged>, event: CommitEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            read.map(|s| self.host(|plugin| plugin.after_commit(&s.changes, s.source)))
+            read.map(|s| self.call_plug_in(|plugin| plugin.after_commit(&s.changes, s.source)))
         }));
         let (subscribers, sent, dropped) = &mut *ordered(&self.subscribers);
         fn keep<T>(

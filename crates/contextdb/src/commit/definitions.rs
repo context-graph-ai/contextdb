@@ -110,7 +110,7 @@ impl OpenStore {
         if !changed {
             return Ok(false);
         }
-        self.host(|plugin| plugin.before_commit(&staged.changes, staged.source))
+        self.call_plug_in(|plugin| plugin.before_commit(&staged.changes, staged.source))
             .inspect_err(|error| self.failed(&staged.changes, staged.source, error))?;
         Ok(true)
     }
@@ -216,7 +216,7 @@ impl OpenStore {
             let result = match rehearsal {
                 false => run(),
                 true => self.observed(text, || {
-                    self.host(|plugin| plugin.on_ddl(text))?;
+                    self.call_plug_in(|plugin| plugin.on_ddl(text))?;
                     run()
                 }),
             };

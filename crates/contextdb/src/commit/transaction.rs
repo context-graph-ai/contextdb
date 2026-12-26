@@ -339,7 +339,7 @@ impl OpenStore {
             self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
         }
         if !staged.definitions_approved {
-            self.host(|plugin| plugin.before_commit(changes, staged.source))?;
+            self.call_plug_in(|plugin| plugin.before_commit(changes, staged.source))?;
         }
         staged.check_rows(overtaken)
     }
