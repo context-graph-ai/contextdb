@@ -64,7 +64,8 @@ pub(crate) struct Inspected {
     pub done: u64,
     /// The bytes a refused step needed; zero unless `state` is `MemoryLimit`.
     pub needing: u64,
-    /// True when the IVF in force cannot be read, or the writer's process met damage in it.
+    /// True when the IVF in force or the record of the build cannot be read, or the writer's
+    /// process met damage in the IVF.
     pub damage: bool,
 }
 
@@ -147,7 +148,8 @@ fn inspected(
             Err(other) => return Err(other),
         }
     }
-    let build = Build::read(read, column.id, p.number, n as usize, held)?;
+    let (build, damaged_build) =
+        Build::read_unless_damaged(read, column.id, p.number, n as usize, held)?;
     let refused = if full.is_empty() {
         None
     } else {
@@ -167,7 +169,9 @@ fn inspected(
             let done = build.slots.saturating_sub(build.unpacked());
             (state, build.slots, done, build.needing)
         }
-        None if damage || build::due(p, pending, column, vectors) => (State::Pending, slots, 0, 0),
+        None if damage || damaged_build || build::due(p, pending, column, vectors) => {
+            (State::Pending, slots, 0, 0)
+        }
         None => (State::Idle, 0, 0, 0),
     };
     Ok(Inspected {
@@ -189,7 +193,7 @@ fn inspected(
         total,
         done,
         needing,
-        damage,
+        damage: damage || damaged_build,
     })
 }
 
@@ -222,7 +226,8 @@ pub(crate) fn partition_state_hash(
     let Some(p) = found.filter(|p| p.number == number) else {
         return Ok(None);
     };
-    let build = Build::read(read, vector, p.number, table.dimension(column).get(), held)?;
+    let n = table.dimension(column).get();
+    let (build, _) = Build::read_unless_damaged(read, vector, p.number, n, held)?;
     Ok(Some(state_hash(&p, build.as_ref())))
 }
 

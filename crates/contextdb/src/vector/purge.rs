@@ -82,8 +82,7 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
                             break;
                         }
                         if p.building.is_some() {
-                            abandon_build(changes, id, &p, dim, &mut room)?;
-                            p.building = None;
+                            abandon_build(changes, id, &mut p, dim, &mut room)?;
                             changes.put_vector(VectorRecord::Partition(id, &tuple), p.encode())?;
                         }
                         blank_slots(changes, (id, &p, dim), &keys, &mut room)?;

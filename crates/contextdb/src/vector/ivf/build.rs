@@ -565,7 +565,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
 /// of slots in the build's blocks are let go of as the next build packs their rows. A build
 /// whose IVF is in force has departed records to remove yet: it is answered with their removal
 /// begun again, from the IVF's first block, and the rest of its records are the IVF's.
-fn discard_damaged_build(
+pub(in crate::vector) fn discard_damaged_build(
     changes: &mut ChangeSet,
     vector: VectorId,
     partition: &mut Partition,
@@ -658,17 +658,11 @@ pub(crate) fn progress(
     let Some(partition) = partition::find(read, column, &work.tuple)? else {
         return Ok((0, 0, 0));
     };
-    let build = match Build::read(
-        read,
-        work.vector,
-        partition.number,
-        table.dimension(column).get(),
-        held,
-    ) {
-        Err(crate::types::Error::StoreCorrupted { .. }) => return Ok((0, 1, 0)),
-        other => other?,
-    };
+    let dimension = table.dimension(column).get();
+    let (build, damaged) =
+        Build::read_unless_damaged(read, work.vector, partition.number, dimension, held)?;
     match build {
+        None if damaged => Ok((0, 1, 0)),
         Some(build) if build.needing > 0 => Ok((0, 1, 1)),
         Some(build) => Ok((build.unpacked(), 1, 0)),
         None if due(&partition, u64::from(partition.pending), column, vectors)
@@ -1152,6 +1146,20 @@ impl Build {
         found
             .map(|b| b.ok_or_else(|| read.damaged(damage)))
             .transpose()
+    }
+
+    /// As `read`, but a damaged record is answered as no build and `true`.
+    pub fn read_unless_damaged(
+        read: &dyn Read,
+        id: VectorId,
+        at: u32,
+        n: usize,
+        held: &mut Lease,
+    ) -> Result<(Option<Build>, bool)> {
+        match Build::read(read, id, at, n, held) {
+            Err(crate::types::Error::StoreCorrupted { .. }) => Ok((None, true)),
+            build => Ok((build?, false)),
+        }
     }
 
     /// Every record the build has written so far, for the commit that removes them: its own

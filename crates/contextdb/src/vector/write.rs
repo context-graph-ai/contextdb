@@ -436,7 +436,7 @@ fn remove_emptied_partition(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     vector: VectorId,
-    emptied: &Partition,
+    emptied: &mut Partition,
     quota: &Quota,
 ) -> Result<()> {
     let number = emptied.number;
@@ -596,20 +596,27 @@ fn touch<'a>(
     })
 }
 
+/// Gives up the build under way, if there is one: every record it has written goes, also when its
+/// own record is damaged. The caller writes the partition's record again, or removes it.
 pub(super) fn abandon_build(
     changes: &mut ChangeSet,
     vector: VectorId,
-    partition: &Partition,
+    partition: &mut Partition,
     dimension: usize,
     held: &mut Lease,
 ) -> Result<()> {
     let number = partition.number;
-    if partition.building.is_some()
-        && let Some(build) = Build::read(&*changes, vector, number, dimension, held)?
-    {
-        for record in build.written(vector, number, dimension) {
-            changes.delete_vector(record)?;
-        }
+    let (build, damaged) = Build::read_unless_damaged(&*changes, vector, number, dimension, held)?;
+    if damaged {
+        build::discard_damaged_build(changes, vector, partition)?;
+        changes.delete_vector(VectorRecord::Build(vector, number))?;
     }
+    let records = build
+        .iter()
+        .flat_map(|build| build.written(vector, number, dimension));
+    for record in records {
+        changes.delete_vector(record)?;
+    }
+    partition.building = None;
     Ok(())
 }
