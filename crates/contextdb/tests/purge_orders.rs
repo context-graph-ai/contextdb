@@ -275,7 +275,7 @@ fn a_purge_clears_the_failure_text_in_a_jobs_state_too() {
 fn a_purge_erases_the_copies_a_build_with_its_record_missing_wrote() {
     const GONE: [i64; 4] = [5, 300, 500, 590];
     let keys = GONE.map(support::records::key_of);
-    let mut twice = 0;
+    let (mut twice, mut purged_stores) = (0, Vec::new());
     for (phase, folder) in builds_without_record("missing-build-purged") {
         // The numbers of each erased vector, as the blocks of a closed store have them.
         let copies = |folder: &std::path::Path| -> Vec<Vec<u8>> {
@@ -297,6 +297,13 @@ fn a_purge_erases_the_copies_a_build_with_its_record_missing_wrote() {
             0,
             "no block keeps a vector of an erased row, whatever a build lost in phase {phase} wrote"
         );
+        purged_stores.push((phase, folder, before));
+    }
+    assert!(
+        twice > 0,
+        "a build had written its own copies when its record went"
+    );
+    for (phase, folder, before) in purged_stores {
         let db = open(&folder);
         let after = folder.join("after");
         db.export_snapshot(&after).unwrap();
@@ -308,8 +315,4 @@ fn a_purge_erases_the_copies_a_build_with_its_record_missing_wrote() {
         db.verify().expect("the PURGE leaves a sound store");
         close(db);
     }
-    assert!(
-        twice > 0,
-        "a build had written its own copies when its record went"
-    );
 }
