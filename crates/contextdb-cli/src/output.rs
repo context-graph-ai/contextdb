@@ -13,7 +13,7 @@ pub struct Output {
     pub json: bool,
     /// The limit a read runs under and the option or options that raise it; none for a writer.
     pub read: Option<(u64, &'static str)>,
-    pub result: u64,
+    pub result_bytes: u64,
 }
 impl Output {
     pub fn result(self, r: &QueryResult) -> Result<()> {

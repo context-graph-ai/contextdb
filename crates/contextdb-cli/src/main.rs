@@ -157,7 +157,7 @@ fn main() -> ExitCode {
             let output = Output {
                 json: std::env::args_os().any(|arg| arg == "--json"),
                 read: None,
-                result: u64::MAX,
+                result_bytes: u64::MAX,
             };
             if error.kind() != ErrorKind::DisplayHelp {
                 return output.usage(&refusal_from_clap(&error));
@@ -177,7 +177,7 @@ fn main() -> ExitCode {
             MemoryLimit::Bytes(memory) if read => Some((memory, flag)),
             _ => None,
         },
-        result: l.result_bytes.unwrap_or(u64::MAX),
+        result_bytes: l.result_bytes.unwrap_or(u64::MAX),
     };
     let path = args.store.as_ref();
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {

@@ -69,7 +69,7 @@ mod report {
 const OUTPUT: Output = Output {
     json: false,
     read: None,
-    result: u64::MAX,
+    result_bytes: u64::MAX,
 };
 
 #[test]
@@ -329,7 +329,7 @@ fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
     let output = Output {
         json: false,
         read: None,
-        result: 0,
+        result_bytes: 0,
     };
     let at = |ms| ReadProgress {
         phase: ReadPhase::Executing,
