@@ -316,7 +316,7 @@ impl ReadSession {
     /// own.
     pub fn into_one_moment(mut self) -> Result<Self> {
         if self.pinned.is_none() {
-            self.pinned = Some(self.newest()?);
+            self.pinned = Some(self.committed_state()?);
         }
         Ok(self)
     }
@@ -354,7 +354,7 @@ impl ReadSession {
             let parse_bytes = parsing.bytes();
             parsing.grow(crate::sql::planning(sql))?;
             self.admit(&plan, None)?;
-            let mut core = self.newest()?;
+            let mut core = self.committed_state()?;
             let (view, catalog) = core.newest(&*self.store, &self.quota)?;
             let view = &*seen.insert(view);
             self.admit(&plan, Some(&catalog))?;
@@ -390,7 +390,7 @@ impl ReadSession {
     }
     /// The store id at this session's current view, including a pinned view.
     pub fn store_id(&self) -> Result<crate::StoreId> {
-        let (view, _) = self.newest()?.newest(&*self.store, &self.quota)?;
+        let (view, _) = self.committed_state()?.newest(&*self.store, &self.quota)?;
         handoff(
             (&self.store, self.writer.as_ref()),
             Some(&view),
@@ -403,7 +403,7 @@ impl ReadSession {
     }
     /// The newest readable commit.
     pub fn committed_watermark(&self) -> Result<TxId> {
-        Ok(self.newest()?.commit)
+        Ok(self.committed_state()?.commit)
     }
     /// As [`crate::Database::opened_past_damage`], for a session that opened the store with no
     /// writer under its shared lock; `None` beside a writer.
@@ -415,7 +415,7 @@ impl ReadSession {
     pub fn event_bus_status(&self) -> Result<crate::Owned<crate::events::EventBusStatus>> {
         admin(&self.reader, Some("event_bus_status"))?;
         self.check_store_wide()?;
-        let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
+        let (view, catalog) = self.committed_state()?.newest(&*self.store, &self.quota)?;
         // The writer's registry is held for this one call, which runs no host code.
         let live = WriterSinks::new(self.live.as_ref()).0;
         let (deliveries, mode) = live.unwrap_or_else(|| (Default::default(), StatusMode::Offline));
@@ -474,7 +474,8 @@ impl ReadSession {
     /// reader memory and limit refusals. `declaration` also returns `TableNotFound`.
     /// Metadata reads are charged and bounded under the session's reader contract.
     pub fn table_names(&self) -> Result<crate::Owned<Vec<String>>> {
-        let all = (self.newest()?.catalog).table_names(&self.quota, self.limits.tables.as_ref())?;
+        let all = (self.committed_state()?.catalog)
+            .table_names(&self.quota, self.limits.tables.as_ref())?;
         self.fits(all.iter().map(String::len).sum())?;
         Ok(all)
     }
@@ -490,7 +491,9 @@ impl ReadSession {
     /// The newest stored table metadata, including typed scope rules, within table admission.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
         self.check_tables(std::iter::once(name))?;
-        self.newest()?.catalog.meta_answer(name, &self.quota)
+        self.committed_state()?
+            .catalog
+            .meta_answer(name, &self.quota)
     }
     /// The older versions of one row, newest first: each the row as it stood before a commit
     /// replaced or removed it, at most `n`, with `more` when there are others. `key` is
@@ -498,7 +501,7 @@ impl ReadSession {
     /// with its row rule's refusal.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         self.check_tables(std::iter::once(table))?;
-        let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
+        let (view, catalog) = self.committed_state()?.newest(&*self.store, &self.quota)?;
         let work = query::Work::unlimited(&self.reader, query::Stop::from_now(&self.stop));
         let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &self.quota, (table, key, n));
@@ -513,14 +516,14 @@ impl ReadSession {
     /// Metadata reads are charged and bounded under the session's reader contract.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         self.check_tables(std::iter::once(table))?;
-        let ddl = self.newest()?.declaration(table, &self.quota)?;
+        let ddl = self.committed_state()?.declaration(table, &self.quota)?;
         self.fits(ddl.len())?;
         Ok(ddl)
     }
     /// Sorted stored tables read by the statement, including declared rank joins.
     pub fn tables_read(&self, sql: &str) -> Result<crate::Owned<Vec<String>>> {
         let (plan, ..) = self.plans.planned(sql, &self.quota)?;
-        let core = self.newest()?;
+        let core = self.committed_state()?;
         let held = core.catalog.answering(&self.quota, 2)?;
         let read = query::tables_read(&plan, Some(&core.catalog), self.limits.tables.as_ref())?;
         Ok(crate::Owned::charged(read.into_iter().collect(), held))
@@ -557,7 +560,7 @@ impl ReadSession {
             None => Ok(()),
         }
     }
-    fn newest(&self) -> Result<Core> {
+    fn committed_state(&self) -> Result<Core> {
         self.writer.as_ref().map_or(Ok(()), Health::valid)?;
         if let Some(core) = &self.pinned {
             return Ok(core.clone());
