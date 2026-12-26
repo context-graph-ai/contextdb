@@ -331,7 +331,7 @@ impl<'a> Shell<'a> {
                 if ["set", "show"].contains(&verb.as_str()) && name.starts_with("disk_limit"));
             printed.inspect(|()| {
                 if disk {
-                    self.output.limit_notes(&result)
+                    self.output.disk_limit_notices(&result)
                 }
             })
         });

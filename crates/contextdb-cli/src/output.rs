@@ -151,7 +151,7 @@ impl Output {
     }
     /// After the row of a `SET DISK_LIMIT` or `SHOW DISK_LIMIT`: a sentence when the file is
     /// over its limit, and one when the disk has less free than the limit allows.
-    pub fn limit_notes(self, r: &QueryResult) {
+    pub fn disk_limit_notices(self, r: &QueryResult) {
         let n = |at: usize| match r.rows().first()?.get(at)? {
             Value::Int64(n) => u64::try_from(*n).ok(),
             Value::Text(s) => s.parse::<u64>().ok(),

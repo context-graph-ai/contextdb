@@ -308,7 +308,7 @@ fn open_and_run_shell(
         }
         let db = open_for_writing(path, options, true, output)?;
         if args.disk_limit.is_some() {
-            output.limit_notes(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
+            output.disk_limit_notices(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
         }
         if db.created()? {
             output.notice(&Notice::Created { path: path.into() });
