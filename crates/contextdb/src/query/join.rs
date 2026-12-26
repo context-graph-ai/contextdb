@@ -492,22 +492,23 @@ impl<'a> Source for Join<'a> {
                 matched.set(true);
                 each(row, bytes, lease)
             };
-            let read = |cast: &(_, &'a Expr)| eval(cast.1, &self.scope, &left, self.ctx);
-            let read = cast_read(self.casts.iter().map(read).collect::<Result<Vec<_>>>())?;
-            let given: Vec<(usize, Option<&Value>)> = match &read {
-                Some(read) => {
-                    let pins = self.pins.iter();
-                    let pins = pins.map(|&(column, at)| (column, Some(&left[at])));
-                    let casts = self.casts.iter().zip(read);
-                    pins.chain(casts.map(|(cast, value)| (cast.0, Some(&**value))))
-                        .collect()
+            let mut given: Vec<(usize, Option<&Value>)> = (self.pins.iter())
+                .map(|&(column, at)| (column, Some(&left[at])))
+                .collect();
+            let mut read = Vec::new();
+            if !self.casts.is_empty() {
+                let one = |cast: &(_, &'a Expr)| eval(cast.1, &self.scope, &left, self.ctx);
+                match cast_read(self.casts.iter().map(one).collect::<Result<Vec<_>>>())? {
+                    Some(values) => read = values,
+                    // A cast refused the row: the right side is read through.
+                    None => given.clear(),
                 }
-                // A cast refused the row: the right side is read through.
-                None => Vec::new(),
-            };
+                let casts = self.casts.iter().zip(&read);
+                given.extend(casts.map(|(cast, value)| (cast.0, Some(&**value))));
+            }
             // Nothing equals NULL: such a left row has no partner, and reads none.
             if given.iter().all(|(_, value)| *value != Some(&Value::Null))
-                && !self.left_out(false, &left)?
+                && (self.before[0].is_empty() || !self.left_out(false, &left)?)
             {
                 if let Some((table, own)) = served {
                     let mut paired = |right: Vec<Value>, bytes, lease: &mut Lease| {
@@ -566,7 +567,7 @@ impl<'a> Source for Join<'a> {
                     if kept.is_none() {
                         let mut rows = Kept::new(lease, self.ctx.disk, (&[], "join"));
                         let done = (self.right).rows(lease, &mut |row, bytes, lease| {
-                            if self.left_out(true, &row)? {
+                            if !self.before[1].is_empty() && self.left_out(true, &row)? {
                                 lease.shrink(bytes);
                                 return Ok(true);
                             }
