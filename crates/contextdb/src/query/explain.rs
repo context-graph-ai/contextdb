@@ -149,6 +149,7 @@ fn check_and_explain(
         read,
         quota,
         ctx,
+        outer: &[],
         named: None,
         bound: None,
     };

@@ -233,7 +233,21 @@ fn frame<R>(
     if !select.union.is_empty() {
         return union::after(select, depth, given, pass, then);
     }
+    own(select, depth, bound, given, pass, keys, then)
+        .map_err(|refused| around(given.outer, select, refused))
+}
 
+/// As [`frame`], for a SELECT that is no UNION, once its WITH names are in reach.
+fn own<R>(
+    select: &SelectPlan,
+    depth: usize,
+    bound: Option<&Expr>,
+    given: &Given<'_>,
+    pass: &mut Pass<'_>,
+    keys: Option<&mut union::Agreement>,
+    then: &mut Then<'_, R>,
+) -> Result<R> {
+    let start = pass.lease.bytes();
     let outer: Vec<_> = relations(select).collect();
     let values = values(&subqueries(select), &outer, depth, given, pass, false)?;
     let taken = pass.lease.bytes() - start;
@@ -338,7 +352,7 @@ pub(super) fn values(
             }
             Ok(found)
         };
-        let mut given = Given { ..*given };
+        let mut given = Given { outer, ..*given };
         given.ctx.membership = (purpose == Purpose::Membership && given.ctx.disk.is_some())
             .then_some((query.at.0, &one));
         let result = {
@@ -358,7 +372,7 @@ pub(super) fn values(
         let found = match result {
             Ok(found) => SubqueryResult::Values(found),
             Err(Error::Raised { message }) => SubqueryResult::Raised { message },
-            Err(refused) => return Err(around(outer, query, refused)),
+            Err(refused) => return Err(refused),
         };
         pass.lease.room(&mut values, usize::MAX)?;
         values.push(Subquery {
@@ -394,6 +408,7 @@ impl Writing<'_> {
             read,
             quota: self.quota,
             ctx,
+            outer: &[],
             named: None,
             bound: None,
         };
@@ -685,22 +700,13 @@ fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
     })
 }
 
-/// The SELECTs of a UNION, or a SELECT that is none.
-fn arms(select: &SelectPlan) -> impl Iterator<Item = &SelectPlan> {
-    let alone = select.union.is_empty().then_some(select);
-    alone
-        .into_iter()
-        .chain(select.union.iter().map(|(_, arm)| arm))
-}
-
-/// The refusal of a subquery `inner` of a statement whose relations are `outer`: a column it
+/// The refusal of a SELECT `inner` inside a statement whose relations are `outer`: a column it
 /// could not find under a name that only the statement around it gives a relation is a read of
 /// the outer row, which no version does, and is refused by that name.
-fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
+pub(super) fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
     match &refused {
         Error::ColumnNotFound { table, .. }
-            if outer.contains(&table)
-                && !arms(inner).any(|arm| relations(arm).any(|name| name == table)) =>
+            if outer.contains(&table) && !relations(inner).any(|name| name == table) =>
         {
             Error::CorrelatedSubqueryNotSupported
         }
