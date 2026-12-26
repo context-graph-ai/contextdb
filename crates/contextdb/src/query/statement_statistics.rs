@@ -81,12 +81,12 @@ impl Statements {
         so_far: [u64; 3],
         unused: Option<(String, WhyUnused)>,
     ) {
-        let (Some(form), limit) = (form, self.limit.load(Relaxed) as usize) else {
-            return;
-        };
+        let Some(form) = form else { return };
         let mut hash = DefaultHasher::new();
         form.hash(&mut hash);
         let (hash, mut lines) = (hash.finish(), locked(&self.lines));
+        // Read under the lock: `set_limit` stores the new one, then takes the lock and evicts.
+        let limit = self.limit.load(Relaxed) as usize;
         if !lines.contains_key(&hash) {
             evict(&mut lines, limit.saturating_sub(1));
             let end = (0..=form.len().min(KEPT_TEXT)).rfind(|&at| form.is_char_boundary(at));
