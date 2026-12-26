@@ -1,5 +1,5 @@
 # REFERENCES and FOREIGN KEY: a row that names a parent row is only committed when that row is
-# there, and a parent row is not removed or given another key while a row still names it. Each
+# there, and a parent row is not removed or given another UNIQUE value while a row still names it. Each
 # statement here is a transaction of its own, so each refusal comes from the statement.
 
 CREATE TABLE projects (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT);
@@ -35,6 +35,11 @@ INSERT INTO tasks (id, project_id) VALUES (5, 1), (6, 404);
 ----
 error: ParentRowMissing
 
+# A parent's UNIQUE value does not change while a row names it.
+UPDATE projects SET code = 'alpha-2' WHERE id = 1;
+----
+error: RowStillReferenced
+
 # A change that points a row at a parent that is not there, and one that takes the reference away.
 UPDATE tasks SET project_id = 404 WHERE id = 1;
 ----
@@ -51,15 +56,15 @@ id | project_id | project_code  (read 3, compared 0)
 2 | 2 | NULL
 3 | NULL | NULL
 
-# A parent that a row still names is not deleted and does not change its key; another column
-# of it changes freely.
+# A parent that a row still names is not deleted, and no row changes its key; another column of
+# it changes freely.
 DELETE FROM projects WHERE id = 1;
 ----
 error: RowStillReferenced
 
 UPDATE projects SET id = 10 WHERE id = 1;
 ----
-error: RowStillReferenced
+error: ImmutablePrimaryKey
 
 UPDATE projects SET title = 'renamed' WHERE id = 1;
 ----
@@ -120,7 +125,7 @@ rows affected: 1  (read 1, compared 0)
 
 UPDATE windows SET slot = 7 WHERE machine = 'm2';
 ----
-error: RowStillReferenced
+error: ImmutablePrimaryKey
 
 SELECT machine, slot FROM windows ORDER BY machine, slot;
 ----

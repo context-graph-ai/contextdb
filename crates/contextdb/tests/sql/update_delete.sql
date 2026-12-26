@@ -70,11 +70,11 @@ UPDATE tasks SET title = 'first', title = 'second' WHERE id = 1;
 ----
 error: ColumnWrittenTwice
 
-# An UPDATE that swaps two keys: each key is taken while the statement runs and free when it
-# ends, so each row is left under the other's key and is found by it.
-CREATE TABLE swapped (k INTEGER PRIMARY KEY, v TEXT NOT NULL);
-INSERT INTO swapped (k, v) VALUES (1, 'one'), (2, 'two'), (3, 'three');
-UPDATE swapped SET k = 3 - k WHERE k IN (1, 2);
+# An UPDATE that swaps two UNIQUE values: each is taken while the statement runs and free when
+# it ends, so each row is left with the other's value and is found by it.
+CREATE TABLE swapped (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL);
+INSERT INTO swapped (id, k, v) VALUES (1, 1, 'one'), (2, 2, 'two'), (3, 3, 'three');
+UPDATE swapped SET k = 3 - k WHERE id IN (1, 2);
 ----
 rows affected: 2  (read 2, compared 0)
 
@@ -90,10 +90,10 @@ SELECT v FROM swapped WHERE k = 1;
 v  (read 1, compared 0)
 two
 
-# A row moved to a key is not met again at that key: every row of a shift is changed once,
-# although the key it moved to still passes the WHERE.
-CREATE TABLE shifted (k INTEGER PRIMARY KEY, v TEXT NOT NULL);
-INSERT INTO shifted (k, v) VALUES (98, 'one'), (99, 'two'), (100, 'three');
+# A row given a new UNIQUE value is not met again at that value: every row of a shift is changed
+# once, although its new value still passes the WHERE.
+CREATE TABLE shifted (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL);
+INSERT INTO shifted (id, k, v) VALUES (1, 98, 'one'), (2, 99, 'two'), (3, 100, 'three');
 UPDATE shifted SET k = k + 1 WHERE k >= 1 AND k <= 100;
 ----
 rows affected: 3  (read 3, compared 0)
@@ -145,18 +145,19 @@ id  (read 2, compared 0)
 1
 2
 
-# A row is changed once in a statement, though its new key is met again further along the keys
+# A row is changed once in a statement, though its new value is met again further along the index
 # the statement reads: 1, 2 and 3 move to 11, 12 and 13 and stay there, though 11, 12 and 13 are
 # still below 100.
-CREATE TABLE steps (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
-INSERT INTO steps (id, n) VALUES (1, 10), (2, 20), (3, 30);
-UPDATE steps SET id = id + 10 WHERE id < 100;
+CREATE TABLE steps (id INTEGER PRIMARY KEY, place INTEGER NOT NULL);
+CREATE INDEX steps_place ON steps (place);
+INSERT INTO steps (id, place) VALUES (1, 1), (2, 2), (3, 3);
+UPDATE steps SET place = place + 10 WHERE place < 100;
 ----
 rows affected: 3  (read 3, compared 0)
 
-SELECT id, n FROM steps ORDER BY id;
+SELECT id, place FROM steps ORDER BY id;
 ----
-id | n  (read 3, compared 0)
-11 | 10
-12 | 20
-13 | 30
+id | place  (read 3, compared 0)
+1 | 11
+2 | 12
+3 | 13

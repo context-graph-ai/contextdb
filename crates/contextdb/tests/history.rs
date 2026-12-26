@@ -106,22 +106,25 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
         [Value::Int64(7)],
         "only the new version"
     );
-    // Assigning a key column writes the row whole: its large value reads back, held at new
-    // places, and the old places are freed (entry 97; removal by range rests on it).
+    // Two rows that trade a UNIQUE value are each taken out and put back whole: the large value
+    // of one reads back, and one copy of it is held.
+    support::run(&db, "ALTER TABLE current ADD COLUMN place INTEGER UNIQUE");
+    support::run(&db, "UPDATE current SET place = 1 WHERE id = 1");
+    support::run(&db, "INSERT INTO current (id, place) VALUES (2, 2)");
     let large = |db: &Database| verified(db, "current").large_values;
     let before = large(&db);
-    support::run(&db, "UPDATE current SET id = 2 WHERE id = 1");
+    support::run(&db, "UPDATE current SET place = 3 - place");
     support::maintenance(&db);
     assert_eq!(
         large(&db),
         before,
-        "one copy of the value is held after the key change"
+        "one copy of the value is held after the trade"
     );
-    let moved = support::rows(&db, "SELECT body FROM current WHERE id = 2");
+    let moved = support::rows(&db, "SELECT body FROM current WHERE place = 2");
     assert_eq!(
         moved[0][0],
         Value::Text(body.clone()),
-        "a key-assigning UPDATE keeps the large value"
+        "the row that took place 2 keeps its large value"
     );
     // DROP COLUMN rewrites each version without the cell and removes none; a DELETE on
     // a RETAIN table keeps no version while its UPDATE keeps one.

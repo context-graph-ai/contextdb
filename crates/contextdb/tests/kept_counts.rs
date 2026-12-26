@@ -120,9 +120,10 @@ fn counts_follow_every_write(db: &Database, kept: bool) {
     );
     support::run(db, "UPDATE events SET ctx = 3, conn = 'b' WHERE id > 550");
     counts_agree_and_read(db, "after updates of counted columns", kept);
-    // A change to a column no count is over, and a change of a row's key.
+    // A change to a column no count is over, and rows put under other keys.
     support::run(db, "UPDATE events SET note = 'seen' WHERE ctx = 1");
-    support::run(db, "UPDATE events SET id = id + 1000 WHERE id <= 20");
+    support::run(db, "DELETE FROM events WHERE id <= 20");
+    insert_events(db, 1001..=1020);
     counts_agree_and_read(db, "after updates of other columns", kept);
 
     support::run(db, "DELETE FROM events WHERE ctx = 3 AND conn = 'a'");

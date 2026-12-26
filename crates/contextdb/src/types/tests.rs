@@ -117,7 +117,7 @@ fn a_printed_principal_reads_back_one_way_and_is_made_at_its_charged_length() {
 // Exhaustive even when an error has no fields. A new variant needs an example.
 mod examples {
     use super::super::{ColumnType, Damage, Error, TxId, VectorIndexRef};
-    use crate::{DiskHelp, EventId, GapValue, MemoryHelp, OpenOption, Takes};
+    use crate::{DiskHelp, EventId, GapValue, KeyHelp, MemoryHelp, OpenOption, Takes};
     use std::path::PathBuf;
 
     trait Sample {
@@ -177,6 +177,7 @@ mod examples {
     }]);
     sample!(MemoryHelp, |_at, _field| MemoryHelp::OpenWithLimit);
     sample!(DiskHelp, |_at, _field| DiskHelp::EndReader);
+    sample!(KeyHelp, |_at, _field| KeyHelp::DeleteAndInsert);
     sample!(OpenOption, |_at, _field| OpenOption::ResultRows);
     sample!(Option<crate::SqlStatement>, |_at, _field| Some(
         crate::SqlStatement::CreateTable
@@ -339,6 +340,7 @@ mod examples {
                 RowStillReferenced { table, columns, parent, key },
                 ImmutableTable { table },
                 ImmutableColumn { table, column },
+                ImmutablePrimaryKey { table, column, key, new_value, help },
                 InvalidStateTransition { table, column, from, to },
                 CycleDetected { table, edge_type },
                 PropagationAborted { table, state },
@@ -362,6 +364,7 @@ mod examples {
                 ImmutableWithHistory { table },
                 ImmutableWithRetain { table },
                 ImmutableState { table },
+                KeyState { table },
                 CurrentOnlyKeepsFirst { table },
                 SyncSafeWithoutKey { table },
                 SyncSafeWithoutDelivery { table },

@@ -371,10 +371,10 @@ fn a_parent_is_not_removed_or_given_another_key_under_a_row_that_names_it() {
         true,
         "deleting a project that work names",
     );
-    assert_reference_refused(
-        db.execute("UPDATE projects SET id = 7 WHERE id = 1", &params! {}),
-        true,
-        "giving a project that work names another key",
+    let refused = support::refusal(&db, "UPDATE projects SET id = 7 WHERE id = 1");
+    assert!(
+        matches!(refused, Error::ImmutablePrimaryKey { .. }),
+        "no row is given another key, named or not: {refused:?}"
     );
     // In a transaction the statement is taken and the commit refuses.
     let tx = db.transaction().expect("begin");
@@ -396,11 +396,12 @@ fn a_parent_is_not_removed_or_given_another_key_under_a_row_that_names_it() {
     assert_eq!(support::rows(&db, ALL_PROJECTS), projects);
 
     // The rows that name it and the parent go together, in either order, in one transaction;
-    // and a parent may be moved to another key together with the rows that name it.
+    // and a parent may be put under another key together with the rows that name it.
     let tx = db.transaction().expect("begin");
     support::run(&tx, "DELETE FROM projects WHERE id = 2");
     support::run(&tx, "DELETE FROM work WHERE id = 2");
-    support::run(&tx, "UPDATE projects SET id = 7 WHERE id = 1");
+    support::run(&tx, "DELETE FROM projects WHERE id = 1");
+    support::run(&tx, "INSERT INTO projects (id, title) VALUES (7, 'one')");
     support::run(&tx, "UPDATE work SET project_id = 7 WHERE id = 1");
     tx.commit()
         .expect("commit a parent with the rows that name it");

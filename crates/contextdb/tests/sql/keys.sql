@@ -62,9 +62,10 @@ UPDATE people SET born = 1815 WHERE id = 4;
 ----
 error: UniqueViolation
 
+# The key does not change, to a value that is taken or not.
 UPDATE people SET id = 1 WHERE id = 4;
 ----
-error: UniqueViolation
+error: ImmutablePrimaryKey
 
 # Every refusal left the rows as they were, and the key finds its one row.
 SELECT id, email, name, family, given, born FROM people ORDER BY id;
