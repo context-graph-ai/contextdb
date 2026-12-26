@@ -8,12 +8,12 @@ use std::cmp::Ordering;
 
 use super::SubqueryResult;
 use super::expression::{EvalContext, Scope, compare, contains_raise, eval, mark, reads};
-use super::held::Keyed as Kept;
 use super::row_overhead;
 use super::row_visibility::Visible;
 use super::select::{self, Cut, Each, Given, Rows, Source};
 use super::sets::List;
 use super::sort::{Key, infallible_predicate, meet_on_disk};
+use super::spill::Keyed as Kept;
 use super::subquery::Named;
 use super::table::{self, as_key};
 use crate::memory::Lease;

@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use super::bind::{bind, kind};
 use super::expression::Scope;
-use super::held::Rows;
 use super::select::{self, Each, Given, Source};
+use super::spill::Rows;
 use super::{Subquery, SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
 use crate::memory::Lease;
 use crate::schema::Catalog;
@@ -312,7 +312,7 @@ pub(super) fn values(
                     Ok(true)
                 };
                 let done = source.rows(pass.lease, rows);
-                super::held::told(done, disk.1)?;
+                super::spill::told(done, disk.1)?;
                 found.finish()?;
             }
             Ok(found)

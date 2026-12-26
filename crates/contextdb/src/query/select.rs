@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use super::aggregate::{Grouped, Groups, spelled};
 use super::expression::{EvalContext, Scope, eval, most_bytes, numbers, reads, unbound};
 use super::graph::Graph;
-use super::held::Keyed;
 use super::row_visibility::{Gateway, Visible};
 use super::search::{self, Search};
 use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
+use super::spill::Keyed;
 use super::table::{self, Path};
 use super::window::{Numbered, Window};
 use super::{counts, join, row_overhead, subquery, union};
@@ -53,7 +53,7 @@ pub(super) struct Walk {
     pub(super) after: RefCell<Option<table::Place>>,
     /// The rows of a run the last page stopped inside, in their order and still charged, and
     /// how many of them were handed on.
-    pub(super) run: RefCell<Option<(super::held::Rows<'static>, usize)>>,
+    pub(super) run: RefCell<Option<(super::spill::Rows<'static>, usize)>>,
     /// The last row a walk in order handed on, as a debug build checks the next against it.
     pub(super) last: RefCell<Option<Vec<Value>>>,
     pub(super) offset: Cell<usize>,

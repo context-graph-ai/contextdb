@@ -11,11 +11,11 @@ use super::expression::{
     Arithmetic, EvalContext, Scope, arithmetic, compare, eval, mark, most_bytes, real,
 };
 use super::filter::{self, Columns};
-use super::held::Keyed;
 use super::row_overhead;
 use super::row_visibility::Reader;
 use super::select::{Each, Filter, Source, listed};
 use super::sort::{Key, on_disk};
+use super::spill::Keyed;
 use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::ColumnRef;

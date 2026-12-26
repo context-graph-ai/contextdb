@@ -1,5 +1,5 @@
 //! Paging owns a continuation through the same sources that answer an ordinary query.
-use super::held::Rows;
+use super::spill::Rows;
 use super::*;
 use crate::settings::MemoryLimit;
 use crate::store::View;

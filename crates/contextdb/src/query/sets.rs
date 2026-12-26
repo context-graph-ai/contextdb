@@ -2,7 +2,7 @@
 //! the session is short of memory a table on disk, of each value under itself when the SELECT
 //! gives one type, and in the order they came otherwise.
 use super::expression::{EvalContext, among};
-use super::held::{opened, short};
+use super::spill::{opened, short};
 use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::store::{Perishable, Working, form};
