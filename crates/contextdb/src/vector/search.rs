@@ -18,7 +18,7 @@ use super::slot::{Screen, slot_len, summed};
 use super::train;
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
-use crate::store::{Key, Read, TableId, VectorId, VectorRecord, reading};
+use crate::store::{Key, Read, TableId, VectorId, VectorRecord, set_ivf_being_read};
 use crate::types::{Damage, Error, Result, VectorSearchMode};
 
 /// What a search is asked for.
@@ -531,7 +531,8 @@ pub(crate) fn search(
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
     stop: &Cell<bool>,
 ) -> Result<Outcome> {
-    answer(nearest, read, lease, targets, distance_of, stop).inspect_err(|_| reading(None))
+    answer(nearest, read, lease, targets, distance_of, stop)
+        .inspect_err(|_| set_ivf_being_read(None))
 }
 
 /// [`search`], in the mode it is given.
@@ -589,7 +590,7 @@ fn answer(
         }
         found.walk(&asked, target, &mut wide, &mut held)?;
     }
-    reading(None);
+    set_ivf_being_read(None);
     drop(held);
 
     let pairs = found.answer.iter();
@@ -915,7 +916,7 @@ impl Found<'_> {
         held: &mut Vec<(f32, Place)>,
     ) -> Result<()> {
         let p = &target.partition;
-        reading(p.ivf.map(|grouped| (asked.vector, grouped.number)));
+        set_ivf_being_read(p.ivf.map(|grouped| (asked.vector, grouped.number)));
         self.every = (self.ranked && target.route == Route::Exact)
             || (p.ivf.is_none() && target.live <= self.k as u64);
         let (first, run) = (Key::from_values(&[], &[])?, (asked.vector, p.number));

@@ -563,7 +563,7 @@ impl Read for View {
 thread_local!(static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) });
 
 /// Marks the vector group this thread reads, so damage met there names it.
-pub(crate) fn reading(at: Option<(VectorId, u32)>) {
+pub(crate) fn set_ivf_being_read(at: Option<(VectorId, u32)>) {
     READING.set(at);
 }
 

@@ -100,7 +100,7 @@ pub(crate) use changes::TriggerRow;
 use changes::*;
 pub(crate) use compaction::COMPACTION_ROOM;
 use disk::{CommittedTables, Tables};
-pub(crate) use disk::{OWED, Record, SCHEDULE, reading};
+pub(crate) use disk::{OWED, Record, SCHEDULE, set_ivf_being_read};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
     Access, ChangedRow, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader, Saved,
