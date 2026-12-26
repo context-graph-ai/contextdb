@@ -148,12 +148,11 @@ impl<'a> Gateway<'a> {
         self.breaker.check_not_canceled()
     }
 
-    /// One more than the work the statement may still do: what a count reads at most, so that
-    /// it is refused past the limit without reading further.
-    pub(super) fn left(self) -> u64 {
-        self.breaker.limits.work.map_or(u64::MAX, |work| {
+    /// The work the statement may still do; `u64::MAX` under no limit.
+    pub(super) fn remaining(self) -> u64 {
+        let work = self.breaker.limits.work;
+        work.map_or(u64::MAX, |work| {
             work.saturating_sub(self.measurements.work())
-                .saturating_add(1)
         })
     }
 

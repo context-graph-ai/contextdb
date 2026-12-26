@@ -915,7 +915,8 @@ impl<'a> Source<'a> {
     /// How many rows the path reaches, for an answer: each is a row the caller asked for, and
     /// past his limit of work the count is refused.
     pub(super) fn counted(&self, path: &Path) -> Result<u64> {
-        let most = self.gateway.left();
+        // One more than may still be read, so that it is refused past the limit and no further.
+        let most = self.gateway.remaining().saturating_add(1);
         self.reached(path, most, |n| self.gateway.examined(n))
     }
 
