@@ -5,36 +5,6 @@ use contextdb::{Create, Value, read_identifier, serde_json};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
-#[derive(Deserialize)]
-struct Key {
-    column: String,
-    value: Value,
-    #[serde(default)]
-    rest: Vec<(String, Value)>,
-}
-/// A name between quotes, so that it never reads as SQL.
-fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-/// The table that `--table` names, as SQL reads it. Text that is not one whole name is refused.
-/// When the letters as typed are another table of the store, neither is taken: a terminal takes
-/// the quotes away, so nobody can tell which one was written.
-fn typed_table(typed: &str, tables: &[String]) -> Result<String, Refusal> {
-    let quoted = ident(typed);
-    let (Some(name), Some(as_typed)) = (read_identifier(typed), read_identifier(&quoted)) else {
-        // The text as typed is not shown as a name: past 63 bytes the cut could name another table.
-        let typed = typed.to_owned();
-        return Err(Refusal::NotATableName { typed });
-    };
-    let is_table = |name: &String| tables.contains(name);
-    if typed.starts_with('"') || name == as_typed || !is_table(&as_typed) || !is_table(&name) {
-        return Ok(name);
-    }
-    Err(Refusal::TableNameAmbiguous {
-        typed: typed.to_owned(),
-        lower: name,
-    })
-}
 
 pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refusal> {
     let printed = match command {
@@ -66,6 +36,15 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
     };
     Ok(printed.is_ok())
 }
+
+#[derive(Deserialize)]
+struct Key {
+    column: String,
+    value: Value,
+    #[serde(default)]
+    rest: Vec<(String, Value)>,
+}
+
 /// One row by its key, and under it its earlier versions, both as of one moment.
 fn inspect_key(
     path: &Path,
@@ -115,6 +94,7 @@ fn inspect_key(
         .result(&rows)
         .and(output.rows("row_versions", &versions.rows, more)))
 }
+
 /// Reads and checks the whole store, and changes nothing.
 fn doctor(path: &Path, args: &Args, output: Output) -> Outcome {
     let read = open_for_reading(path, args.options_for_reading(), output)?;
@@ -125,6 +105,7 @@ fn doctor(path: &Path, args: &Args, output: Output) -> Outcome {
     });
     Ok(answer)
 }
+
 /// Erases every row of one table for good. A store that is not there is refused.
 fn purge(path: &Path, table: &str, args: &Args, output: Output) -> Outcome {
     let mut options = args.options_for_writing();
@@ -136,6 +117,7 @@ fn purge(path: &Path, table: &str, args: &Args, output: Output) -> Outcome {
     db.close().map_err(contextdb::CloseError::into_error)?;
     Ok(answer)
 }
+
 /// Puts a new, empty store in the place of this one: the open itself does it.
 fn reset(path: &Path, args: &Args, output: Output) -> Outcome {
     let mut options = args.options_for_writing();
@@ -144,4 +126,29 @@ fn reset(path: &Path, args: &Args, output: Output) -> Outcome {
     output.notice(&Notice::StoreReset { path: path.into() });
     db.close().map_err(contextdb::CloseError::into_error)?;
     Ok(Ok(()))
+}
+
+/// The table that `--table` names, as SQL reads it. Text that is not one whole name is refused.
+/// When the letters as typed are another table of the store, neither is taken: a terminal takes
+/// the quotes away, so nobody can tell which one was written.
+fn typed_table(typed: &str, tables: &[String]) -> Result<String, Refusal> {
+    let quoted = ident(typed);
+    let (Some(name), Some(as_typed)) = (read_identifier(typed), read_identifier(&quoted)) else {
+        // The text as typed is not shown as a name: past 63 bytes the cut could name another table.
+        let typed = typed.to_owned();
+        return Err(Refusal::NotATableName { typed });
+    };
+    let is_table = |name: &String| tables.contains(name);
+    if typed.starts_with('"') || name == as_typed || !is_table(&as_typed) || !is_table(&name) {
+        return Ok(name);
+    }
+    Err(Refusal::TableNameAmbiguous {
+        typed: typed.to_owned(),
+        lower: name,
+    })
+}
+
+/// A name between quotes, so that it never reads as SQL.
+fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
