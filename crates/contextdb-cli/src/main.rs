@@ -323,7 +323,7 @@ fn open_and_run_shell(
     } else {
         None
     };
-    let observer = Arc::new(progress::Progress {
+    let observer = Arc::new(progress::Printer {
         output,
         interval_ms: args.read_hydration_notice_ms,
         next: std::sync::atomic::AtomicU64::new(args.read_hydration_notice_ms),

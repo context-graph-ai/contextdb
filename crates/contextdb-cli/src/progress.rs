@@ -2,12 +2,12 @@ use crate::output::Output;
 use crate::user_texts::Notice;
 use contextdb::{ReadProgress, ReadProgressObserver};
 use std::sync::atomic::{AtomicU64, Ordering};
-pub struct Progress {
+pub struct Printer {
     pub output: Output,
     pub interval_ms: u64,
     pub next: AtomicU64,
 }
-impl ReadProgressObserver for Progress {
+impl ReadProgressObserver for Printer {
     fn progress(&self, p: ReadProgress) {
         let active_ms = p.active.as_millis() as u64;
         if active_ms >= self.next.load(Ordering::Relaxed) {

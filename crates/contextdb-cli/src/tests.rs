@@ -324,7 +324,7 @@ fn an_interrupt_cancels_the_running_statement_and_a_pipe_ends_the_run() {
 
 #[test]
 fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
-    use crate::progress::Progress;
+    use crate::progress::Printer;
     use contextdb::{ReadPhase, ReadProgress, ReadProgressObserver};
     let output = Output {
         json: false,
@@ -338,7 +338,7 @@ fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
         work: 0,
         active: std::time::Duration::from_millis(ms),
     };
-    let progress = Progress {
+    let progress = Printer {
         output,
         interval_ms: 3,
         next: std::sync::atomic::AtomicU64::new(3),
