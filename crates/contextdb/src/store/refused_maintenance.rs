@@ -1,9 +1,8 @@
-//! The tidy-up's calls into the storage library, and the store folder's one advisory file,
-//! `space`: what the writer must remember past a commit the disk limit refused, which that
-//! commit cannot hold. Only the writer writes it, under its turn, by replacing it whole; any
-//! process reads it. Each entry carries the committed state it was decided at and is believed
-//! only while that state holds, so a missing, stale or damaged file says nothing, never
-//! something wrong. It is not counted against the disk limit and a snapshot does not copy it.
+//! The file `refused_maintenance` in the store's folder: the clean-up work that the disk limit
+//! refused, so that it is tried again. The commit that was refused cannot hold it. Only the writer
+//! writes the file, by replacing it whole; any process reads it. Each entry names the committed
+//! state it was decided at and counts only while that state holds, so a missing or damaged file says
+//! nothing, never something wrong.
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -26,7 +25,7 @@ pub(crate) struct RefusedMaintenance {
 
 const VERSION: u8 = 1;
 
-/// The most bytes the advisory `space` file holds, and so the most a reader reads of it.
+/// The most bytes the advisory `refused_maintenance` file holds, and so the most a reader reads of it.
 /// Unrelated to the disk write reserve.
 const LIMIT: usize = (16 * crate::types::MIB) as usize;
 
@@ -50,7 +49,12 @@ impl RefusedMaintenance {
     /// The file in the open folder `dir`, wherever it has since been moved; a missing or
     /// damaged one, or one of another version, is empty.
     pub(crate) fn read(dir: &File) -> RefusedMaintenance {
-        RefusedMaintenance::read_from(system::open_in(dir, "space".as_ref(), Opening::Read, true))
+        RefusedMaintenance::read_from(system::open_in(
+            dir,
+            "refused_maintenance".as_ref(),
+            Opening::Read,
+            true,
+        ))
     }
 
     fn read_from(file: std::io::Result<File>) -> RefusedMaintenance {
@@ -64,8 +68,11 @@ impl RefusedMaintenance {
     /// The writer's copy at open, from its folder open as `dir`, after removing a replacement a
     /// kill left half written, and that the file holds it.
     pub(super) fn opened(dir: &Folder) -> std::sync::Mutex<(RefusedMaintenance, bool)> {
-        drop(system::unlink_in(&dir.0, "space.tmp".as_ref()));
-        let file = dir.open("space".as_ref(), Opening::Read);
+        drop(system::unlink_in(
+            &dir.0,
+            "refused_maintenance.tmp".as_ref(),
+        ));
+        let file = dir.open("refused_maintenance".as_ref(), Opening::Read);
         std::sync::Mutex::new((RefusedMaintenance::read_from(file), true))
     }
 
@@ -116,20 +123,20 @@ impl RefusedMaintenance {
 
     // Replaces the file whole: a synced replacement renamed over it, then the folder synced.
     fn write(&self, dir: &Folder) -> std::io::Result<()> {
-        let temp = "space.tmp".as_ref();
+        let temp = "refused_maintenance.tmp".as_ref();
         let copy = dir.0.try_clone()?;
         let mut file = dir.open(temp, Opening::Replaced)?;
         let removed = Removed::within(copy, temp, false);
         file.write_all(&self.encode())?;
         file.sync_all()?;
-        system::rename_in(&dir.0, temp, "space".as_ref())?;
+        system::rename_in(&dir.0, temp, "refused_maintenance".as_ref())?;
         removed.keep();
         dir.0.sync_all()
     }
 }
 
 impl Store {
-    /// The writer's copy of the folder's `space` file.
+    /// The writer's copy of the folder's `refused_maintenance` file.
     pub(crate) fn refused_maintenance(&self) -> RefusedMaintenance {
         locked(&self.refused_maintenance).0.clone()
     }

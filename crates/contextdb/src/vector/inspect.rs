@@ -24,9 +24,9 @@ pub(crate) enum State {
     Building,
     /// A build is under way and its last step was refused for memory.
     Stalled,
-    /// Its last seal or build step was refused for disk room, as the store folder's `space`
-    /// file says while the partition stays as it was then: true when the disk was full, false
-    /// when the folder was at its limit.
+    /// Its last seal or build step was refused for disk room, as the store folder's
+    /// `refused_maintenance` file says while the partition stays as it was then: true when the
+    /// disk was full, false when the folder was at its limit.
     Full(bool),
 }
 

@@ -1043,10 +1043,10 @@ fn a_space_file_that_failed_to_be_written_is_written_at_the_next_chance() {
     let (store, _) = opened(&folder);
     let read = || super::RefusedMaintenance::read(&std::fs::File::open(&folder).unwrap()).full;
     // A folder where the replacement goes refuses the write, and the file stays as it was.
-    std::fs::create_dir(folder.join("space.tmp")).unwrap();
+    std::fs::create_dir(folder.join("refused_maintenance.tmp")).unwrap();
     store.remember(|refused| refused.full = vec![(VectorId(1), 2, 3, true)]);
     assert!(read().is_empty());
-    std::fs::remove_dir(folder.join("space.tmp")).unwrap();
+    std::fs::remove_dir(folder.join("refused_maintenance.tmp")).unwrap();
     store.remember(|_| {});
     assert_eq!(read(), [(VectorId(1), 2, 3, true)]);
 
@@ -1071,7 +1071,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     assert_eq!(read.retry, ((1, 2), 3, true), "the retry is never dropped");
     assert!(read.full.len() > 1 << 16 && full.starts_with(&read.full));
     assert!(
-        !folder.join("space.tmp").exists(),
+        !folder.join("refused_maintenance.tmp").exists(),
         "the replacement was moved over the file"
     );
     let around = fresh_folder("export-publish");

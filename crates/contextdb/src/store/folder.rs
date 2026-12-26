@@ -2,9 +2,9 @@
 //!
 //! # Which files last, and where the folder may live
 //!
-//! `data` is the store: everything committed, and the one file a snapshot copies. `space` is a
-//! note maintenance keeps across restarts; losing it says nothing wrong, and a snapshot does not
-//! copy it. Every other file is local to the processes running now and is made again on a fresh
+//! `data` is the store: everything committed, and the one file a snapshot copies. `refused_maintenance` is
+//! a note maintenance keeps across restarts; losing it says nothing wrong, and a snapshot does
+//! not copy it. Every other file is local to the processes running now and is made again on a fresh
 //! machine: `lock`, `writer`, `writer.sock`, `readers/`, `room` and `work/`.
 //!
 //! A live store folder must be on a filesystem of the one machine whose processes open it: a

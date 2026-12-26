@@ -723,7 +723,7 @@ impl View {
         }
         Ok(slack as f64 / (held + slack).max(1) as f64)
     }
-    /// The folder's `space` file, read through the folder this view opened.
+    /// The folder's `refused_maintenance` file, read through the folder this view opened.
     pub(crate) fn refused_maintenance(&self) -> super::RefusedMaintenance {
         super::RefusedMaintenance::read(&self.tables.dir)
     }

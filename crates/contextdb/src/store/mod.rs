@@ -678,7 +678,7 @@ pub(crate) struct Store {
     marks: Marks,
     /// The fewest free pages a commit left itself since the tidy-up last looked.
     surplus: Mutex<Option<u64>>,
-    /// The writer's copy of the folder's `space` file, and whether the file holds it.
+    /// The writer's copy of the folder's `refused_maintenance` file, and whether the file holds it.
     refused_maintenance: Mutex<(RefusedMaintenance, bool)>,
     /// The folder's two numbers, once counted.
     room: Arc<std::sync::OnceLock<disk_usage::Room>>,
