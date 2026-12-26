@@ -8,6 +8,7 @@
 
 use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
+use super::statement::Params;
 use super::*;
 use crate::store::DiskMeasurement;
 use crate::types::Principal;
@@ -26,6 +27,18 @@ pub(crate) fn begin_transaction(
 }
 
 impl OpenTransaction {
+    /// Runs one statement on what is staged so far. Refused, only this statement is undone.
+    pub(super) fn run_or_undo(
+        &mut self,
+        open: &OpenStore,
+        plan: &Plan,
+        text: Text<'_>,
+        params: &Params,
+        by: (&query::Reader, u64),
+    ) -> Result<QueryResult> {
+        open.run_or_undo(plan, text, params, &mut self.staged, by)
+    }
+
     /// `COMMIT`: takes the commit lock, then checks and saves the work, or rolls it back.
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
         let OpenTransaction {

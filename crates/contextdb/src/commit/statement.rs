@@ -17,28 +17,22 @@ pub(crate) fn execute_in_transaction(
     transaction: &RefCell<OpenTransaction>,
     sql: &str,
     params: &Params,
-    (reader, generation): (&query::Reader, u64),
+    by: (&query::Reader, u64),
 ) -> Result<QueryResult> {
     let mut effect = None;
     let result = open.run_with_query_hooks(sql, || {
         let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
         effect = Some(plan.effect());
         let _stage = crate::memory::Place::<0>::take();
-        let staged = &mut transaction.borrow_mut().staged;
-        open.run_or_undo(
-            &plan,
-            (sql, parsing, form),
-            params,
-            staged,
-            (reader, generation),
-        )
+        let mut begun = transaction.borrow_mut();
+        begun.run_or_undo(open, &plan, (sql, parsing, form), params, by)
     });
     match effect {
         Some(Effect::Reads) => {
             let _stage = crate::memory::Place::<0>::take();
             query::handed(result, Some(transaction.borrow().changes.base()))
         }
-        Some(_) => result.inspect_err(|error| open.note_denial(reader, error)),
+        Some(_) => result.inspect_err(|error| open.note_denial(by.0, error)),
         None => result,
     }
 }
