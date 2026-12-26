@@ -2263,7 +2263,9 @@ and giving the copy a new store id. Writes do not wait for a copy, and a
 `PURGE` waits only while a finished copy is moved to its destination. When a `PURGE`
 erases rows during a copy, the copy starts over from the newest commit, so that it holds none of
 them; `ExportReport::started_over` counts the times, a read session's observer is told of each
-through `ReadProgressObserver::copy_starts_over`, and the shell prints a line. A copy that keeps
+through `ReadProgressObserver::copy_starts_over`, and the shell prints a line. Where the writing
+program died as it saved a `PURGE`, a copy is refused with `CommitNotFinished` until the store is
+opened for writing again. A copy that keeps
 old versions of rows a write needs the space of ends with `ReadEndedForWrite`, and nothing is
 left at the destination. `Database::export_backup(dest)` uses the same export path
 and preserves the source id for restoration. The store id is generated on the first writing

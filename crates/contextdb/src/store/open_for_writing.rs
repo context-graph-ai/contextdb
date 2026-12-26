@@ -210,6 +210,7 @@ pub(super) fn open(
         .and_then(|()| Ok(file.0.len()? + sweep(&store.dir.0, None, Sweep::Dead(None))?))
         .map_err(|e| failed(e.into()))?;
     usage.set_used_bytes(len);
+    usage.set_before_purge(0);
     drop((held, file.2.set(usage)));
     drop(waiting);
     Ok((store, Unnamed(creating)))

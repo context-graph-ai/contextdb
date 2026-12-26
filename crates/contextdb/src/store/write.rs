@@ -10,9 +10,7 @@ use super::disk::{
 use super::export::Walked::*;
 use super::failure::Stored;
 use super::keys::{self, stored};
-use super::{
-    Beside, ChangeSet, Locked, NOTE, Row, TableId, drop, locked, maintained_count, record,
-};
+use super::{Beside, ChangeSet, NOTE, Row, TableId, drop, locked, maintained_count, record};
 use crate::memory::PeakLease;
 use crate::types::{Damage, Error, Result};
 
@@ -156,11 +154,11 @@ impl ChangeSet {
 
 /// Writes a change set as one transaction of the storage library and waits for the disk.
 /// Returns the number of the commit it made.
-pub(super) fn write(
+pub(super) fn write<D>(
     data: &redb::Database,
     changes: &mut ChangeSet,
     surplus: &std::sync::Mutex<Option<u64>>,
-    cut_off_readers: impl FnOnce() -> Result<(Locked, u64)>,
+    cut_off_readers: impl FnOnce() -> Result<(D, u64)>,
 ) -> Stored<u64> {
     // The storage library has a commit option, `set_quick_repair`, that lets reopening after a
     // kill skip its repair. It is not used: with it every commit rewrites the library's whole

@@ -1,5 +1,5 @@
 //! The store's disk limit: `SET DISK_LIMIT 2G`. The limit and the count of used bytes belong to
-//! the store: there is one of each, whoever has the store open. `disk_usage` holds both numbers,
+//! the store: there is one of each, whoever has the store open. `disk_usage` holds them,
 //! and every program that has the store open maps that one page.
 //!
 //! Picture the files as one bar that grows to the right. A line is drawn at the limit, and further
@@ -93,10 +93,12 @@ pub(super) fn ceiling(encoded: u64) -> Ceiling {
 }
 
 /// Where each number is on the page: a mark, written last, that says the numbers were counted;
-/// the limit, `u64::MAX` for none; and the bytes used.
+/// the limit, `u64::MAX` for none; the bytes used; and, while a `PURGE` is being saved, the newest
+/// moment before it, 0 for none. A writer that died then leaves it for the next open.
 const COUNTED: usize = 0;
 const LIMIT: usize = 1;
 const USED: usize = 2;
+const BEFORE_PURGE: usize = 3;
 const MARK: u64 = u64::from_le_bytes(*b"counted1");
 
 impl SharedDiskUsage {
@@ -133,6 +135,22 @@ impl SharedDiskUsage {
     /// Sets `used` to a count made while nothing grows the folder. Only stores, so it cannot fail.
     pub(super) fn set_used_bytes(&self, bytes: u64) {
         self.0.number(USED).store(bytes, Ordering::Release);
+    }
+
+    /// Says that a `PURGE` is being saved after the moment `before`, or with 0 that none is.
+    pub(super) fn set_before_purge(&self, before: u64) {
+        self.0.number(BEFORE_PURGE).store(before, Ordering::Release);
+    }
+
+    /// The moment before a `PURGE` whose writer died as it was saved, 0 for none, in the store
+    /// folder open as `dir`. The caller holds the readers gate.
+    pub(super) fn before_unfinished_purge(dir: &File) -> io::Result<u64> {
+        let mut before = [0; 8];
+        match system::open_in(dir, "disk_usage".as_ref(), Opening::Read, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            page => drop(page?.read_at(&mut before, BEFORE_PURGE as u64 * 8)?),
+        }
+        Ok(u64::from_ne_bytes(before))
     }
 
     /// The counted page of the store folder open as `dir`, mapped for a store in `spill/`; refused

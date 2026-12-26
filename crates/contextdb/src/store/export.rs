@@ -11,6 +11,7 @@ use super::disk::{
     COMMIT, DROPPED_RANGE, EVENT, NEXT_PLACE, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
     STORE_ID_LOW, check_key, checked_entry, entry_of,
 };
+use super::disk_usage::SharedDiskUsage;
 use super::file_lock::Locked;
 use super::open_for_writing::{self, WriteOpenOptions};
 use super::unfinished_files::RemovedUnlessKept;
@@ -335,8 +336,9 @@ impl Store {
     /// Copies records through bounded commits into a folder of its own beside `dest`, closes
     /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. Only that step
     /// holds a `PURGE` back. A `PURGE` cuts `view` off before it is saved, and that step refuses a
-    /// view cut off, so the copy is there before the `PURGE` or not at all. A failure leaves nothing
-    /// behind.
+    /// view cut off, so the copy is there before the `PURGE` or not at all. Where the writer died
+    /// as it saved a `PURGE`, only the next open for writing finds out whether that is on the disk,
+    /// and until then a moment before it is not copied. A failure leaves nothing behind.
     pub(crate) fn copy_view(
         view: &View,
         dest: &Path,
@@ -352,7 +354,14 @@ impl Store {
         store.put_disk_limit_in_force(crate::settings::disk_ceiling(limit));
         let readers = system::open_in(&view.tables.dir, "readers".as_ref(), Opening::Folder, true);
         let gate = readers.and_then(Locked::shared).map_err(failed)?;
-        let published = view.valid().and_then(|()| store.publish(temp, dest));
+        let published = view.valid().and_then(|()| {
+            let before = SharedDiskUsage::before_unfinished_purge(&view.tables.dir);
+            if view.tables.physical <= before.map_err(failed)? {
+                let path = view.folder().into();
+                return Err(crate::types::Error::CommitNotFinished { path });
+            }
+            store.publish(temp, dest)
+        });
         gate.release().map_err(failed)?;
         published.map(|bytes| (records, bytes))
     }
