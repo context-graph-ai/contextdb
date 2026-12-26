@@ -127,7 +127,7 @@ impl StepContext<'_> {
             let [half, whole] = [false, true].map(|whole| self.store.quota.share(whole));
             self.counts.beside = limit_bytes == half && half < whole;
             // It may have given back what it did not take itself.
-            let refused = self.store.signal.notice.refused.load(SeqCst);
+            let refused = self.store.maintenance_signal.notice.refused.load(SeqCst);
             self.counts.needed = (refused.wrapping_sub(self.held) as i64).max(0) as u64;
         }
         error.into()
@@ -501,7 +501,7 @@ impl Jobs {
     pub(super) fn new(open: &Arc<OpenStore>) -> Self {
         Self {
             store: Arc::downgrade(open),
-            signal: open.signal.clone(),
+            signal: open.maintenance_signal.clone(),
             state: State::default(),
             sink_calls: open.sink_calls.clone(),
             schedule_calls: open.schedule_calls.clone(),
@@ -1026,7 +1026,7 @@ fn steps(
             state => state,
         };
         if counts.finished > 0 && priority <= Priority::FreesDisk {
-            open.signal.name(commit::SPACE);
+            open.maintenance_signal.name(commit::SPACE);
         }
         if matches!(key, Job::IndexBuild(_) | Job::WaitingVectors(_)) {
             jobs.state.count(|report| {

@@ -78,7 +78,7 @@ impl OpenStore {
             self.interval
                 .store(n.number().unwrap_or(at.default()), Relaxed);
         }
-        self.signal.wake();
+        self.maintenance_signal.wake();
         Ok(reply)
     }
 

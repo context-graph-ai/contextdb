@@ -316,6 +316,6 @@ impl OpenStore {
 
     /// What stops a job.
     pub(crate) fn closing(&self) -> query::Stop<'_> {
-        query::Stop::Closing(&self.signal, self.path())
+        query::Stop::Closing(&self.maintenance_signal, self.path())
     }
 }

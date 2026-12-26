@@ -278,7 +278,7 @@ pub(crate) struct OpenStore {
     pub(crate) quota: Quota,
     pub(crate) live: Ordered<vector::Totals, 4>,
     pub(crate) work: Ordered<WorkDone, 4>,
-    pub(crate) signal: Arc<system::Signal>,
+    pub(crate) maintenance_signal: Arc<system::Signal>,
     pub(crate) held: bool,
     pub(crate) clock: Arc<dyn Clock>,
     /// The limit this open started under, which a later `SET MEMORY_LIMIT` may not go above.
@@ -379,13 +379,13 @@ impl OpenStore {
     /// Has the sink's job look again after its code, its place or its suspension changed.
     pub(crate) fn sink_changed(&self, sink: &str) {
         locked(&self.routed).changed.insert(sink.to_owned());
-        self.signal.name(ROUTED);
+        self.maintenance_signal.name(ROUTED);
     }
 
     pub(crate) fn finish(&self) {
         let mut active = locked(&self.gate.active);
         self.cancelled.fetch_add(1, Relaxed);
-        self.signal.stop();
+        self.maintenance_signal.stop();
         // A statement dropping the last owner lets the writer go when it ends.
         if !active.contains(&std::thread::current().id()) {
             while !active.is_empty() {
@@ -559,7 +559,7 @@ impl OpenStore {
             storage: options.storage.clone(),
             live: Ordered::new(live),
             work: Ordered::new(WorkDone::default()),
-            signal,
+            maintenance_signal: signal,
             held: options.held,
             numbered: Ordered::new(last_committed.commit.0),
             free_pages_target: Default::default(),
@@ -591,7 +591,7 @@ impl OpenStore {
             open.define(guard, listed)?;
         }
         if open.store.recovery_state()?.finding.is_some() {
-            open.signal.wake();
+            open.maintenance_signal.wake();
         }
         Ok((open, pending))
     }

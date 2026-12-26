@@ -72,7 +72,7 @@ impl EngineJob for WaitingVectors {
             }
             return Err(e);
         }
-        open.signal.name(commit::VECTORS);
+        open.maintenance_signal.name(commit::VECTORS);
         Ok(step.go_on(Saved::Yes, n))
     }
 }
@@ -96,19 +96,19 @@ impl EngineJob for IndexBuild {
         let open = step.store;
         let work = &self.work;
         let CommittedState { view, catalog } = open.last_committed_state()?;
-        let view = view.until(&open.signal);
+        let view = view.until(&open.maintenance_signal);
         let vectors = ordered(&open.live).live(work.vector);
         let base = view.commit();
         let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
         let scoped = || {
             let _stack = open.quota.lease(STACK, "background work")?;
             system::prepare_index(STACK as usize, || {
-                open.signal.notice.enter(true);
+                open.maintenance_signal.notice.enter(true);
                 prepare()
             })
         };
         // A step too large for the half leaves the program the second stack.
-        let whole = open.signal.notice.whole.load(SeqCst);
+        let whole = open.maintenance_signal.notice.whole.load(SeqCst);
         // Give back the second stack before trying the same step on the run's own stack.
         let prepared = match (!whole).then(scoped) {
             None

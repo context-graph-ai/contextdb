@@ -191,7 +191,7 @@ impl OpenStore {
         let (mut staged, overtaken) = self.settle_rows(guard, staged)?;
         let written = self.write(&mut staged, overtaken, to_store, kind, cause);
         if written.is_ok() && staged.erasing == Erasure::Purge {
-            self.signal
+            self.maintenance_signal
                 .purges
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -427,7 +427,7 @@ impl OpenStore {
             _ => Ok(()),
         };
         if wake != 0 {
-            self.signal.name(wake);
+            self.maintenance_signal.name(wake);
         }
         let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
         // With the commit lock let go, only the plug-in reads the write's snapshot, and counts as

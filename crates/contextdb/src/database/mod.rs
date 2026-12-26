@@ -272,7 +272,7 @@ impl Writer {
     /// request channel's drain.
     fn held_here(&self) -> bool {
         let retirements = &self.requests.retirements;
-        self.open.signal.notice.here()
+        self.open.maintenance_signal.notice.here()
             || crate::commit::is_in_callback(&self.open)
             || listening_here(retirements)
             || retiring_here(retirements)
@@ -558,7 +558,7 @@ impl Handle {
     fn note_denial(&self, open: &OpenStore, error: &Error) {
         let principal = CommitKind::User.principal(&self.reader);
         open.access_denials.note(&open.quota, principal, error);
-        open.signal.name(crate::commit::REFUSED);
+        open.maintenance_signal.name(crate::commit::REFUSED);
     }
 
     /// The open store, refused on the firing thread during dispatch and after a failed write.
@@ -616,7 +616,7 @@ impl<A> Database<A> {
     pub fn cancel(&self) {
         if let Ok(open) = self.inner.writer.enter() {
             open.cancels(1);
-            open.signal.changed();
+            open.maintenance_signal.changed();
         }
     }
 
@@ -826,7 +826,7 @@ impl<A> Database<A> {
                     due.failures_in_a_row = 0;
                     stage.work().save_due(name, due)?;
                     stage.commit(CommitKind::Bookkeeping)?;
-                    open.signal.wake();
+                    open.maintenance_signal.wake();
                     return Ok(QueryResult::affected(0));
                 }
                 (Plan::ResumeSink(sink), Some(_)) => {

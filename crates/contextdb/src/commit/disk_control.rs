@@ -65,7 +65,7 @@ pub(crate) struct DiskJobs {
 impl DiskJobs {
     fn pending(&self, open: &OpenStore) -> bool {
         self.can_go_on
-            || open.signal.work.load(Relaxed)
+            || open.maintenance_signal.work.load(Relaxed)
                 & (DROPPED | FREED | RETIRE | EXPIRY | ROOM | MAKE_ROOM | SPACE)
                 != 0
     }
@@ -126,15 +126,18 @@ impl OpenStore {
                 return Ok((guard, checked));
             };
             if !asked && !self.held {
-                self.signal.name(MAKE_ROOM);
+                self.maintenance_signal.name(MAKE_ROOM);
                 asked = true;
             }
-            let seen = self.signal.changes();
-            if self.held || self.signal.stopped() || !ordered(&self.disk_jobs).pending(self) {
+            let seen = self.maintenance_signal.changes();
+            if self.held
+                || self.maintenance_signal.stopped()
+                || !ordered(&self.disk_jobs).pending(self)
+            {
                 return Err(self.no_room_now(usage)?);
             }
             drop(guard);
-            self.signal
+            self.maintenance_signal
                 .wait(seen, Duration::from_millis(self.interval.load(Relaxed)));
         }
     }
@@ -421,7 +424,7 @@ impl Guard<'_> {
                 }
                 done => {
                     open.set_last_committed_state(done?, catalog, Default::default());
-                    open.signal.name(FREED);
+                    open.maintenance_signal.name(FREED);
                     return Ok(count);
                 }
             }
