@@ -69,7 +69,7 @@ impl ReadStore {
             Default::default(),
             Default::default(),
         ));
-        // The folder is opened once: `data`, `work/` and `disk_usage` are all found in it.
+        // The folder is opened once: `data`, `spill/` and `disk_usage` are all found in it.
         let missing = || Error::StoreMissing {
             path: folder.to_path_buf(),
         };

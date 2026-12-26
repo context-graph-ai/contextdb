@@ -16,21 +16,21 @@
 //!   still needs them, before the file grows; so a store at its limit still takes writes that
 //!   fit in freed pages.
 //! - **Looking.** `SHOW DISK_LIMIT` reports three numbers: the limit (or `unlimited`), `used`
-//!   (the sizes of `data` and the stores in `work/`, measured, so a dead program's count never
+//!   (the sizes of `data` and the stores in `spill/`, measured, so a dead program's count never
 //!   shows), and the room left:
 //!   the smaller of `limit - used` and the free space on the disk the file is on; with no
 //!   limit, the disk's free space.
 //! - **Writes before spills.** The last tenth of a limit, at most 16 MiB ([`write_reserve`]), is
-//!   kept for `data`: a store in `work/` maps `disk_usage` marked as one, and its growth is refused
-//!   with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit itself.
-//!   So a statement refused for the disk still leaves a commit room. With no limit there is no
-//!   reserve.
+//!   kept for `data`: a store in `spill/` maps `disk_usage` marked as one, and its growth is
+//!   refused with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit
+//!   itself. So a statement refused for the disk still leaves a commit room. With no limit there is
+//!   no reserve.
 //! - **Raising the limit.** The new limit is saved by a commit, under the writer's turn, which no
 //!   other commit shares. Once plug-ins have accepted that commit, a higher limit is put in force
 //!   for the writer's own growth of `data` alone, never on the page of `disk_usage`, so a store
 //!   full at the old limit can still write the row that saves the new one, with nothing deleted.
 //!   Only a commit that succeeds puts the new limit on the page; the writer's own raise is taken
-//!   away before its turn ends, whether the commit succeeded or not. Readers and stores in `work/`
+//!   away before its turn ends, whether the commit succeeded or not. Readers and stores in `spill/`
 //!   never use room the saved limit does not give, and a writer that dies mid-commit leaves the
 //!   saved limit on the page.
 //! - **Lowering the limit.** A lower limit is saved by a commit made under the old one and drawn
@@ -51,16 +51,16 @@ use crate::system::{self, Folder, Opening};
 use crate::types::{Ceiling, Error, Result};
 
 /// The folder's two numbers on the one page of `disk_usage`, which every program that opens the
-/// store maps: `used`, the bytes `data` and the temporary files in `work/` hold together, and
+/// store maps: `used`, the bytes `data` and the temporary files in `spill/` hold together, and
 /// `limit`, the disk limit in force. Every growth of a file in the folder is asked of them first.
 /// `disk_usage` is opened in the store's folder and never through a link, and it is never made
 /// shorter. The writer's own mapping also holds a higher limit for its growth alone, never on the
-/// page, while the commit that saves that limit runs; 0 for none. A mapping for a store in `work/`
+/// page, while the commit that saves that limit runs; 0 for none. A mapping for a store in `spill/`
 /// is marked, and grows short of the write reserve.
 pub(super) struct SharedDiskUsage(system::SharedPage, AtomicU64, bool);
 
 /// Cap on the disk headroom reserved exclusively for `data` commits (16 MiB) and share of a
-/// finite disk limit reserved (one tenth). Guesstimate: temporary `work/` spills stop below this
+/// finite disk limit reserved (one tenth). Guesstimate: temporary files in `spill/` stop below this
 /// reserve so ordinary commits have a cushion (not a guarantee that any given next commit fits).
 /// Also referenced by `spill::StatementSpill::ample_room` for early streaming-write spills.
 /// TODO:user-knobs a write-heavy store may want to keep more space available for commits while
@@ -69,7 +69,7 @@ pub(super) const WRITE_RESERVE_CAP: u64 = 16 * crate::types::MIB;
 const WRITE_RESERVE_DIVISOR: u64 = 10;
 
 /// The part of a disk limit only `data` grows into, so a commit still has room when stores in
-/// `work/` have taken the rest: a tenth of the limit, at most 16 MiB; none with no limit.
+/// `spill/` have taken the rest: a tenth of the limit, at most 16 MiB; none with no limit.
 pub(super) fn write_reserve(limit: u64) -> u64 {
     match limit {
         u64::MAX => 0,
@@ -128,7 +128,7 @@ impl SharedDiskUsage {
         self.0.number(USED).store(bytes, Ordering::Release);
     }
 
-    /// The counted page of the store folder open as `dir`, mapped for a store in `work/`; refused
+    /// The counted page of the store folder open as `dir`, mapped for a store in `spill/`; refused
     /// while no writer has counted it.
     pub(super) fn open_for_spill(dir: &File) -> io::Result<SharedDiskUsage> {
         let file = system::open_in(dir, "disk_usage".as_ref(), Opening::Write, true)?;
@@ -140,7 +140,7 @@ impl SharedDiskUsage {
     }
 
     /// Adds `n` to `used`, refused for room as the storage library's own limit refuses it when
-    /// that would pass the limit; a store in `work/` is refused short of the write reserve.
+    /// that would pass the limit; a store in `spill/` is refused short of the write reserve.
     pub(super) fn take(&self, n: u64) -> io::Result<()> {
         let limit = self.in_force();
         let cap = limit - if self.2 { write_reserve(limit) } else { 0 };
@@ -198,7 +198,7 @@ impl Store {
 
     /// Puts a higher disk limit in force for this writer's growth of `data` alone, never on the
     /// folder's page that other programs read, while the commit that saves it runs; `None` takes
-    /// it away. Other programs, and this writer's stores in `work/`, keep the saved limit.
+    /// it away. Other programs, and this writer's stores in `spill/`, keep the saved limit.
     pub(crate) fn raise_disk_ceiling_for_commit(&self, ceiling: Option<crate::types::Ceiling>) {
         if let Some(usage) = self.disk_usage.get() {
             usage.raise_limit(ceiling);
@@ -229,7 +229,7 @@ impl Store {
     }
 
     /// Puts in the storage library, as each write begins, the length of `data` and the room the
-    /// folder has left, never above the limit: bytes a sort in `work/` gave back are usable again.
+    /// folder has left, never above the limit: bytes a sort in `spill/` gave back are usable again.
     pub(super) fn fit(&self) {
         let Some((used, limit)) = self.disk_usage.get().map(SharedDiskUsage::numbers) else {
             return;
@@ -251,8 +251,8 @@ impl Store {
         self.disk_usage.get().map(|usage| usage.numbers().0)
     }
 
-    /// Under the readers gate held alone, removes dead `work/` folders, measures active backend
-    /// `data` plus live `work/`, publishes that exact count into `disk_usage`, and returns the
+    /// Under the readers gate held alone, removes dead `spill/` folders, measures active backend
+    /// `data` plus live `spill/`, publishes that exact count into `disk_usage`, and returns the
     /// count with the held gate so no spill can reserve or release bytes while `SET DISK_LIMIT`
     /// commits.
     pub(crate) fn reconcile_room(&self) -> Result<Option<(u64, impl Drop)>> {

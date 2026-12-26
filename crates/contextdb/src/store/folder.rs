@@ -6,7 +6,7 @@
 //! `refused_maintenance` is a note maintenance keeps across restarts; losing it says nothing wrong,
 //! and a snapshot does not copy it. Every other file is local to the processes running now and is
 //! made again on a fresh machine: `lock`, `writer`, `writer.sock`, `readers/`, `disk_usage` and
-//! `work/`.
+//! `spill/`.
 //!
 //! A live store folder must be on a filesystem of the one machine whose processes open it: a
 //! local disk, a pod's own volume, or `tmpfs`. Never put it on a network filesystem (NFS, SMB)

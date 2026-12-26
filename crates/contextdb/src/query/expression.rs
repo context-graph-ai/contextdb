@@ -215,7 +215,7 @@ pub(crate) struct EvalContext<'a> {
     /// The IN subquery being worked out, by where its text begins, and whether it is proven
     /// to give values of one type: unknown until the SELECT, each of a UNION's, says.
     pub(super) membership: Option<(usize, &'a std::cell::Cell<Option<bool>>)>,
-    /// The room in `work/` a statement's holders may move their rows to.
+    /// The room in `spill/` a statement's holders may move their rows to.
     pub(super) disk: Option<&'a crate::store::StatementSpill<'a>>,
 }
 

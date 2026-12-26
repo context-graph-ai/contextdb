@@ -597,10 +597,10 @@ fn a_killed_reader_leaves_one_file_that_the_next_open_clears() {
     std::fs::create_dir(&readers).unwrap();
     support::close(support::open(&folder));
 
-    // A reader killed while its sort is in `work/` leaves that store, which the disk limit
+    // A reader killed while its sort is in `spill/` leaves that store, which the disk limit
     // counts while its owner lives, and the next writer open removes once it is dead.
     let folder = support::folder("killed-sorter");
-    let (work, db) = (folder.join("work"), support::open(&folder));
+    let (work, db) = (folder.join("spill"), support::open(&folder));
     support::run(&db, "CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)");
     for n in 1..=48_i64 {
         let body = format!("{n:02}-{}", "x".repeat(1 << 19));
@@ -617,7 +617,7 @@ fn a_killed_reader_leaves_one_file_that_the_next_open_clears() {
     assert_eq!(
         support::listing(&work).len(),
         1,
-        "one store for the sort in work/"
+        "one store for the sort in spill/"
     );
     let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
         Value::Int64(n) => n as u64,
@@ -767,7 +767,7 @@ fn scanner(role: &support::Role) {
 }
 
 /// Opens the store for reading under 16 MiB and sorts the 48 half-mebibyte bodies of `big`,
-/// which moves them to a store in `work/`; at read number `pause_at` of `data` it announces
+/// which moves them to a store in `spill/`; at read number `pause_at` of `data` it announces
 /// `reading` and waits. The sort must answer in order; then it announces `reads <n>`.
 fn sorter(role: &support::Role) {
     let (door, counting, reads) = support::pausing_at_read(role.number("pause_at"));

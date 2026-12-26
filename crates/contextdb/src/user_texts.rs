@@ -1122,7 +1122,7 @@ io {
              counting it")]
     #[help("open the store for writing, with {}", OpenOption::Write)]
     DiskUsageNotCounted,
-    /// A file of the store, `data` or a temporary file in `work/`, would have grown past the
+    /// A file of the store, `data` or a temporary file in `spill/`, would have grown past the
     /// store's disk limit, so the growth was refused before it happened. `current_bytes` is what
     /// the store's files hold together. Nothing grew, committed work is intact and the handle
     /// stays usable.
@@ -1135,7 +1135,7 @@ io {
         limit_bytes: u64,
         help: DiskHelp,
     },
-    /// The store's disk limit allowed a file of the store, `data` or a temporary file in `work/`,
+    /// The store's disk limit allowed a file of the store, `data` or a temporary file in `spill/`,
     /// to grow, but the disk it is on had no room. The file is back at its old length, committed
     /// work is intact and the handle stays usable.
     #[error("disk full during {operation}: the store holds {current_bytes} bytes and the disk has \

@@ -475,7 +475,7 @@ impl Database {
     }
 
     /// Changes the store's disk limit, the most its files may hold together: `data` and the
-    /// working files of statements and cursors in `work/`. Exactly as `SET DISK_LIMIT` does.
+    /// working files of statements and cursors in `spill/`. Exactly as `SET DISK_LIMIT` does.
     ///
     /// Pass a size in bytes (a `u64`), a [`crate::DiskLimit::Bytes`], or
     /// [`crate::DiskLimit::Unlimited`]. The new limit is saved inside the store by a commit, and

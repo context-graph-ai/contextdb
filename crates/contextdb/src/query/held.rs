@@ -7,7 +7,7 @@
 //!
 //! A holder moves to disk while the session can still afford it: after an entry, once the
 //! session has less free than twice what the move takes and two of its largest entries. The
-//! move takes a store's opening when the statement has none in `work/` yet, and only a batch
+//! move takes a store's opening when the statement has none in `spill/` yet, and only a batch
 //! once another of its holders opened it (see `store::spill`). The entries stay in memory
 //! until all are written, so a move refused loses nothing. On disk a holder has a table of its
 //! own in the statement's store, removed with the holder: a sort's rows and keyed entries in
@@ -228,7 +228,7 @@ impl<'k, T: Entries> Holder<'k, T> {
         Ok(())
     }
 
-    /// Writes every entry to a table in `work/`, once. After a refusal the entries stay in
+    /// Writes every entry to a table in `spill/`, once. After a refusal the entries stay in
     /// memory, where they all still are, as `opened` says.
     fn spill(&mut self, work: &StatementSpill, lease: &mut Lease) -> Result<()> {
         self.disk = None;

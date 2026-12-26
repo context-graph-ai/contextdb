@@ -182,7 +182,7 @@ pub(crate) struct CommittedTables {
     pub(super) versions: ReadOnlyTable<&'static [u8], &'static [u8]>,
     pub(super) commit: TxId,
     pub(super) folder: Arc<Path>,
-    /// The store folder held open, so `work/` and `disk_usage` are found in it wherever it moves.
+    /// The store folder held open, so `spill/` and `disk_usage` are found in it wherever it moves.
     pub(super) dir: Arc<std::fs::File>,
     pub(super) backend: std::sync::Weak<dyn super::StorageBackend>,
     pub(super) _pin: Option<super::Pin>,
@@ -737,7 +737,7 @@ impl View {
         let bytes = data.and_then(|data| Ok(data.metadata()?.len()));
         bytes.map_err(|e| failed(self.folder(), "read", e))
     }
-    /// The bytes the store folder holds, measured: `data` and every store in `work/`.
+    /// The bytes the store folder holds, measured: `data` and every store in `spill/`.
     pub(crate) fn folder_bytes(&self) -> Result<u64> {
         use super::spill::{Sweep, sweep};
         let work = sweep(&self.tables.dir, None, Sweep::Measure);

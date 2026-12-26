@@ -158,7 +158,7 @@ impl redb::StorageBackend for DataFile {
 /// What the storage library is told of a call to the data file.
 type Backed<T> = std::result::Result<T, redb::BackendError>;
 
-/// The file as it is, flushed to disk (fsync) when asked unless it is a file in `work/`.
+/// The file as it is, flushed to disk (fsync) when asked unless it is a file in `spill/`.
 #[derive(Debug)]
 pub(super) struct Plain(pub(super) File, pub(super) bool);
 

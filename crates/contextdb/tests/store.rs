@@ -253,7 +253,7 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     db.export_snapshot(&dest).expect("export every record kind");
     assert_eq!(support::watermark(&db), before);
     assert!(!dest.join("identity.key").exists());
-    // A reader that moves rows to `work/` may be the first to open the copy.
+    // A reader that moves rows to `spill/` may be the first to open the copy.
     let spilling = "SELECT d.id FROM docs d JOIN payloads p ON p.id = 1 \
                     ORDER BY p.body, d.id DESC LIMIT 1 OFFSET 2000";
     let first = support::open_reader(&dest, Some(16 << 20));

@@ -89,7 +89,7 @@ impl From<u64> for MemoryLimit {
 }
 
 /// The disk limit of a store: the most its files may hold together, `data` and the temporary
-/// files in `work/`.
+/// files in `spill/`.
 ///
 /// A disk limit belongs to the store, not to a session. That is the difference from a
 /// [`MemoryLimit`], which gives each session its own memory limit. The disk limit is saved inside the

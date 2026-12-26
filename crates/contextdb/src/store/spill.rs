@@ -2,7 +2,7 @@
 //!
 //! A sort, a GROUP BY, a DISTINCT, the right side of a join, a WITH name, an IN list, a graph
 //! walk and a cursor's answer each hold rows while a statement runs. When memory runs short, a
-//! holder writes its rows to a store in the database's `work/` folder. A statement has at most one
+//! holder writes its rows to a store in the database's `spill/` folder. A statement has at most one
 //! such store open at a time: the first holder to move opens it, overlapping holders share it
 //! (each in a table of its own), and its folder and opening charge (page cache, page maps of its
 //! first 4 GiB, and a 64 KiB batch: about 1.06 MiB) are released when the last active holder
@@ -10,11 +10,11 @@
 //! reads its table a bounded piece at a time and keeps no read open between pieces, so one table
 //! can be read while another is written.
 //!
-//! The store lives in `work/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
+//! The store lives in `spill/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
 //! A live store holds its `lock`; open and spill sweep folders without a live owner. A PURGE
 //! truncates older stores under the readers gate, which each step holds shared.
 //! Nothing is synced or recovered. The last holder drops the store and gives back its room.
-//! The disk limit counts `data` and `work/` together.
+//! The disk limit counts `data` and `spill/` together.
 #[cfg(test)]
 mod tests;
 
@@ -48,7 +48,7 @@ fn at(dir: &File, name: impl AsRef<std::ffi::OsStr>, how: Opening) -> io::Result
     system::open_in(dir, name.as_ref(), how, true)
 }
 
-/// A statement's room in `work/`: its view, and the store its holders move to while one of
+/// A statement's room in `spill/`: its view, and the store its holders move to while one of
 /// them is there, opened by the first to move and removed with the last of their tables.
 pub(crate) struct StatementSpill<'v> {
     view: &'v View,
@@ -123,7 +123,7 @@ impl<'v> StatementSpill<'v> {
     }
 }
 
-/// A statement's store in `work/`. Dropped, it removes its folder.
+/// A statement's store in `spill/`. Dropped, it removes its folder.
 struct Store {
     /// The storage transaction, dropped before its store; the file, its page maps' memory, a
     /// flag that closes it to writes, and the folder's page.
@@ -158,7 +158,7 @@ pub(crate) struct SpillTable {
 }
 
 impl Store {
-    /// A store of its own in `work/` of the folder `view` holds open, made under the readers
+    /// A store of its own in `spill/` of the folder `view` holds open, made under the readers
     /// gate held shared. Its page cache, and the page maps of its first 4 GiB (768 KiB), are
     /// charged to `lease`'s quota. A refusal names `operation`.
     fn open(view: &View, lease: &mut Lease, operation: &'static str) -> Result<Store> {
@@ -179,11 +179,11 @@ impl Store {
             let held = Locked::shared(&gate)?;
             view.valid()?;
             // One made by another program meanwhile is the same folder.
-            match system::create_dir_in(dir, "work".as_ref(), 0o700) {
+            match system::create_dir_in(dir, "spill".as_ref(), 0o700) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 made => made?,
             }
-            let work = at(dir, "work", Folder)?;
+            let work = at(dir, "spill", Folder)?;
             let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
             let name = format!("{}-{}-{n}", view.tables.physical, std::process::id());
             system::create_dir_in(&work, name.as_ref(), 0o700)?;
@@ -525,7 +525,7 @@ fn emptied(file: &DataFile) {
     }
 }
 
-/// What a pass over the stores in `work/` does to each.
+/// What a pass over the stores in `spill/` does to each.
 pub(super) enum Sweep<'a> {
     /// Removes those whose `lock` nobody holds, or that have none, made by a program that died.
     Dead(Option<&'a dyn StorageBackend>),
@@ -535,7 +535,7 @@ pub(super) enum Sweep<'a> {
     Measure,
 }
 
-/// Under the readers gate held alone, but to measure, does `how` to each folder in `work/` named
+/// Under the readers gate held alone, but to measure, does `how` to each folder in `spill/` named
 /// as a store is, and to no other; gives the bytes taken off to `room`, if any. Answers the
 /// bytes of the folders left. With `room` and no writer growing `data`, `used` is counted again
 /// from the files, so a growth a dead sort asked for and never made is let go too.
@@ -544,7 +544,7 @@ pub(super) fn sweep(
     usage: Option<&SharedDiskUsage>,
     how: Sweep<'_>,
 ) -> io::Result<u64> {
-    let Some(work) = found(at(dir, "work", Folder))? else {
+    let Some(work) = found(at(dir, "spill", Folder))? else {
         return Ok(0);
     };
     let mut left = 0;

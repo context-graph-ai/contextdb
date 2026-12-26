@@ -184,7 +184,7 @@ fn a_walk_whose_visited_set_is_over_the_memory_limit_is_answered_from_disk() {
     let db = support::reopen(db, &folder); // the open's own limit is gone
     let (near, all) = (support::rows(&db, &wide), support::rows(&db, &every));
     assert_eq!(near, reached(&[(2, 2)]));
-    // Three MiB of room: the nodes met go to a store in `work/`, which a disk limit at the
+    // Three MiB of room: the nodes met go to a store in `spill/`, which a disk limit at the
     // data file's size refuses, and the walks answer as they do with room to spare.
     support::close(db);
     let db = support::open_limited(&folder, room + (3 << 20));

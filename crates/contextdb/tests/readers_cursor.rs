@@ -102,10 +102,10 @@ fn a_cursor_page_reads_its_own_rows() {
         memory.cursor_page_rows = 1;
         let bounded = support::read_session(&db, &folder, file, memory).unwrap();
         // The whole answer is built by the first fetch: 40 rows of 512 KiB, past the 16 MiB
-        // limit, kept in a store in `work/` and handed out a page at a time until the cursor
+        // limit, kept in a store in `spill/` and handed out a page at a time until the cursor
         // ends by its last page or is dropped.
         let big = params! {"big" => support::letters(1, 512 << 10)};
-        let (work, ids) = (folder.join("work"), (1..=41).filter(|id| *id != 30));
+        let (work, ids) = (folder.join("spill"), (1..=41).filter(|id| *id != 30));
         let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
             Value::Int64(n) => n as u64,
             ref other => panic!("SHOW DISK_LIMIT used {other:?}"),
@@ -115,7 +115,7 @@ fn a_cursor_page_reads_its_own_rows() {
             let mut cursor = cursor.unwrap();
             let mut read = cursor.fetch(None).unwrap().rows().to_vec();
             let listed = support::listing(&work);
-            assert_eq!(listed.len(), 1, "the answer is in work/");
+            assert_eq!(listed.len(), 1, "the answer is in spill/");
             // What a statement moves to disk is its owner's alone.
             let mode = |path: std::path::PathBuf| {
                 use std::os::unix::fs::PermissionsExt;
@@ -129,7 +129,7 @@ fn a_cursor_page_reads_its_own_rows() {
                 [0o600; 2]
             );
             // DISTINCT's entries and the answer are both on disk in one store of the statement,
-            // the one folder in this store's `work/`.
+            // the one folder in this store's `spill/`.
             // The open cursor's answer counts against the disk limit: under a limit 8 MiB above
             // `data`, a write of 2 MiB is refused while it is open and fits once it ends.
             let data = support::data_file(&folder);
@@ -164,7 +164,7 @@ fn a_cursor_page_reads_its_own_rows() {
             drop(cursor);
             assert!(
                 support::listing(&work).is_empty(),
-                "a cursor left its answer in work/"
+                "a cursor left its answer in spill/"
             );
             assert_eq!(used(&db), support::data_file(&folder));
             write(&db).unwrap();
