@@ -517,7 +517,7 @@ pub(crate) struct Catalog {
     ids: BTreeMap<TableId, Arc<Owned<On>>>,
     vectors: BTreeMap<VectorId, TableId>,
     edges: Arc<Owned<Vec<TableId>>>,
-    /// One past the highest VECTOR column, index and kept count number given since the open.
+    /// One past the highest VECTOR column, index and maintained count number given since the open.
     numbers: [u32; 3],
     /// What the entries are charged, together.
     entries: u64,
