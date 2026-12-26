@@ -3,7 +3,7 @@
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::disk::{
-    BESIDE, BLOCKS, COMMIT, COUNTS, EVENT, INDEX, NEXT_PLACE, NUMBERS, PUBLICATION_OWED, ROWS,
+    BESIDE, BLOCKS, COMMIT, COUNTS, EVENT, INDEX, NEXT_PLACE, NUMBERS, PURGE_UNFINISHED, ROWS,
     SCHEMA, SCHEMA_COMMIT, SLICE, STORE_ID_HIGH, STORE_ID_LOW, VECTORS, VERSIONS, count_of, number,
     places, store_id,
 };
@@ -135,8 +135,8 @@ pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
 }
 
 impl ChangeSet {
-    pub(crate) fn mark_publication(&mut self, owed: bool) -> Result<()> {
-        self.put_number(PUBLICATION_OWED, u64::from(owed))
+    pub(crate) fn set_purge_unfinished(&mut self, owed: bool) -> Result<()> {
+        self.put_number(PURGE_UNFINISHED, u64::from(owed))
     }
 
     /// Takes a table identity, advancing its durable counter in the declaration's commit.
@@ -191,7 +191,7 @@ pub(super) fn write(
         }
     }
     write.delete_table(super::through::NOTES)?;
-    if number(&write.open_table(NUMBERS)?, PUBLICATION_OWED)? != 0 {
+    if number(&write.open_table(NUMBERS)?, PURGE_UNFINISHED)? != 0 {
         write.reserve(128)?;
     }
     write.commit()?;

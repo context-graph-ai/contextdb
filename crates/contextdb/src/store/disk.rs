@@ -88,7 +88,7 @@ pub(super) const SCHEMA_COMMIT: u64 = 1;
 pub(super) const NEXT_PLACE: u64 = 2;
 /// The settings are kept at the numbers from here on, in the order of `settings::SETTINGS`.
 const FIRST_SETTING_KEY: u64 = 3;
-pub(super) const PUBLICATION_OWED: u64 = 7 << 32;
+pub(super) const PURGE_UNFINISHED: u64 = 7 << 32;
 
 /// Where a table's row count is kept among the numbers.
 pub(super) fn count_of(table: u32) -> u64 {
@@ -727,7 +727,8 @@ impl View {
     pub(crate) fn space(&self) -> super::Space {
         super::Space::read(&self.tables.dir)
     }
-    /// The bytes of `data`, from the active backend when held, else read through this view's folder.
+    /// The bytes of `data`, from the active backend when held, else read through this view's
+    /// folder.
     pub(crate) fn file_bytes(&self) -> Result<u64> {
         if let Some(backend) = self.tables.backend.upgrade() {
             return backend.len().map_err(|e| failed(self.folder(), "read", e));
@@ -783,8 +784,8 @@ impl View {
             }))
     }
 
-    pub(crate) fn publication_owed(&self) -> Result<bool> {
-        self.number(PUBLICATION_OWED).map(|n| n != 0)
+    pub(crate) fn purge_unfinished(&self) -> Result<bool> {
+        self.number(PURGE_UNFINISHED).map(|n| n != 0)
     }
 
     pub(crate) fn runtime_record<'a>(&self, key: &'a [u8], value: &'a [u8]) -> Result<Record<'a>> {

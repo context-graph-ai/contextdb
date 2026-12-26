@@ -18,24 +18,24 @@ impl OpenStore {
         changes.purging = true;
         self.store.cut_off(None)?;
         vector::erase(changes, &staged.catalog, &staged.quota)?;
-        changes.mark_publication(true)
+        changes.set_purge_unfinished(true)
     }
 
     /// Finishes a `PURGE` that is not finished yet. A `PURGE` commit leaves a mark that readers
     /// of older states must still be cut off. This cuts off every reader still on a state from
     /// before the purge, so none can read the rows it erased, then writes an empty commit that
     /// clears the mark. Does nothing when no mark is set.
-    pub(super) fn publish(&self, _guard: &Guard<'_>) -> Result<TxId> {
+    pub(super) fn finish_purge(&self, _guard: &Guard<'_>) -> Result<TxId> {
         let CommittedState {
             view: cutoff,
             catalog,
         } = self.last_committed_state()?;
-        if !cutoff.publication_owed()? {
+        if !cutoff.purge_unfinished()? {
             return Ok(cutoff.commit());
         }
         self.store.cut_off(Some(&cutoff))?;
         let mut empty = ChangeSet::new(cutoff, &self.quota)?;
-        empty.mark_publication(false)?;
+        empty.set_purge_unfinished(false)?;
         let after = self.store.commit(&mut empty)?;
         self.set_last_committed_state(after, catalog, vector::Totals::default());
         Ok(after)

@@ -421,7 +421,7 @@ impl OpenStore {
             return Ok(None);
         };
         let published = match staged.erasing {
-            Erasure::Purge => self.publish(&guard).map(drop),
+            Erasure::Purge => self.finish_purge(&guard).map(drop),
             _ => Ok(()),
         };
         if wake != 0 {

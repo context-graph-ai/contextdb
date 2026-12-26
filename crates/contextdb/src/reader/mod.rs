@@ -60,7 +60,7 @@ fn published((store, writer): (&ReadStore, Option<&Health>), view: &View) -> Res
         return Ok(());
     }
     let newest = store.view()?;
-    if newest.commit() > view.commit() && newest.publication_owed()? {
+    if newest.commit() > view.commit() && newest.purge_unfinished()? {
         return Err(Error::AuthoritativeErasure);
     }
     Ok(())
