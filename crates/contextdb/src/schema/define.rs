@@ -343,7 +343,7 @@ pub(crate) fn step(precedence: Precedence, standing: Standing) -> Step {
 
 /// Checks a CREATE INDEX and returns a catalog with its metadata staged without filling the
 /// index, so later declarations in the same definition rehearsal see it.
-pub(crate) fn stage_index_metadata(
+pub(crate) fn catalog_with_index(
     create: &crate::sql::ast::CreateIndex,
     catalog: &Catalog,
     quota: &Quota,

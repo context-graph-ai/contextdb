@@ -201,7 +201,7 @@ impl OpenStore {
                         )?
                         .catalog
                     } else {
-                        schema::stage_index_metadata(index, &staged.catalog, &staged.quota)?
+                        schema::catalog_with_index(index, &staged.catalog, &staged.quota)?
                     });
                     return Ok(QueryResult::affected(0));
                 }
