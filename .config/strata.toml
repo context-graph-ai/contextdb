@@ -156,11 +156,11 @@ patterns = ["TryLockError"]
 allow = ["crates/contextdb/src/store/**", "crates/contextdb/src/system/mod.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
-# A file lock is let go through the guard in store/folder.rs, which also lets it go on unwind.
+# A file lock is let go through the guard in store/file_lock.rs, which also lets it go on unwind.
 [[forbid]]
 name = "unlock-only-in-the-lock-guard"
 patterns = ["unlock"]
-allow = ["crates/contextdb/src/store/folder.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/store/file_lock.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 # Only the channel reads the process environment; types/format.rs names the release by `env!`.
@@ -198,7 +198,7 @@ crates = ["contextdb"]
 [[forbid]]
 name = "oncelock-only-in-owners"
 patterns = ["OnceLock"]
-allow = ["crates/contextdb/src/memory/mod.rs", "crates/contextdb/src/store/folder.rs", "crates/contextdb/src/store/mod.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/memory/mod.rs", "crates/contextdb/src/store/data.rs", "crates/contextdb/src/store/mod.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
