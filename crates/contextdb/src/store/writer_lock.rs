@@ -201,7 +201,6 @@ pub(super) fn take(
         held.last().expect("the readers gate"),
         dir.1,
         system::monotonic_millis(clock),
-        |_| {},
     )?;
     let gate = held.pop().expect("the readers gate").unlocked()?;
     let lock = held.pop().expect("ownership");
