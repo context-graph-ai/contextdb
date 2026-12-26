@@ -58,7 +58,7 @@ pub(super) fn declare(
     quota: &Quota,
 ) -> Result<Declared> {
     let mut declared = Declared::from(catalog.next(quota)?);
-    let Some(name) = super::subject(plan) else {
+    let Some(name) = super::changed_table(plan) else {
         return Ok(declared);
     };
     let if_exists = matches!(plan, Plan::DropTable(d) if d.if_exists)

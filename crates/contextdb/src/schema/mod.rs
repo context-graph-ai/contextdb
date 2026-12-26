@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 pub(crate) use self::alter::{Declared, fill_in_table_of_drop_index};
 pub(crate) use self::define::{
-    Precedence, Step, declare, declared_object, precedence, stage_index_metadata, standing, step,
-    subject,
+    Precedence, Step, changed_table, declare, declared_object, precedence, stage_index_metadata,
+    standing, step,
 };
 pub(crate) use self::dependencies::{
     check_declared, check_dependencies, check_statement_dependencies,
@@ -826,7 +826,7 @@ impl Catalog {
         now: u32,
         quota: &Quota,
     ) -> Result<()> {
-        for name in plans.filter_map(subject) {
+        for name in plans.filter_map(changed_table) {
             let stamped = |t: &&Table| t.meta.retain.is_some() && t.rules.retain_since.is_none();
             let Some(mut table) = self.table(name).filter(stamped).cloned() else {
                 continue;

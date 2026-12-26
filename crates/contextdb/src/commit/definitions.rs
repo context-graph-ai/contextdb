@@ -185,7 +185,7 @@ impl OpenStore {
                     other => other,
                 },
             };
-            let on_stored = schema::subject(&plan).is_some_and(|t| stored.table(t).is_some());
+            let on_stored = schema::changed_table(&plan).is_some_and(|t| stored.table(t).is_some());
             let text = stmt.statement.text;
             let mut run = || {
                 if let (true, Plan::CreateIndex(index), true) = (rehearsal, &plan, on_stored) {

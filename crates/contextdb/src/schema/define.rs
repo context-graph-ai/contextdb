@@ -363,7 +363,7 @@ pub(crate) fn stage_index_metadata(
 }
 
 /// The table a table or index declaration is of.
-pub(crate) fn subject(plan: &Plan) -> Option<&String> {
+pub(crate) fn changed_table(plan: &Plan) -> Option<&String> {
     match plan {
         Plan::CreateTable(create) => Some(&create.name),
         Plan::CreateIndex(create) => Some(&create.table),

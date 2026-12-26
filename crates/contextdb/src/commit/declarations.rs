@@ -176,7 +176,7 @@ impl OpenStore {
             schema::check_declared(plan, &catalog)?;
         }
         // What a declaration made is on its own table, which is filled.
-        if let Some(table) = schema::subject(plan).and_then(|name| catalog.table(name)) {
+        if let Some(table) = schema::changed_table(plan).and_then(|name| catalog.table(name)) {
             let gateway = work.gateway(&catalog);
             stage::fill_kept_count(&declared.counts, table, gateway, changes, quota)?;
             let mut made = declared.indexes;
