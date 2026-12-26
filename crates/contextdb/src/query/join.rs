@@ -121,7 +121,7 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
     let wanted = wanted(select, &scope);
     if let Some(filter) = &select.filter {
         super::expression_check::bind(filter, &scope, (&given.ctx).into())?;
-        joined(filter, BinOp::And, &mut parts);
+        split_into_terms(filter, BinOp::And, &mut parts);
         let stored = relations.iter().all(|r| matches!(r.of, Of::Table(_)));
         let safe = |part: &&Expr| {
             infallible_predicate(part, &scope, &given.ctx)
@@ -210,11 +210,11 @@ fn wanted(select: &SelectPlan, scope: &Scope) -> Vec<bool> {
 }
 
 /// The parts of a condition that `by`, AND or OR, joins at its top.
-fn joined<'e>(condition: &'e Expr, by: BinOp, parts: &mut Vec<&'e Expr>) {
+fn split_into_terms<'e>(condition: &'e Expr, by: BinOp, parts: &mut Vec<&'e Expr>) {
     match condition {
         Expr::BinaryOp { left, op, right } if *op == by => {
-            joined(left, by, parts);
-            joined(right, by, parts);
+            split_into_terms(left, by, parts);
+            split_into_terms(right, by, parts);
         }
         part => parts.push(part),
     }
@@ -268,7 +268,7 @@ pub(super) fn from<'a, 'c: 'a>(
             reads(on, &scope, &given.ctx, &mut vec![false; start + width])?;
             let safe_on = infallible_predicate(on, &scope, &given.ctx);
             let mut parts = Vec::new();
-            joined(on, BinOp::And, &mut parts);
+            split_into_terms(on, BinOp::And, &mut parts);
             // Whether an expression reads the right side's columns only, or the left's only.
             let side = |expr: &Expr| {
                 let mut read = vec![false; start + width];
@@ -596,13 +596,13 @@ pub(super) fn firsts<'c>(
 
     // `bound` is one or more alternatives joined by OR, each of parts joined by AND.
     let mut alternatives = Vec::new();
-    joined(bound, BinOp::Or, &mut alternatives);
+    split_into_terms(bound, BinOp::Or, &mut alternatives);
     let qualifier = alias.as_ref().unwrap_or(name);
     let kind = Scope::of(qualifier, &table.meta.columns).find(partition)?.1;
     let mut asked: Vec<(Value, &Expr, usize)> = Vec::new();
     for alternative in alternatives {
         let mut parts = Vec::new();
-        joined(alternative, BinOp::And, &mut parts);
+        split_into_terms(alternative, BinOp::And, &mut parts);
         let beside = |name: &str, wanted: BinOp| {
             parts.iter().find_map(|part| match part {
                 Expr::BinaryOp { left, op, right } if *op == wanted => match &**left {
