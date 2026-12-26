@@ -616,6 +616,32 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
     }
 }
 
+/// How many records of each kind a vector column may keep `docs.v` keeps, in a closed store.
+fn vector_records(folder: &Path) -> [usize; 11] {
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
+        .expect("open the store");
+    let view = store.view().expect("the newest commit");
+    let catalog = Catalog::load(&view, &quota).expect("the tables");
+    let column = catalog.table("docs").expect("the table").vectors[0].id;
+    let none = Key::from_values(&[], &[]).unwrap();
+    [
+        VectorRecord::Partition(column, &none),
+        VectorRecord::Pending(column, 0, &none),
+        VectorRecord::Block(column, 0, 0),
+        VectorRecord::Ivf(column, 0),
+        VectorRecord::Centroids(column, 0, 0),
+        VectorRecord::Build(column, 0),
+        VectorRecord::Assigned(column, 0, 0),
+        VectorRecord::Binary(column, 0, 0),
+        VectorRecord::Mean(column, 0),
+        VectorRecord::Departed(column, 0, &none),
+        VectorRecord::SlotPlaces(column, 0, &none),
+    ]
+    .map(|from| records_from(&view, from))
+}
+
 #[test]
 fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
     for later in [false, true] {
@@ -638,32 +664,8 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
             db.execute("DELETE FROM docs WHERE id = 5", &HashMap::new())
                 .unwrap();
         }
-        // Every kind of record the column may keep, and how many of each it keeps at a moment.
-        let counts = |folder: &Path| -> Vec<usize> {
-            let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
-            let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
-                .and_then(Store::publish_new_file)
-                .expect("open the store");
-            let view = store.view().expect("the newest commit");
-            let catalog = Catalog::load(&view, &quota).expect("the tables");
-            let column = catalog.table("docs").expect("the table").vectors[0].id;
-            let none = Key::from_values(&[], &[]).unwrap();
-            let kinds = [
-                VectorRecord::Partition(column, &none),
-                VectorRecord::Pending(column, 0, &none),
-                VectorRecord::Block(column, 0, 0),
-                VectorRecord::Ivf(column, 0),
-                VectorRecord::Centroids(column, 0, 0),
-                VectorRecord::Build(column, 0),
-                VectorRecord::Assigned(column, 0, 0),
-                VectorRecord::Binary(column, 0, 0),
-                VectorRecord::Mean(column, 0),
-                VectorRecord::Departed(column, 0, &none),
-            ];
-            kinds.map(|from| records_from(&view, from)).to_vec()
-        };
         db.close().expect("close");
-        let before = counts(&folder);
+        let before = vector_records(&folder);
         let empty: Vec<_> = before[..6].iter().map(|count| *count == 0).collect();
         assert_eq!(
             empty,
@@ -671,7 +673,7 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
             "{before:?}"
         );
         assert!(
-            before[7] > 0 && before[8] == 1 && before[9] == 1,
+            before[7] > 0 && before[8] == 1 && before[9] == 1 && before[10] > 0,
             "{before:?}"
         );
 
@@ -679,8 +681,8 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         db.execute("DELETE FROM docs WHERE id > 0", &HashMap::new())
             .expect("delete every row");
         db.close().expect("close");
-        let after = counts(&folder);
-        assert_eq!(after, [0; 10], "records left by the emptied partition");
+        let after = vector_records(&folder);
+        assert_eq!(after, [0; 11], "records left by the emptied partition");
         std::fs::remove_dir_all(&folder).expect("remove the test's folder");
     }
 }
