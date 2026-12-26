@@ -90,7 +90,7 @@ pub(crate) fn stage_retention(
 /// lookup in the child's index per changed or removed row and reference that names its table;
 /// for an overtaken transaction two more lookups per changed row and per guard, one per new
 /// row, one per staged row and unique column, and a walk per staged edge of a DAG type.
-pub(crate) fn check_at_commit(
+pub(crate) fn check_rows_against_others(
     changes: &ChangeSet,
     gateway: Gateway<'_>,
     before: Option<&View>,
@@ -209,7 +209,7 @@ pub(crate) fn check_at_commit(
     })
 }
 
-/// Hands `each` every row a change set written through has written, as `check_at_commit`
+/// Hands `each` every row a change set written through has written, as `check_rows_against_others`
 /// visits it: by its note, read back as it now is, `None` for a row it removed. A row of a
 /// table that names no parent and that no reference names is passed by.
 pub(crate) fn written(

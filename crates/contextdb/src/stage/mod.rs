@@ -23,7 +23,7 @@ mod rules;
 #[cfg(test)]
 mod tests;
 pub(crate) use self::commit::{
-    check_at_commit, check_rows_unchanged_since, parent, stage_retention, written,
+    check_rows_against_others, check_rows_unchanged_since, parent, stage_retention, written,
 };
 pub(crate) use self::counts::fill_kept_count;
 
@@ -741,7 +741,7 @@ impl<'a> Rules<'a> {
             self.remove(changes, Some(partitions), visible, &key, cells)?;
             if parent
                 && let Err(err) =
-                    check_at_commit(changes, given.gateway, None, given.quota, |each| {
+                    check_rows_against_others(changes, given.gateway, None, given.quota, |each| {
                         each((table.id, &key, None, false))
                     })
             {
