@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::ops::Bound;
 
 use super::bind::{bind, kind};
-use super::counts::{names, undeclared, used};
+use super::counts::{given_values, names, say_unused, undeclared, used};
 use super::expression::{
     Arithmetic, EvalContext, Scope, arithmetic, compare, eval, mark, most_bytes, real,
 };
@@ -191,7 +191,7 @@ impl Groups {
         ctx: &EvalContext,
     ) -> Result<Option<Kept>> {
         let counted = self.calls.iter().all(|call| call.of.is_none());
-        if self.keys.is_empty() || !counted || !reader.is_admin() {
+        if self.keys.is_empty() || !counted {
             return Ok(None);
         }
         let mut grouped = Vec::new();
@@ -209,14 +209,16 @@ impl Groups {
             },
             ctx,
         )?;
-        let Some(case) = filter::pins(&reading) else {
-            return Ok(None);
+        let case = match given_values(reader, &reading) {
+            Ok(case) => case,
+            Err(why) => {
+                say_unused(table, ctx, why);
+                return Ok(None);
+            }
         };
-        let say = |line: &dyn Fn() -> String| ctx.said.map(|said| said.borrow_mut().push(line()));
-        // The one value the filter gives a column, when it gives it nothing else.
-        let given = |column: usize| match case.iter().find(|(at, _)| *at == column) {
-            Some((_, Some(value))) => Some((*value).clone()),
-            _ => None,
+        let given = |column: usize| {
+            let mut case = case.iter();
+            case.find_map(|&(at, value)| (at == column).then(|| value.clone()))
         };
         for count in &table.rules.counts {
             let columns = table.count_columns(count);
@@ -233,7 +235,7 @@ impl Groups {
             let ascending = columns.iter().all(|column| column.1 == SortDirection::Asc);
             let pinned = (case.iter()).all(|(at, _)| first.iter().any(|column| column.0 == *at));
             if let (Some(values), Some(places), true, true) = (values, places, ascending, pinned) {
-                say(&|| used(table, columns));
+                ctx.say(|| used(table, columns));
                 return Ok(Some(Kept {
                     count: count.id,
                     given: store::Key::from_values(&values, &[])?,
@@ -242,7 +244,7 @@ impl Groups {
             }
         }
         let wanted = case.iter().map(|(at, _)| *at).chain(grouped);
-        say(&|| undeclared(table, &names(table, wanted.clone())));
+        ctx.say(|| undeclared(table, &names(table, wanted)));
         Ok(None)
     }
 }

@@ -100,8 +100,18 @@ fn told(
         for word in words[1].iter().filter(|word| text.contains(*word)) {
             leaks.push(format!("{sql}\nis explained with `{word}`:\n{text}"));
         }
-        told.push(format!("{sql}\n{text}"));
         let result = on.execute(sql, &params! {});
+        let refusal = match &result {
+            Err(error @ Error::VectorIndexedNarrowed { .. }) => Some(format!("refusal: {error}")),
+            _ => None,
+        };
+        let lines: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| s.starts_with("refusal:"))
+            .collect();
+        assert_eq!(lines, refusal.as_slice(), "{sql}\n{text}");
+        told.push(format!("{sql}\n{text}"));
         if sql.contains("FROM vo ")
             && (sql.contains("WHERE id IN (1, 100)") || sql.contains("WHERE reach ="))
         {
@@ -169,10 +179,10 @@ fn a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see() 
             Value::Text(label) => label,
             other => unreachable!("{other:?}"),
         };
-        // A refusal names no hidden value. An EXPLAIN says no key, route or refusal, no hidden
+        // A refusal names no hidden value. An EXPLAIN says no key, route or index-dependent refusal, no hidden
         // id, and neither the 140 rows of `vd` there are nor the 137 the handle may not see.
         let refusal = ["secret", "shut", "internal", "someone-else", &id];
-        let explain = ["key:", "route:", "_cost:", "refusal:", &id, "140", "137"];
+        let explain = ["key:", "route:", "_cost:", &id, "140", "137"];
         let words = [
             refusal.map(String::from).to_vec(),
             explain.map(String::from).to_vec(),

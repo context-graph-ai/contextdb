@@ -45,10 +45,10 @@ pub use types::event::{CommitCause, EventId, PrincipalRef};
 pub use types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
     Error, EventTypeDecl, FormatRefusal, History, IndexDecl, IssuedSubject, KeptCounts,
-    MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn,
-    ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkOverflowPolicy, SortDirection, StateMachine,
-    StoreFormat, StoreId, Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl, TxId,
-    Uuid, Value, VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue,
+    MemoryLimit, NotASearch, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl,
+    RouteWhereIn, ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkOverflowPolicy, SortDirection,
+    StateMachine, StoreFormat, StoreId, Subject, SyncDirection, TableMeta, TriggerContext,
+    TriggerDecl, TxId, Uuid, Value, VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue,
     VectorPolicyDeclarationIssue, VectorSearchMode,
 };
 /// Event sources, row operations, host deliveries, trigger/sink types and schedule state.

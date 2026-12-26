@@ -518,9 +518,9 @@ fn an_exact_search_with_ties_at_its_cutoff_stays_within_its_bounds() {
         tied.peak_bytes().unwrap()
     };
     assert_eq!(
-        narrowed(99),
-        narrowed(60),
-        "AUTO read directly: 98 tied rows against 59"
+        narrowed(50),
+        narrowed(30),
+        "AUTO read directly: 49 tied rows against 29"
     );
     support::load_docs(&db, 1001..=3000, "a", |_| gathered(1));
     assert_eq!(peak(3000), at_999, "2,999 tied rows against 999");
@@ -546,7 +546,7 @@ fn a_walk_that_turns_direct_gives_back_the_room_its_ties_took() {
     };
     let (walked, direct) = (
         peak(800, "filter_route: walk"),
-        peak(500, "filter_route: direct"),
+        peak(99, "filter_route: direct"),
     );
     assert!(walked <= direct + 1024, "{walked} bytes against {direct}");
 }

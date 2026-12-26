@@ -262,6 +262,7 @@ fn explain_prints_how_each_partition_is_searched() {
     // `*` is checked by its name alone: with no IVF the partition has no count of groups
     // to print.
     let lines = [
+        "search: notes.v",
         "requested_mode: AUTO",
         "resolved_mode: EXACT",
         "effective_indexing_threshold: 100000",

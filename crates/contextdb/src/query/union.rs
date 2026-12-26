@@ -125,6 +125,7 @@ pub(super) fn after<R>(
     drop(keys);
     let mut input: Box<dyn Source + '_> = Box::new(Parts(sources, &columns));
     if ordered {
+        given.ctx.say(|| "Sort".into());
         input = Box::new(Sort {
             input,
             scope,

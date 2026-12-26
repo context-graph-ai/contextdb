@@ -13,7 +13,7 @@ use super::bind::bind;
 use crate::memory::{Lease, PeakLease, node};
 use crate::schema::Table;
 use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
-use crate::sql::{Expr, Plan, not_supported};
+use crate::sql::{Expr, Plan, holds, not_supported};
 use crate::types::{
     ColumnDef, ColumnType, Error, Result, Value, heap_bytes, json_bytes, timestamp_millis,
     vector_numbers,
@@ -247,6 +247,13 @@ impl<'a> EvalContext<'a> {
     /// Uses results prepared once for this statement's expression subqueries.
     pub(crate) fn over(self, subqueries: &'a [Subquery]) -> Self {
         EvalContext { subqueries, ..self }
+    }
+
+    /// Says `line` in the explanation, when the statement is explained.
+    pub(super) fn say(&self, line: impl FnOnce() -> String) {
+        if let Some(said) = self.said {
+            said.borrow_mut().push(line());
+        }
     }
 
     /// Returns a reached subquery's values or its deferred user refusal.
@@ -599,11 +606,6 @@ fn like(text: &str, pattern: &str) -> bool {
             (pattern, text) = (after.clone(), from.clone());
         }
     }
-}
-
-/// Whether `expr`, or an expression inside it, is one `is` answers true for.
-pub(super) fn holds(expr: &Expr, is: fn(&Expr) -> bool) -> bool {
-    is(expr) || crate::sql::any_inside(expr, |inner| holds(inner, is))
 }
 
 const NONFINITE_VECTOR: &str = "<=> needs finite vector components";

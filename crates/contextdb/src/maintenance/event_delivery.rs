@@ -178,7 +178,6 @@ struct Launch {
     start: std::sync::mpsc::Sender<CallOut>,
     retry: bool,
     previous: PendingState,
-    generation: u64,
 }
 
 impl ProgramSink {
@@ -283,6 +282,10 @@ impl ProgramSink {
         let name = &self.name;
         let calls = &open.sink_calls;
         let reads_live = next.as_ref().is_some_and(|next| next.reads_live);
+        // The next event is called for or passed over on the word of this connection.
+        let kind = next.as_ref().map_or(Bookkeeping, |next| {
+            crate::commit::CommitKind::Admission(name, next.generation)
+        });
         let mut stage = open.turn_for_job()?.begin()?;
         let changes = stage.work().changes;
         if reply.as_ref().is_some_and(|r| !calls.is_out(name, r.call))
@@ -387,7 +390,6 @@ impl ProgramSink {
                         start,
                         retry,
                         previous,
-                        generation,
                     });
                     JobState::Waits(vec![WaitsFor::Response { event_id: id }])
                 }
@@ -426,9 +428,6 @@ impl ProgramSink {
             JobState::Waits(vec![WaitsFor::Code])
         };
         if !changes.is_empty() {
-            let kind = launch.as_ref().map_or(Bookkeeping, |call| {
-                crate::commit::CommitKind::Admission(name, call.generation)
-            });
             let at = changes.commit_number();
             let start = stage.commit_call(kind, || {
                 open.deliveries.update_counters(name, |c| {

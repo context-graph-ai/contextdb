@@ -345,7 +345,7 @@ DROP SCHEDULE [IF EXISTS] name;
   to a table, name it in a `WITH` first.
 - `ORDER BY ... USE RANK name` orders a search by the formula of the `RANK_POLICY` of the column whose `SORT_KEY` is `name`,
   highest first, before the `LIMIT` and `OFFSET`. It needs a vector order and a `LIMIT`
-  (`UseRankRequiresVectorOrder`, `UseRankRequiresLimit`), and a rank the column does not
+  (`UseRankRequiresVectorOrder`, `UseRankRequiresLimit`) in a search of one table (`NotAVectorSearch`), and a rank the column does not
   declare is refused (`RankPolicyNotFound`).
 - `EXPLAIN` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE` prints how it would be answered
   and does nothing else: an explained write changes no row. It refuses a statement exactly as
@@ -1225,9 +1225,9 @@ What a narrowed handle gets:
   declaration and narrowing prove that the selected partitions are wholly visible to the
   handle: its Context column must lead the partition key, and no label or access rule may hide
   rows in them. Otherwise `VectorIndexedNarrowed` refuses the request; use `AUTO` or `EXACT`.
-  Its `explain` of a search prints the declaration lines (`requested_mode`
-  as declared), `filter_path` and `recovery`, and no `resolved_mode`, `key`, `route`, partition,
-  `small_set` or `refusal` line. The work counters a result carries (`rows_examined`,
+  Its `explain` of a search prints the declaration lines (`search`, `requested_mode`
+  as declared), `filter_path` and `recovery`, and no `resolved_mode`, `key`, partition, `route`,
+  `filter_route`, `direct_cost` or `walk_cost` line, and a `refusal` line only for the refusal above, which the handle alone decides. The work counters a result carries (`rows_examined`,
   `distance_evaluations`) count only rows the handle may see that the statement read, including reads for writes.
   A narrowed search counts only comparisons of visible stored rows. It receives no
   store-wide work totals or maintenance counts, and `QueryResult::peak_bytes()` is `None`,
@@ -1466,7 +1466,14 @@ list, farthest first (`DESC`), as one of several sort keys, between two columns,
 `LIMIT`, which orders every row that has a vector. A search takes `OFFSET` after its `LIMIT`. It is
 refused in an `UPDATE`'s value and in a `DELETE`'s filter, and on a table that
 declares `PROPAGATE ON STATE ... EXCLUDE VECTOR` it is answered only as
-`ORDER BY column <=> vector LIMIT n`. `USE VECTOR` on an `ORDER BY` that is not a distance is refused (`UseVectorRequiresVectorOrder`).
+`ORDER BY column <=> vector LIMIT n`. `USE VECTOR AUTO` and `EXACT` on an `ORDER BY` with no distance are refused (`UseVectorRequiresVectorOrder`).
+
+`USE VECTOR INDEXED` is answered by the index or refused, never ignored: a `SELECT` that is no search for
+the nearest rows of one table is refused before a row is read (`NotAVectorSearch`), and the error names what stops it,
+the first of a `JOIN`, a `UNION`, `GROUP BY`, `DISTINCT`, `ROW_NUMBER()`, an `ORDER BY` that does not begin with
+`column <=> vector` nearest first, no `LIMIT`, and a `FROM` that names no table of the store, such as a `WITH` name. Write the search as
+a `SELECT` of its own and put it into a `WITH` to do more with its rows, or leave the clause out: then every
+row is compared. `USE RANK` is refused the same way; without it the rows come in the order of their distance.
 
 Typed search refusals (`UnknownVectorIndex`, `VectorIndexDimensionMismatch`,
 `InvalidVectorValue`) apply to a single-table, nearest-first distance search with `LIMIT`,
@@ -1596,22 +1603,26 @@ is exact.
 A search with a filter on rows is answered one of two ways, and which is decided by counting.
 When the filter reaches rows through an index or a key (`filter_path` in `EXPLAIN`, below; ranges joined by `OR` give no single range and read every row), the
 engine first counts the rows that path reaches, from the index entries or the keys alone and
-reading no row, and stops counting one past the bound. If there are at most as many as a 128th of
-the vectors of the selected partitions that an index with several groups answers plus a 16th of
-the vectors of the others, and never fewer than the rows the statement asks for (`LIMIT` plus
-`OFFSET`, one more for a second sort key), those rows are read and compared with the search
-vector one by one, whatever the mode: the answer is exact, and no index is searched. A row the
-reader may not see still counts. A filter that reads the whole table, or no index or key, is
-never counted so, and neither is one that reaches more rows than the bound. Otherwise the search
-goes through the index, or exactly, and the filter is asked of each row it visits; the search
+reading no row. Then it compares two costs in each selected partition, a row read counted as one
+and a vector compared as a sixteenth. Reading the counted rows and comparing them with the search
+vector one by one costs one for each. Searching through the index, or exactly, costs a sixteenth
+for each vector that such a search compares, and three rows read for each row asked for (`LIMIT`
+plus `OFFSET`, one more for a second sort key), times as many as there are vectors to one the
+filter passes. Under `AUTO` and `EXACT` the cheaper way is taken, and the count stops as soon as
+the rows read one by one can no longer be it. Read one by one, the answer is exact and no index is
+searched. A row the reader may not see still counts. A filter that reads the whole table, or no
+index or key, is never counted so. Otherwise the search goes through the index, or exactly, and
+the filter is asked of each row it visits; the search
 widens until it holds as many allowed rows as were asked for: a filter that passes most rows
 costs what the unfiltered search costs, and one that passes few costs more, up to the work of
-`EXACT`. For the unnarrowed handle `INDEXED` is refused by name only when a filter passes too few rows for the index to
-choose among, because being sure of the answer would mean asking the filter of the whole table
-under the index's name; `AUTO` does that work and returns every row there is. `EXPLAIN` prints
-`small_set: yes` when the filter reaches few enough rows to be compared one by one, and `no`
-when it reaches more; the line is left out when the filter has no index or key to read by, and
-then `recovery:` names the index to create.
+`EXACT`. For the unnarrowed handle a filter makes `INDEXED` refused by name only when no index or key
+gives the rows it passes, because being sure of the answer could then mean asking the filter of
+the whole table under the index's name; `AUTO` does that work and returns every row there is. `EXPLAIN` prints
+`filter_route: direct` for a partition whose rows are read by the filter and compared one by one, and `walk`
+for one whose search asks the filter of each row it visits. Where an index or key serves the filter in the partition,
+`direct_cost` is how many of its entries the filter reaches, or `more than` the most that are read directly, and `walk_cost` what
+the walk is expected to cost, a row read counted as one and a vector compared as a sixteenth; where none does, both lines are left out and
+`recovery:` names the index to create. A filter that names the rows by key is `direct` under `AUTO` and `EXACT` whatever the costs.
 
 **The distance bound.** A `WHERE` part at its top level that compares the distance the search
 orders by with a number, `v <=> $q < 0.5` or `<=` (written either way about, several taken at
@@ -1704,6 +1715,7 @@ use `AUTO`. A run in a fresh folder prints the following output.
 EXACT: 2019 distance evaluations
 INDEXED: 225 distance evaluations
 the same ten rows: true
+search: notes.embedding
 requested_mode: AUTO
 resolved_mode: AUTO
 effective_indexing_threshold: 1000
@@ -1719,32 +1731,36 @@ partition: {}
 refusal: none
 ```
 
-`lists` is the groups of the IVF in force and `probes` the most of them a search scanned
+`search` is the table and the column searched, `lists` the groups of the IVF in force and `probes` the most of them a search scanned
 for the questions its build made, `unindexed_rows` the slots in blocks written since (stale ones
 included) plus the vectors still unindexed, and `route` is `exact` or `indexed`; `refusal` is `none` or, for INDEXED over a partition that is
-behind its writes, the sentence the search would be refused with (the refusal for a filter is
-known only when the search runs); a narrowed handle is given no `refusal` line. A statement that names a partition with a `$name` has nothing to select
+behind its writes, or whose filter on rows no index or key serves, the sentence the search would be
+refused with; a narrowed handle is given a `refusal` line only when it is refused every `INDEXED`
+search of the column, whatever the index holds. A statement that names a partition with a `$name` has nothing to select
 with, when `Database::explain` is given no value for it: it lists every partition of the column and says so,
 `partitions: every partition ($t is not bound)`.
 
 When the search has a filter on rows whose every name has a value, the lines before `refusal`
 also say how the filter is read: `filter_path:` with the index or key it goes through, or `none`; the
-`predicates_pushed` and `indexes_considered` lines of any other statement; `small_set: yes` or
-`no` (the paragraph on filters above), only when the filter has a path; and, when no index
-serves, `recovery:` with the `CREATE INDEX` statement that would. Of a statement that is not a
+`predicates_pushed` and `indexes_considered` lines of any other statement; for each
+partition `filter_route`, `direct_cost` and `walk_cost` (the paragraph on filters above); and, when no index
+serves, `recovery:` with the `CREATE INDEX` statement that would. A similarity search inside another
+statement (in `IN (SELECT ...)`, a scalar subquery, a `WITH` or a `UNION`) prints these lines too, each search beginning with its own `search:` line. Of a statement that is not a
 similarity search, `explain` says the path each table is read by: `IndexScan { index: name }` with the
 columns it pushes into the index and why each other index was passed over, or `Scan`. A range
 read from its far end, because the order asked is the reverse of the index's (or of the key's), is
 `IndexScan Backward { index: name }`. A filter no row can pass is `NoScan { filter: false }`
-and reads nothing. The reasons an index was passed over are `fewer predicate columns matched
+and reads nothing. `Sort` stands once for each sort the statement makes: of its rows, of its groups, of the rows
+`ROW_NUMBER()` numbers, or of a `UNION`. The reasons an index was passed over are `fewer predicate columns matched
 than chosen index`, `lower selectivity than chosen index`, `does not supply requested order`,
-`tied with chosen index; lost by creation order`, and, for an index whose first column the filter
-does not fix, why: `first column not in WHERE`, `OR arms reach the table by different paths`,
+`tied with chosen index; lost by creation order`, `gives the order asked` when the path read does not give it, and,
+for an index whose first column the filter does not fix, why: `first column not in WHERE`, `OR arms reach the table by different paths`,
 `LIKE is residual-only`, `arithmetic in predicate`, `function call in predicate` or
 `non-literal rhs`. A join
 says it for each table; a grouped count says `maintained count: used (...)` when a count the
 table keeps serves it and otherwise `maintained count: not declared` with the `ALTER TABLE ... SET
-MAINTAIN COUNT` that would. An `INSERT`, `UPDATE` or `DELETE` is explained as it would run
+MAINTAIN COUNT` that would, or, when the table keeps counts, `maintained count: not used` and why: `this reader is narrowed` or
+`the filter does not give one value to each column`. An `INSERT`, `UPDATE` or `DELETE` is explained as it would run
 and changes nothing. What is wrong with the statement itself (an unknown column, a
 value count that does not match the columns, a conflict rule the table cannot keep) is refused
 as the statement is, before anything is read; what is wrong only with the rows it would meet
@@ -2090,7 +2106,7 @@ the lines, the form with the most rows examined plus distances compared first (f
 `distance_evaluations`, `most_rows`, `most_rows_examined`, `most_distance_evaluations` and
 `unused_index`. `rows` is the rows a form gave or changed, added over its calls; `most_...` is
 the most in one call; `unused_index` names an index the last call could have used and did not,
-with the reason, or is NULL. A cursor is one call, and each fetch adds its counts to it; a cursor records counts but never an
+with the reason `EXPLAIN` gives, or is NULL. A cursor is one call, and each fetch adds its counts to it; a cursor records counts but never an
 `unused_index` line.
 `RESET STATEMENT_STATISTICS` empties the record. `SET STATEMENT_STATISTICS_LIMIT n` keeps at most
 `n` forms (1024 by default; `0` keeps none), dropping the form with the fewest calls when the

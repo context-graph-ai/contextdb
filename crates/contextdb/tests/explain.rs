@@ -55,7 +55,7 @@ fn a_search_is_explained_with_its_mode_and_partition_key() {
     assert_says(
         &db,
         "SELECT id FROM docs WHERE ctx = 'c1' ORDER BY v <=> [1.0, 0.0, 0.0] LIMIT 3",
-        &["EXACT", "exact", "ctx"],
+        &["search: docs.v", "EXACT", "exact", "ctx"],
     );
     // A filter on a column no index leads with is said to take no path, and the statement that
     // would make it countable for each partition: an index with the partition's column first
@@ -227,4 +227,338 @@ fn explaining_a_write_also_says_the_path_of_the_select_inside_it() {
         count,
         &["maintained count"],
     );
+}
+
+#[test]
+fn a_narrowed_reader_sees_only_the_refusal_its_permissions_decide() {
+    let db = support::open(&support::folder("explain-narrowed-search"));
+    let reader = support::in_contexts(&db, &[1]);
+    for (table, key) in [("owned", "PARTITION_KEY (ctx)"), ("docs", "")] {
+        support::run(
+            &db,
+            &format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, ctx UUID NOT NULL CONTEXT_ID, \
+             v VECTOR(2) {key} INDEXING_THRESHOLD 1)"
+            ),
+        );
+        let ctx = support::context(1);
+        support::run(
+            &db,
+            &format!("INSERT INTO {table} VALUES (1, '{ctx}', [1,0]), (2, '{ctx}', [0,1])"),
+        );
+        let sql = format!(
+            "SELECT id FROM {table} WHERE id = 1 ORDER BY v <=> [1,0] USE VECTOR INDEXED LIMIT 1"
+        );
+        let error = support::refusal(&reader, &sql);
+        let text = explained(&reader, &sql);
+        let first = format!("search: {table}.v\nrequested_mode: INDEXED\n");
+        assert!(text.starts_with(&first), "{text}");
+        let refusals: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| s.starts_with("refusal:"))
+            .collect();
+        if table == "docs" {
+            assert!(
+                matches!(error, contextdb::Error::VectorIndexedNarrowed { .. }),
+                "{error:?}"
+            );
+            assert_eq!(refusals, [format!("refusal: {error}")], "{text}");
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    contextdb::Error::VectorIndexedRouteUnavailable { .. }
+                ),
+                "{error:?}"
+            );
+            assert!(refusals.is_empty(), "{text}");
+        }
+    }
+}
+
+#[test]
+fn each_sort_of_groups_numbered_rows_or_a_union_has_one_line() {
+    let (_, db) = store("explained-sorts");
+    for (select, order, initial) in [
+        ("SELECT tag, COUNT(*) FROM t GROUP BY tag", "COUNT(*)", 0),
+        (
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY name) AS n FROM t",
+            "tag",
+            1,
+        ),
+        ("SELECT id FROM t UNION SELECT id FROM t", "id", 0),
+        ("SELECT id FROM t UNION ALL SELECT id FROM t", "id", 0),
+    ] {
+        for (sql, count) in [
+            (select.to_owned(), initial),
+            (format!("{select} ORDER BY {order}"), initial + 1),
+        ] {
+            let text = explained(&db, &sql);
+            assert_eq!(
+                text.lines().filter(|s| s.trim() == "Sort").count(),
+                count,
+                "{sql}\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_search_reads_even_a_long_list_of_named_keys_directly() {
+    let db = support::open(&support::folder("explain-named-keys"));
+    support::declare_docs(&db, 2, "PARTITION_KEY (ctx)");
+    support::insert_docs(&db, 1..=8, 2, |_| "a".into());
+    let keys = (1..=1024)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    for mode in ["AUTO", "EXACT"] {
+        for (from, prefix) in [("docs", ""), ("docs d", "d.")] {
+            let sql = format!(
+                "SELECT id FROM {from} WHERE {prefix}id IN ({keys}) \
+                               ORDER BY {prefix}v <=> [1,0] USE VECTOR {mode} LIMIT 1"
+            );
+            let text = explained(&db, &sql);
+            assert!(
+                text.contains("filter_route: direct"),
+                "{from} {mode}\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_alias_keeps_the_filter_path_costs_and_recovery_advice() {
+    let db = support::open(&support::folder("explain-aliased-filter"));
+    support::declare_docs(&db, 2, "PARTITION_KEY (ctx)");
+    support::insert_docs(&db, 1..=8, 2, |_| "a".into());
+    let report = |from: &str, prefix: &str| {
+        let sql = format!(
+            "SELECT id FROM {from} WHERE {prefix}tag = 3 ORDER BY {prefix}v <=> [1,0] LIMIT 1"
+        );
+        let text = explained(&db, &sql);
+        text.lines()
+            .map(str::trim)
+            .filter(|line| {
+                ["filter_path:", "direct_cost:", "walk_cost:", "recovery:"]
+                    .iter()
+                    .any(|field| line.starts_with(field))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let recovery = "recovery: CREATE INDEX docs_ctx_tag_idx ON docs (ctx, tag)";
+    let scan = "filter_path: IndexScan { index: docs_tag_idx }";
+    for columns in ["", "tag", "ctx, tag"] {
+        if !columns.is_empty() {
+            let name = columns.replace(", ", "_");
+            support::run(
+                &db,
+                &format!("CREATE INDEX docs_{name}_idx ON docs ({columns})"),
+            );
+        }
+        let expected = match columns {
+            "" => vec!["filter_path: none", recovery],
+            "tag" => vec![scan, recovery],
+            _ => vec!["direct_cost: 1", "walk_cost: 24", scan],
+        };
+        assert_eq!(report("docs", ""), expected);
+        assert_eq!(report("docs d", "d."), expected);
+    }
+}
+
+#[test]
+fn an_unused_index_that_gives_the_order_has_the_same_reason_in_both_reports() {
+    let (_, db) = store("explain-unused-order");
+    let reports = |filter: &str, reason: &str| {
+        support::run(&db, "RESET STATEMENT_STATISTICS");
+        let sql = format!("SELECT id FROM t WHERE {filter} ORDER BY name");
+        support::run(&db, &sql);
+        let stats = support::run(&db, "SHOW STATEMENT_STATISTICS");
+        let at = stats
+            .columns()
+            .iter()
+            .position(|s| s == "unused_index")
+            .unwrap();
+        assert_eq!(stats.rows().len(), 1);
+        assert_eq!(
+            stats.rows()[0][at],
+            contextdb::Value::from(reason),
+            "{stats:?}"
+        );
+        assert_says(&db, &sql, &[reason]);
+    };
+    support::run(&db, "CREATE INDEX t_name ON t (name)");
+    reports("tag = 1", "t_name: gives the order asked");
+    reports("tag = 1 AND name >= 'a'", "t_name: gives the order asked");
+    // The same reason when the first column is fixed and the next gives the order.
+    support::run(&db, "DROP INDEX t_name ON t");
+    support::run(&db, "CREATE INDEX t_tag_name ON t (tag, name)");
+    reports(
+        "tag = 1 AND id IN (1, 11)",
+        "t_tag_name: gives the order asked",
+    );
+}
+
+#[test]
+fn a_grouped_count_explains_an_unused_kept_count_as_a_plain_count_does() {
+    let (_, db) = store("explain-unused-count");
+    support::run(&db, "CREATE INDEX t_tag_name ON t (tag, name)");
+    support::run(&db, "ALTER TABLE t SET MAINTAIN COUNT (tag), (tag, name)");
+    let reader = support::in_contexts(&db, &[1]);
+    fn reason<A>(db: &Database<A>, filter: &str, why: &str) {
+        let line = format!("maintained count: not used — {why}");
+        for (head, tail) in [("", ""), ("name, ", " GROUP BY name")] {
+            let sql = format!("SELECT {head}COUNT(*) FROM t WHERE {filter}{tail}");
+            let text = explained(db, &sql);
+            let counts: Vec<_> = text
+                .lines()
+                .map(str::trim)
+                .filter(|s| s.starts_with("maintained count:"))
+                .collect();
+            assert_eq!(counts, [line.as_str()], "{sql}\n{text}");
+        }
+    }
+    reason(
+        &db,
+        "tag > 1",
+        "the filter does not give one value to each column",
+    );
+    reason(&reader, "tag = 1", "this reader is narrowed");
+}
+
+#[test]
+fn a_vector_search_reports_the_sort_of_groups_in_its_filter() {
+    let db = support::open(&support::folder("explain-sorted-filter"));
+    db.run_all(&[
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, tag INTEGER, v VECTOR(2))",
+        "INSERT INTO docs VALUES (1,3,[1,0]), (2,4,[0,1]), (3,4,[1,0])",
+    ]);
+    let sql = "SELECT id FROM docs WHERE tag IN \
+               (SELECT tag FROM docs GROUP BY tag ORDER BY COUNT(*) DESC LIMIT 1) \
+               ORDER BY v <=> [1,0] LIMIT 1";
+    assert_eq!(support::ids(&db, sql), [3]);
+    let text = explained(&db, sql);
+    assert_eq!(
+        text.lines().filter(|s| s.trim() == "Sort").count(),
+        1,
+        "{text}"
+    );
+}
+
+/// Each search names its column and gives its mode, partition route and refusal.
+fn search_lines(db: &Database, sql: &str) -> Vec<String> {
+    explained(db, sql)
+        .lines()
+        .map(str::trim)
+        .filter(|s| {
+            ["search: ", "requested_mode: ", "route: ", "refusal: "]
+                .iter()
+                .any(|prefix| s.starts_with(prefix))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn every_inner_vector_search_has_its_own_mode_route_and_refusal() {
+    let db = support::open(&support::folder("explain-inner-search"));
+    support::declare_docs(&db, 2, "");
+    support::insert_docs(&db, 1..=2, 2, |_| "a".into());
+    let inner = "SELECT id FROM docs ORDER BY v <=> [1,0] USE VECTOR EXACT LIMIT 1";
+    let exact = [
+        "search: docs.v",
+        "requested_mode: EXACT",
+        "route: exact",
+        "refusal: none",
+    ];
+    for sql in [
+        format!("SELECT id FROM docs WHERE id IN ({inner})"),
+        format!("SELECT ({inner}) AS id"),
+        format!("WITH near AS ({inner}) SELECT id FROM near"),
+        format!("SELECT id FROM ({inner}) d"),
+    ] {
+        assert_eq!(search_lines(&db, &sql), exact, "{sql}");
+    }
+    let other = "SELECT id FROM docs ORDER BY v <=> [0,1] USE VECTOR AUTO LIMIT 1";
+    for sql in [
+        format!("SELECT id FROM ({inner}) d UNION ALL SELECT id FROM ({other}) e"),
+        "SELECT id FROM docs ORDER BY v <=> (SELECT v FROM docs ORDER BY v <=> [1,0] \
+            USE VECTOR EXACT LIMIT 1) USE VECTOR AUTO LIMIT 1"
+            .to_owned(),
+    ] {
+        let mut lines = search_lines(&db, &sql);
+        let mut both = [
+            exact,
+            [
+                "search: docs.v",
+                "requested_mode: AUTO",
+                "route: exact",
+                "refusal: none",
+            ],
+        ]
+        .concat();
+        lines.sort();
+        both.sort();
+        assert_eq!(lines, both, "{sql}");
+    }
+}
+
+#[test]
+fn an_indexed_search_in_a_filter_reports_its_runtime_refusal() {
+    let db = support::open(&support::folder("explain-refused-inner-search"));
+    support::declare_docs(&db, 2, "INDEXING_THRESHOLD 1");
+    support::insert_docs(&db, 1..=2, 2, |_| "a".into());
+    let sql = "SELECT id FROM docs WHERE id IN \
+               (SELECT id FROM docs ORDER BY v <=> [1,0] USE VECTOR INDEXED LIMIT 1)";
+    let error = support::refusal(&db, sql);
+    assert!(
+        matches!(
+            error,
+            contextdb::Error::VectorIndexedRouteUnavailable { .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        search_lines(&db, sql),
+        [
+            "search: docs.v",
+            "requested_mode: INDEXED",
+            "route: indexed",
+            &format!("refusal: {error}")
+        ]
+    );
+}
+
+#[test]
+fn each_search_names_its_table_and_column_before_its_mode() {
+    let db = support::open(&support::folder("explain-search-names"));
+    db.run_all(&[
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(2))",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, embedding VECTOR(2) INDEXING_THRESHOLD 1)",
+        "INSERT INTO docs VALUES (1,[1,0])",
+        "INSERT INTO notes VALUES (1,[1,0]), (2,[0,1])",
+    ]);
+    let sql = "SELECT d.id FROM docs d WHERE d.id IN \
+               (SELECT n.id FROM notes n ORDER BY n.embedding <=> [1,0] USE VECTOR INDEXED LIMIT 1) \
+               ORDER BY d.v <=> [0,1] USE VECTOR EXACT LIMIT 1";
+    let text = explained(&db, sql);
+    let lines: Vec<_> = text.lines().collect();
+    let mut blocks: Vec<_> = lines
+        .split_inclusive(|line| line.starts_with("refusal: "))
+        .collect();
+    assert_eq!(blocks.len(), 2, "{text}");
+    blocks.sort();
+    assert!(
+        blocks[0].starts_with(&["search: docs.v", "requested_mode: EXACT"]),
+        "{text}"
+    );
+    assert_eq!(blocks[0].last(), Some(&"refusal: none"), "{text}");
+    assert!(
+        blocks[1].starts_with(&["search: notes.embedding", "requested_mode: INDEXED"]),
+        "{text}"
+    );
+    let refusal = format!("refusal: notes.embedding{}", support::INDEXED_REFUSED);
+    assert_eq!(blocks[1].last(), Some(&refusal.as_str()), "{text}");
 }

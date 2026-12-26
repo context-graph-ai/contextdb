@@ -289,8 +289,8 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     // The copied schedule falls due at the same second as its source's: both run then.
     for (time, due) in [(109, 0), (110, 2)] {
         now.store(time, SeqCst);
-        copy.step_background_work().unwrap();
-        db.step_background_work().unwrap();
+        copy.finish_background_work().unwrap();
+        db.finish_background_work().unwrap();
         assert_eq!(
             runs.load(SeqCst),
             due,

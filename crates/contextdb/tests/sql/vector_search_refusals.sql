@@ -74,3 +74,97 @@ error: ColumnTypeMismatch
 UPDATE docs SET v = [1.0] WHERE id = 1;
 ----
 error: ColumnTypeMismatch
+
+# An explicit request for the index is refused before the JOIN can read a row.
+SELECT d.id FROM docs d JOIN docs a ON a.id = d.id WHERE RAISE('read a row')
+ORDER BY d.v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch | USE VECTOR INDEXED needs a search for the nearest rows of one table, and this SELECT has a JOIN; write the search as a SELECT of its own, with FROM one table, ORDER BY column <=> vector, USE VECTOR INDEXED and LIMIT n, and put it into a WITH to do more with its rows; or leave USE VECTOR INDEXED out: then every row is compared
+
+SELECT id FROM docs UNION SELECT id FROM graded ORDER BY id USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+SELECT id FROM docs GROUP BY id, v ORDER BY v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+SELECT DISTINCT id, v <=> [0,1,0] AS dist FROM docs ORDER BY dist USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM docs
+ORDER BY v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+# The first key must compare a column to a fixed vector, nearest first.
+SELECT id FROM docs ORDER BY title, v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+SELECT id FROM docs ORDER BY v <=> [0,1,0] DESC USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+SELECT id FROM docs ORDER BY v <=> w USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+SELECT id FROM docs ORDER BY v <=> [0,1,0] USE VECTOR INDEXED;
+----
+error: NotAVectorSearch
+
+WITH d AS (SELECT id, v FROM docs)
+SELECT id FROM d ORDER BY v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+SELECT id FROM (SELECT id, v FROM docs) d ORDER BY v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1;
+----
+error: NotAVectorSearch
+
+# Follow the advice to search one table first, then join its nearest row.
+WITH nearest AS (SELECT id FROM docs ORDER BY v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1)
+SELECT d.id, a.title FROM nearest d JOIN docs a ON a.id = d.id;
+----
+id | title  (read 3, compared 3)
+2 | two
+
+# Leave the clause out and both rows of the join are compared.
+SELECT d.id, a.title FROM docs d JOIN docs a ON a.id = d.id ORDER BY d.v <=> [0,1,0] LIMIT 1;
+----
+id | title  (read 4, compared 0)
+2 | two
+
+# AUTO and EXACT still allow the ordinary sort.
+SELECT DISTINCT id, v <=> [0,1,0] AS dist FROM docs ORDER BY dist USE VECTOR AUTO LIMIT 1;
+----
+id | dist  (read 2, compared 0)
+2 | 0.0
+
+SELECT DISTINCT id, v <=> [0,1,0] AS dist FROM docs ORDER BY dist USE VECTOR EXACT LIMIT 1;
+----
+id | dist  (read 2, compared 0)
+2 | 0.0
+
+# A declared default is no request to use the index in a DISTINCT.
+CREATE TABLE defaults (id INTEGER PRIMARY KEY, v VECTOR(2) SEARCH_MODE INDEXED);
+INSERT INTO defaults VALUES (1, [0,1]), (2, [1,0]);
+SELECT DISTINCT id, v <=> [1,0] AS dist FROM defaults ORDER BY dist LIMIT 1;
+----
+id | dist  (read 2, compared 0)
+2 | 0.0
+
+# Even without INDEXED, a UNION orders by result columns.
+SELECT id FROM docs UNION SELECT id FROM graded ORDER BY v <=> [0,1,0] LIMIT 1;
+----
+error: PlanError | plan error: the ORDER BY of a UNION names columns of its result, not expressions
+
+SELECT id FROM docs UNION SELECT id FROM graded ORDER BY v <=> [0,1,0] USE VECTOR AUTO LIMIT 1;
+----
+error: PlanError | plan error: the ORDER BY of a UNION names columns of its result, not expressions
+
+SELECT id FROM docs UNION SELECT id FROM graded ORDER BY v <=> [0,1,0] USE VECTOR EXACT LIMIT 1;
+----
+error: PlanError | plan error: the ORDER BY of a UNION names columns of its result, not expressions

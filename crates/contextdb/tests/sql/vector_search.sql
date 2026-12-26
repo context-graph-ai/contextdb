@@ -424,3 +424,31 @@ SELECT id FROM distance_guard WHERE RAISE('first') AND v <=> [1.0, 0.0] < 0.1
 ORDER BY v <=> [1.0, 0.0] LIMIT 2;
 ----
 error: Raised | first
+
+# The partition's index makes the same direct read under either name of the table.
+CREATE TABLE by_tag (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, tag INTEGER NOT NULL, v VECTOR(2) PARTITION_KEY (ctx));
+INSERT INTO by_tag VALUES
+(1, 'a', 1, [1,1]), (2, 'a', 2, [1,2]), (3, 'a', 3, [1,3]), (4, 'a', 4, [1,4]),
+(5, 'a', 5, [1,5]), (6, 'a', 6, [1,6]), (7, 'a', 7, [1,7]), (8, 'a', 8, [1,8]);
+CREATE INDEX by_tag_idx ON by_tag (tag);
+CREATE INDEX by_ctx_tag_idx ON by_tag (ctx, tag);
+
+SELECT id FROM by_tag WHERE tag = 3 ORDER BY v <=> [1,0] USE VECTOR AUTO LIMIT 1;
+----
+id  (read 2, compared 1)
+3
+
+SELECT id FROM by_tag d WHERE d.tag = 3 ORDER BY d.v <=> [1,0] USE VECTOR AUTO LIMIT 1;
+----
+id  (read 2, compared 1)
+3
+
+SELECT id FROM by_tag WHERE tag = 3 ORDER BY v <=> [1,0] USE VECTOR EXACT LIMIT 1;
+----
+id  (read 2, compared 1)
+3
+
+SELECT id FROM by_tag d WHERE d.tag = 3 ORDER BY d.v <=> [1,0] USE VECTOR EXACT LIMIT 1;
+----
+id  (read 2, compared 1)
+3

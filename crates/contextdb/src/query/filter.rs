@@ -5,12 +5,12 @@ use std::cmp::Ordering::{self, Greater, Less};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use super::SubqueryResult;
-use super::expression::{EvalContext, Scope, contains_raise, eval, holds, sort_order};
+use super::expression::{EvalContext, Scope, contains_raise, eval, sort_order};
 use super::sets::List;
 use super::table::as_key;
 use crate::schema::{Table, field_key};
-use crate::sql::Expr;
 use crate::sql::ast::BinOp;
+use crate::sql::{Expr, holds};
 use crate::types::{ColumnType, Result, Value, heap_bytes};
 
 /// The most alternatives a filter is read into; a part that would pass it is left unread.
@@ -486,20 +486,20 @@ fn or(mut cases: Vec<Case>, more: Vec<Case>) -> Vec<Case> {
     }
 }
 
-/// Each column of the filter's one case, with the one value it is given when it is given one,
-/// when the filter has one case and says nothing else.
-pub(super) fn pins<'r>(reading: &'r Reading) -> Option<Vec<(usize, Option<&'r Value>)>> {
+/// Each column the filter names with the one value it is given, when the filter gives one to
+/// each and says nothing else.
+pub(super) fn pins<'r>(reading: &'r Reading) -> Option<Vec<(usize, &'r Value)>> {
     let ([case], true) = (
         &reading.cases[..],
         reading.parts.iter().all(|p| p.kept.is_none()),
     ) else {
         return None;
     };
-    let one = |fact: &'r Fact| match fact {
-        Fact::Among { values, .. } if values.len() == 1 => values.first(),
+    let one = |(column, fact): &'r (usize, Fact)| match fact {
+        Fact::Among { values, .. } if values.len() == 1 => Some((*column, &values[0])),
         _ => None,
     };
-    Some(case.iter().map(|(c, f)| (*c, one(f))).collect())
+    case.iter().map(one).collect()
 }
 
 /// One case of these facts, two on one column met; `None` when no row can be in it.

@@ -329,8 +329,8 @@ fn thirteen_alternatives_beside_a_key_name_one_row_for_every_rule() {
 
 /// Two nodes and an edge between them, all under Context 1 but the far node's row, which is
 /// under Context 2, and a vector row the same way. A reader of Context 1 may not see them.
-fn hidden_far_node() -> Database {
-    let db = support::open(&support::folder("visibility-hidden-far-node"));
+fn hidden_far_node(name: &str) -> Database {
+    let db = support::open(&support::folder(name));
     db.run_all(&[
         "CREATE TABLE edges (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, \
          edge_type TEXT NOT NULL, context_id UUID CONTEXT_ID)",
@@ -362,7 +362,8 @@ fn hidden_far_node() -> Database {
 
 #[test]
 fn a_node_whose_row_the_reader_may_not_see_gives_no_property_to_columns() {
-    let db = hidden_far_node();
+    let db =
+        hidden_far_node("a_node_whose_row_the_reader_may_not_see_gives_no_property_to_columns");
     let walk = "SELECT label FROM GRAPH_TABLE(edges MATCH (a)-[e]->(b) COLUMNS (b.label AS label))";
     let all = support::rows(&db, walk);
     assert_eq!(
@@ -379,7 +380,9 @@ fn a_node_whose_row_the_reader_may_not_see_gives_no_property_to_columns() {
 
 #[test]
 fn a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it() {
-    let db = hidden_far_node();
+    let db = hidden_far_node(
+        "a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it",
+    );
     let nearest = |id: i64| {
         format!("SELECT id FROM vecs ORDER BY v <=> (SELECT v FROM vecs WHERE id = {id}) LIMIT 5")
     };
@@ -399,7 +402,7 @@ fn a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it(
 
 #[test]
 fn a_vector_search_with_a_guarded_raise_preserves_key_visibility() {
-    let db = hidden_far_node();
+    let db = hidden_far_node("a_vector_search_with_a_guarded_raise_preserves_key_visibility");
     let one = in_contexts(&db, &[1]);
     let nearest = |id: i64| {
         format!(

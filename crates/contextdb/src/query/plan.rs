@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 
 use super::aggregate::{Grouped, Groups, spelled};
-use super::expression::{EvalContext, Scope, eval, holds, most_bytes, numbers, reads, unbound};
+use super::expression::{EvalContext, Scope, eval, most_bytes, numbers, reads, unbound};
 use super::graph::Graph;
 use super::held::Keyed;
 use super::search::{self, Search};
@@ -20,9 +20,13 @@ use super::{counts, join, row_overhead, subquery, union};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
-use crate::sql::{Expr, Plan, not_supported};
+use crate::sql::{
+    Expr, Plan, find_asked_vector, find_vector_search, holds, not_supported, only_in_a_search,
+};
 use crate::store::Read;
-use crate::types::{ColumnDef, ColumnType, Error, Result, Value, VectorIndexRef, heap_bytes};
+use crate::types::{
+    ColumnDef, ColumnType, Error, NotASearch, Result, Value, VectorIndexRef, heap_bytes,
+};
 
 /// What takes the rows of a source: one row, and the bytes of the statement's lease the
 /// row holds, which are the taker's from then on to pass on or give back. Answers false when
@@ -136,10 +140,11 @@ pub(super) fn one<'a>(
         (_, None, Some((table, qualifier))) => (None, Scope::of(qualifier, &table.meta.columns)),
         (_, None, None) => (None, Scope::default()),
     };
-    // A search names a VECTOR column of its table and a vector of its length, or NULL, and
-    // under USE RANK a policy of that column: all settled before any row, whatever the LIMIT.
-    let search = match (table, search::asked(select)) {
-        (Some((table, qualifier)), Some((_, column, near))) => {
+    // A SELECT of the nearest rows names a VECTOR column of its table and a vector of its length,
+    // or NULL, and under USE RANK a policy of that column: all settled before any row, whatever
+    // the LIMIT.
+    let asked = match (table, find_asked_vector(select)) {
+        (Some((table, qualifier)), Ok((_, column, near))) => {
             let (at, _) = scope.find(column)?;
             let Some(vector) = table.vector(&column.column) else {
                 let (table, column) = (table.name.clone(), column.column.clone());
@@ -193,6 +198,7 @@ pub(super) fn one<'a>(
         }
         _ => None,
     };
+    let search = asked.filter(|_| find_vector_search(select).is_ok());
     let (params, ctx) = (given.params, &given.ctx);
 
     // Everything the statement names is looked up before a row is read.
@@ -251,7 +257,7 @@ pub(super) fn one<'a>(
         window = Window::of(select)?;
         // A search's one sort key is the order its rows arrive in: no stage works it out. A
         // select item written as that key takes the true distance the search has for each row.
-        let ordered = search.is_some() && window.is_none() && select.order_by.len() == 1;
+        let ordered = search.is_some() && select.order_by.len() == 1;
         let own = |column: &ProjectColumn| column.expr == select.order_by[0].expr;
         let unranked = list.filter(|_| ordered && select.use_rank.is_none());
         carried = unranked.and_then(|list| list.iter().position(own));
@@ -289,9 +295,13 @@ pub(super) fn one<'a>(
         });
         union::agree(keys, types)?;
     }
-    let search = search.filter(|_| groups.is_none() && window.is_none());
-    if select.use_rank.is_some() && search.is_none() {
-        return Err(Error::UseRankRequiresVectorOrder);
+    // Planning refused every other part that no search has: here the name in FROM is one that a
+    // WITH gave, whose rows have no index.
+    if search.is_none()
+        && let Some(clause) = only_in_a_search(select)
+    {
+        let because = NotASearch::From;
+        return Err(Error::NotAVectorSearch { clause, because });
     }
     let order = select.order_by.iter().map(|key| &key.expr);
     let listed = list.unwrap_or_default().iter().map(|column| &column.expr);
@@ -368,12 +378,15 @@ pub(super) fn one<'a>(
                 most,
                 given,
             };
-            // The search of the SELECT explained says only itself, in place of all said before.
-            let explained =
-                matches!(ctx.explained, Some(Plan::Select(top)) if std::ptr::eq(top, select));
-            if let Some(said) = ctx.said.filter(|_| explained) {
-                said.take();
-                said.replace(vec![super::inspect::searched(&search)?]);
+            // Every search says itself. That of the SELECT explained does so in place of what the
+            // statements inside it said, but for the searches and the sorts they make.
+            if let Some(said) = ctx.said {
+                let mut inner = said.take();
+                if matches!(ctx.explained, Some(Plan::Select(top)) if std::ptr::eq(top, select)) {
+                    inner.retain(|line| line == "Sort" || line.starts_with("search: "));
+                }
+                inner.push(super::inspect::searched(&search)?);
+                said.replace(inner);
             }
             (Box::new(search), select.order_by.len() == 1)
         }
@@ -411,7 +424,11 @@ pub(super) fn one<'a>(
             ctx,
         });
     }
+    let say_sort = || ctx.say(|| "Sort".into());
     if let Some(groups) = groups {
+        if !select.order_by.is_empty() {
+            say_sort();
+        }
         let grouped = Grouped {
             input: rows,
             scope,
@@ -424,10 +441,13 @@ pub(super) fn one<'a>(
         };
         return Ok((columns, leave(Box::new(grouped))));
     }
-    if !in_order && let Some(said) = ctx.said {
-        said.borrow_mut().push("Sort".into());
+    if !in_order {
+        say_sort();
     }
     if let Some(window) = window {
+        if !select.order_by.is_empty() {
+            say_sort();
+        }
         let numbered = Numbered {
             input: rows,
             scope,

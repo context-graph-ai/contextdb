@@ -319,8 +319,14 @@ pub enum Error {
     VectorIndexedFilterUnindexed { index: VectorIndexRef },
     /// INDEXED cannot screen partitions containing rows hidden from this reader.
     VectorIndexedNarrowed { index: VectorIndexRef },
-    /// `USE VECTOR` was written in a SELECT that does not order by `<=>`.
+    /// `USE VECTOR AUTO` or `EXACT` was written in a SELECT that does not order by `<=>`.
     UseVectorRequiresVectorOrder,
+    /// `clause`, which is `USE VECTOR INDEXED` or `USE RANK`, was written in a SELECT that is no
+    /// search for the nearest rows of one table.
+    NotAVectorSearch {
+        clause: &'static str,
+        because: NotASearch,
+    },
     /// An UPDATE, a DELETE or an `ON CONFLICT DO UPDATE` named a table declared `IMMUTABLE`.
     ImmutableTable { table: String },
     /// A statement would change a column declared `IMMUTABLE`: an UPDATE that assigns it, or
@@ -391,7 +397,8 @@ pub enum Error {
         index: VectorIndexRef,
         reason: String,
     },
-    /// `USE RANK` was written in a SELECT that does not order by `<=>`.
+    /// `USE RANK` was written in a SELECT whose one sort key is not `column <=> vector`, nearest
+    /// first.
     UseRankRequiresVectorOrder,
     /// `USE RANK` was written in a SELECT with no `LIMIT`.
     UseRankRequiresLimit,
@@ -777,6 +784,19 @@ write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.di
             ),
             Error::UseVectorRequiresVectorOrder => {
                 f.write_str("USE VECTOR requires ORDER BY embedding <=> $param in the same query")
+            }
+            Error::NotAVectorSearch { clause, because } => {
+                let without = match *clause {
+                    "USE RANK" => "the rows come in the order of their distance",
+                    _ => "every row is compared",
+                };
+                write!(
+                    f,
+                    "{clause} needs a search for the nearest rows of one table, and this SELECT \
+                     {because}; write the search as a SELECT of its own, with FROM one table, \
+                     ORDER BY column <=> vector, {clause} and LIMIT n, and put it into a WITH to \
+                     do more with its rows; or leave {clause} out: then {without}"
+                )
             }
             Error::ImmutableTable { table } => write!(
                 f,

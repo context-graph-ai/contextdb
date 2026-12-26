@@ -377,6 +377,7 @@ fn explain_names_how_each_partition_is_searched() {
     let explained = explain(&searched(None, "EXACT"));
     let lines = lines_of(&explained);
     let wanted = [
+        "search: docs.v",
         "requested_mode: EXACT",
         "resolved_mode: EXACT",
         "effective_indexing_threshold: 1000",
@@ -490,6 +491,7 @@ fn explain_says_that_auto_below_the_columns_size_resolves_to_exact() {
     let (_, db) = support::built("explain-auto-below-its-size", 16, "", 50);
     let explained = db.explain(&searched(None, "AUTO")).expect("explain");
     let wanted = [
+        "search: docs.v",
         "requested_mode: AUTO",
         "resolved_mode: EXACT",
         "effective_indexing_threshold: 100000",

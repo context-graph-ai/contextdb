@@ -45,6 +45,23 @@ SELECT * FROM tasks ORDER BY v <=> [1.0, 0.0] USE RANK effective_confidence LIMI
 id | confidence | v  (read 11, compared 6)
 2 | 5.0 | [0.0, 1.0]
 
+# A ranked join can rank first in a WITH, or omit USE RANK and get the nearest task.
+SELECT t.id FROM tasks t JOIN tasks a ON a.id = t.id
+ORDER BY t.v <=> [-1.0, 0.0] USE RANK effective_confidence LIMIT 1;
+----
+error: NotAVectorSearch | USE RANK needs a search for the nearest rows of one table, and this SELECT has a JOIN; write the search as a SELECT of its own, with FROM one table, ORDER BY column <=> vector, USE RANK and LIMIT n, and put it into a WITH to do more with its rows; or leave USE RANK out: then the rows come in the order of their distance
+
+WITH ranked AS (SELECT id FROM tasks ORDER BY v <=> [-1.0, 0.0] USE RANK effective_confidence LIMIT 1)
+SELECT t.id FROM ranked t JOIN tasks a ON a.id = t.id;
+----
+id  (read 12, compared 6)
+2
+
+SELECT t.id FROM tasks t JOIN tasks a ON a.id = t.id ORDER BY t.v <=> [-1.0, 0.0] LIMIT 1;
+----
+id  (read 12, compared 0)
+3
+
 SELECT id FROM tasks ORDER BY id USE RANK effective_confidence LIMIT 2;
 ----
 error: UseRankRequiresVectorOrder
@@ -141,5 +158,10 @@ SELECT n FROM big_rank ORDER BY v <=> [1.0, 0.0] USE RANK s LIMIT 2;
 
 # The distance, nearest first, is the one sort key a rank goes with.
 SELECT id FROM tasks ORDER BY v <=> [1.0, 0.0], id USE RANK effective_confidence LIMIT 2;
+----
+error: UseRankRequiresVectorOrder
+
+# The second sort key is still the first error when LIMIT is missing too.
+SELECT id FROM tasks ORDER BY v <=> [1.0, 0.0], id USE RANK effective_confidence;
 ----
 error: UseRankRequiresVectorOrder

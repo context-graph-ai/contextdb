@@ -747,7 +747,7 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
 }
 
 /// What a statement would do, as text of one `name: value` to a line, made ready as running
-/// it makes it with `params` and no row read. For a similarity search: the mode asked for and
+/// it makes it with `params` and no row read. For a similarity search: its table and column, the mode asked for and
 /// the one in force, the column's `INDEXING_THRESHOLD`, how many partitions the filter selects, and
 /// for each of them how it is searched; the path of the filter; then what refuses the search,
 /// or `none`. A partition named through a `$name` with no value is not known: every partition
@@ -940,6 +940,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     // A narrowed handle is told nothing the state of the index decides: no partition is planned.
     let narrowed = !reader.is_admin();
     let mut lines = vec![
+        format!("search: {}", table.vector_ref(vector)),
         format!("requested_mode: {}", mode_name(mode)),
         format!("effective_indexing_threshold: {}", vector.index_at()),
         format!("partition_key_columns: {}", key_columns(vector)),
@@ -993,8 +994,8 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     };
     // A narrowed handle is told no count of vectors or partitions.
     if !narrowed {
-        lines.insert(1, format!("resolved_mode: {}", mode_name(resolved)));
-        lines.insert(3, format!("aggregate_allowed_vectors: {allowed}"));
+        lines.insert(2, format!("resolved_mode: {}", mode_name(resolved)));
+        lines.insert(4, format!("aggregate_allowed_vectors: {allowed}"));
         lines.push(match &every {
             None => format!("partitions: {}", planned.len()),
             Some(name) => format!("partitions: every partition (${name} is not bound)"),
@@ -1003,7 +1004,9 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let mut filter_lease = given.quota.lease(0, "query")?;
     let visible = Visible::new(table, given.catalog, reader, &mut filter_lease)?;
     let source = table::Source::new(table, filter.as_ref(), &given.ctx, given.read, visible);
+    let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
+    let named = rest.is_some() && search::reads_named_keys(&source.choose(&[], &[])?, mode);
     let how = (mode, k, search.rank.is_some());
     let decided = search::decide(&source, (table, &scope.key, rest), &planned, how)?;
     let refused = search::refusal(mode, &planned, &decided, table.vector_ref(vector));
@@ -1029,7 +1032,11 @@ pub(super) fn searched(search: &Search) -> Result<String> {
         if rest.is_none() || refused.is_some() {
             continue;
         }
-        let way = if decided.direct { "direct" } else { "walk" };
+        let way = if named || decided.direct {
+            "direct"
+        } else {
+            "walk"
+        };
         lines.push(format!("  filter_route: {way}"));
         if decided.path.is_some() {
             let (m, crossing) = (decided.m, decided.crossing);
@@ -1068,8 +1075,15 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             lines.push(format!("recovery: CREATE INDEX {index} ON {name} ({list})"));
         }
     }
-    let refused = refused.map(|refused| refused.to_string());
-    let refused = refused.as_deref().unwrap_or("none");
-    lines.extend((!narrowed && keys.is_some()).then(|| format!("refusal: {refused}")));
+    // A narrowed handle is told the refusal that what it may see decides, and no other.
+    let owned = source.screen_owned(scope.context_leads());
+    let index = table.vector_ref(vector);
+    if let Err(refused) = search::check_reader_sees_partitions(mode, owned, index) {
+        lines.push(format!("refusal: {refused}"));
+    } else if !narrowed && keys.is_some() {
+        let refused = refused.map(|refused| refused.to_string());
+        let refused = refused.as_deref().unwrap_or("none");
+        lines.push(format!("refusal: {refused}"));
+    }
     Ok(lines.join("\n"))
 }

@@ -569,7 +569,6 @@ fn vector_query_errors_are_typed() {
     for sql in [
         "SELECT id FROM docs ORDER BY id USE VECTOR EXACT LIMIT 3",
         "SELECT id FROM docs USE VECTOR AUTO LIMIT 3",
-        "SELECT id FROM docs WHERE ctx = 'a' ORDER BY r, id USE VECTOR INDEXED LIMIT 3",
     ] {
         let refused = refusal(sql, &good, &good);
         assert!(
@@ -577,6 +576,14 @@ fn vector_query_errors_are_typed() {
             "{sql}\ngot {refused:?}"
         );
     }
+    let indexed = "SELECT id FROM docs WHERE ctx = 'a' ORDER BY r, id USE VECTOR INDEXED LIMIT 3";
+    assert!(matches!(
+        refusal(indexed, &good, &good),
+        Error::NotAVectorSearch {
+            clause: "USE VECTOR INDEXED",
+            because: contextdb::NotASearch::OrderBy
+        }
+    ));
     // A distance from a column that is not a VECTOR column.
     for (sql, not_a_vector) in [
         ("SELECT id FROM docs ORDER BY ctx <=> $q LIMIT 3", "ctx"),
@@ -1498,4 +1505,166 @@ fn the_index_clauses_are_refused_by_kind() {
         "a refused statement declared"
     );
     assert_eq!(support::watermark(&db), fresh);
+}
+
+#[test]
+fn a_numbered_select_checks_the_distance_before_reading_even_an_empty_table() {
+    let folder = support::folder("check-numbered-distance");
+    let db = support::open(&folder);
+    support::declare_docs(&db, 2, "");
+    let reader = support::open_reader(&folder, None);
+    let sql = "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM docs ORDER BY v <=> $q LIMIT 1";
+    let check = |sql, q: &[f32]| refused_at_every_door(&db, &reader, sql, q);
+    assert!(matches!(
+        check(sql, &[1.0]),
+        Error::VectorIndexDimensionMismatch { index, expected: 2, actual: 1 }
+            if index == column("docs", "v")
+    ));
+    assert!(matches!(
+        check(sql, &[1.0, f32::NAN]),
+        Error::InvalidVectorValue { index, position: 1, .. } if index == column("docs", "v")
+    ));
+    assert!(matches!(
+        check(&sql.replace("v <=>", "tag <=>"), &[1.0, 0.0]),
+        Error::UnknownVectorIndex { index } if index == column("docs", "tag")
+    ));
+}
+
+#[test]
+fn an_indexed_search_names_the_first_clause_that_stops_it() {
+    use contextdb::NotASearch::{Distinct, From, GroupBy, Join, Limit, OrderBy, RowNumber, Union};
+    let db = support::open(&support::folder("first-search-refusal"));
+    support::declare_docs(&db, 2, "");
+    for (select, expected, words) in [
+        (
+            "SELECT a.id FROM docs a JOIN docs b ON a.id = b.id UNION SELECT id FROM docs",
+            Join,
+            "has a JOIN",
+        ),
+        (
+            "SELECT id FROM docs GROUP BY id UNION SELECT id FROM docs",
+            Union,
+            "has a UNION",
+        ),
+        (
+            "SELECT DISTINCT id FROM docs GROUP BY id",
+            GroupBy,
+            "has GROUP BY",
+        ),
+        (
+            "SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY id) AS n FROM docs",
+            Distinct,
+            "has DISTINCT",
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER (ORDER BY id) AS n FROM docs",
+            RowNumber,
+            "has ROW_NUMBER()",
+        ),
+        (
+            "SELECT id FROM docs ORDER BY v <=> [1,0] DESC",
+            OrderBy,
+            "does not begin its ORDER BY with column <=> vector, nearest first",
+        ),
+        (
+            "SELECT id FROM (SELECT id,v FROM docs) d ORDER BY v <=> [1,0]",
+            Limit,
+            "has no LIMIT",
+        ),
+        (
+            "WITH d AS (SELECT id,v FROM docs) SELECT id FROM d ORDER BY v <=> [1,0]",
+            From,
+            "names no table of the store in FROM",
+        ),
+    ] {
+        let limit = if expected == From { " LIMIT 1" } else { "" };
+        let sql = format!("{select} USE VECTOR INDEXED{limit}");
+        let error = support::refusal(&db, &sql);
+        assert!(
+            matches!(error, Error::NotAVectorSearch { clause: "USE VECTOR INDEXED", because }
+            if because == expected),
+            "{sql}: {error:?}"
+        );
+        let message = format!(
+            "USE VECTOR INDEXED needs a search for the nearest rows of one table, and this SELECT {words}"
+        );
+        assert!(error.to_string().starts_with(&message), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn a_search_inside_another_statement_gets_the_same_refusal() {
+    let db = support::open(&support::folder("nested-search-refusal"));
+    support::declare_docs(&db, 2, "");
+    let select = "SELECT id FROM docs ORDER BY v <=> [1,0] USE VECTOR INDEXED";
+    for sql in [
+        format!("EXPLAIN {select}"),
+        format!("CREATE FUNCTION nearest AS '{select}'"),
+        format!("SELECT id FROM docs WHERE id IN ({select})"),
+        format!("DELETE FROM docs WHERE id IN ({select})"),
+        format!("WITH d AS ({select}) SELECT id FROM d"),
+    ] {
+        let error = support::refusal(&db, &sql);
+        assert!(
+            matches!(
+                error,
+                Error::NotAVectorSearch {
+                    clause: "USE VECTOR INDEXED",
+                    because: contextdb::NotASearch::Limit
+                }
+            ),
+            "{sql}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_ranked_join_is_refused_for_the_join() {
+    let db = support::open(&support::folder("ranked-join"));
+    support::declare_docs(&db, 2, "");
+    let sql = "SELECT d.id FROM docs d JOIN docs a ON a.id = d.id \
+               ORDER BY d.v <=> [1,0] USE RANK score LIMIT 1";
+    let error = support::refusal(&db, sql);
+    assert!(
+        matches!(
+            error,
+            Error::NotAVectorSearch {
+                clause: "USE RANK",
+                because: contextdb::NotASearch::Join
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_search_in_a_graph_filter_or_column_reports_its_missing_limit() {
+    let db = support::open(&support::folder("graph-search-limit"));
+    support::declare_docs(&db, 2, "");
+    support::run(
+        &db,
+        "CREATE TABLE edges (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, \
+                       target_id UUID NOT NULL, edge_type TEXT NOT NULL)",
+    );
+    for clause in ["USE VECTOR INDEXED", "USE RANK score"] {
+        let select = format!("SELECT id FROM docs ORDER BY v <=> [1,0] {clause}");
+        let graph = "edges MATCH (a)-[:LINKS]->(b)";
+        for sql in [
+            format!(
+                "SELECT b_id FROM GRAPH_TABLE({graph} WHERE 1 IN ({select}) COLUMNS (b.id AS b_id))"
+            ),
+            format!("SELECT n FROM GRAPH_TABLE({graph} COLUMNS (({select}) AS n))"),
+        ] {
+            let error = support::refusal(&db, &sql);
+            let right = match error {
+                Error::NotAVectorSearch {
+                    clause: "USE VECTOR INDEXED",
+                    because: contextdb::NotASearch::Limit,
+                } => clause == "USE VECTOR INDEXED",
+                Error::UseRankRequiresLimit => clause == "USE RANK score",
+                _ => false,
+            };
+            assert!(right, "{sql}: {error:?}");
+        }
+    }
 }

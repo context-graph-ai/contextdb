@@ -6,9 +6,11 @@
 
 use std::convert::Infallible;
 
-use super::ast::{BinOp, Expr, OrderByItem, Select, SortDirection::Asc, Statement};
+use super::ast::{
+    BinOp, ColumnRef, Expr, FromItem, OrderByItem, Select, SortDirection::Asc, Statement,
+};
 use super::{not_carried, not_supported};
-use crate::types::{Error, Result, Value};
+use crate::types::{Error, NotASearch, Result, Value, VectorSearchMode};
 
 /// The functions that work one value out of many rows, in the order `query` names them.
 pub(crate) const AGGREGATES: [&str; 5] = ["count", "sum", "min", "max", "avg"];
@@ -79,25 +81,108 @@ fn select_stands(select: &Select) -> Result<()> {
     }
     let mut having = select.having.iter();
     having.try_for_each(|expr| calls_stand(expr, true))?;
-    let mut written = before_groups.chain(&select.having).chain(after_groups);
+    let written = before_groups.chain(&select.having).chain(after_groups);
+    let mut written = written.chain(graph_expressions(select));
     written.try_for_each(forms_stand)?;
-    let order_by = select.order_by.as_slice();
-    let distance = |key: &OrderByItem| matches!(key.expr, Expr::Distance { .. });
-    if select.use_vector.is_some() && !order_by.iter().any(distance) {
-        return Err(Error::UseVectorRequiresVectorOrder);
+    if let Some(clause) = only_in_a_search(select)
+        && let Err(because) = find_vector_search(select)
+    {
+        return Err(match because {
+            NotASearch::OrderBy if select.use_rank.is_some() => Error::UseRankRequiresVectorOrder,
+            NotASearch::Limit if select.use_rank.is_some() => Error::UseRankRequiresLimit,
+            because => Error::NotAVectorSearch { clause, because },
+        });
     }
-    // A rank orders the rows of one search: its one sort key is the distance, nearest first.
-    if select.use_rank.is_some() {
-        if !matches!(order_by, [key] if distance(key) && key.direction == Asc) {
-            return Err(Error::UseRankRequiresVectorOrder);
-        }
-        if select.limit.is_none() && select.limit_name.is_none() {
-            return Err(Error::UseRankRequiresLimit);
-        }
+    let distance = |key: &OrderByItem| matches!(key.expr, Expr::Distance { .. });
+    if select.use_vector.is_some() && !select.order_by.iter().any(distance) {
+        return Err(Error::UseVectorRequiresVectorOrder);
     }
     let named = select.with.iter().map(|(_, select)| select);
     let mut inner = named.chain(select.union.iter().map(|(_, select)| select));
     inner.try_for_each(select_stands)
+}
+
+/// The expressions in the WHERE and COLUMNS of each graph pattern of a SELECT.
+pub(crate) fn graph_expressions(select: &Select) -> impl Iterator<Item = &Expr> {
+    let items = select.from.iter();
+    let items = items.chain(select.joins.iter().map(|join| &join.item));
+    let graphs = items.filter_map(|item| match item {
+        FromItem::Graph(graph) => Some(graph),
+        FromItem::Table { .. } => None,
+    });
+    graphs.flat_map(|graph| {
+        let columns = graph.columns.iter().map(|column| &column.expr);
+        graph.filter.iter().chain(columns)
+    })
+}
+
+/// The search for the nearest rows that a SELECT is: its table, its VECTOR column and the vector
+/// they are near. Or the first part of it that no search has. The table may still be a name that
+/// a WITH gave, which has no index: only `query` knows those names.
+pub(crate) fn find_vector_search(
+    select: &Select,
+) -> std::result::Result<(&String, &ColumnRef, &Expr), NotASearch> {
+    use NotASearch::{Distinct, GroupBy, Join, RowNumber, Union};
+    let listed = select.columns.iter().map(|column| &column.expr);
+    let mut written = listed.chain(select.order_by.iter().map(|key| &key.expr));
+    match find_asked_vector(select) {
+        Err(because @ (Join | Union | GroupBy | Distinct)) => Err(because),
+        _ if written.any(|expr| holds(expr, |e| matches!(e, Expr::RowNumber { .. }))) => {
+            Err(RowNumber)
+        }
+        asked => asked,
+    }
+}
+
+/// The table, the VECTOR column and the vector of a SELECT of the rows nearest a vector, a
+/// search or one that numbers its rows with ROW_NUMBER(): what is checked of them before any row
+/// is read is the same for both. Or the first other part of it that no search has.
+pub(crate) fn find_asked_vector(
+    select: &Select,
+) -> std::result::Result<(&String, &ColumnRef, &Expr), NotASearch> {
+    if !select.joins.is_empty() {
+        return Err(NotASearch::Join);
+    }
+    if !select.union.is_empty() {
+        return Err(NotASearch::Union);
+    }
+    if !select.group_by.is_empty() {
+        return Err(NotASearch::GroupBy);
+    }
+    if select.distinct {
+        return Err(NotASearch::Distinct);
+    }
+    let Some(OrderByItem {
+        expr: Expr::Distance { left, right },
+        direction: Asc,
+    }) = select.order_by.first()
+    else {
+        return Err(NotASearch::OrderBy);
+    };
+    let Expr::Column(column) = &**left else {
+        return Err(NotASearch::OrderBy);
+    };
+    // A rank takes the place of the distance, so no other sort key goes with it.
+    let ranked_and_more = select.use_rank.is_some() && select.order_by.len() > 1;
+    if ranked_and_more || holds(right, |expr| matches!(expr, Expr::Column(_))) {
+        return Err(NotASearch::OrderBy);
+    }
+    if select.limit.is_none() && select.limit_name.is_none() {
+        return Err(NotASearch::Limit);
+    }
+    match select.from.as_slice() {
+        [FromItem::Table { name, .. }] => Ok((name, column, right)),
+        _ => Err(NotASearch::From),
+    }
+}
+
+/// The clause of a SELECT that only a search can answer: USE RANK, or USE VECTOR INDEXED.
+pub(crate) fn only_in_a_search(select: &Select) -> Option<&'static str> {
+    match (&select.use_rank, select.use_vector) {
+        (Some(_), _) => Some("USE RANK"),
+        (None, Some(VectorSearchMode::Indexed)) => Some("USE VECTOR INDEXED"),
+        (None, _) => None,
+    }
 }
 
 /// Refuses a window, and an aggregate unless `grouped`, in a clause that is worked out before
@@ -178,6 +263,11 @@ macro_rules! visitors {
 visitors!(try_inside, inside);
 visitors!(try_inside_mut, inside_mut, mut);
 
+/// Whether `expr`, or an expression inside it, is one `is` answers true for.
+pub(crate) fn holds(expr: &Expr, is: fn(&Expr) -> bool) -> bool {
+    is(expr) || any_inside(expr, |inner| holds(inner, is))
+}
+
 #[inline]
 pub(crate) fn any_inside<'a>(expr: &'a Expr, mut is: impl FnMut(&'a Expr) -> bool) -> bool {
     try_inside(expr, |child| if is(child) { Err(()) } else { Ok(()) }).is_err()
@@ -186,11 +276,8 @@ pub(crate) fn any_inside<'a>(expr: &'a Expr, mut is: impl FnMut(&'a Expr) -> boo
 /// What an expression of an UPDATE or DELETE must pass: [`forms_stand`], and no distance, which
 /// a write does not carry. Refused here, the statement is refused whatever its table holds.
 fn in_a_write(expr: &Expr) -> Result<()> {
-    fn distance(expr: &Expr) -> bool {
-        matches!(expr, Expr::Distance { .. }) || any_inside(expr, distance)
-    }
     forms_stand(expr)?;
-    match distance(expr) {
+    match holds(expr, |expr| matches!(expr, Expr::Distance { .. })) {
         true => Err(not_supported("<=> in an UPDATE or DELETE")),
         false => Ok(()),
     }

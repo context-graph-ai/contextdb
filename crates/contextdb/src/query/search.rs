@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::aggregate::made;
-use super::expression::{EvalContext, Scope as Names, contains_raise, eval, holds, sort_order};
+use super::expression::{EvalContext, Scope as Names, contains_raise, eval, sort_order};
 use super::filter::{self, Columns, Fact, MOST_CASES};
 use super::plan::{self, Each, Given, Source};
 use super::rank::Rank;
@@ -15,39 +15,14 @@ use super::table;
 use super::visible::{Reader, Visible};
 use crate::memory::Lease;
 use crate::schema::{Table, VectorColumn};
-use crate::sql::Expr;
-use crate::sql::ast::{BinOp, ColumnRef, SortDirection};
-use crate::sql::plan::{FromItem, SelectPlan, SortKey};
+use crate::sql::ast::{BinOp, ColumnRef};
+use crate::sql::plan::SelectPlan;
+use crate::sql::{Expr, find_vector_search};
 use crate::store::Key;
 use crate::types::{
     ColumnType, ContextId, Error, Result, Value, VectorIndexRef, VectorSearchMode, heap_bytes,
 };
 use crate::vector::{self, Nearest, Planned, Route};
-
-/// Whether a SELECT is a similarity search, and if so its table, its VECTOR column and the
-/// vector it is near: it reads one stored table and nothing beside it, groups no rows, has no
-/// DISTINCT and has a LIMIT, and its first sort key is `column <=> value` nearest first, where
-/// the value reads no column of a row. Planning asks this; EXPLAIN takes what the plan made.
-pub(super) fn asked(select: &SelectPlan) -> Option<(&String, &ColumnRef, &Expr)> {
-    let [FromItem::Table { name, .. }] = select.from.as_slice() else {
-        return None;
-    };
-    let Some(SortKey {
-        expr: Expr::Distance { left, right },
-        direction: SortDirection::Asc,
-    }) = select.order_by.first()
-    else {
-        return None;
-    };
-    let Expr::Column(column) = &**left else {
-        return None;
-    };
-    let alone = select.joins.is_empty() && select.union.is_empty() && select.group_by.is_empty();
-    let limited = select.limit.is_some() || select.limit_name.is_some();
-    let reads_row = holds(right, |expr| matches!(expr, Expr::Column(_)));
-    let search = alone && limited && !select.distinct && !reads_row;
-    search.then_some((name, column, &**right))
-}
 
 /// The bound a filter sets on the distance when it is the one sort key: of the parts at its top
 /// level that compare the distance with a value, `<` or `<=` either way about, the tightest, as
@@ -58,7 +33,8 @@ pub(super) fn bound(select: &SelectPlan, ctx: &EvalContext) -> (Option<(f64, boo
     if select.filter.as_ref().is_some_and(contains_raise) {
         return (None, select.filter.clone());
     }
-    let searched = asked(select).filter(|_| select.order_by.len() == 1);
+    let searched = find_vector_search(select).ok();
+    let searched = searched.filter(|_| select.order_by.len() == 1);
     let distance = |side: &Expr| match (side, searched) {
         (Expr::Distance { left, right }, Some((_, column, near))) => {
             matches!(&**left, Expr::Column(c) if c.column == column.column) && **right == *near
@@ -197,11 +173,7 @@ impl Source for Search<'_> {
         let scope = Scope::new(table, self.qualifier, vector, given);
         let owned = asked.screen_owned(scope.context_leads());
         let mode = select.use_vector.unwrap_or_else(|| vector.mode());
-        if !owned && mode == VectorSearchMode::Indexed {
-            return Err(Error::VectorIndexedNarrowed {
-                index: table.vector_ref(vector),
-            });
-        }
+        check_reader_sees_partitions(mode, owned, table.vector_ref(vector))?;
         let work = given.examined.and_then(|(_, work)| work);
         let count = |amount| super::admit(evaluations, amount, work);
         let (Some(keys), on_rows) = scope.keys(filter)? else {
@@ -222,11 +194,8 @@ impl Source for Search<'_> {
             bound: bound.map(|(most, _)| 1.0 - most),
             filtered: on_rows || !states.is_empty(),
         };
-        // Keys the statement names are read directly under AUTO and EXACT, as are the rows a
-        // reader that does not own its partitions may see.
-        let named =
-            matches!(path.reach, table::Reach::Keys(_)) && mode != VectorSearchMode::Indexed;
-        let walks = owned && !named;
+        // A reader that does not own its partitions has the rows it may see read directly.
+        let walks = owned && !reads_named_keys(path, mode);
         let mut searching = given.quota.lease(0, "query")?;
         let mut planned = Vec::new();
         if walks {
@@ -381,6 +350,11 @@ impl Source for Search<'_> {
     }
 }
 
+/// Whether the rows are read by the keys that the filter names, however many: under AUTO and EXACT.
+pub(super) fn reads_named_keys(path: &table::Path, mode: VectorSearchMode) -> bool {
+    matches!(path.reach, table::Reach::Keys(_)) && mode != VectorSearchMode::Indexed
+}
+
 /// What one selected partition of a find does, the one decision execution and EXPLAIN read:
 /// whether its filter on rows is served, its countable path, the entries that path reaches
 /// counted no further than one past the crossing, the walk's expected cost in units, each row
@@ -499,6 +473,18 @@ fn crossing(fixed: u64, live: u64, k: u64) -> u64 {
         m += 1;
     }
     m
+}
+
+/// Refuses an INDEXED search to a reader that may see only a part of the partitions' rows.
+pub(super) fn check_reader_sees_partitions(
+    mode: VectorSearchMode,
+    owned: bool,
+    index: VectorIndexRef,
+) -> Result<()> {
+    match mode {
+        VectorSearchMode::Indexed if !owned => Err(Error::VectorIndexedNarrowed { index }),
+        _ => Ok(()),
+    }
 }
 
 /// Whether a find under INDEXED is refused before anything is read, and by which kind: a
@@ -628,7 +614,7 @@ impl<'a> Scope<'a> {
         lists.is_empty() || lists.iter().any(|case| case.iter().all(holds))
     }
 
-    fn context_leads(&self) -> bool {
+    pub(super) fn context_leads(&self) -> bool {
         let context = self.table.rules.context_column;
         context.is_some() && context == self.key.first().copied()
     }

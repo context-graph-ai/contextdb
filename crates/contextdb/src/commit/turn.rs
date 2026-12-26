@@ -75,7 +75,7 @@ pub(crate) enum CommitKind<'a> {
     Reaction { cause: CommitCause },
     /// Access refusals saved in the name of the caller whose writes were refused.
     Refusals { principal: PrincipalRef<'a> },
-    /// A delivery to code still connected after the plug-in checks the commit.
+    /// A delivery made or passed over for code still connected after the plug-in checks the commit.
     Admission(&'a str, u64),
     /// Internal progress. Routed rows still require a summary.
     Bookkeeping,

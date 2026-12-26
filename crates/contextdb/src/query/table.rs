@@ -23,8 +23,6 @@ use crate::types::{ColumnType, Error, Result, SortDirection, Value, timestamp_mi
 /// The keys or entries between two bounds.
 type Range = (Bound<Key>, Bound<Key>);
 pub(super) type Place = (Key, Lease);
-/// Why an index lost when no part of the filter reads its first column.
-const UNREAD: &str = "first column not in WHERE";
 
 /// Where the rows of one table are reached.
 #[derive(Clone)]
@@ -437,18 +435,17 @@ impl<'a> Source<'a> {
             }
         }
         // The statement's record names an index EXPLAIN lists as considered whose first column a
-        // kept part reads, with that part's reason, else one that gives the order not given.
+        // kept part reads, else one that gives the order not given.
         if let Some((_, Some(work))) = self.examined {
-            let used = tried.first().is_some_and(walked);
-            let other = tried.iter().skip(usize::from(used));
-            let mut lost = other.clone().filter(|other| other.1 == 0);
-            let lost = lost.find_map(|other| {
-                let why = self.lost(reading, other.0.columns[0].0);
-                (why != UNREAD).then_some((other, why))
+            let chosen = tried.first().filter(|tried| walked(tried));
+            let mut others = tried.iter().skip(usize::from(chosen.is_some()));
+            let lost = |other: &&Tried| self.lost(reading, other).is_some();
+            let ordered = |other: &&Tried| other.3 > 0 && !path.in_order;
+            let other = (others.clone().find(lost)).or_else(|| others.find(ordered));
+            let note = other.map(|other| {
+                let why = self.why_unused(reading, other, &path, chosen);
+                (self.index_name(other.0.index).to_owned(), why)
             });
-            let mut order = other.filter(|other| other.3 > 0 && !path.in_order);
-            let note = lost.or(order.next().map(|other| (other, "gives the order asked")));
-            let note = note.map(|(other, why)| (self.index_name(other.0.index).to_owned(), why));
             work.unused.set(work.unused.take().or(note));
         }
         Ok(path)
@@ -462,22 +459,53 @@ impl<'a> Source<'a> {
         index.map_or("", |index| &index.name)
     }
 
-    /// Why an index none of whose leading columns is given a value lost, its first column at
-    /// `at`: the cases fix that column in some and not in others, or a part reads it in a way no
-    /// index serves.
-    fn lost(&self, reading: &Reading, at: usize) -> &'static str {
+    /// Why this index was not used: what in the statement's own filter or order it could not
+    /// serve, or would have, and else what `chosen`, which the path reads by, did better.
+    fn why_unused(
+        &self,
+        reading: &Reading,
+        other: &Tried,
+        path: &Path,
+        chosen: Option<&Tried>,
+    ) -> &'static str {
+        if let Some(why) = self.lost(reading, other) {
+            return why;
+        }
+        let (_, pinned, ranged, tied, rank) = *other;
+        if tied > 0 && !path.in_order {
+            return "gives the order asked";
+        }
+        let (best, narrowed, ordered, first) = chosen
+            .map_or((0, false, 0, 0), |(_, pinned, ranged, tied, rank)| {
+                (*pinned, *ranged, *tied, *rank)
+            });
+        match pinned {
+            0 if !ranged => "first column not in WHERE",
+            _ if rank == 2 => "tied with chosen index; lost by creation order",
+            pinned if pinned < best => "fewer predicate columns matched than chosen index",
+            _ if first > rank || narrowed && !ranged => "lower selectivity than chosen index",
+            _ if ordered > tied => "does not supply requested order",
+            _ => "tied with chosen index; lost by creation order",
+        }
+    }
+
+    /// Why an index none of whose leading columns is given a value lost: the cases fix its first
+    /// column in some and not in others, or a part reads it in a way no index serves. `None`
+    /// when no part reads it.
+    fn lost(&self, reading: &Reading, (by, pinned, ..): &Tried) -> Option<&'static str> {
+        if *pinned > 0 {
+            return None;
+        }
+        let at = by.columns[0].0;
         let fixes = |case: &Case| case.iter().any(|(column, _)| *column == at);
         if reading.cases.iter().any(fixes) && !reading.cases.iter().all(fixes) {
-            return "OR arms reach the table by different paths";
+            return Some("OR arms reach the table by different paths");
         }
-        let (parts, name) = (&reading.parts, self.column_name(at));
-        parts
-            .iter()
-            .find_map(|part| {
-                part.kept
-                    .filter(|_| !part.columns.contains(&at) && reads(part.expr, name))
-            })
-            .unwrap_or(UNREAD)
+        let name = self.column_name(at);
+        reading.parts.iter().find_map(|part| {
+            part.kept
+                .filter(|_| !part.columns.contains(&at) && reads(part.expr, name))
+        })
     }
 
     /// The column at `at`; one only an index over a JSON path has is named by the column it reads.
@@ -838,25 +866,10 @@ impl<'a> Source<'a> {
             let pushed: Vec<&str> = pushed.map(|(at, _)| self.column_name(*at)).collect();
             lines.push(format!("  predicates_pushed: [{}]", pushed.join(", ")));
         }
-        let pinned = chosen.map_or(0, |chosen| chosen.1);
-        let ranged = chosen.is_some_and(|chosen| chosen.2);
-        let (tied, rank) = chosen.map_or((0, 0), |chosen| (chosen.3, chosen.4));
-        let reading = self.facts()?;
         let considered: Vec<String> = (tried[usize::from(chosen.is_some())..].iter())
-            .map(|(other, other_pinned, other_ranged, other_tied, n)| {
-                let reason = match *other_pinned {
-                    0 if !other_ranged => self.lost(reading, other.columns[0].0),
-                    _ if *n == 2 => "tied with chosen index; lost by creation order",
-                    other_pinned if other_pinned < pinned => {
-                        "fewer predicate columns matched than chosen index"
-                    }
-                    _ if rank > *n || ranged && !other_ranged => {
-                        "lower selectivity than chosen index"
-                    }
-                    _ if tied > *other_tied => "does not supply requested order",
-                    _ => "tied with chosen index; lost by creation order",
-                };
-                format!("{}: {reason}", self.index_name(other.index))
+            .map(|other| {
+                let reason = self.why_unused(reading, other, &path, chosen);
+                format!("{}: {reason}", self.index_name(other.0.index))
             })
             .collect();
         if !considered.is_empty() {

@@ -560,6 +560,39 @@ impl fmt::Display for VectorPartitionDeclarationIssue {
     }
 }
 
+/// What in a SELECT keeps it from being a search for the nearest rows. Of several, the first in
+/// this order is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotASearch {
+    Join,
+    Union,
+    GroupBy,
+    Distinct,
+    RowNumber,
+    /// The first sort key is not `column <=> vector` nearest first, or the vector reads a column.
+    OrderBy,
+    Limit,
+    /// `FROM` names no table of the store: a graph pattern, a name a `WITH` gave, a `SELECT` in
+    /// parentheses, or nothing.
+    From,
+}
+
+impl fmt::Display for NotASearch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Join => "has a JOIN",
+            Self::Union => "has a UNION",
+            Self::GroupBy => "has GROUP BY",
+            Self::Distinct => "has DISTINCT",
+            Self::RowNumber => "has ROW_NUMBER()",
+            Self::OrderBy => "does not begin its ORDER BY with column <=> vector, nearest first",
+            Self::Limit => "has no LIMIT",
+            Self::From => "names no table of the store in FROM",
+        })
+    }
+}
+
 /// Why a VECTOR column's declaration was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

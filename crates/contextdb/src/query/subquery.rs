@@ -14,7 +14,9 @@ use crate::memory::Lease;
 use crate::schema::Catalog;
 use crate::sql::ast::{OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
-use crate::sql::{Expr, MAX_EXPR_NESTING, Plan, depth_error, inside};
+use crate::sql::{
+    Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, inside,
+};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, heap_bytes};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -471,7 +473,8 @@ fn select_tables(
             _ => {}
         }
     }
-    if let (Some(key), Some((name, column, _))) = (&select.use_rank, super::search::asked(select))
+    if let Some(key) = &select.use_rank
+        && let Ok((name, column, _)) = find_vector_search(select)
         && !scope.contains(name)
         && allowed.is_none_or(|names| names.contains(name))
         && let Some(table) = catalog.and_then(|catalog| catalog.table(name))
@@ -526,15 +529,6 @@ pub(super) fn expressions(select: &SelectPlan) -> impl Iterator<Item = SelectExp
         .iter()
         .chain(&select.group_by)
         .chain(&select.having);
-    let graphs = select
-        .from
-        .iter()
-        .chain(select.joins.iter().map(|j| &j.item))
-        .filter_map(|item| match item {
-            FromItem::Graph(g) => Some(g),
-            _ => None,
-        })
-        .flat_map(|g| g.filter.iter().chain(g.columns.iter().map(|c| &c.expr)));
     columns
         .chain(joins)
         .chain(rest)
@@ -543,7 +537,7 @@ pub(super) fn expressions(select: &SelectPlan) -> impl Iterator<Item = SelectExp
             expr,
             in_graph: false,
         })
-        .chain(graphs.map(|expr| SelectExpression {
+        .chain(graph_expressions(select).map(|expr| SelectExpression {
             expr,
             in_graph: true,
         }))

@@ -3,15 +3,15 @@
 
 use std::cmp::Ordering;
 
-use super::expression::{EvalContext, Scalar, Scope, eval, holds, most_bytes, scalar, sort_order};
+use super::expression::{EvalContext, Scalar, Scope, eval, most_bytes, scalar, sort_order};
 use super::held::Sorted;
 use super::plan::{Each, Source};
 use super::row_overhead;
 use super::{aggregate::Function, bind};
 use crate::memory::Lease;
-use crate::sql::Expr;
 use crate::sql::ast::SortDirection;
 use crate::sql::plan::SortKey;
+use crate::sql::{Expr, holds};
 use crate::types::{ColumnType, Result, Value};
 
 /// A type whose stored keys can be used for ordering and lookup. COALESCE needs every

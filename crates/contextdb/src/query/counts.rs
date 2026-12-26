@@ -1,7 +1,7 @@
 //! A `COUNT(*)` answered with no row read.
 
 use super::expression::{EvalContext, Scope};
-use super::filter::{Columns, pins, read as reading};
+use super::filter::{self, Columns, Reading, pins};
 use super::visible::Reader;
 use crate::schema::Table;
 use crate::sql::Expr;
@@ -24,36 +24,25 @@ pub(crate) fn count_without_rows(
     ctx: &EvalContext,
     read: &dyn Read,
 ) -> Result<Option<u64>> {
-    let said = |line: &dyn Fn() -> String| ctx.said.map(|said| said.borrow_mut().push(line()));
-    let declined = |why: &str| -> Result<Option<u64>> {
-        let line = || format!("maintained count: not used \u{2014} {why}");
-        if !table.rules.counts.is_empty() {
-            said(&line);
-        }
-        Ok(None)
-    };
-    if !reader.is_admin() {
-        return declined("this reader is narrowed");
-    }
     let counted = |line: &dyn Fn() -> String, of: &dyn Fn() -> Result<u64>| {
-        said(line).map_or_else(of, |()| Ok(0)).map(Some)
-    };
-    let Some(filter) = filter else {
-        return counted(&|| used(table, &[]), &|| read.count(table.id));
+        ctx.say(line);
+        ctx.said.map_or_else(of, |_| Ok(0)).map(Some)
     };
     let columns = Columns {
         scope,
         table: Some(table),
     };
-    let reading = reading(Some(filter), &columns, ctx)?;
-    // Each column the filter names is given one value, and it says nothing else.
-    let pinned = pins(&reading).and_then(|pins| {
-        let given = pins.into_iter().map(|(c, value)| Some((c, value?)));
-        given.collect::<Option<Vec<_>>>()
-    });
-    let Some(pins) = pinned else {
-        return declined("the filter does not give one value to each column");
+    let reading = filter::read(filter, &columns, ctx)?;
+    let pins = match given_values(reader, &reading) {
+        Ok(pins) => pins,
+        Err(why) => {
+            say_unused(table, ctx, why);
+            return Ok(None);
+        }
     };
+    if filter.is_none() {
+        return counted(&|| used(table, &[]), &|| read.count(table.id));
+    }
     // The values given for these columns, when every one of them is given.
     let given = |columns: &mut dyn Iterator<Item = usize>| -> Option<Vec<Value>> {
         let value = |column| {
@@ -74,8 +63,26 @@ pub(crate) fn count_without_rows(
             return counted(&|| used(table, columns), &|| read.kept_one(count.id, &key));
         }
     }
-    said(&|| undeclared(table, &names(table, pins.iter().map(|pin| pin.0))));
+    ctx.say(|| undeclared(table, &names(table, pins.iter().map(|pin| pin.0))));
     Ok(None)
+}
+
+/// The one value that the filter gives to each column it names; or why no kept count can answer.
+pub(super) fn given_values<'r>(
+    reader: &Reader,
+    reading: &'r Reading,
+) -> std::result::Result<Vec<(usize, &'r Value)>, &'static str> {
+    if !reader.is_admin() {
+        return Err("this reader is narrowed");
+    }
+    pins(reading).ok_or("the filter does not give one value to each column")
+}
+
+/// Says why the counts that the table keeps do not answer.
+pub(super) fn say_unused(table: &Table, ctx: &EvalContext, why: &str) {
+    if !table.rules.counts.is_empty() {
+        ctx.say(|| format!("maintained count: not used \u{2014} {why}"));
+    }
 }
 
 /// The names of `columns` of `table`, between commas.

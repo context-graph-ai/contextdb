@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 
 use super::SubqueryResult;
-use super::expression::{EvalContext, Scope, compare, contains_raise, eval, holds, mark, reads};
+use super::expression::{EvalContext, Scope, compare, contains_raise, eval, mark, reads};
 use super::held::Keyed as Kept;
 use super::plan::{self, Cut, Each, Given, Rows, Source};
 use super::row_overhead;
@@ -20,7 +20,7 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::BinOp;
 use crate::sql::plan::{FromItem, SelectPlan, SortKey};
-use crate::sql::{Expr, not_supported};
+use crate::sql::{Expr, holds, not_supported};
 use crate::types::heap_bytes;
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 
