@@ -52,18 +52,22 @@ impl Draft {
         } else {
             open.writing_turn_after_deleting_old_events(&|| open.schema_still_valid(&staged))?
         };
-        Stage(staged, guard).commit(CommitKind::User)
+        StagedUnderLock { staged, guard }.commit(CommitKind::User)
     }
 }
 
 impl<'a> Guard<'a> {
     pub(crate) fn save_schedule(self, schedule: &str, draft: Draft) -> Result<()> {
         let next = draft.next.unwrap();
-        Stage(draft.staged, self).commit(CommitKind::Run { schedule, next })
+        StagedUnderLock {
+            staged: draft.staged,
+            guard: self,
+        }
+        .commit(CommitKind::Run { schedule, next })
     }
 }
 
-impl Stage<'_> {
+impl StagedUnderLock<'_> {
     /// Commits the work through the one commit function of the store whose commit lock it holds.
     /// Saves the work and its events in one transaction under the commit lock.
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
@@ -73,7 +77,7 @@ impl Stage<'_> {
     /// Commits the work as [`Self::commit`] does, answering a refusal with the write's own error
     /// kept apart from any error of cleaning up after it.
     pub(crate) fn commit_delivery(self, kind: CommitKind<'_>) -> std::result::Result<(), Refusal> {
-        let Stage(staged, guard) = self;
+        let StagedUnderLock { staged, guard } = self;
         let open = guard.open;
         open.commit_as(guard, staged, OpenStore::commit_to_store, kind)
             .map(drop)
@@ -85,7 +89,7 @@ impl Stage<'_> {
         kind: CommitKind<'_>,
         publish: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
-        let Stage(staged, guard) = self;
+        let StagedUnderLock { staged, guard } = self;
         let open = guard.open;
         let (staged, written) = open
             .write_settled(&guard, staged, OpenStore::commit_to_store, kind)
@@ -104,7 +108,7 @@ impl Stage<'_> {
     /// disconnected and counts from nothing. The code comes back beside the result, for the
     /// statement to let go once it holds no lock.
     pub(crate) fn commit_dropping_sink(self, dropping: &str) -> (Result<()>, Detached) {
-        let Stage(staged, guard) = self;
+        let StagedUnderLock { staged, guard } = self;
         let open = guard.open;
         let kind = CommitKind::User;
         let (staged, written) =
@@ -125,7 +129,7 @@ impl Stage<'_> {
     /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
     /// the commit left them. Both are measured while no reader can start.
     pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
-        let Stage(staged, guard) = self;
+        let StagedUnderLock { staged, guard } = self;
         guard
             .open
             .commit_as(
@@ -150,7 +154,7 @@ impl Stage<'_> {
             Err(error) if self.changes.missing_pages.is_none() => return Err(error.into()),
             Err(error) => error,
         };
-        let Stage(staged, guard) = self;
+        let StagedUnderLock { staged, guard } = self;
         Err(guard
             .open
             .delete_old_events_after_refusal(&guard, staged.release(), error))

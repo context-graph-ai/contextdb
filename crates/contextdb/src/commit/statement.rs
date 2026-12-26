@@ -70,7 +70,7 @@ impl InSave<'_> {
     }
 }
 
-impl Stage<'_> {
+impl StagedUnderLock<'_> {
     /// Runs one planned statement through the store whose commit lock this holds.
     pub(crate) fn run(
         &mut self,
@@ -79,9 +79,9 @@ impl Stage<'_> {
         params: &Params,
         generation: u64,
     ) -> Result<QueryResult> {
-        let reader = self.0.reader.clone();
-        let open = self.1.open;
-        open.run(plan, text, params, &mut self.0, &reader, generation)
+        let reader = self.staged.reader.clone();
+        let open = self.guard.open;
+        open.run(plan, text, params, &mut self.staged, &reader, generation)
     }
 }
 

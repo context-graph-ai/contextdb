@@ -65,9 +65,9 @@ impl OpenStore {
             Ok((raise.is_some(), (memory_limit, raise)))
         })?;
         let mut staged = guard.begin()?;
-        staged.0.memory_limit = memory_limit;
-        staged.0.changes.put_setting(at as usize, n)?;
-        staged.0.raise = raise;
+        staged.staged.memory_limit = memory_limit;
+        staged.staged.changes.put_setting(at as usize, n)?;
+        staged.staged.raise = raise;
         let reply = if at == DiskLimit && answers {
             staged.commit_measured()?
         } else {

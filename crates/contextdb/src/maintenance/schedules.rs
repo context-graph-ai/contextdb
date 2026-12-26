@@ -43,7 +43,11 @@ pub(super) fn schedule<'a>(
     Some((decl, catalog.schedules[name]))
 }
 
-fn waiting(mut stage: crate::commit::Stage<'_>, name: &str, due: NextDue) -> Result<JobState> {
+fn waiting(
+    mut stage: crate::commit::StagedUnderLock<'_>,
+    name: &str,
+    due: NextDue,
+) -> Result<JobState> {
     if stage.catalog.schedules[name] != due {
         stage.work().save_due(name, due)?;
         stage.commit(Bookkeeping)?;

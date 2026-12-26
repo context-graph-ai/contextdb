@@ -108,25 +108,28 @@ impl Draft {
 
 /// Work staged under the commit lock, to be committed under that lock alone. It lends out its
 /// parts, never the work as a whole. The work comes first: its snapshot is let go before the lock.
-pub(crate) struct Stage<'a>(pub(super) Staged, pub(super) Guard<'a>);
+pub(crate) struct StagedUnderLock<'a> {
+    pub(super) staged: Staged,
+    pub(super) guard: Guard<'a>,
+}
 
-impl std::ops::Deref for Stage<'_> {
+impl std::ops::Deref for StagedUnderLock<'_> {
     type Target = Staged;
 
     fn deref(&self) -> &Staged {
-        &self.0
+        &self.staged
     }
 }
 
-impl Stage<'_> {
+impl StagedUnderLock<'_> {
     /// Marks the work as a statement run alone with delivery held.
     pub(crate) fn alone(&mut self, alone: bool) {
-        self.0.alone = alone;
+        self.staged.alone = alone;
     }
 
     /// The parts a statement or a maintenance step changes.
     pub(crate) fn work(&mut self) -> Work<'_> {
-        self.0.work()
+        self.staged.work()
     }
 }
 
@@ -146,22 +149,33 @@ impl OpenStore {
 
 impl<'a> Guard<'a> {
     /// Work begun under the commit lock, numbered at its commit.
-    pub(crate) fn begin(self) -> Result<Stage<'a>> {
+    pub(crate) fn begin(self) -> Result<StagedUnderLock<'a>> {
         let staged = self.open.begin()?;
-        Ok(Stage(staged, self))
+        Ok(StagedUnderLock {
+            staged,
+            guard: self,
+        })
     }
 
     /// Begins a planned statement, keeping INSERT's row changes in memory for upserts
     /// and for dispatching triggers on the resulting operations.
-    pub(crate) fn stage_plan(self, plan: &Plan, reader: &query::Reader) -> Result<Stage<'a>> {
+    pub(crate) fn stage_plan(
+        self,
+        plan: &Plan,
+        reader: &query::Reader,
+    ) -> Result<StagedUnderLock<'a>> {
         self.stage(!matches!(plan, Plan::Insert(_)), reader)
     }
 
     /// A statement's transaction begun under the commit lock for `reader`, numbered before it runs,
     /// and written through when `through` says so.
-    pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {
+    pub(crate) fn stage(
+        self,
+        through: bool,
+        reader: &query::Reader,
+    ) -> Result<StagedUnderLock<'a>> {
         let mut stage = self.begin()?;
-        let (open, staged) = (stage.1.open, &mut stage.0);
+        let (open, staged) = (stage.guard.open, &mut stage.staged);
         staged.number = open.execution_number(staged.changes.base())?;
         staged.reader = reader.clone();
         staged.changes.set_number(staged.number);
@@ -240,8 +254,9 @@ impl Staged {
     }
 }
 
-/// The parts of staged work that a statement, an erasure or a maintenance step changes, lent
-/// by a [`Stage`] or a [`Draft`] that keeps the work itself, so no work is put in another's place.
+/// The parts of staged work that a statement, an erasure or a maintenance step changes, lent by a
+/// [`StagedUnderLock`] or a [`OpenTransaction`] that keeps the work itself, so no work is put in
+/// another's place.
 pub(crate) struct Work<'a> {
     pub(crate) changes: &'a mut ChangeSet,
     pub(crate) catalog: &'a mut Arc<Catalog>,

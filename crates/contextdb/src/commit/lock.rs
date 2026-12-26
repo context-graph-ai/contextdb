@@ -94,8 +94,8 @@ impl Lock {
     }
 }
 
-/// The commit lock of one open store, held. Work is committed only as a [`Stage`] made from it,
-/// which carries it, so the lock of one store never commits the work of another.
+/// The commit lock of one open store, held. Work is committed only as a [`StagedUnderLock`] made
+/// from it, which carries it, so the lock of one store never commits the work of another.
 pub(crate) struct Guard<'a> {
     pub(super) open: &'a OpenStore,
     number: u64,
