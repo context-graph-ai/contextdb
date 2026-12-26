@@ -33,7 +33,7 @@ impl Rules<'_> {
     /// Notes the rows that follow a row of the table which an UPDATE takes from `old` to
     /// `row`: none unless the row changes its state. `left` holds the row's large values that
     /// were not read.
-    pub(super) fn moved(
+    pub(super) fn queue_propagation(
         &self,
         old: &[Value],
         row: &[Value],
@@ -262,7 +262,7 @@ impl Walk<'_> {
             cover.cover(bytes + size_of_val(old.as_slice()) as u64 + rule.set.len() as u64)?;
             let mut row = old.clone();
             row[at] = to.clone();
-            rules.moved(&old, &row, &left, changes)?;
+            rules.queue_propagation(&old, &row, &left, changes)?;
             let was = Some((&key, &*old));
             rules.put(changes, partitions, &mut visible, (was, None), row, left)?;
             Ok(())

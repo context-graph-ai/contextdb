@@ -626,7 +626,7 @@ impl<'a> Rules<'a> {
             let row = assign(&old, &mut cover)?;
             self.transition(state, &old, &row)?;
             left.retain(|(at, _)| !assigned.contains(at));
-            self.moved(&old, &row, &left, changes)?;
+            self.queue_propagation(&old, &row, &left, changes)?;
             let (was, mark) = (Some((&key, &*old)), changes.mark());
             match self.put(changes, partitions, visible, (was, None), row, left) {
                 // Read from the moment the set began at, a moved row is never met again.
