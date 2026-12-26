@@ -261,6 +261,7 @@ jobs:
 
       - name: The tests that need release mode
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        # The two over a million rows run after the push, in nightly-perf.yml.
+        # Naming the programs saves building the others. nightly-perf.yml names none, so it also runs a
+        # test in a program that is not named here, and the two over a million rows.
         run: |
-          CARGO_TARGET_DIR="$RUNNER_TEMP/statement-target" RUSTFLAGS="--remap-path-prefix=$PWD=/contextdb" cargo nextest run --workspace --locked --cargo-profile release --no-fail-fast --ignore-default-filter -E 'not (default() | test(=an_append_does_not_read_the_rows_stored_before_it_at_a_million_rows) | test(=a_million_sightings_are_found_with_the_recorded_work_recall_and_length))'
+          CARGO_TARGET_DIR="$RUNNER_TEMP/statement-target" RUSTFLAGS="--remap-path-prefix=$PWD=/contextdb" cargo nextest run --locked --cargo-profile release --no-fail-fast --lib --test find_at_scale --test memory_ceiling --test performance_bars --test crash --test counted_work --test vectors_maintenance --test bound_find --test vectors_index --test event_retention --ignore-default-filter -E 'not (default() | test(=an_append_does_not_read_the_rows_stored_before_it_at_a_million_rows) | test(=a_million_sightings_are_found_with_the_recorded_work_recall_and_length))'
