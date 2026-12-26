@@ -7,10 +7,10 @@
 //! It never changes anything.
 
 mod aggregate;
-mod cursor;
+mod cursor_rows;
 mod expression_check;
 mod maintained_count;
-pub(crate) use cursor::CursorRows;
+pub(crate) use cursor_rows::CursorRows;
 mod expression;
 mod filter;
 mod graph;

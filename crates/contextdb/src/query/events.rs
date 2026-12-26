@@ -12,7 +12,7 @@
 //!
 //! Events are read newest first and the condition is asked in that order, so a statement stops
 //! as soon as it has the rows it asked for. A statement run whole and a cursor's pages read
-//! through the one [`Scan`]; a cursor (`query/cursor.rs`) keeps it between its pages, with the
+//! through the one [`Scan`]; a cursor (`query/cursor_rows.rs`) keeps it between its pages, with the
 //! id of the last event it read.
 //!
 //! The column names are `EVENT_FIELDS` in `sql/plan.rs` and their types are in [`columns`];
