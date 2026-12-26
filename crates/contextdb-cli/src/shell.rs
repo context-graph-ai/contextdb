@@ -199,7 +199,7 @@ impl<'a> Shell<'a> {
                 self.measured("tables", names.map(|names| Output::tables(&names)))
             }
             (Schema, ..) => match contextdb::read_identifier(rest.trim()) {
-                Some(table) => self.schema(&table),
+                Some(table) => self.print_schema(&table),
                 None => Err(wrong(command, line)),
             },
             (Explain, Some(_), _) => {
@@ -234,7 +234,7 @@ impl<'a> Shell<'a> {
         };
         self.answered(answer, line)
     }
-    fn schema(&mut self, table: &str) -> Answer {
+    fn print_schema(&mut self, table: &str) -> Answer {
         let reader = &self.store.reader;
         let (ddl, meta) = (reader.declaration(table)?, reader.table_meta(table)?);
         self.measured("schema", Ok(Output::schema(table, &ddl, &meta)))
