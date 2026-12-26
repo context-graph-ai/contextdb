@@ -223,6 +223,7 @@ fn column(table: &Table, at: usize) -> String {
             text.push_str(&literal(value));
         }
         Some(ColumnDefault::Now) => text.push_str(" DEFAULT NOW()"),
+        Some(ColumnDefault::Uuidv7) => text.push_str(" DEFAULT uuidv7()"),
         None => {}
     }
     if column.unique {

@@ -564,6 +564,8 @@ pub enum ColumnDefault {
     Literal(Value),
     /// `DEFAULT NOW()`: `write` takes the clock's milliseconds when the row is written.
     Now,
+    /// `DEFAULT uuidv7()`: `write` makes each row an id of its own, a UUID of version 7.
+    Uuidv7,
 }
 
 /// The stored kind byte and SQL vocabulary for each schema namespace.

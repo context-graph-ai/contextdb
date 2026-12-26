@@ -500,8 +500,8 @@ macro_rules! user_texts {
     #[error("table '{table}' declares more than one PRIMARY KEY")]
     #[help("write one, over one column or several")]
     PrimaryKeyTwice { table: String },
-    #[error("the DEFAULT of '{table}.{column}' must be NULL, TRUE, FALSE, a number, quoted text or \
-             NOW()")]
+    #[error("the DEFAULT of '{table}.{column}' must be NULL, TRUE, FALSE, a number, quoted text, \
+             NOW() or uuidv7()")]
     DefaultNotConstant { table: String, column: String },
     #[error("{clause} constraint references unknown column '{column}'")]
     ConstraintColumnNotFound { clause: &'static str, column: String },
