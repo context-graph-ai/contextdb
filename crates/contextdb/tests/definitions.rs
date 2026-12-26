@@ -766,3 +766,93 @@ fn a_reserved_index_name_in_a_file_is_refused_even_when_the_index_matches() {
     assert!(matches!(*cause, Error::ReservedIndexName { .. }), "{cause}");
     assert_eq!(open(&path).table_names().unwrap().as_slice(), ["t"]);
 }
+
+/// What a folder holds, by path from it: each file's bytes, `None` for a folder in it. `None` in
+/// all when there is no such folder.
+fn held_on_disk(folder: &std::path::Path) -> Option<Vec<(std::path::PathBuf, Option<Vec<u8>>)>> {
+    fn add(at: &std::path::Path, all: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
+        for name in listing(at) {
+            let path = at.join(name);
+            if path.is_dir() {
+                all.push((path.clone(), None));
+                add(&path, all);
+            } else {
+                all.push((path.clone(), std::fs::read(&path).ok()));
+            }
+        }
+    }
+    folder.exists().then(|| {
+        let mut all = Vec::new();
+        add(folder, &mut all);
+        all
+    })
+}
+
+/// The definition files are read before a file of the store is touched. So a file that cannot be
+/// parsed is what the open tells of, whatever is wrong with the store beside it, and nothing on
+/// the disk is made or changed.
+#[test]
+fn a_definition_file_that_does_not_read_is_told_before_any_fault_of_the_store() {
+    let at = folder("definitions-before-the-store");
+    let (missing, damaged, open_already) = (at.join("none"), at.join("damaged"), at.join("open"));
+    let under_a_file = at.join("file").join("store");
+    std::fs::write(at.join("file"), b"no folder").unwrap();
+    close(open(&damaged));
+    std::fs::write(damaged.join("data"), [7; 8192]).unwrap();
+    let written = open(&open_already);
+
+    let opened = |store: &std::path::Path, create, text: &str| {
+        let mut options = DatabaseOpenOptions::default();
+        options.create = create;
+        options.definition("site.sql", text);
+        open_with(store, options).map(close)
+    };
+    let sound = "CREATE TABLE sites (id INTEGER PRIMARY KEY);";
+    for (what, store, create) in [
+        ("no store is there", &missing, Create::Never),
+        ("no store is there to replace", &missing, Create::Fresh),
+        (
+            "a new store cannot be made",
+            &under_a_file,
+            Create::IfMissing,
+        ),
+        ("its data is damaged", &damaged, Create::IfMissing),
+        ("this program has it open", &open_already, Create::IfMissing),
+        (
+            "nothing is wrong, and it would be made",
+            &missing,
+            Create::IfMissing,
+        ),
+    ] {
+        let before = held_on_disk(&at);
+        let refused = opened(store, create, "CREATE TABEL sites;");
+        assert!(
+            matches!(&refused, Err(error @ Error::DefinitionRefused { .. })
+                if error.to_string().starts_with("site.sql: ")),
+            "{what}: the definition file that does not read is told first: {refused:?}"
+        );
+        assert!(
+            held_on_disk(&at) == before,
+            "{what}: an open refused for its definition file made or changed a file"
+        );
+        // The same open with a file that reads tells of the store.
+        let refused = opened(store, create, sound);
+        let of_the_store = match &refused {
+            Err(Error::StoreMissing { .. }) => "missing",
+            Err(Error::StoreIo { .. }) => "io",
+            Err(Error::StoreCorrupted { .. }) => "corrupted",
+            Err(Error::DatabaseOpenInThisProcess { .. }) => "open",
+            Ok(()) => "made",
+            Err(other) => panic!("{what}: {other:?}"),
+        };
+        let wanted = match create {
+            Create::IfMissing if *store == missing => "made",
+            Create::IfMissing if *store == damaged => "corrupted",
+            Create::IfMissing if *store == open_already => "open",
+            Create::IfMissing => "io",
+            _ => "missing",
+        };
+        assert_eq!(of_the_store, wanted, "{what}: {refused:?}");
+    }
+    close(written);
+}
