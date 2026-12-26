@@ -79,8 +79,8 @@ pub(crate) fn fill_maintained_counts(
     let params = HashMap::new();
     let kept = crate::query::Kept::new(quota.peak_lease("expression evaluation")?);
     let given = Given::engine(&params, gateway, quota, &kept);
-    let kept = table.rules.counts.iter().enumerate();
-    let made = kept.filter(|(_, count)| counts.contains(&count.id));
+    let declared = table.rules.counts.iter().enumerate();
+    let made = declared.filter(|(_, count)| counts.contains(&count.id));
     let made: Vec<usize> = made.map(|(at, _)| at).collect();
     if made.is_empty() {
         return Ok(());
