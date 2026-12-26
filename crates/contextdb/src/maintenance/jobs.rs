@@ -990,7 +990,7 @@ fn steps(
     while !jobs.signal.stopped()
         && let Some(open) = store.upgrade()
     {
-        let now = open.cancels(0);
+        let now = open.cancels_so_far();
         if *generation.get_or_insert(now) != now {
             return Error::QueryCanceled.into();
         }
@@ -1272,7 +1272,7 @@ impl Jobs {
         Ok(())
     }
     pub(crate) fn vacuum(&self, open: &OpenStore) -> Result<(u64, bool)> {
-        let generation = open.cancels(0);
+        let generation = open.cancels_so_far();
         let _one = locked(&self.vacuum);
         let before = open.store.recovery_state()?.used_bytes;
         {
@@ -1293,7 +1293,7 @@ impl Jobs {
                     .iter()
                     .find(|s| matches!(s.job, Job::FreePageRecovery(_)));
                 let compact = list.iter().find(|s| matches!(s.job, Job::Compaction(_)));
-                if open.cancels(0) != generation {
+                if open.cancels_so_far() != generation {
                     // Stop asking for more pages, but let a save already moving them finish.
                     *locked(&self.state.vacuum) = Vacuum::Idle;
                     if !compact.is_some_and(|s| s.running) {

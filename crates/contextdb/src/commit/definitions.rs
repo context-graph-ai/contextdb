@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 
 use super::{CommitKind, Guard, OpenStore, Staged};
 use crate::memory::{Lease, Quota};
@@ -146,7 +145,7 @@ impl OpenStore {
         staged: &mut Staged,
         rehearsal: bool,
     ) -> Result<bool> {
-        let (generation, reader) = (self.cancelled.load(Relaxed), Reader::admin());
+        let (generation, reader) = (self.cancels_so_far(), Reader::admin());
         let stored = Arc::clone(&staged.catalog);
         let mut ran = Vec::new();
         let statements = &definitions.statements;

@@ -302,7 +302,7 @@ pub(crate) struct OpenStore {
     /// Committed retention scan progress. Only the holder of the commit lock exchanges it under
     /// this mutex.
     old_event_scan: Mutex<crate::store::Retention>,
-    pub(crate) cancelled: std::sync::atomic::AtomicU64,
+    pub(crate) cancels_so_far: std::sync::atomic::AtomicU64,
     /// A trigger in a save observes explicit cancellation, never shutdown.
     trigger_cancels: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
@@ -384,7 +384,7 @@ impl OpenStore {
 
     pub(crate) fn finish(&self) {
         let mut active = locked(&self.gate.active);
-        self.cancelled.fetch_add(1, Relaxed);
+        self.cancels_so_far.fetch_add(1, Relaxed);
         self.maintenance_signal.stop();
         // A statement dropping the last owner lets the writer go when it ends.
         if !active.contains(&std::thread::current().id()) {
@@ -563,7 +563,7 @@ impl OpenStore {
             held: options.held,
             numbered: Ordered::new(last_committed.commit.0),
             free_pages_target: Default::default(),
-            cancelled: Default::default(),
+            cancels_so_far: Default::default(),
             trigger_cancels: Default::default(),
             transactions: Arc::default(),
             memory_limit_at_open: ceiling,

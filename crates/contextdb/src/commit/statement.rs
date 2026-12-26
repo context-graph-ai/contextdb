@@ -293,19 +293,22 @@ impl OpenStore {
         Ok(())
     }
 
-    pub(crate) fn cancels(&self, add: u64) -> u64 {
-        if add == 0 {
-            return self.cancelled.load(Relaxed);
-        }
-        self.trigger_cancels.fetch_add(add, Relaxed);
-        self.cancelled.fetch_add(add, Relaxed)
+    /// How often the running statements were cancelled.
+    pub(crate) fn cancels_so_far(&self) -> u64 {
+        self.cancels_so_far.load(Relaxed)
+    }
+
+    /// Cancels every statement that runs now.
+    pub(crate) fn cancel_statements(&self) {
+        self.trigger_cancels.fetch_add(1, Relaxed);
+        self.cancels_so_far.fetch_add(1, Relaxed);
     }
 
     pub(super) fn statement_cancels(&self) -> &std::sync::atomic::AtomicU64 {
         if self.triggers.firing_here() {
             &self.trigger_cancels
         } else {
-            &self.cancelled
+            &self.cancels_so_far
         }
     }
 

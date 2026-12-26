@@ -28,7 +28,7 @@ impl EngineJob for SqlSink {
         let now = system::now_millis(&*open.clock);
         let (_, previous) = choose::commit_header(&view, event, step.memory)?;
         let cause = cause(event, previous);
-        let generation = open.cancels(0);
+        let generation = open.cancels_so_far();
         let mut reads_live = false;
         let mut params = bind(
             (&view, &catalog),

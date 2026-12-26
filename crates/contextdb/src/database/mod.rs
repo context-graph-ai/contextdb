@@ -120,7 +120,7 @@ impl Access {
     }
     fn enter(&self) -> Result<Statement<'_>> {
         match self {
-            Self::Owner(owner) => Ok(Statement::Owner(&owner.0, owner.0.open.cancels(0))),
+            Self::Owner(owner) => Ok(Statement::Owner(&owner.0, owner.0.open.cancels_so_far())),
             Self::Sink(gate, writer) => {
                 let held = gate.enter(false)?;
                 let writer = writer.upgrade().ok_or_else(|| Error::StoreClosed {
@@ -615,7 +615,7 @@ impl<A> Database<A> {
     /// Cancels the statements and background runs under way. Later ones can run.
     pub fn cancel(&self) {
         if let Ok(open) = self.inner.writer.enter() {
-            open.cancels(1);
+            open.cancel_statements();
             open.maintenance_signal.changed();
         }
     }
