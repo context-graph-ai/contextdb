@@ -7,19 +7,19 @@
 //!   large values kept beside it load. Each index it calls for an entry in is counted.
 //! - A version of a row belongs to a declared table and has no undeclared cells either.
 //! - An index entry points at a row that exists, and that row gives back the same entry. A
-//!   kept count over the index checks each of its groups as the index's entries go by.
+//!   maintained count over the index checks each of its groups as the index's entries go by.
 //! - A schedule's cursor belongs to a declared schedule.
-//! - A sink's pending delivery comes before the sink's next event and names a kept event that
+//! - A sink's pending delivery comes before the sink's next event and names a saved event that
 //!   routes to that sink by that route.
 //! - A vector record agrees with its column (`vector::verify_record`).
 //! - The saved events' indexes rise inside a commit and every retained commit ends with its
-//!   summary. Retention can leave gaps between kept events. A purged event's tombstone keeps
-//!   its place. The large body of a kept event loads from its slices.
+//!   summary. Retention can leave gaps between saved events. A purged event's tombstone keeps
+//!   its place. The large body of a saved event loads from its slices.
 //!
 //! After the walk it checks the totals: the saved events against the store's oldest-event mark
 //! and its count of their bytes, each sink's waiting deliveries and bytes against the pending
 //! records and the log entries that wait for it, and each table's row count, index
-//! entry counts and kept counts against what the walk met.
+//! entry counts and maintained counts against what the walk met.
 
 use std::collections::BTreeMap;
 use std::ops::Bound::Included;
@@ -55,7 +55,7 @@ pub(crate) fn verify(
 }
 
 /// What the walk keeps as it goes: the report it answers with, and what each table, index,
-/// kept count and vector column has met so far.
+/// maintained count and vector column has met so far.
 struct Walk<'a> {
     view: &'a View,
     catalog: &'a Catalog,
@@ -90,7 +90,7 @@ struct IndexCheck {
     met: u64,
 }
 
-/// What the walk has met of one kept count, whose entries come in key order.
+/// What the walk has met of one maintained count, whose entries come in key order.
 struct CountCheck {
     /// The group being met.
     group: Key,
@@ -104,7 +104,7 @@ struct CountCheck {
 
 impl<'a> Walk<'a> {
     /// Sets up the walk: a line of the report for each table, and a place for what each index,
-    /// kept count and vector column meets. The owners of each vector column's partitions are
+    /// maintained count and vector column meets. The owners of each vector column's partitions are
     /// read first, for its records to be checked against.
     fn start(view: &'a View, catalog: &'a Catalog, quota: &'a Quota) -> Result<Self> {
         let tables = catalog.tables();
@@ -249,7 +249,7 @@ impl<'a> Walk<'a> {
     }
 
     /// An index entry: it points at a row that exists, and that row gives back the same entry,
-    /// its key and its cut alike. Each kept count over the index then moves on by the entry.
+    /// its key and its cut alike. Each maintained count over the index then moves on by the entry.
     fn index(
         &mut self,
         id: IndexId,
@@ -296,8 +296,8 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Moves a kept count on by one entry of its index, which is in `group`. Entries come in key
-    /// order, so the rows of one group come together. When a new group starts, the group
+    /// Moves a maintained count on by one entry of its index, which is in `group`. Entries come in
+    /// key order, so the rows of one group come together. When a new group starts, the group
     /// before it must be kept with its number of rows.
     fn count_entry(&mut self, id: CountId, group: Key) -> Result<()> {
         let check = self
@@ -371,7 +371,8 @@ impl<'a> Walk<'a> {
     }
 
     /// One table's totals: its row count is the rows met, each index has as many entries as its
-    /// rows call for, and each kept count has a record for every group, the last one included.
+    /// rows call for, and each maintained count has a record for every group, the last one
+    /// included.
     fn table_totals(&self, at: usize, table: &Table) -> Result<()> {
         let view = self.view;
         if self.row_counts[at] != view.row_count(table.id)? {
@@ -398,7 +399,7 @@ impl<'a> Walk<'a> {
     }
 
     /// A sink's place, met before its pending deliveries: the sink is declared, and each of its
-    /// pending deliveries comes before the next event and names a kept event that routes to the
+    /// pending deliveries comes before the next event and names a saved event that routes to the
     /// sink by its route.
     fn sink(&mut self, record: SinkRecord<'_>) -> Result<()> {
         let view = self.view;
@@ -522,7 +523,7 @@ impl EventsMet {
     }
 
     /// Checks the events met against what the store counts of them: the first is the oldest
-    /// kept, the last ends its commit, and their bytes are the bill. With none kept, the bill
+    /// saved, the last ends its commit, and their bytes are the bill. With none saved, the bill
     /// is zero.
     fn check_totals(&self, view: &View) -> Result<()> {
         let oldest = view.oldest_event_mark()?;
@@ -543,7 +544,7 @@ impl EventsMet {
     }
 }
 
-/// Checks that the kept count `id` keeps the group `key` with `rows` rows.
+/// Checks that the maintained count `id` keeps the group `key` with `rows` rows.
 fn check_group_count(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
     let mut found = view.maintained_count_groups(id, Included(key), Included(key))?;
     if found.next().transpose()?.is_none_or(|(_, n)| n != rows) {
