@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::expression::{Bindings, Scalar, Scope, refused, scalar, unbound};
+use super::expression::{Bindings, Scalar, Scope, cast, refused, scalar, type_of, unbound};
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, UnaryOp};
 use crate::types::ColumnType::{Integer, Json, Real, Timestamp, Uuid, Vector};
@@ -104,19 +104,17 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
         Expr::Parameter(name) if scope.open.contains(name) => None,
         Expr::Parameter(name) if !params.contains_key(name) => return Err(unbound(name)),
         Expr::Parameter(_) if unknown_text(expr) => Some(ColumnType::Text),
-        Expr::Literal(_) | Expr::Parameter(_) => {
-            match constant(expr, params).unwrap_or(&Value::Null) {
-                Value::Null => None,
-                Value::Bool(_) => Some(ColumnType::Boolean),
-                Value::Int64(_) => Some(Integer),
-                Value::Float64(_) => Some(Real),
-                Value::Text(_) => Some(ColumnType::Text),
-                Value::Uuid(_) => Some(ColumnType::Uuid),
-                Value::Timestamp(_) => Some(ColumnType::Timestamp),
-                Value::Json(_) => Some(ColumnType::Json),
-                Value::Vector(vector) => Some(ColumnType::Vector(vector.len())),
-                Value::TxId(_) => Some(ColumnType::TxId),
+        Expr::Literal(_) | Expr::Parameter(_) => constant(expr, params).and_then(type_of),
+        Expr::Cast { expr, to } => {
+            match kind(expr)? {
+                None | Some(ColumnType::Text | Uuid) => {}
+                Some(from) => return Err(Error::CannotCast { from, to: *to }),
             }
+            // A constant is read here, so that a text that is no UUID needs no row to be refused.
+            if let Some(value) = constant(expr, params).filter(|_| !unknown_text(expr)) {
+                cast(value, *to)?;
+            }
+            Some(*to)
         }
         Expr::BinaryOp { left, op, right } => {
             let (width, equality) = (side(left)?.len(), matches!(op, BinOp::Eq | BinOp::Neq));
@@ -146,6 +144,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
             let args = args.iter().map(infer).collect::<Result<Vec<_>>>()?;
             match scalar {
                 Scalar::Now => Some(ColumnType::Timestamp),
+                Scalar::Uuidv7 => Some(ColumnType::Uuid),
                 _ if args.contains(&Deferred) => return Ok(Deferred),
                 Scalar::Arithmetic(_) if args.contains(&Bound(Some(Real))) => Some(Real),
                 Scalar::Arithmetic(_) => {

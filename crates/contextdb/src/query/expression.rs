@@ -15,8 +15,8 @@ use crate::schema::Table;
 use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
 use crate::sql::{Expr, Plan, holds};
 use crate::types::{
-    ColumnDef, ColumnType, Error, Result, Value, excerpt, heap_bytes, json_bytes, timestamp_millis,
-    vector_numbers,
+    ColumnDef, ColumnType, Error, Result, Uuid, Value, excerpt, heap_bytes, json_bytes,
+    timestamp_millis, vector_numbers,
 };
 
 #[cfg(test)]
@@ -397,6 +397,7 @@ fn worked<'a>(
                 arithmetic(op, &*value(left)?, &*value(right)?)?
             }
             (Some(Scalar::Now), []) => Value::Timestamp(ctx.now),
+            (Some(Scalar::Uuidv7), []) => Value::Uuid(crate::system::new_row_id(ctx.now)),
             (Some(Scalar::Coalesce), args) => {
                 for arg in args {
                     let first = value(arg)?;
@@ -491,6 +492,7 @@ fn worked<'a>(
                 _ => Value::Null,
             }
         }
+        Expr::Cast { expr, to } => cast(&*value(expr)?, *to)?,
         Expr::Field { json, key, as_text } => {
             let (json, key) = (value(json)?, value(key)?);
             let field = match (json.as_ref(), key.as_ref()) {
@@ -657,6 +659,39 @@ fn compared(
     })
 }
 
+/// The type of a value, or `None` for NULL, which is of any.
+pub(super) fn type_of(value: &Value) -> Option<ColumnType> {
+    Some(match value {
+        Value::Null => return None,
+        Value::Bool(_) => ColumnType::Boolean,
+        Value::Int64(_) => ColumnType::Integer,
+        Value::Float64(_) => ColumnType::Real,
+        Value::Text(_) => ColumnType::Text,
+        Value::Uuid(_) => ColumnType::Uuid,
+        Value::Timestamp(_) => ColumnType::Timestamp,
+        Value::Json(_) => ColumnType::Json,
+        Value::Vector(vector) => ColumnType::Vector(vector.len()),
+        Value::TxId(_) => ColumnType::TxId,
+    })
+}
+
+/// The value as one of the type `to`: NULL stays NULL, and what `to` does not take is refused.
+pub(super) fn cast(value: &Value, to: ColumnType) -> Result<Value> {
+    match (value, to) {
+        (Value::Uuid(id), ColumnType::Uuid) => Ok(Value::Uuid(*id)),
+        (Value::Text(text), ColumnType::Uuid) => match Uuid::parse_str(text) {
+            Ok(id) => Ok(Value::Uuid(id)),
+            Err(_) => Err(Error::InvalidUuid {
+                text: excerpt(text),
+            }),
+        },
+        _ => match type_of(value) {
+            Some(from) => Err(Error::CannotCast { from, to }),
+            None => Ok(Value::Null),
+        },
+    }
+}
+
 /// The most memory the value of an expression can take outside its own cell. It is known
 /// before the expression is worked out, so the memory is asked for before the value is made.
 pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalContext) -> u64 {
@@ -727,10 +762,12 @@ pub(super) fn of_values(error: &Error) -> bool {
         Error::Raised { .. }
             | Error::AggregateMisplaced { .. }
             | Error::ArithmeticNeedsNumbers
+            | Error::CannotCast { .. }
             | Error::DistanceNeedsVectors
             | Error::DivisionByZero
             | Error::FunctionNotSupported { .. }
             | Error::IntegerOutOfRange
+            | Error::InvalidUuid { .. }
             | Error::NegateNeedsNumber
             | Error::ParameterNotBound { .. }
             | Error::RemainderOfReal
@@ -756,6 +793,8 @@ pub(super) fn refused(name: &str) -> Error {
 pub(super) enum Scalar {
     Arithmetic(Arithmetic),
     Now,
+    /// A new id at each call.
+    Uuidv7,
     /// The first of its values that is not NULL.
     Coalesce,
 }
@@ -780,6 +819,7 @@ pub(super) fn scalar(name: &str) -> Option<Scalar> {
         ("__div", Scalar::Arithmetic(Arithmetic::Div)),
         ("__mod", Scalar::Arithmetic(Arithmetic::Rem)),
         ("now", Scalar::Now),
+        ("uuidv7", Scalar::Uuidv7),
         ("coalesce", Scalar::Coalesce),
     ]
     .into_iter()

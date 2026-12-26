@@ -68,6 +68,8 @@ pub(super) fn infallible(expr: &Expr) -> bool {
         Expr::FunctionCall { name, args } if matches!(scalar(name), Some(Scalar::Coalesce)) => {
             args.iter().all(infallible)
         }
+        // Binding has read a constant that is cast.
+        Expr::Cast { expr, .. } => matches!(**expr, Expr::Literal(_) | Expr::Parameter(_)),
         _ => false,
     }
 }
@@ -102,13 +104,25 @@ pub(super) fn infallible_predicate(expr: &Expr, scope: &Scope, ctx: &EvalContext
     }
 }
 
+/// Whether `expr` casts a column or a field of one: nothing but the text can refuse it.
+pub(super) fn casts_a_text(expr: &Expr) -> bool {
+    fn field(expr: &Expr) -> bool {
+        match expr {
+            Expr::Field { json, key, .. } => field(json) && infallible(key),
+            _ => infallible(expr),
+        }
+    }
+    matches!(expr, Expr::Cast { expr, .. } if field(expr))
+}
+
 /// Whether two keys a join meets by equality can be precomputed and found by their bytes as SQL
-/// finds them: both are safe to evaluate on every row and proven of one type, so eager
-/// evaluation cannot raise and no value the lookup passes over is one SQL calls equal or refuses
-/// to compare.
+/// finds them: only a cast can refuse either, which the join leaves to the pairs, and both are
+/// proven of one type, so no value the lookup passes over is one SQL calls equal or refuses to
+/// compare.
 pub(super) fn meet_on_disk(left: &Expr, right: &Expr, scope: &Scope, ctx: &EvalContext) -> bool {
-    infallible(left)
-        && infallible(right)
+    let read = |key| infallible(key) || casts_a_text(key);
+    read(left)
+        && read(right)
         && proven(left, scope, ctx).is_some_and(|of| proven(right, scope, ctx) == Some(of))
 }
 

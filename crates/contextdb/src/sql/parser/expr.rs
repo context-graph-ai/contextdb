@@ -9,7 +9,7 @@ use super::{
     MAX_EXPR_NESTING, Pair, Rule, child, depth_error, direction, has, ident, number, select, string,
 };
 use crate::sql::ast::*;
-use crate::types::{Error, Result, Value};
+use crate::types::{ColumnType, Error, Result, Value, excerpt};
 
 pub(super) fn expr(pair: Pair<'_>) -> Result<Expr> {
     // `[NOT] comparison {AND | OR [NOT] comparison}`. AND binds tighter than OR: `all` gathers
@@ -206,7 +206,7 @@ fn arithmetic(op: &str, left: Expr, right: Expr) -> Result<Expr> {
     })
 }
 
-/// `{-} primary {(+ | - | * | / | %) {-} primary}`, read left to right with `*`, `/` and `%` binding
+/// `{-} primary {::type} {(+ | - | * | / | %) {-} primary {::type}}`, read left to right with `*`, `/` and `%` binding
 /// tighter; a rank formula's sum the same way.
 pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
     // `sum` is everything before the last `+` or `-`, with that operator; `product` is the run
@@ -218,7 +218,8 @@ pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
         Some((left, op)) => arithmetic(op, left, right),
         None => Ok(right),
     };
-    for part in pair.into_inner() {
+    let mut parts = pair.into_inner().peekable();
+    while let Some(part) = parts.next() {
         match part.as_rule() {
             Rule::unary_minus => minuses += 1,
             Rule::math_op | Rule::formula_op => {
@@ -241,6 +242,9 @@ pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
                 } else {
                     primary_expr(part)?
                 };
+                while let Some(to) = parts.next_if(|next| next.as_rule() == Rule::cast_type) {
+                    operand = cast(operand, &to)?;
+                }
                 for _ in 0..signs {
                     operand = negated(operand)?;
                 }
@@ -249,6 +253,17 @@ pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
         }
     }
     combine(sum, product.expect("an operand").0)
+}
+
+/// `expr` as a value of the type `to` names. Each `::` of a chain nests one deeper, so the depth
+/// is checked as it grows.
+fn cast(expr: Expr, to: &Pair<'_>) -> Result<Expr> {
+    if !to.as_str().eq_ignore_ascii_case("UUID") {
+        let what = format!("CAST to {}", excerpt(to.as_str().to_ascii_uppercase()));
+        return Err(Error::NotSupported { what });
+    }
+    let (expr, to) = (Box::new(expr), ColumnType::Uuid);
+    within_limit(Expr::Cast { expr, to })
 }
 
 /// Folds a minus into a numeric literal, including for DEFAULT.
@@ -289,6 +304,11 @@ fn primary_expr(primary: Pair<'_>) -> Result<Expr> {
         Rule::exists => Err(Error::ExistsNotSupported),
         Rule::scalar_select => {
             subquery(primary.into_inner().next().expect("a SELECT")).map(Expr::Subquery)
+        }
+        Rule::cast => {
+            let mut parts = primary.into_inner();
+            let operand = expr(parts.next().expect("an operand"))?;
+            cast(operand, &parts.last().expect("a type"))
         }
         Rule::function_call => function_call(primary),
         Rule::column_ref | Rule::braced => Ok(column_ref(primary)),
@@ -391,6 +411,6 @@ fn row_number(name: &str, args: &[Expr], over: Pair<'_>) -> Result<Expr> {
         });
     }
     Err(Error::WindowFunctionNotSupported {
-        function: crate::types::excerpt(name.to_ascii_uppercase()),
+        function: excerpt(name.to_ascii_uppercase()),
     })
 }

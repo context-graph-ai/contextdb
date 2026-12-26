@@ -18,7 +18,7 @@ redb = { package = "contextdb-redb", git = "https://github.com/context-graph-ai/
 serde = { version = "1", features = ["derive"] }
 # Numbers in a stored JSON value are read back exactly as they were written.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [features]
 test-util = []
