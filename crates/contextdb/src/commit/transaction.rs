@@ -54,6 +54,19 @@ impl OpenTransaction {
     }
 }
 
+/// Begins a statement that commits on its own. The statement decides whether its changes are
+/// held in memory or written in parts. The statement of a SQL sink begins here too.
+pub(crate) fn begin_statement<'a>(
+    guard: Guard<'a>,
+    plan: &Plan,
+    reader: &query::Reader,
+) -> Result<StagedUnderLock<'a>> {
+    match plan {
+        Plan::Insert(_) => guard.begin_staging_in_memory(reader),
+        _ => guard.begin_writing_in_parts(reader),
+    }
+}
+
 impl<'a> Guard<'a> {
     pub(crate) fn save_schedule(self, schedule: &str, transaction: OpenTransaction) -> Result<()> {
         let next = transaction.next.unwrap();

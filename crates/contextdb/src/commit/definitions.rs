@@ -120,7 +120,7 @@ impl OpenStore {
     /// the disk and committed as a user's commit with the host as its principal. They were
     /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
     pub(super) fn define(&self, guard: Guard<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
-        let mut stage = guard.stage(true, &Reader::admin())?;
+        let mut stage = guard.begin_writing_in_parts(&Reader::admin())?;
         let result = self.stage_definitions(&definitions, &mut stage.staged, false);
         let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
         stage.staged.plug_in_approved = true;

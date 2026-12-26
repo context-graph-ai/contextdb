@@ -899,7 +899,7 @@ impl<A> Database<A> {
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
                 let guard = open.acquire_commit_lock_with_room(&admit)?;
-                let mut staged = guard.stage_plan(&plan, reader)?;
+                let mut staged = crate::commit::begin_statement(guard, &plan, reader)?;
                 staged.alone(alone.is_some());
                 let quota = staged.quota.clone();
                 let selection = match &plan {

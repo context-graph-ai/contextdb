@@ -37,9 +37,8 @@ impl EngineJob for SqlSink {
             step.memory,
             &mut reads_live,
         );
-        let mut staged = open
-            .acquire_commit_lock_for_job()?
-            .stage_plan(&function.plan, &Reader::admin())?;
+        let guard = open.acquire_commit_lock_for_job()?;
+        let mut staged = begin_statement(guard, &function.plan, &Reader::admin())?;
         let changes = staged.work().changes;
         let Some(mut position) = current(changes, &snapshot, name, place)? else {
             return Ok(step.go_on(Saved::Overtaken, 0));

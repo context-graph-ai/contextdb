@@ -29,7 +29,7 @@ pub(crate) use staged::{
     CatalogEffect, Declaration, Erasure, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
 };
 pub(crate) use state::{CommittedState, KeptCommittedState};
-pub(crate) use transaction::CommitKind;
+pub(crate) use transaction::{CommitKind, begin_statement};
 pub use triggers::InSave;
 pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, is_in_callback};
 

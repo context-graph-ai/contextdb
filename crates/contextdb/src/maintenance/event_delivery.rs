@@ -6,7 +6,7 @@ use super::{
 use crate::{
     commit::{
         CommitKind::{Bookkeeping, Reaction},
-        CommittedState, OpenStore,
+        CommittedState, OpenStore, begin_statement,
     },
     events::{self, CallOut, SinkAnswer, SinkResponse},
     memory::Lease,

@@ -192,7 +192,7 @@ pub(super) fn commit_bookkeeping(
 ) -> Result<()> {
     let mut staged = open
         .acquire_commit_lock()?
-        .stage(true, &crate::query::Reader::admin())?;
+        .begin_writing_in_parts(&crate::query::Reader::admin())?;
     let work = staged.work();
     let result = stage(work.changes, work.catalog);
     if let Some((sink, SinkMovement::Seek)) = moved {

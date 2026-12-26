@@ -161,32 +161,29 @@ impl<'a> Guard<'a> {
         })
     }
 
-    /// Begins a planned statement, keeping INSERT's row changes in memory for upserts
-    /// and for dispatching triggers on the resulting operations.
-    pub(crate) fn stage_plan(
+    /// Begins for `reader`, holding every change in memory: upserts and triggers read the rows
+    /// again.
+    pub(crate) fn begin_staging_in_memory(
         self,
-        plan: &Plan,
         reader: &query::Reader,
     ) -> Result<StagedUnderLock<'a>> {
-        self.stage(!matches!(plan, Plan::Insert(_)), reader)
-    }
-
-    /// A statement's transaction begun under the commit lock for `reader`, numbered before it runs,
-    /// and written through when `through` says so.
-    pub(crate) fn stage(
-        self,
-        through: bool,
-        reader: &query::Reader,
-    ) -> Result<StagedUnderLock<'a>> {
-        let mut stage = self.begin()?;
-        let (open, staged) = (stage.guard.open, &mut stage.staged);
+        let mut begun = self.begin()?;
+        let (open, staged) = (begun.guard.open, &mut begun.staged);
         staged.number = open.next_transaction_number(staged.changes.base())?;
         staged.reader = reader.clone();
         staged.changes.set_number(staged.number);
-        if through {
-            open.store.through(&mut staged.changes);
-        }
-        Ok(stage)
+        Ok(begun)
+    }
+
+    /// Begins for `reader`, writing the changes into the data file in parts, unseen until the
+    /// commit: they may not fit in memory.
+    pub(crate) fn begin_writing_in_parts(
+        self,
+        reader: &query::Reader,
+    ) -> Result<StagedUnderLock<'a>> {
+        let mut begun = self.begin_staging_in_memory(reader)?;
+        begun.guard.open.store.through(&mut begun.staged.changes);
+        Ok(begun)
     }
 }
 
