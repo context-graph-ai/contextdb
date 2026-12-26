@@ -41,7 +41,7 @@ impl OpenStore {
     pub(crate) fn plugin(&self) -> &dyn DatabasePlugin {
         self.plugin.as_deref().unwrap_or(&CorePlugin)
     }
-    pub(crate) fn tell_plug_in_commit_failed(&self, staged: &Staged, error: &Error) {
+    pub(super) fn tell_plug_in_commit_failed(&self, staged: &Staged, error: &Error) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.call_plug_in(|plugin| plugin.commit_failed(&staged.changes, staged.source, error))
         }));

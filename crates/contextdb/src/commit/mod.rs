@@ -30,7 +30,8 @@ pub(crate) use state::{CommittedState, KeptCommittedState};
 pub(crate) use statement::{Text, execute_in_own_transaction, execute_in_transaction};
 pub(crate) use transaction::{CommitKind, begin_statement, begin_transaction};
 pub use triggers::InSave;
-pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, is_in_callback};
+use triggers::fire;
+pub(crate) use triggers::{ScheduleAnswer, Triggers, is_in_callback};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use crate::types::excerpt;
@@ -309,8 +310,6 @@ pub(crate) struct OpenStore {
     /// The last field, so that the view above is dropped before the folder is let go.
     pub(crate) store: Store,
 }
-
-impl Staged {}
 
 /// The close hook, run once by whichever close takes it first: `OpenStore::close`, or the drop of a
 /// store let go otherwise, whose result is ignored.

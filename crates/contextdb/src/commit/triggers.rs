@@ -79,7 +79,7 @@ impl Triggers {
 
     /// Checks the Rust code needed to declare a trigger or callback schedule.
     /// SQL triggers and event schedules require no registration.
-    pub(crate) fn require_callback(&self, declared: &NamedDeclaration) -> Result<()> {
+    pub(super) fn require_callback(&self, declared: &NamedDeclaration) -> Result<()> {
         match declared {
             NamedDeclaration::Trigger(trigger) if trigger.trigger_type == TriggerType::Callback => {
                 self.trigger_callback(&trigger.name).map(|_| ())
@@ -113,7 +113,7 @@ impl Triggers {
         matches!(&*locked(&self.firing), Some((on, ..)) if *on == std::thread::current().id())
     }
 
-    pub(crate) fn firing_elsewhere(&self) -> Option<String> {
+    pub(super) fn firing_elsewhere(&self) -> Option<String> {
         let here = std::thread::current().id();
         let on = locked(&self.firing).clone();
         on.filter(|on| on.0 != here).map(|on| on.1)
@@ -364,7 +364,7 @@ struct Dispatch<'c> {
 /// let go when it returns. The statement's answer is thrown away. Its refusal refuses the write
 /// with `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it
 /// is. The rows it wrote fire triggers one level deeper.
-pub(crate) fn fire(open: &OpenStore, staged: &mut Staged) -> Result<()> {
+pub(super) fn fire(open: &OpenStore, staged: &mut Staged) -> Result<()> {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
     let fires = |op| {
         changes.changed_tables().any(|table| {

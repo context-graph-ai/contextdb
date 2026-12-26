@@ -10,10 +10,10 @@ use NamedDeclaration::Sink;
 
 /// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
 /// CASCADE` dropped, and what it did to the catalog.
-pub(super) struct DeclarationResult {
-    pub(super) catalog: Catalog,
-    pub(super) dropped: Vec<String>,
-    pub(super) effect: CatalogEffect,
+struct DeclarationResult {
+    catalog: Catalog,
+    dropped: Vec<String>,
+    effect: CatalogEffect,
 }
 
 impl OpenStore {
@@ -219,7 +219,7 @@ impl OpenStore {
     /// Stages one declaration, with the entries of each index and the records of each kept
     /// count it makes for the rows already there. Returns the tables as they will be, the names
     /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and what it did to the catalog.
-    pub(super) fn stage_declaration(
+    fn stage_declaration(
         plan: &Plan,
         catalog: &Catalog,
         changes: &mut ChangeSet,
@@ -348,7 +348,7 @@ impl OpenStore {
 
 /// The new sink when this write changes its delivery kind. Use the final declaration of
 /// the whole write, or the replacement itself when admitting a single statement.
-pub(super) fn sink_with_changed_kind<'a>(
+fn sink_with_changed_kind<'a>(
     stored: &Catalog,
     plan: &'a Plan,
     catalog: Option<&'a Catalog>,

@@ -151,7 +151,7 @@ impl<'a> StagedUnderLock<'a> {
 
     /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
     /// the commit left them. Both are measured while no reader can start.
-    pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
+    pub(super) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
         let to_store = OpenStore::commit_measuring_disk;
         let saved = self.save_or_roll_back(Ok(()), CommitKind::User, to_store);
         saved.map_err(Refusal::into_error)?.1.finish_commit()

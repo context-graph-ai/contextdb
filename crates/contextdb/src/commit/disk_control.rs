@@ -101,7 +101,7 @@ impl OpenStore {
     /// oldest saved events, in commits of their own, while the disk is short of room or events
     /// are past retention, and then returns the commit lock to the caller for the write. If there
     /// is still no room, the writer waits outside the commit lock while a job can free space.
-    pub(crate) fn acquire_commit_lock_with_room(
+    pub(super) fn acquire_commit_lock_with_room(
         &self,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Guard<'_>> {
@@ -434,7 +434,7 @@ impl Guard<'_> {
     /// Deletes the oldest saved events under this lock while the disk is short of room or the
     /// log is past its retention limits. Refuses a remaining shortage at once, without waiting for
     /// maintenance, and otherwise answers this same lock.
-    pub(crate) fn make_room_without_waiting(self) -> Result<Self> {
+    pub(super) fn make_room_without_waiting(self) -> Result<Self> {
         let open = self.open;
         match open.delete_old_events_before_write(&self)? {
             None => Ok(self),

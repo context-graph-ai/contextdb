@@ -145,7 +145,7 @@ impl<'a> Guard<'a> {
 
     /// Begins for `reader`, holding every change in memory: upserts and triggers read the rows
     /// again.
-    pub(crate) fn begin_staging_in_memory(
+    pub(super) fn begin_staging_in_memory(
         self,
         reader: &query::Reader,
     ) -> Result<StagedUnderLock<'a>> {
