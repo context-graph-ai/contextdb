@@ -3,7 +3,7 @@
 use super::expression::{EvalContext, Scope};
 use super::filter::{self, Columns, Reading, pins};
 use super::row_visibility::Reader;
-use crate::schema::{Table, render};
+use crate::schema::{Table, count_index, render};
 use crate::sql::Expr;
 use crate::store::{Key, Read};
 use crate::types::{Result, SortDirection, Value};
@@ -66,7 +66,7 @@ pub(crate) fn count_without_rows(
             });
         }
     }
-    ctx.say(|| undeclared(table, &names(table, pins.iter().map(|pin| pin.0))));
+    say_undeclared(table, ctx, pins.iter().map(|pin| pin.0));
     Ok(None)
 }
 
@@ -102,9 +102,21 @@ pub(super) fn used(table: &Table, columns: &[(usize, SortDirection)]) -> String 
     PlanLine::CountUsed { columns }.to_string()
 }
 
-/// The line of an explanation for a count that no kept count answers: the statement that would
-/// declare one with the columns `wanted`, beside the lists the table keeps already.
-pub(super) fn undeclared(table: &Table, wanted: &str) -> String {
+/// Says, for a count that no kept count answers, the statement that would declare one over the
+/// columns `wanted`, beside the lists the table keeps already; nothing where it would be refused.
+pub(super) fn say_undeclared(
+    table: &Table,
+    ctx: &EvalContext,
+    wanted: impl Iterator<Item = usize> + Clone,
+) {
+    if ctx.said.is_none() {
+        return;
+    }
+    let name = |at: usize| (table.meta.columns[at].name.clone(), SortDirection::Asc);
+    let list: Vec<_> = wanted.clone().map(name).collect();
+    if count_index(&table.name, &table.meta, &list).is_err() {
+        return;
+    }
     let kept = table.rules.counts.iter().map(|count| {
         let columns = names(
             table,
@@ -114,7 +126,7 @@ pub(super) fn undeclared(table: &Table, wanted: &str) -> String {
     });
     let line = PlanLine::CountNotDeclared {
         table: render::name(&table.name),
-        lists: format!("{}({wanted})", kept.collect::<String>()),
+        lists: format!("{}({})", kept.collect::<String>(), names(table, wanted)),
     };
-    line.to_string()
+    ctx.say(|| line.to_string());
 }
