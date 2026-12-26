@@ -66,12 +66,12 @@ pub(super) fn plus(read: &dyn Read, count: u64, more: u64) -> Result<u64> {
 
 /// The totals of the columns a commit changed, to publish after the storage commit, and
 /// whether a build became due.
-pub(crate) struct Committed {
+pub(crate) struct StagedTotals {
     pub totals: Totals,
     pub wake: bool,
 }
 
-impl Committed {
+impl StagedTotals {
     /// A declaration can stage a new column's vectors before any commit passes run.
     pub(crate) fn include_new_columns(
         &mut self,
@@ -131,12 +131,12 @@ struct Count {
 /// newest moment and every other rule has passed. Refuses with `VectorPartitionLimitExceeded`
 /// when a column would end the commit with more partitions than it may have, and stages
 /// nothing for a change set that staged no row.
-pub(crate) fn track_unindexed(
+pub(crate) fn stage_records(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     quota: &Quota,
     before: &Totals,
-) -> Result<Committed> {
+) -> Result<StagedTotals> {
     let mut held = quota.lease(0, "transaction")?;
     let moves = moves(changes, catalog, &mut held)?;
     apply_moves(changes, catalog, quota, before, moves, held)
@@ -211,8 +211,8 @@ fn apply_moves<S: AsRef<[u8]>>(
     before: &Totals,
     moves: Vec<Move<S>>,
     mut held: Lease,
-) -> Result<Committed> {
-    let mut result = Committed {
+) -> Result<StagedTotals> {
+    let mut result = StagedTotals {
         totals: Totals::default(),
         wake: false,
     };

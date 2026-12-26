@@ -522,7 +522,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 let cells = [id, n, Value::Vector(gathered(2))].map(Cell::Here).to_vec();
                 changes.put_row(table, key, cells, Vec::new(), true, true)?;
                 let totals = super::super::Totals::load(changes.base(), catalog)?;
-                track_unindexed(changes, catalog, quota, &totals).map(drop)
+                stage_records(changes, catalog, quota, &totals).map(drop)
             };
             vec![
                 ("a write", staged(&store, &quota, write)),

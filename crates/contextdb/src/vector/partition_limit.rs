@@ -17,7 +17,7 @@ use crate::types::{Damage, Error, Result, Value};
 ///
 /// It is kept in step with the staged rows, row by row, and is exact for the moment the
 /// transaction began at together with what the transaction has staged. A partition that
-/// another transaction commits meanwhile is not seen here: [`super::track_unindexed`] counts again
+/// another transaction commits meanwhile is not seen here: [`super::stage_records`] counts again
 /// inside the commit function, over the newest moment.
 pub(crate) struct PartitionLimit {
     /// Vectors under each key tuple a statement has touched: what the committed moment has

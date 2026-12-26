@@ -49,4 +49,4 @@ pub(crate) use partition_limit::PartitionLimit;
 pub(crate) use purge::{erase, for_each_departed_key};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
 pub(crate) use ungrouped_blocks::{seal, waiting_partition};
-pub(crate) use write::{Committed, Totals, fill_default, track_unindexed};
+pub(crate) use write::{StagedTotals, Totals, fill_default, stage_records};

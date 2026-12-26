@@ -338,7 +338,7 @@ pub(crate) enum Staging {
 pub(crate) struct Work<'a> {
     pub(crate) changes: &'a mut ChangeSet,
     pub(crate) catalog: &'a mut Arc<Catalog>,
-    pub(crate) passes: &'a mut Option<vector::Committed>,
+    pub(crate) passes: &'a mut Option<vector::StagedTotals>,
     pub(crate) partitions: &'a mut PartitionLimit,
     pub(crate) erasing: &'a mut Erasure,
     pub(crate) counted: &'a mut u64,
@@ -377,7 +377,7 @@ impl Staged {
 pub(crate) struct Staged {
     pub(crate) kind: Staging,
     pub(crate) erasing: Erasure,
-    pub(crate) passes: Option<vector::Committed>,
+    pub(crate) passes: Option<vector::StagedTotals>,
     pub(crate) quota: Quota,
     pub(crate) reader: query::Reader,
     pub(crate) changes: ChangeSet,
