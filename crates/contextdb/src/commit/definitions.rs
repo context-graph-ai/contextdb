@@ -7,8 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::transaction::Held;
-use super::{CommitKind, OpenStore, Staged};
+use super::{CommitKind, Held, OpenStore, Staged};
 use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;

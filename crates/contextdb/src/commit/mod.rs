@@ -1,41 +1,35 @@
 //! commit: one store held for writing, what a transaction stages on it, and the one commit
 //! function every write goes through, with the triggers it fires on the way.
 
+mod conflicts;
+mod declarations;
 mod definitions;
 mod disk_control;
-/// Work a committed change may have left.
-pub(crate) const FREED: u32 = 1;
-pub(crate) const OWED: u32 = 64;
-pub(crate) const EXPIRY: u32 = 128;
-pub(crate) const MAKE_ROOM: u32 = 256;
-pub(crate) const SPACE: u32 = 512;
-pub(crate) const VECTORS: u32 = 2;
-pub(crate) const ROUTED: u32 = 4;
-pub(crate) const ROOM: u32 = 8;
-pub(crate) const RETIRE: u32 = 16;
-pub(crate) const REFUSED: u32 = 32;
-
+mod lock;
 mod observers;
-mod declarations;
 mod plugin;
-mod triggers;
-mod transaction;
-mod statement;
-mod settings;
+mod purge;
 mod save;
 mod saved_events;
-mod purge;
-mod write_parts;
-mod conflicts;
+mod settings;
 mod staged;
 mod state;
-mod lock;
+mod statement;
+mod transaction;
+mod triggers;
+mod write_parts;
 pub use crate::events::CommitEvent;
+use declarations::changed_sink;
+use lock::Held;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, active};
+use save::ToStore;
+use settings::memory_ceiling;
+pub(crate) use staged::{CatalogEffect, Declaration, Draft, Erasure, Stage, Staged, Staging, Work};
+pub(crate) use state::Core;
+pub(crate) use transaction::CommitKind;
 pub use triggers::InSave;
 pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
-pub(crate) use transaction::{CommitKind, Draft, Stage};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use crate::types::excerpt;
@@ -59,6 +53,18 @@ pub use crate::types::CommitSource;
 use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Value};
 use crate::vector::{self, Tally};
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
+
+/// Work a committed change may have left.
+pub(crate) const FREED: u32 = 1;
+pub(crate) const OWED: u32 = 64;
+pub(crate) const EXPIRY: u32 = 128;
+pub(crate) const MAKE_ROOM: u32 = 256;
+pub(crate) const SPACE: u32 = 512;
+pub(crate) const VECTORS: u32 = 2;
+pub(crate) const ROUTED: u32 = 4;
+pub(crate) const ROOM: u32 = 8;
+pub(crate) const RETIRE: u32 = 16;
+pub(crate) const REFUSED: u32 = 32;
 
 /// What a host may say when it opens a store for writing.
 ///
@@ -280,7 +286,7 @@ pub(crate) struct OpenStore {
     disk: Mutex<Ceiling>,
     /// The commit lock: held from before a commit looks at the newest moment until it has
     /// replaced it.
-    pub(crate) committing: transaction::Turn,
+    pub(crate) committing: lock::Turn,
     callback_wait: Duration,
     /// What every statement and every transaction begins from. Held to copy it, to replace it
     /// and to read it again after a read that failed, never while a commit goes to the disk.
@@ -301,6 +307,8 @@ pub(crate) struct OpenStore {
     /// The last field, so that the view above is dropped before the folder is let go.
     pub(crate) store: Store,
 }
+
+impl Staged {}
 
 /// The close hook, run once by whichever close takes it first: `OpenStore::close`, or the drop of a
 /// store let go otherwise, whose result is ignored.
@@ -560,7 +568,7 @@ impl OpenStore {
             disk: Mutex::new(disk_started_under),
             quota,
             clock: options.clock.unwrap_or_else(system::machine_clock),
-            committing: transaction::Turn::default(),
+            committing: lock::Turn::default(),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),
             newest: Ordered::new(newest),
             store,

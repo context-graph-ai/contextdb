@@ -104,7 +104,7 @@ impl OpenStore {
     pub(crate) fn writing_turn_after_deleting_old_events(
         &self,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<transaction::Held<'_>> {
+    ) -> Result<Held<'_>> {
         self.checked_writing_turn(&|| Ok((false, check()?)))
             .map(|(held, ())| held)
     }
@@ -114,7 +114,7 @@ impl OpenStore {
     pub(super) fn checked_writing_turn<T>(
         &self,
         check: &dyn Fn() -> Result<(bool, T)>,
-    ) -> Result<(transaction::Held<'_>, T)> {
+    ) -> Result<(Held<'_>, T)> {
         let mut asked = false;
         loop {
             let held = self.turn()?;
@@ -143,7 +143,7 @@ impl OpenStore {
     /// log is past its retention limits. Answers the disk usage when there is still no room.
     pub(super) fn delete_old_events_before_write(
         &self,
-        held: &transaction::Held<'_>,
+        held: &Held<'_>,
     ) -> Result<Option<crate::store::DiskUsage>> {
         let wait = self
             .delete_old_events_until_room(held, Retention::default())?
@@ -197,7 +197,7 @@ impl OpenStore {
     /// saved events remain.
     fn delete_old_events_until_room(
         &self,
-        held: &transaction::Held<'_>,
+        held: &Held<'_>,
         mut scan: Retention,
     ) -> Result<DeletedForRoom> {
         let need = self.extra_room_target.load(Relaxed).max(ROOM_PAGES);
@@ -246,7 +246,7 @@ impl OpenStore {
     /// refused for room (`maintenance/event_delivery/sql.rs`).
     pub(crate) fn delete_old_events_for_missing_room(
         &self,
-        held: &transaction::Held<'_>,
+        held: &Held<'_>,
         missing_pages: Option<NonZeroU64>,
         error: &mut Error,
     ) -> Result<()> {
@@ -271,7 +271,7 @@ impl OpenStore {
     /// when no event can be deleted.
     fn delete_oldest_events(
         &self,
-        held: &transaction::Held<'_>,
+        held: &Held<'_>,
         bytes: u64,
         scan: &mut Retention,
     ) -> Result<u64> {
@@ -289,7 +289,7 @@ impl OpenStore {
     /// deletion. Answers false when there was nothing to delete.
     fn delete_oldest_batch_for_room(
         &self,
-        held: &transaction::Held<'_>,
+        held: &Held<'_>,
         keep: Ceiling,
         scan: &mut Retention,
     ) -> Result<bool> {
@@ -377,7 +377,7 @@ impl OpenStore {
     }
 }
 
-impl transaction::Held<'_> {
+impl Held<'_> {
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
     /// within the age limit, or `keys` events have been read. When every event read must be
     /// kept, the scan moves on to the next `keys` events without writing a commit. When
@@ -436,5 +436,18 @@ fn no_room(usage: crate::store::DiskUsage, help: DiskHelp) -> Error {
         current_bytes: usage.used_bytes,
         limit_bytes: usage.limit_bytes,
         help,
+    }
+}
+
+impl Held<'_> {
+    /// Deletes the oldest saved events under this turn while the disk is short of room or the
+    /// log is past its retention limits. Refuses a remaining shortage at once, without waiting for
+    /// maintenance, and otherwise answers this same turn.
+    pub(crate) fn delete_old_events_without_waiting(self) -> Result<Self> {
+        let open = self.0;
+        match open.delete_old_events_before_write(&self)? {
+            None => Ok(self),
+            Some(usage) => Err(open.no_room_now(usage)?),
+        }
     }
 }

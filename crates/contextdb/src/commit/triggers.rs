@@ -12,10 +12,9 @@ use std::thread::ThreadId;
 use super::{OpenStore, Staged};
 use crate::events::triggers_on;
 use crate::memory::{Lease, Quota};
-use crate::query::{QueryResult, Reader};
+use crate::query::Reader;
 use crate::schema::{Catalog, Function, Table};
 use crate::settings::{CascadeDepthLimit, Setting};
-use crate::sql::Plan;
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
 use crate::system::{locked, ordered};
@@ -172,8 +171,8 @@ pub struct InSave<'s> {
     gate: &'s super::Gate,
     /// The count of cancels when the save that fires the code began; `None` for a schedule.
     begun: Option<u64>,
-    staged: &'s RefCell<Staged>,
-    reader: &'s Reader,
+    pub(super) staged: &'s RefCell<Staged>,
+    pub(super) reader: &'s Reader,
     _here: PhantomData<*const ()>,
 }
 
@@ -275,7 +274,7 @@ impl OpenStore {
     }
 }
 impl InSave<'_> {
-    fn store(&self) -> Result<super::Statement<'_>> {
+    pub(super) fn store(&self) -> Result<super::Statement<'_>> {
         let mut held = self.gate.enter(self.begun.is_some())?;
         held.generation = self.begun.unwrap_or(held.generation);
         Ok(held)

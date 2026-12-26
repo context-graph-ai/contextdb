@@ -25,67 +25,13 @@
 //! ends with the pieces a commit uses: ending a part of a long write, the derived passes, and a
 //! disk limit raised for the commit that saves it.
 
-use super::disk_control::retention_size_ceiling;
+use super::save::StoreCommit;
+use super::staged::Detached;
 use super::*;
-use crate::events;
-use crate::settings::{DiskLimit, EventInlineLimit, EventRetentionAge, EventRetentionSize};
 use crate::sql::ast::NamedDeclaration::Sink;
-use crate::store::{DELETE_BATCH_KEYS, DiskMeasurement, Retention};
-use crate::types::event::{Commit, CommitCause, PrincipalRef};
-use crate::types::excerpt;
-use crate::types::{Principal, SinkDecl};
-use crate::user_texts::DiskHelp;
-
-/// Whose work is being committed and which events it must save.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitKind<'a> {
-    /// A handle's work, stamped with its principal or Host.
-    User,
-    /// Successful callback, saved together with the time of its next run.
-    Run {
-        schedule: &'a str,
-        next: schema::NextDue,
-    },
-    /// A SQL sink's commit answering a saved event, stamped System.
-    Reaction { cause: CommitCause },
-    /// Access refusals saved in the name of the caller whose writes were refused.
-    Refusals { principal: PrincipalRef<'a> },
-    /// A delivery made or passed over for code still connected after the plug-in checks the commit.
-    Admission(&'a str, u64),
-    /// Internal progress. Routed rows still require a summary.
-    Bookkeeping,
-    /// Routed job event, saved even without a listener.
-    Job(crate::types::event::EventType, &'a str, u64),
-}
-
-impl<'a> CommitKind<'a> {
-    /// Who the commit's events say made it: the handle's principal, borrowed, for a user's
-    /// commit (the host for a handle that names no one), and the engine for its own.
-    pub(crate) fn principal(self, reader: &'a query::Reader) -> PrincipalRef<'a> {
-        let principal = reader.principal.as_deref();
-        match self {
-            Self::User => principal.map_or(PrincipalRef::HOST, Principal::as_deref),
-            Self::Refusals { principal } => principal,
-            _ => PrincipalRef::SYSTEM,
-        }
-    }
-}
-
-impl Staged {
-    pub(crate) fn check_rows(&self, overtaken: Option<&View>) -> Result<()> {
-        let (changes, catalog, quota) = (&self.changes, &self.catalog, &self.quota);
-        // A write that has come this far is saved or refused, never cancelled.
-        let work = query::Work::engine(query::Stop::Never);
-        let gateway = work.gateway(catalog);
-        stage::check_at_commit(changes, gateway, overtaken, quota, |each| {
-            if changes.streaming() {
-                stage::written(changes, catalog, quota, each)
-            } else {
-                changes.rows_changed().try_for_each(each)
-            }
-        })
-    }
-}
+use crate::store::DiskMeasurement;
+use crate::types::Principal;
+use crate::types::event::{CommitCause, PrincipalRef};
 
 impl Draft {
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
@@ -204,46 +150,6 @@ impl Stage<'_> {
         Err(held
             .0
             .delete_old_events_after_refusal(&held, staged.release(), error))
-    }
-}
-
-impl Held<'_> {
-    /// Deletes the oldest saved events under this turn while the disk is short of room or the
-    /// log is past its retention limits. Refuses a remaining shortage at once, without waiting for
-    /// maintenance, and otherwise answers this same turn.
-    pub(crate) fn delete_old_events_without_waiting(self) -> Result<Self> {
-        let open = self.0;
-        match open.delete_old_events_before_write(&self)? {
-            None => Ok(self),
-            Some(usage) => Err(open.no_room_now(usage)?),
-        }
-    }
-}
-
-/// A refused write's own error, and the errors of cleaning up after it, each kept apart.
-pub(crate) struct Refusal {
-    /// What refused the write.
-    pub(crate) error: Error,
-    /// Deleting old events for the room the write missed failed with this.
-    pub(crate) deleting_old_events: Option<Box<Error>>,
-}
-
-impl From<Error> for Refusal {
-    fn from(error: Error) -> Self {
-        Self {
-            error,
-            deleting_old_events: None,
-        }
-    }
-}
-
-impl Refusal {
-    /// The error returned to the caller. If cleaning up after the refused write failed, that
-    /// failure is returned, because the store may now be in a worse state than the write's own
-    /// error suggests. Otherwise the write's own error is returned.
-    pub(crate) fn into_error(self) -> Error {
-        self.deleting_old_events
-            .map_or(self.error, |cleanup| *cleanup)
     }
 }
 
@@ -418,6 +324,38 @@ impl OpenStore {
         Ok(Some(Written { event, wake, disk }))
     }
 
+    /// After the plug-in approves the write, checks the table rules for each changed row. If
+    /// the write was rebased, its original snapshot is used to detect concurrent changes.
+    pub(super) fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
+        let (changes, catalog) = (&staged.changes, &staged.catalog);
+        if !staged.declared.is_empty() {
+            let stored = Arc::clone(&ordered(&self.newest).catalog);
+            self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
+        }
+        if !staged.definitions_approved {
+            self.host(|plugin| plugin.before_commit(changes, staged.source))?;
+        }
+        staged.check_rows(overtaken)
+    }
+}
+
+impl Staged {
+    pub(crate) fn check_rows(&self, overtaken: Option<&View>) -> Result<()> {
+        let (changes, catalog, quota) = (&self.changes, &self.catalog, &self.quota);
+        // A write that has come this far is saved or refused, never cancelled.
+        let work = query::Work::engine(query::Stop::Never);
+        let gateway = work.gateway(catalog);
+        stage::check_at_commit(changes, gateway, overtaken, quota, |each| {
+            if changes.streaming() {
+                stage::written(changes, catalog, quota, each)
+            } else {
+                changes.rows_changed().try_for_each(each)
+            }
+        })
+    }
+}
+
+impl OpenStore {
     /// Name the jobs this commit can unblock and record the sinks and tables involved.
     fn jobs_to_wake(&self, staged: &mut Staged, vectors: bool, delivery: bool) -> u32 {
         let mut wake = 0;
@@ -458,20 +396,6 @@ impl OpenStore {
             wake |= RETIRE;
         }
         wake
-    }
-
-    /// After the plug-in approves the write, checks the table rules for each changed row. If
-    /// the write was rebased, its original snapshot is used to detect concurrent changes.
-    fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
-        let (changes, catalog) = (&staged.changes, &staged.catalog);
-        if !staged.declared.is_empty() {
-            let stored = Arc::clone(&ordered(&self.newest).catalog);
-            self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
-        }
-        if !staged.definitions_approved {
-            self.host(|plugin| plugin.before_commit(changes, staged.source))?;
-        }
-        staged.check_rows(overtaken)
     }
 
     /// Finishes a commit once it is written to `data`:
@@ -545,3 +469,64 @@ struct Written {
     disk: Option<DiskMeasurement>,
 }
 
+/// Whose work is being committed and which events it must save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitKind<'a> {
+    /// A handle's work, stamped with its principal or Host.
+    User,
+    /// Successful callback, saved together with the time of its next run.
+    Run {
+        schedule: &'a str,
+        next: schema::NextDue,
+    },
+    /// A SQL sink's commit answering a saved event, stamped System.
+    Reaction { cause: CommitCause },
+    /// Access refusals saved in the name of the caller whose writes were refused.
+    Refusals { principal: PrincipalRef<'a> },
+    /// A delivery made or passed over for code still connected after the plug-in checks the commit.
+    Admission(&'a str, u64),
+    /// Internal progress. Routed rows still require a summary.
+    Bookkeeping,
+    /// Routed job event, saved even without a listener.
+    Job(crate::types::event::EventType, &'a str, u64),
+}
+
+impl<'a> CommitKind<'a> {
+    /// Who the commit's events say made it: the handle's principal, borrowed, for a user's
+    /// commit (the host for a handle that names no one), and the engine for its own.
+    pub(crate) fn principal(self, reader: &'a query::Reader) -> PrincipalRef<'a> {
+        let principal = reader.principal.as_deref();
+        match self {
+            Self::User => principal.map_or(PrincipalRef::HOST, Principal::as_deref),
+            Self::Refusals { principal } => principal,
+            _ => PrincipalRef::SYSTEM,
+        }
+    }
+}
+
+/// A refused write's own error, and the errors of cleaning up after it, each kept apart.
+pub(crate) struct Refusal {
+    /// What refused the write.
+    pub(crate) error: Error,
+    /// Deleting old events for the room the write missed failed with this.
+    pub(crate) deleting_old_events: Option<Box<Error>>,
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            deleting_old_events: None,
+        }
+    }
+}
+
+impl Refusal {
+    /// The error returned to the caller. If cleaning up after the refused write failed, that
+    /// failure is returned, because the store may now be in a worse state than the write's own
+    /// error suggests. Otherwise the write's own error is returned.
+    pub(crate) fn into_error(self) -> Error {
+        self.deleting_old_events
+            .map_or(self.error, |cleanup| *cleanup)
+    }
+}
