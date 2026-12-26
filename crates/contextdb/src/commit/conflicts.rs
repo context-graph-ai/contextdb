@@ -3,8 +3,8 @@
 use super::*;
 
 impl OpenStore {
-    /// Lays a transaction over the newest moment when another commit overtook it, that is when
-    /// it began before the newest commit. Answers the moment it began at, or `None` when
+    /// Lays a transaction over the last committed state when another commit overtook it, that is
+    /// when it began before the last commit. Answers the state it began on, or `None` when
     /// nothing overtook it.
     ///
     /// - Its rows and row guards stay staged. If a table or an index was declared since it

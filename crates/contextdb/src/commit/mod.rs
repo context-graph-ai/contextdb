@@ -1,5 +1,5 @@
-//! commit: one store held for writing, what a transaction stages on it, and the one commit
-//! function every write goes through, with the triggers it fires on the way.
+//! commit: one store held for writing, what a transaction stages on it, and the one commit path
+//! every write takes, with the triggers it fires on the way. `transaction.rs` shows the path.
 
 mod conflicts;
 mod declarations;
@@ -286,8 +286,8 @@ pub(crate) struct OpenStore {
     /// The commit this open stood on after dropping a damaged newest commit.
     pub(crate) past_damage: Option<TxId>,
     disk_limit: Mutex<Ceiling>,
-    /// The commit lock: held from before a commit looks at the newest moment until it has
-    /// replaced it.
+    /// The commit lock: held from before a commit looks at the last committed state until it
+    /// has replaced it.
     pub(crate) commit_lock: lock::Lock,
     callback_wait: Duration,
     /// What every statement and every transaction begins from. Held to copy it, to replace it
