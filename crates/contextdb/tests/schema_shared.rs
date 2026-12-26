@@ -44,7 +44,7 @@ fn a_declaration_whose_storage_commit_is_refused_leaves_the_schema_as_it_was() {
     assert!(
         matches!(
             support::refusal(&db, "SELECT * FROM big"),
-            Error::TableNotFound(_)
+            Error::TableNotFound { .. }
         ),
         "a table whose declaration was refused does not exist"
     );
@@ -76,17 +76,17 @@ fn a_check_on_a_child_sees_its_parent_after_the_parent_was_altered() {
     support::run(&db, "INSERT INTO kids VALUES (11, 'b')");
     let missing = support::refusal(&db, "INSERT INTO kids VALUES (12, 'zzz')");
     assert!(
-        matches!(missing, Error::ForeignKeyViolation { .. }),
+        matches!(missing, Error::ParentRowMissing { .. }),
         "a child whose parent value does not exist is refused after the parent's ALTER: {missing:?}"
     );
     let held = support::refusal(&db, "DELETE FROM parents WHERE id = 1");
     assert!(
-        matches!(held, Error::ForeignKeyViolation { .. }),
+        matches!(held, Error::RowStillReferenced { .. }),
         "a parent row a child refers to is not deleted after the parent's ALTER: {held:?}"
     );
     let dropped = support::refusal(&db, "DROP TABLE parents");
     assert!(
-        matches!(dropped, Error::SchemaInvalid { .. }),
+        matches!(dropped, Error::TableStillReferenced { .. }),
         "a table a child refers to is not dropped after its ALTER: {dropped:?}"
     );
     assert_eq!(count(&db, "kids"), 2, "the child rows are untouched");
@@ -176,7 +176,7 @@ fn a_purge_whose_later_part_fails_leaves_the_schema_and_the_rows_as_they_were() 
         "PURGE FROM docs WHERE id <= 20, other WHERE 1 / (id - 1) = 1",
     );
     assert!(
-        !matches!(error, Error::TableNotFound(_)),
+        !matches!(error, Error::TableNotFound { .. }),
         "the later part must fail while it runs, not when it is named: {error:?}"
     );
     assert_eq!(support::names(&db), names, "the schema is as it was");

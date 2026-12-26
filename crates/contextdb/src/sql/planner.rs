@@ -9,8 +9,9 @@ use std::convert::Infallible;
 use super::ast::{
     BinOp, ColumnRef, Expr, FromItem, OrderByItem, Select, SortDirection::Asc, Statement,
 };
-use super::{not_carried, not_supported};
-use crate::types::{Error, NotASearch, Result, Value, VectorSearchMode};
+use super::recognize;
+use crate::types::{Error, Result, Value, VectorSearchMode, excerpt};
+use crate::user_texts::NotASearch;
 
 /// The functions that work one value out of many rows, in the order `query` names them.
 pub(crate) const AGGREGATES: [&str; 5] = ["count", "sum", "min", "max", "avg"];
@@ -40,17 +41,16 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
         Statement::DeclareNamed(super::ast::NamedDeclaration::EventType(declared), _)
             if crate::types::event::EventType::is_reserved(&declared.name) =>
         {
-            Err(Error::SchemaInvalid {
-                reason: format!(
-                    "event type '{}' is a name kept for the engine's own events: commit, \
-                     setting.*, schema.*, row.*, schedule.* and access.*",
-                    declared.name
-                ),
+            Err(Error::ReservedEventType {
+                name: excerpt(&declared.name),
             })
         }
         Statement::ShowReport(show) => {
             let takes = show.report.entry();
-            let refused = |clause| Error::ParseError(format!("this report accepts no {clause}"));
+            let refused = |clause| Error::ReportTakesNoClause {
+                clause,
+                statement: recognize(takes.statement),
+            };
             if !takes.for_column && show.column.is_some() {
                 return Err(refused("FOR"));
             }
@@ -196,10 +196,8 @@ fn calls_stand(expr: &Expr, grouped: bool) -> Result<()> {
             .find(|known| name.eq_ignore_ascii_case(known)),
         _ => None,
     };
-    if let Some(name) = refused {
-        return Err(Error::PlanError(format!(
-            "{name} stands only in a select list, in ORDER BY or, for an aggregate, in HAVING"
-        )));
+    if let Some(function) = refused {
+        return Err(Error::AggregateMisplaced { function });
     }
     try_inside(expr, |inner| calls_stand(inner, grouped))
 }
@@ -278,7 +276,7 @@ pub(crate) fn any_inside<'a>(expr: &'a Expr, mut is: impl FnMut(&'a Expr) -> boo
 fn in_a_write(expr: &Expr) -> Result<()> {
     forms_stand(expr)?;
     match holds(expr, |expr| matches!(expr, Expr::Distance { .. })) {
-        true => Err(not_supported("<=> in an UPDATE or DELETE")),
+        true => Err(Error::DistanceInWriteNotSupported),
         false => Ok(()),
     }
 }
@@ -297,9 +295,7 @@ fn forms_stand(expr: &Expr) -> Result<()> {
             right,
         } => (&**left, std::slice::from_ref(&**right)),
         Expr::Row(_) => {
-            return Err(not_supported(
-                "a row value anywhere but beside =, <> and IN",
-            ));
+            return Err(Error::RowValueMisplaced);
         }
         Expr::InSubquery { expr, query, .. } => {
             select_stands(query)?;
@@ -307,8 +303,7 @@ fn forms_stand(expr: &Expr) -> Result<()> {
         }
         Expr::Subquery(query) => return select_stands(query),
         Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("row_vector") => {
-            let instead = "a scalar subquery supplies another row's vector";
-            return Err(not_carried(&format!("{name}(...) beside <=>"), instead));
+            return Err(Error::RowVectorNotSupported);
         }
         _ => return try_inside(expr, forms_stand),
     };
@@ -323,16 +318,15 @@ fn forms_stand(expr: &Expr) -> Result<()> {
     };
     for side in std::iter::once(left).chain(list) {
         if let Some(text) = word(left, side).or_else(|| word(side, left)) {
-            let string = serde_json::Value::from(text.as_str());
-            return Err(Error::PlanError(format!(
-                "'{text}' is compared with a JSON field, which reads it as JSON, and it is no \
-                 JSON: write '{string}' for the string"
-            )));
+            let text = excerpt(text);
+            let json = serde_json::Value::from(text.as_str()).to_string();
+            return Err(Error::TextComparedWithJsonField {
+                json: json.replace('\'', "''"),
+                text,
+            });
         }
         if side.sides().len() != left.sides().len() {
-            return Err(Error::PlanError(
-                "a row value must have as many values as its partner".to_owned(),
-            ));
+            return Err(Error::RowValueLengthsDiffer);
         }
         // What a side holds is checked as any expression is: a row value holds no row value.
         match side {

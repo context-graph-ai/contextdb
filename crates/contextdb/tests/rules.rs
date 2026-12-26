@@ -265,14 +265,22 @@ fn assert_reference_refused<T: std::fmt::Debug>(
     still_referenced: bool,
     when: &str,
 ) {
+    let said = matches!(outcome, Err(Error::RowStillReferenced { .. }));
     match outcome {
-        Err(Error::ForeignKeyViolation {
-            table,
-            columns,
-            parent,
-            still_referenced: said,
-            ..
-        }) => assert_eq!(
+        Err(
+            Error::RowStillReferenced {
+                table,
+                columns,
+                parent,
+                ..
+            }
+            | Error::ParentRowMissing {
+                table,
+                columns,
+                parent,
+                ..
+            },
+        ) => assert_eq!(
             (table.as_str(), columns.as_str(), parent.as_str(), said),
             ("work", "project_id", "projects", still_referenced),
             "{when}"
@@ -443,7 +451,7 @@ fn a_reference_refusal_names_every_column_of_the_reference() {
     for (sql, column) in declarations.into_iter().zip(columns) {
         let error = support::refusal(&db, sql);
         assert!(
-            matches!(&error, Error::SchemaInvalid { reason } if [column, "NOT IN EVENTS", "FOLLOWS PARENT PURGE"].into_iter().all(|text| reason.contains(text))),
+            matches!(&error, Error::PurgeColumnNotInEvents { .. } if [column, "NOT IN EVENTS", "FOLLOWS PARENT PURGE"].into_iter().all(|text| error.message().contains(text))),
             "{sql}: {error}"
         );
     }
@@ -479,12 +487,19 @@ fn a_reference_refusal_names_every_column_of_the_reference() {
             false,
         ),
     ] {
-        match support::refusal(&db, sql) {
-            Error::ForeignKeyViolation {
+        let error = support::refusal(&db, sql);
+        let still_referenced = matches!(error, Error::RowStillReferenced { .. });
+        match error {
+            Error::RowStillReferenced {
                 table: said_table,
                 columns: said_columns,
                 parent: said_parent,
-                still_referenced,
+                ..
+            }
+            | Error::ParentRowMissing {
+                table: said_table,
+                columns: said_columns,
+                parent: said_parent,
                 ..
             } => assert_eq!(
                 (
@@ -689,7 +704,7 @@ fn a_table_another_table_references_is_not_dropped_until_the_reference_is_gone()
 
     for sql in ["DROP TABLE projects", "DROP TABLE IF EXISTS projects"] {
         match support::refusal(&db, sql) {
-            Error::SchemaInvalid { .. } => {}
+            Error::TableStillReferenced { .. } => {}
             other => panic!("{sql}\nwhile work references projects was refused as {other:?}"),
         }
     }
@@ -707,7 +722,7 @@ fn a_table_another_table_references_is_not_dropped_until_the_reference_is_gone()
     // The reference still stands over the table that was not dropped.
     assert!(matches!(
         support::refusal(&db, "INSERT INTO work (id, project_id) VALUES (90, 404)"),
-        Error::ForeignKeyViolation { .. }
+        Error::ParentRowMissing { .. }
     ));
 
     // With the referencing table gone, the table goes.
@@ -715,7 +730,7 @@ fn a_table_another_table_references_is_not_dropped_until_the_reference_is_gone()
     support::run(&db, "DROP TABLE projects");
     assert!(matches!(
         support::refusal(&db, "SELECT id FROM projects"),
-        Error::TableNotFound(table) if table == "projects"
+        Error::TableNotFound { name: table } if table == "projects"
     ));
     support::run(
         &db,

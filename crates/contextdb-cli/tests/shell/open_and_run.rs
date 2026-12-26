@@ -69,8 +69,8 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert_eq!(run.stdout, "");
     assert!(
-        run.stderr.contains("there is no store at this path")
-            && run.stderr.contains("--write creates it"),
+        run.stderr.contains("there is no store at")
+            && run.stderr.contains("open it for writing, with --write"),
         "{}",
         run.stderr
     );
@@ -84,7 +84,7 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
     // A path whose `data` is a folder cannot be read as a store either: kind store_io.
     let broken = dir.join("broken");
     std::fs::create_dir_all(broken.join("data")).unwrap();
-    for (path, kind) in [(&store, "store_not_found"), (&broken, "store_io")] {
+    for (path, kind) in [(&store, "store_missing"), (&broken, "store_io")] {
         let run = run_json(&dir, path, SELECT_NOTES);
         assert_eq!(run.code, Some(1), "{}", run.stderr);
         assert_eq!(run.stdout, "");
@@ -117,10 +117,6 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
         ("store --write --read-active-ms 0", 2),
         ("store --write --read-memory 0", 2),
         ("store --write --read-cursor-page-rows 0", 2),
-        (
-            "store --write --read-result-rows 150 --read-cursor-page-rows 200",
-            2,
-        ),
         ("store --write --read-cursor-page-bytes 0", 2),
         ("store --write --read-cursor-idle-ms 0", 2),
         ("store --write --read-cursor-lifetime-ms 0", 2),
@@ -399,7 +395,7 @@ fn write_creates_a_missing_store() {
         (read, ".events status\n", callback, 0),
         (read, ".events status\n", "\"queued\":2", 0),
         (read, ".verify\n", "notes", 0),
-        (read, ".help vector\n.help propagate\n", "VECTOR(<n>)", 0),
+        (read, ".help vector\n.help propagate\n", "VECTOR(n)", 0),
         (read, "SELECT 1\n.tables\n;\n", "error", 1),
         (read, "\\trace on\n\\sync status\n", "error", 1),
         (read, "\\? \n\\dt\n\\d notes\n\\q\n", "notes", 0),
@@ -409,7 +405,7 @@ fn write_creates_a_missing_store() {
         (
             read,
             ".nope\n",
-            "\"class\":\"usage\",\"detail\":{\"kind\":\"unknown_command\"",
+            "\"class\":\"command\",\"detail\":{\"kind\":\"unknown_command\"",
             1,
         ),
         (read, "INSERT INTO notes (id) VALUES (9);\n", "error", 1),
@@ -463,7 +459,7 @@ fn write_creates_a_missing_store() {
         (
             write,
             alter("PROBES 0").as_str(),
-            "PROBES takes a whole number of 1 or more, or DEFAULT",
+            "invalid value for PROBES of d.v: '0'",
             1,
         ),
         (write, probed.as_str(), "(declared)", 0),
@@ -583,13 +579,15 @@ fn a_removed_option_is_refused_by_name_with_exit_2_before_the_store_opens() {
                 run.stderr
             );
             assert_eq!(run.stdout, "", "{option}");
-            // The command line is refused in the argument parser's own words, with or
-            // without --json.
-            assert!(
-                !run.stderr.trim_start().starts_with('{'),
-                "{option}: {}",
-                run.stderr
-            );
+            if extra.is_empty() {
+                assert!(
+                    !run.stderr.trim_start().starts_with('{'),
+                    "{option}: {}",
+                    run.stderr
+                );
+            } else {
+                assert_eq!(one_refusal(run, 2)["detail"]["kind"], "command_line");
+            }
             assert_eq!(
                 listing(&dir),
                 Vec::<String>::new(),
@@ -616,11 +614,15 @@ fn a_removed_option_is_refused_by_name_with_exit_2_before_the_store_opens() {
         let run = shell(&dir, no_path, CREATE_NOTES);
         assert_eq!(run.code, Some(2), "{no_path:?}: {}", run.stderr);
         assert_eq!(run.stdout, "", "{no_path:?}");
-        assert!(
-            !run.stderr.trim_start().starts_with('{'),
-            "{no_path:?}: {}",
-            run.stderr
-        );
+        if no_path.contains(&"--json") {
+            assert_eq!(one_refusal(run, 2)["detail"]["kind"], "no_store_named");
+        } else {
+            assert!(
+                !run.stderr.trim_start().starts_with('{'),
+                "{no_path:?}: {}",
+                run.stderr
+            );
+        }
     }
     assert_eq!(
         listing(&dir),
@@ -870,7 +872,10 @@ BEGIN;
     assert_eq!(run.code, Some(1));
     assert_eq!(run.errors().len(), 5, "{}", run.stderr);
     assert!(
-        run.errors().iter().all(|line| line.contains("--write")),
+        run.stderr
+            .matches("help:  open the store for writing, with --write")
+            .count()
+            == 5,
         "{}",
         run.stderr
     );
@@ -884,7 +889,7 @@ BEGIN;
     assert_eq!(refusals.len(), 5, "{}", run.stderr);
     for refusal in &refusals {
         assert_eq!(
-            refusal["error"]["detail"]["kind"], "write_requires_flag",
+            refusal["error"]["detail"]["kind"], "read_only_session",
             "{refusal}"
         );
     }
@@ -911,7 +916,9 @@ BEGIN;
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert_eq!(run.errors().len(), 1, "{}", run.stderr);
     assert!(
-        run.errors()[0].contains("`audit` has no code"),
+        run.errors()[0].contains("`audit` has no code")
+            && run.stderr.lines().any(|line| line.starts_with("help:")
+                && line.contains("run it in a program that names this code in its open options")),
         "{}",
         run.stderr
     );
@@ -1128,14 +1135,14 @@ CREATE TABLE notes (
     // A command used wrongly prints how it is used, never that it is unknown.
     for (input, command) in [(".schema\n", ".schema"), (".tables extra\n", ".tables")] {
         let run = run_read(&dir, &store, input);
-        let usage = run.stderr.lines().find(|line| line.starts_with("Usage:"));
+        let usage = run.stderr.lines().find(|line| line.starts_with("usage:"));
         assert!(
             usage.is_some_and(|line| line.contains(command)),
-            "{command} used wrongly must print a Usage: line that names it:\n{}",
+            "{command} used wrongly must print a usage: line that names it:\n{}",
             run.stderr
         );
         assert!(
-            !run.stderr.contains("Unknown command"),
+            run.stderr.contains("wrong use of a command"),
             "{command} is a command; its wrong use was called unknown:\n{}",
             run.stderr
         );
@@ -1168,17 +1175,17 @@ CREATE TABLE notes (
         ("--json --write", ".schema notes\n"),
         ("", ".tables\n"),
     ] {
-        let whole = at(u64::MAX, flags, input).stdout;
+        let whole = at(u64::MAX - 2, flags, input).stdout;
         let n = whole.len() as u64;
         assert_eq!(at(n, flags, input).stdout, whole, "{input}: whole");
         let short = at(n - 1, flags, input);
         let io = flags.is_empty() || short.stderr.contains("\"class\":\"io\"");
-        let named = short.stderr.contains(&format!("result_bytes >= {n}"));
+        let named = short.stderr.contains("--read-result-bytes")
+            && short.stderr.contains(&format!("the answer has {n} bytes"));
         assert!(io && named && short.stdout.is_empty(), "{}", short.stderr);
         if flags == "--json" {
-            let setting = format!("effective result_bytes >= {n}");
             let detail = json!({"kind": "read_limit_exceeded", "limit": "result_bytes",
-                "value": n - 1, "required_bytes": n, "required_setting": setting});
+                "value": n - 1, "required_bytes": n});
             let error = documents(&short.stderr).remove(0);
             assert_eq!(error["error"]["detail"], detail, "cli.md:281-284");
         }
@@ -1207,16 +1214,14 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
     );
     // M4: a writer with no limit keeps the 8 MiB cache of an open without one, so it can take
     // any limit at once; a read shell with no limit counts the reader's charge (M1).
-    for (args, writer) in [
-        (&[arg(&store), "--write", "--json"][..], true),
-        (&[arg(&store), "--json"], false),
-    ] {
-        let input = if writer {
-            "VACUUM;\nSHOW MEMORY_LIMIT;\n"
+    for writer in [true, false] {
+        let input = "SHOW MEMORY_LIMIT;\n";
+        let run = if writer {
+            after_maintenance(&dir, &store, input)
         } else {
-            "SHOW MEMORY_LIMIT;\n"
-        };
-        let run = shell(&dir, args, input).ok();
+            run_json(&dir, &store, input)
+        }
+        .ok();
         let expected = if writer {
             opening::opening_charge(&store, None)
         } else {
@@ -1327,7 +1332,7 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
         );
         let said = error["message"].as_str().unwrap();
         assert!(
-            said.ends_with("; raise it with --memory-limit"),
+            !said.contains("--memory-limit") && error["help"] == json!(["raise --memory-limit"]),
             "{mode:?}: {said}"
         );
         for number in ["requested_bytes", "available_bytes", "limit_bytes"] {
@@ -1376,7 +1381,11 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
         "1073741824",
     ];
     let said = shell(&dir, &args, statements).stderr;
-    assert!(said.contains("; raise it with --read-memory"), "{said}");
+    assert_eq!(
+        documents(&said)[0]["error"]["help"],
+        json!(["raise --read-memory"]),
+        "{said}"
+    );
     let run = shell(&dir, &[arg(&big), "--json", "--write"], statements);
     assert!(
         run.code == Some(1)
@@ -1408,7 +1417,7 @@ fn purge_and_reset_refuse_a_store_held_by_readers_without_waiting() {
         assert_eq!(run.code, Some(1), "{args:?}: {}", run.stderr);
         assert_eq!(
             run.stderr.trim_end(),
-            "Error: readers hold the store at ./store; retry in a moment"
+            "Error: readers hold the store at ./store\nhelp:  retry in a moment, or once the readers have closed"
         );
     }
     let run = run_json(&dir, &store, "SELECT id FROM notes;\n").ok();
@@ -1771,7 +1780,7 @@ fn a_schema_name_with_spaces_needs_double_quotes() {
         );
         let run = run_read(&dir, &store, format!("{command} My Table\n"));
         assert!(run.stdout.is_empty());
-        assert!(run.stderr.contains("Usage:"), "{}", run.stderr);
+        assert!(run.stderr.lines().any(|line| line == "usage: .schema table | \\d table"), "{}", run.stderr);
     }
 }
 

@@ -468,7 +468,10 @@ fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
         ],
     );
     let asked = in_contexts(&db, &[1]).execute(&from(1, "(a)-[:E]->(b)"), &params! {});
-    assert!(matches!(asked, Err(Error::PlanError(_))), "{asked:?}");
+    assert!(
+        matches!(&asked, Err(Error::NodeTableIdNotIndexed { table }) if table == "nodes"),
+        "{asked:?}"
+    );
 
     // Hidden by a grant the principal does not hold: node 11 is granted, node 12 is not.
     let db = store("graph-pinned-grant", &[EDGES, GRANTS, FILES]);

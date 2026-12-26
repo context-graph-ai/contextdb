@@ -259,7 +259,7 @@ fn growing_one_context_leaves_anothers_filtered_find_unchanged() {
 /// its own kind, which no maintenance cycle cures, naming the schema's cure and the other modes.
 fn assert_filter_refused(outcome: contextdb::Result<QueryResult>, what: &str) {
     match outcome {
-        Err(error @ Error::VectorIndexedFilterUnindexed { .. }) => {
+        Err(error @ Error::VectorIndexedFilterUnserved { .. }) => {
             let words = error.to_string();
             let cures = words.contains("declare an index") && words.contains("EXACT or AUTO");
             assert!(cures, "{what}: {words}");

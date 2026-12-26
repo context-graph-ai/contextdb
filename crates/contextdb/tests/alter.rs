@@ -425,7 +425,7 @@ fn a_dropped_table_leaves_no_record() {
     assert_eq!(*reader.table_names().expect("a reader's tables"), ["two"]);
     let missing = |error: Error, what: &str| {
         assert!(
-            matches!(&error, Error::TableNotFound(name) if name == "one"),
+            matches!(&error, Error::TableNotFound { name } if name == "one"),
             "{what} gave {error:?}"
         );
     };
@@ -524,7 +524,7 @@ enum Refused {
     InPartitionKey,
     /// `ImmutableColumn` for the column `kind` of `t`.
     Immutable,
-    /// `SchemaInvalid`.
+    /// A rule of the declaration prevents this change.
     Invalid,
     /// `DropBlockedByRankPolicy` for this table and the policy of `ranked`, and for this
     /// column where the statement names one.
@@ -553,17 +553,30 @@ impl Refused {
             (Refused::Immutable, Error::ImmutableColumn { table, column }) => {
                 table == "t" && column == "kind"
             }
-            (Refused::Invalid, Error::SchemaInvalid { reason }) => !reason.is_empty(),
+            (
+                Refused::Invalid,
+                Error::ColumnInKey { .. }
+                | Error::ColumnStillReferenced { .. }
+                | Error::ColumnOfEdges { .. }
+                | Error::ColumnExists { .. }
+                | Error::SyncSafeWithoutDelivery { .. }
+                | Error::CountListNotIndexed { .. }
+                | Error::CountListIsUnique { .. }
+                | Error::CurrentOnlyKeepsFirst { .. },
+            ) => true,
             (
                 Refused::Ranked(of, named),
                 Error::DropBlockedByRankPolicy {
                     table,
                     column,
                     policy,
+                    index,
                 },
             ) => {
                 table == of
-                    && policy == "effective_confidence on ranked.embedding"
+                    && policy == "effective_confidence"
+                    && index.table == "ranked"
+                    && index.column == "embedding"
                     && named.is_none_or(|named| column == named)
             }
             _ => false,
@@ -655,7 +668,11 @@ fn each_dependent_refusal_names_what_depends_and_changes_nothing() {
         assert!(refused.is(&error), "{sql}\nwas refused as {error:?}");
         if matches!(refused, Refused::Ranked(..)) {
             // A refusal says how the policy goes: there is no statement that drops one.
-            assert!(error.to_string().ends_with("table that declares it"));
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("table that declares the policy")
+            );
         }
         assert!(
             state(&db) == before,
@@ -1294,7 +1311,7 @@ fn dropping_a_column_never_shifts_what_the_other_columns_hold() {
     assert!(
         matches!(
             support::refusal(&db, "DELETE FROM p WHERE c = 200"),
-            Error::ForeignKeyViolation { .. }
+            Error::RowStillReferenced { .. }
         ),
         "t still references p(200) after b was dropped"
     );

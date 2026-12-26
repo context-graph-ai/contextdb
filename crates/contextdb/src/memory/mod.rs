@@ -88,6 +88,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 
 use crate::types::{Ceiling, Error, GIB, MIB, MemoryLimit, Result};
+use crate::user_texts::MemoryHelp;
 
 /// Default minimum page-cache budget (8 MiB; `store::pages` passes 1,971 × 4 KiB of page payload
 /// after its 160-byte per-page allowance) used when no explicit reader `cache_share` percentage
@@ -315,6 +316,11 @@ impl Quota {
         Ok(quota)
     }
 
+    /// A quota for one request to a writer, which opens no store and so holds no base cushion.
+    pub(crate) fn for_request(ceiling: Ceiling) -> Quota {
+        Self::empty(ceiling, None)
+    }
+
     fn empty(ceiling: Ceiling, parent: Option<Quota>) -> Quota {
         Quota {
             counts: Arc::new(Counts {
@@ -493,13 +499,11 @@ impl Quota {
 /// The refusal of this part. Its labels are fixed words, so making it allocates nothing.
 fn refused(operation: &'static str, requested: u64, available: u64, limit: u64) -> Error {
     Error::MemoryLimitExceeded {
-        subsystem: "memory",
         operation,
         requested_bytes: requested,
         available_bytes: available,
         limit_bytes: limit,
-        hint: "select or write less at once, or raise the limit with SET MEMORY_LIMIT or the \
-               memory_limit open option",
+        help: MemoryHelp::RaiseMemoryLimit,
     }
 }
 

@@ -27,11 +27,15 @@ fn a_parse_refusal_names_the_offending_text_the_same_for_a_writer_and_a_reader()
         ),
     ] {
         let from_writer = match support::refusal(&db, sql) {
-            Error::ParseError(text) => text,
+            error @ (Error::UnexpectedWord { .. } | Error::RetainNamesDirection { .. }) => {
+                error.to_string()
+            }
             other => panic!("{sql}\nwas refused by the writer as {other:?}"),
         };
         let from_reader = match support::refusal(&reader, sql) {
-            Error::ParseError(text) => text,
+            error @ (Error::UnexpectedWord { .. } | Error::RetainNamesDirection { .. }) => {
+                error.to_string()
+            }
             other => panic!("{sql}\nwas refused by the reader as {other:?}"),
         };
         assert!(
@@ -46,13 +50,18 @@ fn a_parse_refusal_names_the_offending_text_the_same_for_a_writer_and_a_reader()
     // Replaced compaction controls explain themselves by name in one sentence.
     for (setting, value) in [("MAX_SWEEPS", "4"), ("NO_SUCH_SETTING", "1")] {
         let sql = format!("SET STORAGE_COMPACTION {setting} {value}");
-        let Error::PlanError(text) = support::refusal(&db, &sql) else {
+        let error = support::refusal(&db, &sql);
+        if !matches!(
+            error,
+            Error::MaxSweepsNotSupported | Error::NotSupported { .. }
+        ) {
             panic!("{setting} needs its named replacement explanation");
         };
+        let text = error.to_string();
         assert!(text.contains(setting), "{text}");
         assert_eq!(text.split_terminator('.').count(), 1, "{text}");
         assert!(!text.contains('\n'), "{text}");
-        assert!(matches!(support::refusal(&reader, &sql), Error::PlanError(s) if s == text));
+        assert_eq!(support::refusal(&reader, &sql), error);
     }
     assert_eq!(support::names(&db), ["t"]);
     support::assert_rows_are(&db, 1..=3);

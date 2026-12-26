@@ -22,7 +22,8 @@ use super::sinks::{DoneBy, OwnedPendingId, POSITION_BYTES, PendingId, PendingSta
 use super::{ChangeSet, Read as _, STAGED_BYTES};
 use crate::memory::{Grows, Lease, Quota};
 use crate::types::event::EventId;
-use crate::types::{Ceiling, Error, Result, TxId};
+use crate::types::{Ceiling, Damage, Error, Result, TxId};
+use crate::user_texts::DiskHelp;
 
 // Deleting old events: which of the oldest saved events go, and the memory deleting them needs.
 
@@ -354,10 +355,7 @@ impl ChangeSet {
         saved_before: Option<i64>,
         holds: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
-        let damaged = || {
-            self.base
-                .damaged("saved events take a number of bytes their count cannot hold")
-        };
+        let damaged = || self.base.damaged(Damage::EventCounts);
         let added = self.new_event_bytes();
         let mut retained = self
             .base
@@ -512,7 +510,7 @@ impl ChangeSet {
     /// precede the sink's next position. Earlier writes in this change set can add either.
     pub(crate) fn drop_oldest_deliveries(&mut self, sink: &str, limit: u64) -> Result<()> {
         let mut sinks = SinkChanges::new(self.reserved.split(0));
-        let damaged = || self.base.damaged("inconsistent sink position");
+        let damaged = || self.base.damaged(Damage::SinkPosition);
         let position = self.staged_position(sink)?.ok_or_else(damaged)?;
         let over = |batch: &SinkChanges| {
             batch.positions.get(sink).unwrap_or(&position).waiting_bytes > limit
@@ -577,7 +575,7 @@ impl ChangeSet {
         };
         let deduction = bill - (EVENT_KEY_BYTES + 1);
         if self.erased_event_bytes > u64::MAX - deduction {
-            return Err(self.damaged("erased event bytes overflow"));
+            return Err(self.damaged(Damage::EventCounts));
         }
         self.retention_changed = true;
         sinks.stage(self)?;
@@ -747,7 +745,7 @@ impl SinkChanges {
                 if overflow.is_some() {
                     self.released.record(id)?;
                 }
-                let damaged = || changes.damaged("inconsistent sink position");
+                let damaged = || changes.damaged(Damage::SinkPosition);
                 if missed {
                     if overflow.is_some() {
                         let next = if routes.peek().is_some() {
@@ -797,10 +795,6 @@ impl SinkChanges {
 
 // A write refused for room: what the saved events can do for it.
 
-/// The hint of a write refused for room that deleting every saved event cannot make fit.
-const NEVER_FITS: &str =
-    "the write needs more room than deleting every saved event makes; raise the disk limit";
-
 impl ChangeSet {
     /// Records how far a write refused for room fell short, and adds to the refusal what the
     /// saved events can do about it. A reader holding freed pages takes precedence. If the
@@ -813,7 +807,7 @@ impl ChangeSet {
         mut error: Error,
     ) -> Error {
         let unwritten_pages = std::mem::take(&mut self.unwritten).div_ceil(super::PAGE_BYTES);
-        let Error::DiskLimitExceeded { hint, .. } = &mut error else {
+        let Error::DiskLimitExceeded { help, .. } = &mut error else {
             return error;
         };
         let folder = self.first().folder();
@@ -830,9 +824,9 @@ impl ChangeSet {
         // bytes rounded up to pages, plus one branch.
         let event_pages = 2 * event_bytes.div_ceil(super::PAGE_BYTES) + 1;
         if readers_hold {
-            *hint = super::READERS;
+            *help = DiskHelp::EndReader;
         } else if unwritten_pages > event_pages {
-            *hint = NEVER_FITS;
+            *help = DiskHelp::RaiseOnly;
         } else {
             let staged_pages = 2 * staged.div_ceil(super::PAGE_BYTES);
             let missing = unwritten_pages.max(staged_pages);

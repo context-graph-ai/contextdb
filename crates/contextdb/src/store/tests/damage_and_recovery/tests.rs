@@ -245,10 +245,7 @@ fn exports_keep_the_schema_commit_and_new_ddl_refreshes_cached_readers() {
             .execute("SELECT COUNT(*) FROM labels", &params! {})
             .unwrap();
         assert_eq!(labels.rows(), [[Value::Int64(0)]]);
-        assert!(matches!(
-            stale.commit(),
-            Err(Error::SchemaInvalid { reason }) if reason.contains("while this transaction was open")
-        ));
+        assert!(matches!(stale.commit(), Err(Error::SchemaChanged)));
         let count = session
             .execute("SELECT COUNT(*) FROM notes", &params! {})
             .unwrap();

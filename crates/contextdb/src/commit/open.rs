@@ -4,6 +4,7 @@ use super::*;
 use crate::settings::{Declared, MemoryLimit, Setting};
 use crate::sql::ast::{AlterAction, NamedDeclaration};
 use crate::store::DiskMeasurement;
+use crate::types::{Damage, excerpt};
 
 impl Staged {
     /// Rows use the index entries of the tables as they were declared when staged, and a
@@ -14,11 +15,7 @@ impl Staged {
             && self.changes.commit() != newest.commit()
             && self.changes.base().schema_commit()? != newest.schema_commit()?
         {
-            return Err(Error::SchemaInvalid {
-                reason: "a table or an index was declared while this transaction was \
-                         open, so nothing of it was committed; run it again"
-                    .to_owned(),
-            });
+            return Err(Error::SchemaChanged);
         }
         Ok(())
     }
@@ -121,7 +118,7 @@ impl OpenStore {
     pub(super) fn execution_number(&self, view: &View) -> Result<TxId> {
         let mut last = ordered(&self.numbered);
         if *last >= u64::MAX - 1 {
-            return Err(view.damaged("the store has exhausted its transaction numbers"));
+            return Err(view.damaged(Damage::TransactionNumbers));
         }
         *last += 1;
         Ok(TxId(*last))
@@ -417,9 +414,11 @@ impl OpenStore {
                     return error;
                 }
                 let (kind, user) = decl.identity();
-                let noun = kind.words().0;
-                Error::SchemaInvalid {
-                    reason: format!("{noun} '{user}' cannot run function '{name}': {error}"),
+                Error::FunctionCannotRun {
+                    kind: kind.words().0,
+                    name: excerpt(user),
+                    function: excerpt(name),
+                    error: Box::new(error),
                 }
             })
         };
@@ -662,10 +661,9 @@ impl OpenStore {
     fn memory_limit_before_commit(&self, next: Ceiling) -> Result<()> {
         let over = |c: &u64| next.bytes().is_none_or(|l| l > *c);
         if let Some(ceiling) = self.started_under.filter(over) {
-            let refused = format!(
-                "SET MEMORY_LIMIT is above the {ceiling}-byte limit this session was opened with"
-            );
-            return Err(Error::PlanError(refused));
+            return Err(Error::MemoryLimitAboveOpen {
+                limit_bytes: ceiling,
+            });
         }
         self.store.count_cache_under(next.bytes())
     }

@@ -105,8 +105,10 @@ fn a_refused_definition_saves_nothing_and_names_its_file_and_line() {
     let watermark = db.committed_watermark().unwrap();
     close(db);
     let reason = |refused: contextdb::Result<Database>| match refused {
-        Err(Error::SchemaInvalid { reason }) => reason,
-        other => panic!("a refused open is SchemaInvalid: {:?}", other.err()),
+        Err(error @ (Error::DefinitionLineRefused { .. } | Error::DefinitionNamedTwice { .. })) => {
+            error.to_string()
+        }
+        other => panic!("a refused definition is named: {:?}", other.err()),
     };
     // A later statement's refusal takes back the camera's declarations before it.
     let missing = "broken.sql, line 3: event type 'nothing' does not exist";
@@ -130,14 +132,16 @@ fn a_refused_definition_saves_nothing_and_names_its_file_and_line() {
     let said = reason(defined(&path, &[("other.sql", other), base]));
     assert!(
         said.starts_with(
-            "other.sql, line 1: table 'camera_checks' differs from the store: \
+            "other.sql, line 1: 'camera_checks' differs from the store: \
                               the store has \""
         ),
         "{said}"
     );
-    // Text that does not read is a ParseError that names the file before the line.
+    // Text that does not read is a DefinitionRefused that names the file before the line.
     let unread = defined(&path, &[("bad.sql", "CREATE TABLE (;")]);
-    assert!(matches!(&unread, Err(Error::ParseError(words)) if words.starts_with("bad.sql: ")));
+    assert!(
+        matches!(&unread, Err(error @ Error::DefinitionRefused { .. }) if error.to_string().starts_with("bad.sql: "))
+    );
     // A statement that is not a declaration is refused, and so are two files of one name.
     let insert = "INSERT INTO camera_checks VALUES (1, 1, NULL);";
     let said = reason(defined(&path, &[("rows.sql", insert)]));
@@ -208,7 +212,8 @@ CREATE OR REPLACE TRIGGER note_on_insert AFTER INSERT ON sites FOR EACH ROW EXEC
             ("alone.sql", alone),
         ],
     ) {
-        Err(Error::SchemaInvalid { reason }) => {
+        Err(error @ Error::DefinitionLineRefused { .. }) => {
+            let reason = error.to_string();
             assert!(reason.contains("trigger 'note_on_insert'"), "{reason}")
         }
         other => panic!("refused by the trigger: {:?}", other.err()),
@@ -364,7 +369,9 @@ impl DatabasePlugin for Approvals {
         let mut calls = self.calls.lock().unwrap();
         calls.push("before");
         if calls.iter().filter(|call| **call == "before").count() == self.refuse {
-            return Err(Error::PlanError("commit veto".into()));
+            return Err(Error::Raised {
+                message: "commit veto".into(),
+            });
         }
         Ok(())
     }
@@ -376,7 +383,9 @@ impl DatabasePlugin for Approvals {
     fn commit_failed(&self, changes: &ChangeSet, source: CommitSource, error: &Error) {
         assert!(!changes.is_empty());
         assert_eq!(source, CommitSource::AutoCommit);
-        assert!(matches!(error, Error::PlanError(reason) if reason == "commit veto"));
+        assert!(
+            matches!(error, Error::Raised { message: reason } if reason.as_ref() == "commit veto")
+        );
         self.calls.lock().unwrap().push("failed");
     }
 }
@@ -389,7 +398,9 @@ impl DatabasePlugin for Heard {
     fn on_ddl(&self, sql: &str) -> contextdb::Result<()> {
         if sql.starts_with("CREATE SINK refused_by_host") || sql.starts_with("CREATE INDEX refused")
         {
-            return Err(Error::PlanError("refused by the host".into()));
+            return Err(Error::Raised {
+                message: "refused by the host".into(),
+            });
         }
         self.0.lock().unwrap().push(format!(
             "ddl {}",
@@ -404,7 +415,9 @@ impl DatabasePlugin for Heard {
             sql.split_whitespace().next().unwrap_or("")
         ));
         match sql.starts_with("SELECT 'refuse me'") {
-            true => Err(Error::PlanError("refused by the host".into())),
+            true => Err(Error::Raised {
+                message: "refused by the host".into(),
+            }),
             false => Ok(()),
         }
     }
@@ -434,7 +447,8 @@ fn a_plug_in_hears_each_definition_and_each_function_it_runs() {
     options.plugin = Some(heard.clone());
     options.definition("host.sql", "CREATE SINK refused_by_host;");
     match open_with(&folder("definitions-plug-in-refused"), options) {
-        Err(Error::SchemaInvalid { reason }) => {
+        Err(error @ Error::DefinitionLineRefused { .. }) => {
+            let reason = error.to_string();
             assert!(reason.starts_with("host.sql, line 1: "), "{reason}")
         }
         other => panic!("the plug-in refuses the open: {:?}", other.err()),
@@ -488,7 +502,8 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
         let (before, _) = raw::saved_event_numbers(&path);
         for text in refused {
             match defined(&path, &[("refused.sql", text)]) {
-                Err(Error::SchemaInvalid { reason }) => {
+                Err(error @ Error::DefinitionLineRefused { .. }) => {
+                    let reason = error.to_string();
                     assert!(reason.starts_with("refused.sql, line "), "{reason}")
                 }
                 other => panic!("{text}: refused, not {:?}", other.err()),
@@ -504,7 +519,7 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
         options.plugin = Some(refusing_plugin(|| Some("refused by the host")));
         let db = open_with(&probe, options).unwrap();
         let refused = db.execute("UPDATE t SET n = -1 WHERE id = 1", &params! {});
-        assert!(matches!(refused, Err(Error::PlanError(_))), "{refused:?}");
+        assert!(matches!(refused, Err(Error::Raised { .. })), "{refused:?}");
         close(db);
         if raw::saved_event_numbers(&probe).0 > before {
             let saved = raw::saved_event_ids(&path);
@@ -518,7 +533,9 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
                 options.plugin = Some(host.clone());
                 options.definition("veto.sql", "CREATE SINK extra;");
                 let error = open_with(&path, options).err();
-                assert!(matches!(error, Some(Error::PlanError(s)) if s == "commit veto"));
+                assert!(
+                    matches!(error, Some(Error::Raised { message: s }) if s.as_ref() == "commit veto")
+                );
                 assert_eq!(*host.calls.lock().unwrap(), ["before", "failed"]);
                 assert_eq!(raw::saved_event_ids(&path), saved);
             }
@@ -585,7 +602,8 @@ fn a_plug_in_refuses_an_index_a_definition_adds_to_a_stored_table() {
     let index = "CREATE INDEX refused ON camera_checks (missed_checks);";
     options.definition("index.sql", index);
     match open_with(&path, options) {
-        Err(Error::SchemaInvalid { reason }) => {
+        Err(error @ Error::DefinitionLineRefused { .. }) => {
+            let reason = error.to_string();
             assert!(reason.starts_with("index.sql, line 1: "), "{reason}")
         }
         other => panic!("the plug-in refuses the open: {:?}", other.err()),
@@ -631,7 +649,7 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
     assert!(
         matches!(
             &refused,
-            Some(Error::SchemaInvalid { reason }) if reason.starts_with("broken.sql, line 1:")
+            Some(error @ Error::DefinitionLineRefused { .. }) if error.to_string().starts_with("broken.sql, line 1:")
         ),
         "expected broken.sql line 1 refusal, got {refused:?}"
     );
@@ -654,7 +672,7 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
         options.plugin = Some(host.clone());
         options.definition("new.sql", "CREATE SINK extra;");
         let error = Database::open_with_options(dir, options).err();
-        assert!(matches!(error, Some(Error::PlanError(s)) if s == "commit veto"));
+        assert!(matches!(error, Some(Error::Raised { message: s }) if s.as_ref() == "commit veto"));
         assert_eq!(
             *host.calls.lock().unwrap(),
             ["before", "after", "before", "failed"]
@@ -733,9 +751,17 @@ fn a_reserved_index_name_in_a_file_is_refused_even_when_the_index_matches() {
     let error = defined(&path, &[("keys.sql", &file)])
         .err()
         .expect("reserved index");
-    assert!(
-        matches!(&error, Error::SchemaInvalid { reason } if reason == &format!("keys.sql, line 2: {typed}")),
-        "{error}"
-    );
+    assert_eq!(error.to_string(), format!("keys.sql, line 2: {typed}"));
+    let Error::DefinitionLineRefused {
+        definition,
+        line,
+        error: cause,
+    } = error
+    else {
+        panic!("expected a refusal with a file and line: {error:?}");
+    };
+    assert_eq!(definition, "keys.sql");
+    assert_eq!(line, 2);
+    assert!(matches!(*cause, Error::ReservedIndexName { .. }), "{cause}");
     assert_eq!(open(&path).table_names().unwrap().as_slice(), ["t"]);
 }

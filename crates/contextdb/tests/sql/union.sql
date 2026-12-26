@@ -69,11 +69,11 @@ CREATE TABLE e1 (id INTEGER PRIMARY KEY, n INTEGER);
 CREATE TABLE e2 (id INTEGER PRIMARY KEY, s TEXT);
 SELECT id, n FROM e1 UNION SELECT id FROM e2;
 ----
-error: PlanError
+error: UnionColumnsDiffer
 
 SELECT n FROM e1 UNION ALL SELECT s FROM e2;
 ----
-error: PlanError
+error: UnionColumnsDiffer
 
 # A chain of UNION and UNION ALL is read from the left: the first two drop repeats, the third
 # keeps all it adds. ORDER BY, LIMIT and OFFSET are over the whole.
@@ -95,27 +95,27 @@ NULL
 # from Postgres says (row 55), never taken for a constant.
 SELECT 2 AS x UNION ALL SELECT 1 AS x ORDER BY 1 ASC LIMIT 1;
 ----
-error: PlanError
+error: ColumnNumberNotSupported
 
 # A number and text do not match, nor do a timestamp and text.
 SELECT (SELECT 2) AS x UNION ALL SELECT 'abc' AS x ORDER BY x ASC LIMIT 2;
 ----
-error: PlanError
+error: UnionColumnsDiffer
 
 CREATE TABLE ts_tbl (id INTEGER PRIMARY KEY, ts TIMESTAMP);
 CREATE TABLE txt_tbl (id INTEGER PRIMARY KEY, txt TEXT);
 SELECT ts FROM ts_tbl UNION ALL SELECT txt FROM txt_tbl ORDER BY ts;
 ----
-error: PlanError
+error: UnionColumnsDiffer
 
 # The ORDER BY of a UNION names columns of its result, never an expression.
 SELECT 2 AS x UNION ALL SELECT 1 AS x ORDER BY (SELECT 1);
 ----
-error: PlanError
+error: UnionOrderByExpression
 
 SELECT 2 AS x UNION ALL SELECT 1 AS x ORDER BY x + 1;
 ----
-error: PlanError
+error: UnionOrderByExpression
 
 # A SELECT that stands for a value has the type of its column: a whole number here.
 SELECT (SELECT 2) AS x UNION ALL SELECT 1 AS x ORDER BY x LIMIT 1;
@@ -126,7 +126,7 @@ x  (read 0, compared 0)
 # A quoted literal beside a TIMESTAMP column is text, and text does not meet a timestamp.
 SELECT ts FROM ts_tbl UNION ALL SELECT '2026-01-01T00:00:00Z';
 ----
-error: PlanError
+error: UnionColumnsDiffer
 
 # An aggregate's type is its own: COUNT(*) + 1 is a whole number and meets one.
 SELECT COUNT(*) + 1 AS x FROM a UNION ALL SELECT 1 ORDER BY x;

@@ -674,7 +674,7 @@ fn a_commit_on_disk_is_reported_and_served_though_the_read_after_it_fails() {
             live.fetch(None).map(drop),
         ] {
             let closed = match kind {
-                3 => matches!(refused, Err(Error::StoreCorrupted { .. })),
+                3 => matches!(refused, Err(Error::CommitNotFinished { .. })),
                 _ => matches!(refused, Err(Error::StoreIo { .. })),
             };
             assert_eq!(refused.is_ok(), kind == 0, "kind {kind}: {refused:?}");

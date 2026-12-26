@@ -5,7 +5,7 @@ fn a_refusal_is_read_even_when_the_owner_has_stopped_reading_requests() {
     let limits = ReadLimits::default();
     let memory = crate::memory::reader_ceiling(limits.memory);
     let quota = Quota::new(Ceiling::Unlimited).unwrap();
-    for status in [Some(1), Some(3), None] {
+    for status in [Some(1), Some(2), None] {
         let (client, mut owner) = UnixStream::pair().unwrap();
         if let Some(status) = status {
             owner.write_all(&[status, 0, 0, 0, 0]).unwrap();
@@ -15,7 +15,7 @@ fn a_refusal_is_read_even_when_the_owner_has_stopped_reading_requests() {
         assert!(matches!(
             (status, error),
             (Some(1), Error::OwnerNotServing)
-                | (Some(3), Error::OwnerLimitExceeded)
+                | (Some(2), Error::OwnerRefused { .. })
                 | (None, Error::OwnerDisconnected)
         ));
     }
@@ -92,7 +92,7 @@ fn a_channel_listens_in_its_own_directory_when_it_fits_and_closes_after_that_dir
     // A fresh writer holds the store, but leaves a file that is not a socket where its own
     // would go; once that file is gone it serves and answers.
     let db = open();
-    assert!(matches!(serve(&db), Err(Error::StoreIo { .. })));
+    assert!(matches!(serve(&db), Err(Error::WriterSockNotASocket)));
     assert_eq!(std::fs::read(short.join(&name)).unwrap(), b"sentinel");
     std::fs::remove_file(short.join(&name)).unwrap();
     let _connected = serve(&db).unwrap();

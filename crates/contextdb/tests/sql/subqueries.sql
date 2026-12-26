@@ -18,7 +18,7 @@ c
 
 SELECT name FROM items WHERE id IN (SELECT item_id, label FROM tags);
 ----
-error: PlanError
+error: SubqueryColumnCount
 
 # A scalar SELECT gives one value, or NULL when no row matches.
 SELECT name FROM items WHERE id = (SELECT MAX(item_id) FROM tags);
@@ -37,20 +37,20 @@ name  (read 6, compared 0)
 
 SELECT name FROM items WHERE id = (SELECT item_id FROM tags);
 ----
-error: PlanError
+error: SubqueryRowCount
 
 SELECT name FROM items WHERE id = (SELECT item_id, label FROM tags WHERE id = 10);
 ----
-error: PlanError
+error: SubqueryColumnCount
 
 # A SELECT that reads the row of the statement around it, and EXISTS, are refused by name.
 SELECT name FROM items WHERE id IN (SELECT item_id FROM tags WHERE tags.label = items.name);
 ----
-error: SubqueryNotSupported
+error: CorrelatedSubqueryNotSupported
 
 SELECT name FROM items WHERE EXISTS (SELECT id FROM tags);
 ----
-error: SubqueryNotSupported
+error: ExistsNotSupported
 
 # A scalar SELECT works beside an aggregate, in HAVING and beside a window.
 SELECT COUNT(*) AS n, (SELECT 10) AS k FROM items;
@@ -112,11 +112,11 @@ renamed  (read 1, compared 0)
 
 SELECT * FROM (SELECT id FROM items) AS d(a,b);
 ----
-error: PlanError
+error: TooManyColumnAliases
 
 SELECT * FROM LATERAL (SELECT id FROM items) d;
 ----
-error: PlanError
+error: NotSupported
 
 DELETE FROM items WHERE id IN (SELECT item_id FROM tags ORDER BY item_id OFFSET 2);
 ----
@@ -161,8 +161,8 @@ SELECT 1 WHERE (SELECT RAISE('empty') WHERE FALSE) IS NULL;
 # A refusal elsewhere in the query cannot erase the type of a projected value.
 SELECT 1 WHERE TRUE OR (SELECT 'text' WHERE RAISE('unused')) = 1;
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 SELECT 1 WHERE TRUE OR (SELECT COALESCE('text', RAISE('unused'))) = 1;
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER

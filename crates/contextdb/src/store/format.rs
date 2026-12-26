@@ -13,7 +13,7 @@ use super::failure::{Failed, Stored};
 use super::folder::DataFile;
 use super::{StorageBackend, fnv};
 use crate::system::locked;
-use crate::types::{Error, FormatRefusal, RELEASE, StoreFormat};
+use crate::types::{Damage, Error, RELEASE, StoreFormat};
 
 /// Where line 0 starts; line 1 follows it.
 const AT: u64 = 3840;
@@ -44,19 +44,17 @@ pub(super) fn opened(file: &DataFile, folder: &Path) -> Stored<Option<StoreForma
         .transpose()?;
     let marked = lines.as_ref().and_then(|lines| marked(lines));
     let written = lines.is_some_and(|lines| lines.iter().any(|b| *b != 0));
-    let refused = |refusal| {
-        Failed::from(Error::StoreFormat {
-            path: folder.into(),
-            refusal,
-        })
-    };
-    let damaged = "the store format lines at bytes 3840 to 4095 fail their checks";
+    let path = || folder.into();
     match (len, marked, written) {
         (0, ..) => Ok(None),
         (_, Some(format), _) if format.number <= StoreFormat::this().number => Ok(Some(format)),
-        (_, Some(format), _) => Err(refused(FormatRefusal::Newer(format))),
-        (_, None, true) => Err(redb::Error::Corrupted(damaged.into()).into()),
-        (_, None, false) => Err(refused(FormatRefusal::NoLine)),
+        (_, Some(format), _) => Err(Failed::from(Error::StoreFormatNewer {
+            path: path(),
+            release: format.release,
+            number: format.number,
+        })),
+        (_, None, true) => Err(Damage::FormatLines.into()),
+        (_, None, false) => Err(Failed::from(Error::NotAStore { path: path() })),
     }
 }
 

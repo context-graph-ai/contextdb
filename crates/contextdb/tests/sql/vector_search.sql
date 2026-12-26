@@ -269,15 +269,15 @@ id  (read 2, compared 1)
 
 SELECT [1e39, 1.0] <=> [1.0, 0.0];
 ----
-error: ParseError | parse error: a vector component is out of range
+error: NumberOutOfRange | the number 1e39 is out of range
 
 SELECT [0.0, 0.0] <=> '[NaN, 1]';
 ----
-error: PlanError | plan error: <=> needs finite vector components
+error: VectorNotFinite | <=> needs finite vector components
 
 SELECT id FROM media ORDER BY vector_text <=> '[1e39, 0.0]' LIMIT 1;
 ----
-error: PlanError | plan error: <=> needs finite vector components
+error: VectorNotFinite | <=> needs finite vector components
 
 # A distance is a row value. Without LIMIT, every row with a vector is sorted.
 SELECT id FROM points WHERE id > 3 ORDER BY v <=> '[1,0,0,0]';
@@ -341,19 +341,19 @@ id  (read 4, compared 2)
 # On a table with EXCLUDE VECTOR states <=> is answered only as ORDER BY v <=> q LIMIT n.
 SELECT id FROM held ORDER BY v <=> [1.0, 0.0];
 ----
-error: PlanError
+error: StatesExcludedFromSearch
 
 SELECT id FROM held ORDER BY v <=> [1.0, 0.0] DESC LIMIT 5;
 ----
-error: PlanError
+error: StatesExcludedFromSearch
 
 SELECT id FROM held ORDER BY (v <=> [1.0, 0.0]) + 0 LIMIT 5;
 ----
-error: PlanError
+error: StatesExcludedFromSearch
 
 SELECT id, v <=> [1.0, 0.0] AS distance FROM held WHERE id = 1;
 ----
-error: PlanError
+error: StatesExcludedFromSearch
 
 # Row 6 has no vector: in no answer, however the sort key is wrapped or followed.
 SELECT id FROM points ORDER BY (v <=> [1.0, 0.0, 0.0, 0.0]) + 0 LIMIT 10;

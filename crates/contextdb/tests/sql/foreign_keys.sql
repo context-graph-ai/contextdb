@@ -24,21 +24,21 @@ rows affected: 1  (read 0, compared 0)
 # No such parent, by either reference.
 INSERT INTO tasks (id, project_id) VALUES (4, 404);
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 INSERT INTO tasks (id, project_code) VALUES (4, 'gamma');
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 # One row without its parent refuses the statement for every row.
 INSERT INTO tasks (id, project_id) VALUES (5, 1), (6, 404);
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 # A change that points a row at a parent that is not there, and one that takes the reference away.
 UPDATE tasks SET project_id = 404 WHERE id = 1;
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 UPDATE tasks SET project_code = NULL WHERE id = 1;
 ----
@@ -55,11 +55,11 @@ id | project_id | project_code  (read 3, compared 0)
 # of it changes freely.
 DELETE FROM projects WHERE id = 1;
 ----
-error: ForeignKeyViolation
+error: RowStillReferenced
 
 UPDATE projects SET id = 10 WHERE id = 1;
 ----
-error: ForeignKeyViolation
+error: RowStillReferenced
 
 UPDATE projects SET title = 'renamed' WHERE id = 1;
 ----
@@ -103,7 +103,7 @@ rows affected: 2  (read 0, compared 0)
 # Each column has a parent of its own, and the pair has none.
 INSERT INTO samples (id, machine, slot) VALUES (3, 'm2', 2);
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 # A reference with a NULL in any of its columns is not whole and is not checked.
 INSERT INTO samples (id, machine, slot) VALUES (4, 'm9', NULL), (5, NULL, 9);
@@ -112,7 +112,7 @@ rows affected: 2  (read 0, compared 0)
 
 DELETE FROM windows WHERE machine = 'm1' AND slot = 1;
 ----
-error: ForeignKeyViolation
+error: RowStillReferenced
 
 DELETE FROM windows WHERE machine = 'm1' AND slot = 2;
 ----
@@ -120,7 +120,7 @@ rows affected: 1  (read 1, compared 0)
 
 UPDATE windows SET slot = 7 WHERE machine = 'm2';
 ----
-error: ForeignKeyViolation
+error: RowStillReferenced
 
 SELECT machine, slot FROM windows ORDER BY machine, slot;
 ----
@@ -140,24 +140,24 @@ INSERT INTO seats (id, room, seat) VALUES (1, 'east', 1);
 INSERT INTO bookings (id, room, seat) VALUES (1, 'east', 1);
 INSERT INTO bookings (id, room, seat) VALUES (2, 'east', 2);
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 # A reference must name what a key or a UNIQUE rule covers, in the rule's order, in a table that
 # is there. Nothing is declared by a refused statement.
 CREATE TABLE bad_column (id INTEGER PRIMARY KEY, title TEXT REFERENCES projects(title));
 ----
-error: SchemaInvalid
+error: ReferenceNotToKey
 
 CREATE TABLE bad_order (
   id INTEGER PRIMARY KEY, machine TEXT, slot INTEGER,
   FOREIGN KEY (slot, machine) REFERENCES windows(slot, machine)
 );
 ----
-error: SchemaInvalid
+error: ReferenceNotToKey
 
 CREATE TABLE bad_part (id INTEGER PRIMARY KEY, machine TEXT, FOREIGN KEY (machine) REFERENCES windows(machine));
 ----
-error: SchemaInvalid
+error: ReferenceNotToKey
 
 CREATE TABLE bad_parent (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES nowhere(id));
 ----
@@ -211,7 +211,7 @@ id | body  (read 2, compared 0)
 CREATE TABLE typed_parents (id UUID PRIMARY KEY);
 CREATE TABLE typed_children (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES typed_parents(id));
 ----
-error: SchemaInvalid
+error: ReferenceTypesDiffer
 
 SELECT id FROM typed_children;
 ----
@@ -227,11 +227,11 @@ rows affected: 1  (read 0, compared 0)
 
 INSERT INTO tree (id, up) VALUES (4, 404);
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 DELETE FROM tree WHERE id = 1;
 ----
-error: ForeignKeyViolation
+error: RowStillReferenced
 
 # Renaming the referenced UNIQUE column (not the key) leaves the reference in force, as in
 # Postgres: a missing parent is still refused and a present one taken.
@@ -244,13 +244,13 @@ rows affected: 1  (read 0, compared 0)
 
 INSERT INTO n (id, tag, parent) VALUES (3, 'c', 'zz');
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 # Propagation along an edge needs the table to have the `id` column the edges name, so a table
 # without one is refused when it is declared, not when a row first changes state.
 CREATE TABLE no_id (k UUID PRIMARY KEY, s TEXT) STATE MACHINE (s: a -> [b]) PROPAGATE ON EDGE E INCOMING STATE b SET b;
 ----
-error: SchemaInvalid
+error: PropagateWithoutId
 
 # The child's key is the reference: a profile is the profile of the person with its key.
 CREATE TABLE people (id INTEGER PRIMARY KEY);
@@ -262,7 +262,7 @@ CREATE TABLE profiles (
 INSERT INTO people (id) VALUES (1), (2);
 INSERT INTO profiles (person_id, bio) VALUES (404, 'nobody');
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 INSERT INTO profiles (person_id, bio) VALUES (1, 'first');
 ----
@@ -278,7 +278,7 @@ CREATE TABLE parts (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parts(i
 INSERT INTO parts (id, parent_id) VALUES (1, NULL);
 INSERT INTO parts (id, parent_id) VALUES (3, 404);
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 INSERT INTO parts (id, parent_id) VALUES (2, 1);
 ----
@@ -301,11 +301,11 @@ rows affected: 1  (read 0, compared 0)
 
 INSERT INTO long_children (id, parent_name) VALUES (2, 'ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppcxxxxxxxxxxxxxxxxxxx');
 ----
-error: ForeignKeyViolation
+error: ParentRowMissing
 
 DELETE FROM long_parents WHERE id = 1;
 ----
-error: ForeignKeyViolation
+error: RowStillReferenced
 
 DELETE FROM long_parents WHERE id = 2;
 ----

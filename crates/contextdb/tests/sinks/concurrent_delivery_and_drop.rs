@@ -346,7 +346,7 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
     run(&db, "CREATE OR REPLACE SINK out SUSPEND_AFTER_FAILURES 3");
     let refused = refusal(&db, "DROP SINK out");
     assert!(
-        matches!(&refused, Error::SchemaInvalid { reason } if reason.contains("route 'a'")),
+        matches!(&refused, Error::DeclarationStillUsed { .. } if refused.message().contains("route 'a'")),
         "{refused:?}"
     );
     let dropped = listed(&db, "schema.drop");
@@ -402,7 +402,7 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
 }
 
 /// DROP SINK runs only as a statement of its own. Inside a transaction it is refused as PURGE
-/// is, and inside a sink's code, whose pass it would wait for, with `CallbackReentry`; the sink
+/// is, and inside a sink's code, whose pass it would wait for, with `StatementInSink`; the sink
 /// stays until it is dropped alone.
 #[test]
 fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
@@ -435,7 +435,7 @@ fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let refused = inside.lock().unwrap().take();
     assert!(
-        matches!(&refused, Some(Error::CallbackReentry { operation }) if operation == "DROP SINK inside a sink"),
+        matches!(&refused, Some(Error::StatementInSink { statement }) if statement == "DROP SINK"),
         "{refused:?}"
     );
     assert!(
@@ -587,7 +587,7 @@ fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
         let db = open(&folder);
         let damage = meets(&db);
         assert!(
-            matches!(&damage, Err(Error::StoreCorrupted { reason, .. }) if reason.contains(said)),
+            matches!(&damage, Err(Error::StoreCorrupted { reason, .. }) if reason.to_string().contains(said)),
             "{name}: {damage:?}"
         );
         close(db);
@@ -714,7 +714,7 @@ impl Drop for RunsWhenLetGo {
 
 /// A callback that disconnects itself during its call leaves the delivery pass the last hold on
 /// it. What it captured is let go as a sink call is, so a destructor that runs `DROP SINK` is
-/// refused `CallbackReentry`, and maintenance returns.
+/// refused `StatementInSink`, and maintenance returns.
 #[test]
 fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentry() {
     let folder = folder("callback-destructor-drops-sink");
@@ -743,7 +743,7 @@ fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentr
     db.finish_background_work().expect("maintenance returns");
     let returned = returned.lock().unwrap().take();
     assert!(
-        matches!(&returned, Some((Err(Error::CallbackReentry { .. }), _))),
+        matches!(&returned, Some((Err(Error::StatementInSink { .. }), _))),
         "{returned:?}"
     );
     assert_eq!(sink_row(&db, "spare")["name"], text("spare"));
@@ -1061,22 +1061,22 @@ impl contextdb::DatabasePlugin for RefusesOnce {
         _: contextdb::CommitSource,
     ) -> contextdb::Result<()> {
         match self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            true => Err(Error::PlanError("refused by the host".into())),
+            true => Err(Error::Raised {
+                message: "refused by the host".into(),
+            }),
             false => Ok(()),
         }
     }
 
     fn commit_failed(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource, _: &Error) {
-        self.clock
-            .refused
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *self.clock.refused.lock().unwrap() = Some(std::thread::current().id());
     }
 }
 
-/// A clock that runs its action at the first reading after a refusal is heard.
+/// A clock that runs its action at the refused thread's next reading.
 #[derive(Default)]
 struct AfterRefusal {
-    refused: std::sync::atomic::AtomicBool,
+    refused: Mutex<Option<std::thread::ThreadId>>,
     action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -1087,11 +1087,13 @@ impl contextdb::Clock for AfterRefusal {
     }
 
     fn now(&self) -> std::time::SystemTime {
-        if self
+        let refused = self
             .refused
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-            && let Some(action) = self.action.lock().unwrap().take()
-        {
+            .lock()
+            .unwrap()
+            .take_if(|id| *id == std::thread::current().id());
+        if refused.is_some() {
+            let action = self.action.lock().unwrap().take().expect("replacement");
             action();
         }
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
@@ -1194,8 +1196,7 @@ fn a_change_of_sink_kind_never_deletes_the_events_that_refuse_it() {
                     run(&tx, change);
                     let refused = tx.commit().unwrap_err();
                     assert!(
-                        matches!(&refused, Error::SchemaInvalid { reason }
-                        if reason.contains("waiting deliveries")),
+                        matches!(&refused, Error::SinkKindInUse { .. } if refused.message().contains("waiting deliveries")),
                         "{refused:?}"
                     );
                     assert_eq!(saved_events(&db), saved);
@@ -1203,7 +1204,7 @@ fn a_change_of_sink_kind_never_deletes_the_events_that_refuse_it() {
                 }
             };
             assert!(
-                matches!(&refused, Error::SchemaInvalid { reason } if reason.contains("waiting deliveries")),
+                matches!(&refused, Error::SinkKindInUse { .. } if refused.message().contains("waiting deliveries")),
                 "{refused:?}"
             );
             assert_eq!(saved_events(&db), saved);
@@ -1249,7 +1250,10 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
         let invalid = db.transaction().unwrap();
         run(&invalid, function);
         run(&*db, "DROP FUNCTION noop");
-        assert!(matches!(invalid.commit(), Err(Error::SchemaInvalid { .. })));
+        assert!(matches!(
+            invalid.commit(),
+            Err(Error::DeclarationNotFound { .. })
+        ));
         run(&*db, "CREATE FUNCTION noop AS 'SELECT $t.id'");
         let keep = db.transaction().unwrap();
         keep.run_all(&[function, callback]);

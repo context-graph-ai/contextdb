@@ -19,7 +19,7 @@ use crate::memory::{Lease, PeakLease};
 use crate::sql::ast;
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
-    CatchUpRange, ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Error, EventSource,
+    CatchUpRange, ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Damage, Error, EventSource,
     EventTypeDecl, FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain,
     RetainUnit, RouteDecl, RouteWhereIn, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl,
     SinkOverflowPolicy, SinkType, SortDirection, StateMachine, SyncDirection, TableMeta,
@@ -81,7 +81,7 @@ pub(super) fn decode(
             table.heap = read.heap + table.shape_bytes();
             (table, read.heap)
         })
-        .ok_or_else(|| view.damaged("a schema record does not read as a table"))
+        .ok_or_else(|| view.damaged(Damage::TableRecord))
 }
 
 /// Whether every column and index a table's rules name by number is one of the table's.
@@ -726,5 +726,5 @@ pub(super) fn decode_named(
             read.held.shrink(read.funded - read.heap);
             (event, read.heap)
         })
-        .ok_or_else(|| view.damaged("a schema record does not read as a named declaration"))
+        .ok_or_else(|| view.damaged(Damage::NamedRecord))
 }

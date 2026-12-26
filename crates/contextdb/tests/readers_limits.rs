@@ -173,21 +173,9 @@ fn each_read_limit_refuses_by_name() {
     let Err(refused) = ReadSession::open(&folder, invalid) else {
         panic!("101 is refused")
     };
-    assert!(
-        matches!(
-            refused,
-            Error::ReadLimitExceeded {
-                field: "cache_share",
-                limit: 100
-            }
-        ),
-        "101 under a finite limit is an invalid share, not a memory refusal: {refused}"
-    );
-    assert!(
-        refused
-            .to_string()
-            .ends_with("raise ReadLimits::cache_share")
-    );
+    assert_eq!(refused.name(), "InvalidValue");
+    assert!(refused.message().contains("101"), "{refused}");
+    assert_eq!(refused.help(), ["give a whole number from 0 to 100"]);
     let mut wide = defaults.clone();
     wide.result_rows = Some(10_000);
     wide.work = Some(1_000_000);
@@ -282,7 +270,10 @@ fn each_read_limit_refuses_by_name() {
         tables.tables = Some(["t".to_owned()].into());
         let only = open(tables).unwrap();
         assert_eq!(*only.table_names().unwrap(), ["t"]);
-        assert!(only.declaration("h").is_err());
+        let error = only.declaration("h").err().unwrap();
+        assert_eq!(error.name(), "TableNotAllowed");
+        assert!(error.message().contains("table h"), "{error}");
+        assert_eq!(error.help(), ["open a read session without that list"]);
         for sql in [
             "SELECT id FROM h",
             "SELECT id FROM t WHERE id IN (SELECT id FROM h)",
@@ -298,7 +289,7 @@ fn each_read_limit_refuses_by_name() {
             "SELECT x FROM GRAPH_TABLE(t MATCH (a)-[e]->(b) COLUMNS ((SELECT id FROM h) AS x))";
         assert!(matches!(
             only.execute(sql, &q),
-            Err(Error::ReadLimitExceeded { field, .. }) if field == "tables"
+            Err(Error::TableNotAllowed { table }) if table == "h"
         ));
         assert_eq!(support::int(&only, "SELECT COUNT(*) FROM t"), 2048);
         for sql in ["SHOW VECTOR_INDEXES", "SHOW VECTOR_PARTITIONS LIMIT 1"] {
@@ -347,7 +338,10 @@ fn a_reader_given_the_default_memory_has_sixteen_mebibytes() {
         memory: MemoryLimit::Bytes(u64::MAX),
         ..limits
     };
-    assert!(matches!(db.read_session(max), Err(Error::PlanError(_))));
+    assert!(matches!(
+        db.read_session(max),
+        Err(Error::InvalidValue { .. })
+    ));
 }
 
 #[test]

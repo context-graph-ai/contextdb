@@ -2,14 +2,14 @@
 //! what a DROP may not take from under them, and whether the row a route supplies is the row its
 //! sink's function reads. A purge reference also needs both sides in saved row events.
 
-use super::{Catalog, Function, RowRead, Table, check};
+use super::{Catalog, Function, RowRead, Table};
 use crate::memory::Quota;
 use crate::sql::Plan;
 use crate::sql::ast::{AlterAction, NamedDeclaration, Reference};
 use crate::sql::plan::CreateTablePlan;
 use crate::types::{
     ColumnType, Error, EventSource, Kind, Result, RowOperation, ScheduleDecl, ScheduleKind,
-    SinkOverflowPolicy,
+    SinkOverflowPolicy, excerpt,
 };
 
 impl Catalog {
@@ -26,9 +26,10 @@ impl Catalog {
 }
 
 pub(super) fn purge_event_exclusion(table: &str, column: &str) -> Error {
-    check::invalid(format!(
-        "column '{table}.{column}' is used by FOLLOWS PARENT PURGE and cannot declare NOT IN EVENTS"
-    ))
+    Error::PurgeColumnNotInEvents {
+        table: excerpt(table),
+        column: excerpt(column),
+    }
 }
 
 /// A self-reference reads the declaration being made, including its event exclusions.
@@ -82,31 +83,23 @@ pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
     }
     // The catalog is in kind order, so a trigger is found before a sink.
     let mut values = catalog.named_values().map(|(declared, _)| declared);
-    let user = values.find_map(|declared| match (kind, declared) {
-        (Kind::Function, Trigger(d)) if d.trigger_type.function() == Some(name) => Some(format!(
-            "function '{name}' is run by trigger '{}'; drop the trigger first",
-            d.name
-        )),
-        (Kind::Function, Sink(d)) if d.sink_type.function() == Some(name) => Some(format!(
-            "function '{name}' is run by sink '{}'; drop or replace the sink first",
-            d.name
-        )),
-        (_, EventType(d)) if d.source.target() == Some((*kind, name)) => Some(format!(
-            "{} '{name}' is used by event type '{}'; drop or replace the event type first",
-            kind.words().0,
-            d.name
-        )),
-        (Kind::Sink, Route(d)) if d.sink == *name => Some(format!(
-            "sink '{name}' is the target of route '{}'; drop the route first",
-            d.name
-        )),
-        (Kind::EventType, Route(d)) if d.event_type == *name => Some(format!(
-            "event type '{name}' is used by route '{}'; drop the route first",
-            d.name
-        )),
-        _ => None,
+    let user = values.find(|declared| match (kind, declared) {
+        (Kind::Function, Trigger(d)) => d.trigger_type.function() == Some(name),
+        (Kind::Function, Sink(d)) => d.sink_type.function() == Some(name),
+        (_, EventType(d)) => d.source.target() == Some((*kind, name)),
+        (Kind::Sink, Route(d)) => d.sink == *name,
+        (Kind::EventType, Route(d)) => d.event_type == *name,
+        _ => false,
     });
-    user.map_or(Ok(()), |reason| Err(check::invalid(reason)))
+    let Some((by_kind, by)) = user.map(NamedDeclaration::identity) else {
+        return Ok(());
+    };
+    Err(Error::DeclarationStillUsed {
+        kind: kind.words().0,
+        name: excerpt(name),
+        by_kind: by_kind.words().0,
+        by: excerpt(by),
+    })
 }
 
 /// Checks that every stored declaration's table, function, schedule and endpoints exist and
@@ -132,50 +125,46 @@ fn check_targets(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
             .named_entry(&(kind, name.to_owned()))
             .map(|(d, _)| d)
     };
-    let missing =
-        |noun: &str, name: &str| check::invalid(format!("{noun} '{name}' does not exist"));
+    let missing = |kind: Kind, name: &str| Error::DeclarationNotFound {
+        kind: kind.words().0,
+        name: excerpt(name),
+    };
     match decl {
         Trigger(d) => {
-            catalog
-                .table(&d.table)
-                .ok_or_else(|| Error::TableNotFound(d.table.clone()))?;
+            catalog.require_table(&d.table)?;
         }
         EventType(d) => {
             if !d.include_columns.is_empty() && !matches!(d.source, EventSource::Row { .. }) {
-                return Err(check::invalid(
-                    "INCLUDE requires an INSERT, UPDATE or DELETE event type".into(),
-                ));
+                return Err(Error::IncludeWithoutRow);
             }
             match &d.source {
                 EventSource::Row { table, .. } | EventSource::Purge { table } => {
-                    let table = catalog
-                        .table(table)
-                        .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+                    let table = catalog.require_table(table)?;
                     for (index, column) in d.include_columns.iter().enumerate() {
                         let at = table.column(column)?;
                         if table.rules.event_excluded_columns.contains(&at) {
-                            return Err(check::invalid(format!(
-                                "event type '{}' cannot INCLUDE column '{column}', which declares NOT IN EVENTS",
-                                d.name
-                            )));
+                            return Err(Error::IncludeNotInEvents {
+                                event_type: excerpt(&d.name),
+                                column: excerpt(column),
+                            });
                         }
                         if d.include_columns[..index].contains(column) {
-                            return Err(check::invalid(format!(
-                                "event type '{}' names column '{column}' twice in INCLUDE",
-                                d.name
-                            )));
+                            return Err(Error::NamedTwice {
+                                clause: "INCLUDE",
+                                name: excerpt(column),
+                            });
                         }
                     }
                 }
                 EventSource::SinkSuspended { sink } => {
-                    named(Kind::Sink, sink).ok_or_else(|| missing("sink", sink))?;
+                    named(Kind::Sink, sink).ok_or_else(|| missing(Kind::Sink, sink))?;
                 }
                 EventSource::Schedule { schedule }
                 | EventSource::ScheduleSuspended { schedule }
                 | EventSource::ScheduleMissed { schedule } => match named(Kind::Schedule, schedule)
                 {
                     Some(Schedule(declared)) => check_schedule_event(&d.source, declared)?,
-                    _ => return Err(missing("schedule", schedule)),
+                    _ => return Err(missing(Kind::Schedule, schedule)),
                 },
             }
         }
@@ -183,15 +172,14 @@ fn check_targets(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
             if d.overflow_policy == SinkOverflowPolicy::RefuseWrites
                 && d.max_waiting_bytes.is_none() =>
         {
-            return Err(check::invalid(format!(
-                "sink '{}' requires MAX_WAITING_BYTES with OVERFLOW_POLICY 'refuse-writes'",
-                d.name
-            )));
+            return Err(Error::SinkNeedsWaitingBytes {
+                sink: excerpt(&d.name),
+            });
         }
         Route(d) => {
             for (kind, name) in [(Kind::EventType, &d.event_type), (Kind::Sink, &d.sink)] {
                 if named(kind, name).is_none() {
-                    return Err(missing(kind.words().0, name));
+                    return Err(missing(kind, name));
                 }
             }
         }
@@ -203,7 +191,7 @@ fn check_targets(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
         _ => None,
     };
     match function {
-        Some(f) if catalog.function(f).is_none() => Err(missing("function", f)),
+        Some(f) if catalog.function(f).is_none() => Err(missing(Kind::Function, f)),
         _ => Ok(()),
     }
 }
@@ -211,13 +199,14 @@ fn check_targets(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
 /// Refuses a tick event of a schedule that runs host code, and a callback's event of a schedule
 /// that has none.
 fn check_schedule_event(source: &EventSource, schedule: &ScheduleDecl) -> Result<()> {
-    let name = &schedule.name;
     let tick = matches!(source, EventSource::Schedule { .. });
     match (tick, schedule.kind == ScheduleKind::SaveTick) {
-        (true, false) => Err(check::invalid(format!(
-            "schedule '{name}' runs a callback and emits no schedule event"
-        ))),
-        (false, true) => Err(check::invalid(format!("schedule '{name}' has no callback"))),
+        (true, false) => Err(Error::ScheduleRunsCode {
+            schedule: excerpt(&schedule.name),
+        }),
+        (false, true) => Err(Error::ScheduleWithoutCallback {
+            schedule: excerpt(&schedule.name),
+        }),
         _ => Ok(()),
     }
 }
@@ -348,22 +337,22 @@ fn check_pairing(
             continue;
         };
         if *table != trigger.table {
-            let (name, on) = (&trigger.name, &trigger.table);
-            return Err(check::invalid(format!(
-                "trigger '{name}' on table '{on}' runs function '{f}', which reads a row of table \
-                 '{table}'"
-            )));
+            return Err(Error::TriggerFunctionTable {
+                trigger: excerpt(&trigger.name),
+                table: excerpt(&trigger.table),
+                function: excerpt(f),
+                read: excerpt(table),
+            });
         }
-        let found = catalog
-            .table(&trigger.table)
-            .ok_or_else(|| Error::TableNotFound(trigger.table.clone()))?;
+        let found = catalog.require_table(&trigger.table)?;
         for column in columns {
             if found.column(column).is_err() {
-                let (name, on) = (&trigger.name, &trigger.table);
-                return Err(check::invalid(format!(
-                    "trigger '{name}' on table '{on}' cannot run function '{f}': column \
-                     '{on}.{column}' does not exist"
-                )));
+                return Err(Error::TriggerFunctionColumn {
+                    trigger: excerpt(&trigger.name),
+                    table: excerpt(&trigger.table),
+                    function: excerpt(f),
+                    column: excerpt(column),
+                });
             }
         }
     }
@@ -411,60 +400,51 @@ fn check_pairing(
         {
             continue;
         }
-        let name = &route.name;
+        let name = || excerpt(&route.name);
         let read = reads(catalog, planned, function);
         match &event_type.source {
             source @ (EventSource::Row { table, .. } | EventSource::Purge { table }) => {
-                let found = catalog
-                    .table(table)
-                    .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+                let found = catalog.require_table(table)?;
                 if let Some(where_in) = &route.where_in {
                     if matches!(source, EventSource::Purge { .. }) {
-                        return Err(check::invalid(format!(
-                            "route '{name}' cannot filter a purge event with WHERE"
-                        )));
+                        return Err(Error::RouteFiltersPurge { route: name() });
                     }
                     let column = &where_in.column;
                     let at = found.column(column)?;
                     if found.rules.event_excluded_columns.contains(&at) {
-                        return Err(check::invalid(format!(
-                            "route '{name}' cannot filter on column '{table}.{column}', which declares NOT IN EVENTS"
-                        )));
+                        return Err(Error::RouteFilterNotInEvents {
+                            route: name(),
+                            table: excerpt(table),
+                            column: excerpt(column),
+                        });
                     }
                     if found.meta.columns[at].column_type != ColumnType::Text {
-                        return Err(check::invalid(format!(
-                            "route '{name}' requires a TEXT filter column, but '{table}.{column}' is not TEXT"
-                        )));
+                        return Err(Error::RouteFilterNotText {
+                            route: name(),
+                            table: excerpt(table),
+                            column: excerpt(column),
+                        });
                     }
                 }
                 let Some((function, reads_table, columns)) = read else {
                     continue;
                 };
                 if reads_table != table {
-                    return Err(check::invalid(format!(
-                        "route '{name}' supplies table '{table}' to function '{function}', which reads a \
-                         row of table '{reads_table}'"
-                    )));
+                    return Err(Error::RouteFunctionTable {
+                        route: name(),
+                        table: excerpt(table),
+                        function: excerpt(function),
+                        read: excerpt(reads_table),
+                    });
                 }
-                let (operation, purge, delete) = match source {
-                    EventSource::Row {
-                        operation: RowOperation::Insert,
-                        ..
-                    } => ("INSERT", false, false),
-                    EventSource::Row {
-                        operation: RowOperation::Update,
-                        ..
-                    } => ("UPDATE", false, false),
+                let purge = matches!(source, EventSource::Purge { .. });
+                let delete = matches!(
+                    source,
                     EventSource::Row {
                         operation: RowOperation::Delete,
                         ..
-                    } => ("DELETE", false, true),
-                    EventSource::Purge { .. } => ("PURGE", true, false),
-                    EventSource::Schedule { .. }
-                    | EventSource::SinkSuspended { .. }
-                    | EventSource::ScheduleSuspended { .. }
-                    | EventSource::ScheduleMissed { .. } => continue,
-                };
+                    }
+                );
                 for column in columns {
                     let omitted = |at: usize| {
                         crate::store::event_omits_column(
@@ -473,16 +453,29 @@ fn check_pairing(
                             event_type.include_columns.contains(column),
                         )
                     };
-                    let reason = match found.column(column) {
-                        Err(_) => "does not exist",
-                        Ok(at) if purge && !found.key.contains(&at) => "is outside the primary key",
-                        Ok(at) if delete && omitted(at) => "is omitted and the row will be gone",
+                    let (route, function) = (name(), excerpt(function));
+                    let (table, named) = (excerpt(table), excerpt(column));
+                    return Err(match found.column(column) {
+                        Err(_) => Error::RouteColumnNotFound {
+                            route,
+                            function,
+                            table,
+                            column: named,
+                        },
+                        Ok(at) if purge && !found.key.contains(&at) => Error::RouteColumnNotInKey {
+                            route,
+                            function,
+                            table,
+                            column: named,
+                        },
+                        Ok(at) if delete && omitted(at) => Error::RouteColumnOmitted {
+                            route,
+                            function,
+                            table,
+                            column: named,
+                        },
                         Ok(_) => continue,
-                    };
-                    return Err(check::invalid(format!(
-                        "route '{name}' cannot run function '{function}' on {operation}: column \
-                         '{table}.{column}' {reason}"
-                    )));
+                    });
                 }
             }
             EventSource::Schedule { .. }
@@ -495,15 +488,18 @@ fn check_pairing(
                     "a schedule"
                 };
                 if route.where_in.is_some() {
-                    return Err(check::invalid(format!(
-                        "route '{name}' cannot filter {subject} by a row column"
-                    )));
+                    return Err(Error::RouteFiltersSchedule {
+                        route: name(),
+                        subject,
+                    });
                 }
-                if let Some((f, read, _)) = read {
-                    return Err(check::invalid(format!(
-                        "route '{name}' supplies {subject} to function '{f}', which reads a row \
-                         of table '{read}'"
-                    )));
+                if let Some((function, read, _)) = read {
+                    return Err(Error::RouteFunctionReadsRow {
+                        route: name(),
+                        subject,
+                        function: excerpt(function),
+                        read: excerpt(read),
+                    });
                 }
             }
         }

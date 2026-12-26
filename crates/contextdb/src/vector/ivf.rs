@@ -13,7 +13,7 @@ use super::directory::{Grouped, kept};
 use super::slot::summed;
 use crate::memory::Lease;
 use crate::store::{ChangeSet, Read, VectorId, VectorRecord};
-use crate::types::Result;
+use crate::types::{Damage, Result};
 
 /// A slot of an IVF: the block it is in and its place in that block, both from zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -148,7 +148,7 @@ impl Ivf {
             }))
         })?
         .transpose()?;
-        let damage = "an IVF of the vector part is not what its partition says";
+        let damage = Damage::Ivf;
         found.flatten().ok_or_else(|| read.damaged(damage))
     }
 }
@@ -197,7 +197,7 @@ fn each_centroid(
     range: std::ops::Range<u32>,
     each: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let damage = || read.damaged("the centroids of an IVF are not as many as its groups");
+    let damage = || read.damaged(Damage::Centroids);
     if range.start > range.end || range.end > groups {
         return Err(damage());
     }
@@ -262,7 +262,7 @@ pub(super) fn centroid_range(
     if centroids.iter().all(|number| number.is_finite()) {
         Ok(centroids)
     } else {
-        Err(read.damaged("a centroid of an IVF has a number that is not finite"))
+        Err(read.damaged(Damage::CentroidNotFinite))
     }
 }
 
@@ -270,7 +270,7 @@ pub(super) fn centroid_range(
 pub(super) fn check_centroids(read: &dyn Read, ivf: (VectorId, u32, u32, usize)) -> Result<()> {
     each_centroid(read, ivf, 0..ivf.2, &mut |centroid| {
         let finite = numbers(centroid).all(f32::is_finite);
-        let damage = "a centroid of an IVF has a number that is not finite";
+        let damage = Damage::CentroidNotFinite;
         finite.then_some(()).ok_or_else(|| read.damaged(damage))
     })
 }
@@ -307,7 +307,7 @@ pub(super) fn nearest(
     let ivf = (vector, grouped.number, grouped.groups, unit.len());
     each_centroid(read, ivf, 0..grouped.groups, centroid)?;
     if found.iter().any(|(_, product)| !product.is_finite()) {
-        return Err(read.damaged("a centroid of an IVF has a number that is not finite"));
+        return Err(read.damaged(Damage::CentroidNotFinite));
     }
     // The sort keeps groups of one product in the order they were read, that of their numbers.
     found.sort_by(|one, other| other.1.partial_cmp(&one.1).unwrap_or(Ordering::Equal));
@@ -351,7 +351,7 @@ pub(super) fn total(
             .then(|| (u64::from_le_bytes(*count), sum))
     })?;
     let found = found.flatten();
-    found.ok_or_else(|| read.damaged("the mean of a partition is not what its entry says"))
+    found.ok_or_else(|| read.damaged(Damage::PartitionMean))
 }
 
 /// The mean of an IVF's packed members, held as four bytes a number.

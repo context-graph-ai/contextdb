@@ -133,11 +133,11 @@ a | b  (read 1, compared 0)
 # nothing between.
 CREATE TABLE refused (a INTEGER, b TEXT, PRIMARY KEY (a, nope));
 ----
-error: ParseError
+error: ConstraintColumnNotFound
 
 CREATE TABLE refused (a INTEGER, b TEXT, PRIMARY KEY (a, a));
 ----
-error: ParseError
+error: NamedTwice
 
 CREATE TABLE refused (a INTEGER, r REAL, PRIMARY KEY (a, r));
 ----
@@ -240,3 +240,7 @@ SELECT id, made_at FROM stamped;
 ----
 id | made_at  (read 1, compared 0)
 1 | NULL
+
+CREATE TABLE bad_partition (id INTEGER PRIMARY KEY, r REAL NOT NULL, v VECTOR(2) PARTITION_KEY (r));
+----
+error: PartitionColumnType | bad_partition.v: PARTITION_KEY takes UUID, TEXT, INTEGER, BOOLEAN, TIMESTAMP or TXID columns

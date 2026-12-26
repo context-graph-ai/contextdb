@@ -142,7 +142,7 @@ error: UniqueViolation
 INSERT INTO items (id, code, name, qty) VALUES (1, 'k1', 'bolt', 0)
 ON CONFLICT (id) DO UPDATE SET qty = 1, qty = 2;
 ----
-error: PlanError
+error: ColumnWrittenTwice
 
 # The columns must be the key or a whole UNIQUE rule: an index is not a rule, a part of a rule
 # is not the rule, and neither is a rule with a column more. The refusal comes when the
@@ -152,31 +152,31 @@ CREATE INDEX stock_name ON stock (name);
 INSERT INTO stock (id, code, name, shelf, slot) VALUES (1, 'k1', 'bolt', 'a', 1);
 INSERT INTO stock (id, code, name, shelf, slot) VALUES (2, 'k2', 'nut', 'b', 2) ON CONFLICT (name) DO UPDATE SET name = 'changed';
 ----
-error: PlanError | plan error: ON CONFLICT (name) names neither the primary key nor a UNIQUE rule of stock
+error: ConflictTargetNotUnique | ON CONFLICT (name) names neither the primary key nor a UNIQUE rule of stock
 
 INSERT INTO stock (id, code, name) VALUES (2, 'k2', 'nut') ON CONFLICT (name) DO NOTHING;
 ----
-error: PlanError | plan error: ON CONFLICT (name) names neither the primary key nor a UNIQUE rule of stock
+error: ConflictTargetNotUnique | ON CONFLICT (name) names neither the primary key nor a UNIQUE rule of stock
 
 INSERT INTO stock (id, code, name) VALUES (2, 'k2', 'nut') ON CONFLICT DO UPDATE SET name = 'changed';
 ----
-error: ParseError
+error: UnexpectedWord
 
 INSERT INTO stock (id, code, name, shelf, slot) VALUES (2, 'k2', 'nut', 'b', 2) ON CONFLICT (shelf) DO UPDATE SET name = 'changed';
 ----
-error: PlanError
+error: ConflictTargetNotUnique
 
 INSERT INTO stock (id, code, name, shelf, slot) VALUES (2, 'k2', 'nut', 'b', 2) ON CONFLICT (slot) DO UPDATE SET name = 'changed';
 ----
-error: PlanError
+error: ConflictTargetNotUnique
 
 INSERT INTO stock (id, code, name, shelf, slot) VALUES (2, 'k2', 'nut', 'b', 2) ON CONFLICT (id, name) DO UPDATE SET name = 'changed';
 ----
-error: PlanError
+error: ConflictTargetNotUnique
 
 INSERT INTO stock (id, code, name, shelf, slot) VALUES (2, 'k2', 'nut', 'b', 2) ON CONFLICT (shelf, slot, name) DO UPDATE SET name = 'changed';
 ----
-error: PlanError
+error: ConflictTargetNotUnique
 
 SELECT id, name FROM stock ORDER BY id;
 ----

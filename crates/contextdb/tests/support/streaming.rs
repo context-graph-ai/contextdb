@@ -261,9 +261,7 @@ fn worker(role: support::Role) {
             db.finish_background_work().map(|_| ())
         } else {
             match db.execute(CASES[case].2, &params! {}) {
-                Err(Error::ForeignKeyViolation { .. }) if CASES[case].0 == "delete-parent" => {
-                    Ok(())
-                }
+                Err(Error::RowStillReferenced { .. }) if CASES[case].0 == "delete-parent" => Ok(()),
                 answer => answer.map(|_| ()),
             }
         };
@@ -591,7 +589,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     let before = support::rows(&db, state);
     let broken = db.execute("UPDATE u SET pid = pid + 1000000", &params! {});
     assert!(
-        matches!(broken, Err(Error::ForeignKeyViolation { .. })),
+        matches!(broken, Err(Error::ParentRowMissing { .. })),
         "{broken:?}"
     );
     assert_eq!(

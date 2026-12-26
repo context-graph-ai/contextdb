@@ -79,7 +79,7 @@ fn asked(db: &Database, sightings: &Sightings, [work_pin, slow_pin, whole]: [u64
 
 /// At 100,000: a walk with no filter reads at most `R` = 3 rows for each
 /// row asked for; and the narrowed grid at 0.5, 2, 12 and 50% of the rows, by key, is answered by
-/// AUTO in no more units than EXACT, falling as the filter passes more past the crossing, while
+/// AUTO at no more cost than EXACT, falling as the filter passes more past the crossing, while
 /// EXACT compares each vector at most once besides the rows it read and holds the same memory
 /// at 12 and 50%.
 #[test]
@@ -102,19 +102,21 @@ fn a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_leng
             let [auto, exact] = ["AUTO", "EXACT"].map(|mode| {
                 support::answer(&db, &support::by_mode(Some(&filter), mode, 10), question)
             });
+            // A row read directly takes the time of about 70 vectors compared (3.5 and 0.05 us).
+            let cost =
+                |found: &QueryResult| 70 * found.rows_examined() + found.distance_evaluations();
             assert!(
-                units(&auto) <= units(&exact),
+                cost(&auto) <= cost(&exact),
                 "{filter}: AUTO {auto:?}, EXACT {exact:?}"
             );
             cells.push((
-                units(&auto),
+                cost(&auto),
                 exact.distance_evaluations(),
                 exact.rows_examined(),
                 exact.peak_bytes(),
             ));
         }
-        // id <= 2000 is below the crossover and served directly at EXACT's cost (4,010), so it can be cheaper than the 12000 walk (4,135).
-        assert!(cells[2].0 >= cells[3].0, "AUTO's units falling {cells:?}");
+        assert!(cells[2].0 >= cells[3].0, "AUTO's cost falling {cells:?}");
         let once = |(_, compared, read, _): (u64, u64, u64, _)| compared <= 100_000 + read;
         assert!(
             once(cells[2]) && once(cells[3]),

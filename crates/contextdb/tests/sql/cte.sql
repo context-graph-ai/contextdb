@@ -41,7 +41,7 @@ error: RecursiveCteNotSupported
 # A name that two columns of a WITH answer to is refused where it is read.
 WITH w AS (SELECT id AS x, name AS x FROM items) SELECT x FROM w;
 ----
-error: PlanError
+error: AmbiguousColumn
 
 # A WITH name joined to an indexed table reaches the table through its index: the 3 items the
 # WITH reads and the 2 links of the active items, never the 8 links.

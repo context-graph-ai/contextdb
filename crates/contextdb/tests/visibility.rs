@@ -102,13 +102,16 @@ fn told(
         }
         let result = on.execute(sql, &params! {});
         let refusal = match &result {
-            Err(error @ Error::VectorIndexedNarrowed { .. }) => Some(format!("refusal: {error}")),
-            _ => None,
+            Err(error @ Error::VectorIndexedNarrowed { .. }) => vec![
+                format!("refusal: {}", error.message()),
+                "help: use EXACT or AUTO".to_string(),
+            ],
+            _ => Vec::new(),
         };
         let lines: Vec<_> = text
             .lines()
             .map(str::trim)
-            .filter(|s| s.starts_with("refusal:"))
+            .filter(|s| s.starts_with("refusal:") || s.starts_with("help:"))
             .collect();
         assert_eq!(lines, refusal.as_slice(), "{sql}\n{text}");
         told.push(format!("{sql}\n{text}"));

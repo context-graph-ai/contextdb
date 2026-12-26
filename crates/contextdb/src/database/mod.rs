@@ -28,6 +28,7 @@ pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
 use crate::settings::{Declared, DiskLimit, MemoryLimit};
+use crate::types::excerpt;
 pub use events::SinkConnection;
 mod scoped;
 #[cfg(test)]
@@ -179,16 +180,12 @@ pub enum CloseError<A = Full> {
 }
 
 impl<A> CloseError<A> {
-    /// The refusal as an [`Error`]: `StillHeld` is a [`crate::Error::StoreIo`] that names the
+    /// The refusal as an [`Error`]: `StillHeld` is a [`crate::Error::StoreStillHeld`] that names the
     /// store, `Failed` its failure.
     pub fn into_error(self) -> Error {
         match self {
-            CloseError::StillHeld(db) => Error::StoreIo {
-                operation: "close",
+            CloseError::StillHeld(db) => Error::StoreStillHeld {
                 path: db.inner.writer.gate().folder.clone(),
-                reason: "the store is still held by another handle, an open transaction or \
-                         code it is running"
-                    .into(),
             },
             CloseError::Failed(error) => error,
         }
@@ -207,10 +204,10 @@ impl<A> std::fmt::Debug for CloseError<A> {
 impl<A> std::fmt::Display for CloseError<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CloseError::StillHeld(_) => f.write_str(
-                "the store is still held by another handle, an open transaction or code it is \
-                 running; close it once they have let go",
-            ),
+            CloseError::StillHeld(db) => {
+                let path = db.inner.writer.gate().folder.clone();
+                Error::StoreStillHeld { path }.fmt(f)
+            }
             CloseError::Failed(error) => error.fmt(f),
         }
     }
@@ -285,12 +282,8 @@ impl Writer {
     fn shut(self) -> Result<()> {
         let (open, path) = (self.open.clone(), self.folder.clone());
         drop(self);
-        let still = || Error::StoreIo {
-            operation: "close",
-            path,
-            reason: "the store is still referenced, so it was not closed".into(),
-        };
-        Arc::into_inner(open).ok_or_else(still)?.close()
+        let open = Arc::into_inner(open).ok_or(Error::StoreStillHeld { path })?;
+        open.close()
     }
 }
 
@@ -411,9 +404,7 @@ impl Database {
         // Declared after `handler`, so the handler's last reference never drops under it.
         let mut slot = locked(&requests.slot);
         if slot.is_some() {
-            return Err(Error::PlanError(
-                "a request handler is already connected: disconnect it first".into(),
-            ));
+            return Err(Error::HandlerConnected);
         }
         let (folder, quota) = (&writer.folder, &writer.open.quota);
         let handed = Arc::clone(&handler);
@@ -448,7 +439,7 @@ impl Database {
         let (plan, ..) = sql::parse(text, &Quota::new(crate::types::Ceiling::Bytes(2 << 20))?)?;
         match plan {
             Plan::CreateTable(table) => schema::Catalog::declared_table(&table),
-            _ => Err(Error::PlanError("expected CREATE TABLE text".into())),
+            _ => Err(Error::NotCreateTable),
         }
     }
 
@@ -471,7 +462,7 @@ impl Database {
     /// opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both cases, and
     /// when a plug-in refuses or panics in its commit, the limit stays what it was.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: impl Into<crate::types::MemoryLimit>) -> Result<()> {
@@ -513,7 +504,7 @@ impl Database {
     /// Checks one committed store without changing it, returning content bytes by table.
     /// Damaged records or inconsistent indexes and counts return `StoreCorrupted`.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
     /// # Errors
     ///
@@ -550,7 +541,7 @@ impl Database {
 
     /// Running work totals for this open.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
     /// # Errors
     ///
@@ -574,9 +565,7 @@ impl Handle {
     fn opened(&self) -> Result<Statement<'_>> {
         let open = self.writer.enter()?;
         if open.triggers.firing_here() || crate::commit::active(&open) {
-            return Err(Error::CallbackReentry {
-                operation: "a database control operation".into(),
-            });
+            return Err(Error::ControlInCallback);
         }
         open.store.valid()?;
         Ok(open)
@@ -666,7 +655,7 @@ impl<A> Database<A> {
 
     /// Opens a bounded reader with its own memory and the narrowing of this handle.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
     /// Inherits this handle's contexts, labels and principal. Opens the store files again
     /// and reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
@@ -680,7 +669,7 @@ impl<A> Database<A> {
     }
     /// Opens a bounded reader whose observer runs inline during each statement.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
     /// Inherits this handle's contexts, labels and principal. Opens the store files again
     /// and reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
@@ -721,7 +710,7 @@ impl<A> Database<A> {
     ///
     /// [`crate::Error::TableNotFound`] when the store has no table of this name.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
     /// Metadata reads use the reader quota and bounds, as statement reads do.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
@@ -738,7 +727,7 @@ impl<A> Database<A> {
     }
 
     /// Lists committed triggers, event types, sinks and routes in name order
-    /// for administrators. A call on the firing thread returns CallbackReentry.
+    /// for administrators. A call on the firing thread returns ControlInCallback.
     /// Includes function and schedule names used by these declarations.
     /// No function body, schedule cursor or row history is returned.
     /// A narrowed handle receives [`crate::Error::AdminRequired`] for
@@ -768,7 +757,7 @@ impl<A> Database<A> {
     /// Values are bound by name. `$name` in the statement takes the value kept under the key
     /// `name`, written without the `$`, in `params`; [`crate::params!`] writes the map. There
     /// is no positional form. A `$name` with no key in the map is refused with
-    /// [`crate::Error::PlanError`], and a key the statement does not use is ignored.
+    /// [`crate::Error::ParameterNotBound`], and a key the statement does not use is ignored.
     ///
     /// This may be called while a [`Transaction`] of the same handle is open, on the same
     /// thread too. The statement commits on its own, the open transaction does not see it, and
@@ -785,7 +774,7 @@ impl<A> Database<A> {
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`,
     /// `TriggerFunctionFailed` or its own error. Missing Rust code for
     /// CREATE TRIGGER or a callback schedule gives `CallbackMissing`. Control
-    /// calls on the firing thread can return `CallbackReentry`. SQL through
+    /// calls on the firing thread can return `ControlInCallback`. SQL through
     /// [`crate::InSave`] belongs to the firing transaction. A later SQL
     /// sink failure leaves this commit intact. RAISE returns Raised directly
     /// or as the cause of TriggerFunctionFailed. SHOW SINKS reports saved
@@ -823,8 +812,9 @@ impl<A> Database<A> {
                     query::admin(reader, Some(statement))?;
                     let mut stage = open.turn()?.begin()?;
                     let mut due = stage.catalog.schedules.get(name).copied().ok_or_else(|| {
-                        Error::SchemaInvalid {
-                            reason: format!("schedule '{name}' does not exist"),
+                        Error::DeclarationNotFound {
+                            kind: crate::types::Kind::Schedule.words().0,
+                            name: excerpt(name),
                         }
                     })?;
                     due.suspended = false;
@@ -969,7 +959,7 @@ impl<A> Database<A> {
     /// [`crate::Error::StoreIo`] or [`crate::Error::StoreCorrupted`] when the store cannot be
     /// read.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn transaction(&self) -> Result<Transaction<'_>> {
         let open = self.opened()?;
         let staged = open.transaction_stage(
@@ -986,7 +976,7 @@ impl<A> Database<A> {
     /// into a number when the store is opened or the limit is set. After
     /// `set_memory_limit(MemoryLimit::Default)` this is the machine default.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn memory_limit(&self) -> Result<crate::types::MemoryLimit> {
         Ok(self.opened()?.quota.ceiling().into())
     }
@@ -1002,7 +992,7 @@ impl<A> Database<A> {
     /// and what open transactions and results not yet dropped hold. `SHOW MEMORY_LIMIT` reports
     /// the same number as `used`.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn memory_used(&self) -> Result<u64> {
         Ok(self.opened()?.quota.used())
     }
@@ -1010,7 +1000,7 @@ impl<A> Database<A> {
     /// The names of the store's tables as of the newest commit, in name order. A new store has
     /// none.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn table_names(&self) -> Result<crate::Owned<Vec<String>>> {
         let open = self.opened()?;
         ordered(&open.newest).catalog.table_names(&open.quota, None)
@@ -1025,7 +1015,7 @@ impl<A> Database<A> {
     ///
     /// [`crate::Error::TableNotFound`] when the store has no table of this name. The answer is not read
     /// from the disk. Metadata reads are charged and bounded by the reader quota.
-    /// `CallbackReentry` is also returned during trigger callback dispatch.
+    /// `ControlInCallback` is also returned during trigger callback dispatch.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         let open = self.opened()?;
         ordered(&open.newest).declaration(table, &open.quota)
@@ -1039,7 +1029,7 @@ impl<A> Database<A> {
     /// The position is for comparing two moments of one store. No call of this library takes
     /// one.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
     /// Background jobs can commit and advance this number without any host write.
     /// A refused write whose triggers fired advances it by the commit that stores
@@ -1060,7 +1050,7 @@ impl<A> Database<A> {
     /// [`crate::Error::StoreIo`] or [`crate::Error::StoreCorrupted`] when the store cannot be
     /// read.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
         let ((plan, parsing, _), open) = self.planned(sql)?;
         let (view, catalog) = open.newest()?;
@@ -1136,7 +1126,7 @@ impl Transaction<'_> {
     ///
     /// # Errors
     ///
-    /// Statement errors (including rule, memory and storage refusals), and `CallbackReentry`
+    /// Statement errors (including rule, memory and storage refusals), and `ControlInCallback`
     /// during trigger dispatch on the firing thread.
     ///
     /// `SET MEMORY_LIMIT` is not part of the transaction. It takes hold at once, and a rollback
@@ -1181,21 +1171,21 @@ impl Transaction<'_> {
     /// - [`crate::Error::ConditionalUpdateConflict`] when the other commit changed or deleted a
     ///   row that this transaction changed or deleted, or a row it guarded no longer holds the
     ///   guarded values ([`Transaction::guard_row_conditions`]);
-    /// - [`crate::Error::SchemaInvalid`] when a table or an index was declared meanwhile and
+    /// - [`crate::Error::SchemaChanged`] when a table or an index was declared meanwhile and
     ///   this transaction wrote rows;
     /// - for a transaction that declared tables or indexes, whatever would refuse its
-    ///   statements if they were run now: for one, [`crate::Error::SchemaInvalid`] when a table
+    ///   statements if they were run now: for one, [`crate::Error::TableExists`] when a table
     ///   name it declared has been taken.
     ///
     /// A statement run with [`Database::execute`] is never overtaken and meets none of these.
     ///
     /// Also [`crate::Error::StoreIo`] when the commit cannot be written.
     ///
-    /// Final validation can also return `ForeignKeyViolation` (references are deferred),
+    /// Final validation can also return `ParentRowMissing` or `RowStillReferenced` (references are deferred),
     /// `CycleDetected`, `VectorPartitionLimitExceeded`, `MemoryLimitExceeded` or
     /// `StoreCorrupted`. Trigger dispatch can return
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
-    /// or `CallbackReentry` or `CallbackActive`.
+    /// or `ControlInCallback` or `CallbackActive`.
     pub fn commit(self) -> Result<()> {
         let open = self.db.opened()?;
         self.staged
@@ -1225,7 +1215,7 @@ impl Transaction<'_> {
     /// [`crate::Error::TableNotFound`] and [`crate::Error::ColumnNotFound`] for a name that is
     /// not declared, and whatever refuses a read of the table through this handle.
     ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
+    /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn guard_row_conditions(
         &self,
         table: &str,

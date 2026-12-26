@@ -15,6 +15,7 @@ mod stage;
 mod store;
 mod system;
 mod types;
+mod user_texts;
 mod vector;
 
 pub use database::{
@@ -43,16 +44,22 @@ pub use store::{ChangeSet, StorageBackend, WrapStorage};
 pub use system::Clock;
 pub use types::event::{CommitCause, EventId, PrincipalRef};
 pub use types::{
-    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
-    Error, EventTypeDecl, FormatRefusal, History, IndexDecl, IssuedSubject, KeptCounts,
-    MemoryLimit, NotASearch, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl,
-    RouteWhereIn, ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkOverflowPolicy, SortDirection,
-    StateMachine, StoreFormat, StoreId, Subject, SyncDirection, TableMeta, TriggerContext,
-    TriggerDecl, TxId, Uuid, Value, VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue,
-    VectorPolicyDeclarationIssue, VectorSearchMode,
+    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, Damage, DeclaredEvents,
+    DiskLimit, Error, EventTypeDecl, History, IndexDecl, IssuedSubject, KeptCounts, MemoryLimit,
+    Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn, ScopeLabel,
+    SinkDecl, SinkError, SinkEvent, SinkOverflowPolicy, SortDirection, StateMachine, StoreFormat,
+    StoreId, Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl, TxId, Uuid, Value,
+    VectorIndexRef, VectorOptions, VectorSearchMode,
 };
 /// Event sources, row operations, host deliveries, trigger/sink types and schedule state.
 pub use types::{EventSource, RowOperation, ScheduleState, SinkPayload, SinkType, TriggerType};
+
+pub use user_texts::{
+    Diagnostic, DiskHelp, HelpEntry, MemoryHelp, NotASearch, OpenOption, Quantity, SqlStatement,
+    Takes,
+};
+#[doc(hidden)]
+pub use user_texts::{GapValue, OptionName};
 
 /// The JSON package whose `Value` a [`Value::Json`] holds, so a host needs no copy of its own.
 pub use serde_json;

@@ -2,15 +2,15 @@
 //! CREATE TABLE may say of them, the combinations that cannot stand, and what the table keeps.
 
 use super::Catalog;
-use super::check::{allocate_id, engine_index, invalid};
+use super::check::{allocate_id, engine_index};
 use super::dependencies::{check_purge_parent, purge_event_exclusion};
 use crate::memory::Quota;
 use crate::sql::ast;
 use crate::sql::plan::CreateTablePlan;
 use crate::store::CountId;
 use crate::types::{
-    ColumnType, ConflictPolicy, Error, History, KeptCounts, Result, SortDirection, SyncDirection,
-    TableMeta, VectorIndexRef,
+    ColumnType, ConflictPolicy, Error, History, IndexDecl, KeptCounts, Result, SortDirection,
+    SyncDirection, TableMeta, VectorIndexRef, excerpt, listed,
 };
 
 /// What a table keeps of its declaration beside `TableMeta`. A column is its place in
@@ -75,13 +75,13 @@ pub(crate) struct RankPolicy {
 pub(super) fn position(table: &str, meta: &TableMeta, name: &str) -> Result<usize> {
     let found = meta.columns.iter().position(|column| column.name == name);
     found.ok_or_else(|| Error::ColumnNotFound {
-        table: table.to_owned(),
-        column: name.to_owned(),
+        table: excerpt(table),
+        column: excerpt(name),
     })
 }
 
 /// Whether the index is one behind a key or a UNIQUE rule.
-pub(super) fn is_rule(index: &crate::types::IndexDecl) -> bool {
+pub(super) fn is_rule(index: &IndexDecl) -> bool {
     index.name.starts_with("__pk_") || index.name.starts_with("__unique_")
 }
 
@@ -103,32 +103,25 @@ pub(super) fn of(
     let current = meta.history == Some(History::CurrentOnly);
     let state = meta.state_machine.as_ref().map(|machine| &machine.column);
     let mut fixed = create.columns.iter().filter(|c| c.immutable);
-    let refused = if meta.immutable && current {
-        "IMMUTABLE with HISTORY CURRENT ONLY: an IMMUTABLE table has no older version to drop, \
-         so leave one of the two out"
-    } else if meta.immutable && meta.retain.is_some() {
-        "IMMUTABLE with RETAIN: an IMMUTABLE table has no row to expire, so leave one of the two \
-         out"
-    } else if state.is_some() && (meta.immutable || fixed.any(|c| Some(&c.name) == state)) {
-        "a STATE MACHINE over a state that is IMMUTABLE: a state that is never changed has no \
-         next state, so leave one of the two out"
-    } else if current && delivers && meta.conflict != Some(ConflictPolicy::KeepLatest) {
-        "HISTORY CURRENT ONLY on a table that sends its rows out and keeps the first write: \
-         another machine would take a newest value as the first, so write SYNC CONFLICT KEEP \
-         LATEST or SYNC OFF"
-    } else if meta.retain.as_ref().is_some_and(|retain| retain.sync_safe)
-        && !meta.columns.iter().any(|column| column.primary_key)
-    {
-        "RETAIN ... SYNC SAFE without a PRIMARY KEY: declare a PRIMARY KEY so delivered rows \
-         have an identity"
-    } else if meta.retain.as_ref().is_some_and(|retain| retain.sync_safe) && !delivers {
-        "RETAIN ... SYNC SAFE waits for a delivery that SYNC OFF and SYNC PULL ONLY never make: \
-         leave SYNC SAFE out, or choose a direction that delivers"
-    } else {
-        ""
-    };
-    if !refused.is_empty() {
-        return Err(invalid(format!("table '{table}' declares {refused}")));
+    let safe = meta.retain.as_ref().is_some_and(|retain| retain.sync_safe);
+    let named = || excerpt(table);
+    if meta.immutable && current {
+        return Err(Error::ImmutableWithHistory { table: named() });
+    }
+    if meta.immutable && meta.retain.is_some() {
+        return Err(Error::ImmutableWithRetain { table: named() });
+    }
+    if state.is_some() && (meta.immutable || fixed.any(|c| Some(&c.name) == state)) {
+        return Err(Error::ImmutableState { table: named() });
+    }
+    if current && delivers && meta.conflict != Some(ConflictPolicy::KeepLatest) {
+        return Err(Error::CurrentOnlyKeepsFirst { table: named() });
+    }
+    if safe && !meta.columns.iter().any(|column| column.primary_key) {
+        return Err(Error::SyncSafeWithoutKey { table: named() });
+    }
+    if safe && !delivers {
+        return Err(Error::SyncSafeWithoutDelivery { table: named() });
     }
     if let Some(machine) = &meta.state_machine {
         position(table, meta, &machine.column)?;
@@ -137,9 +130,10 @@ pub(super) fn of(
     let states = machine.flat_map(|(from, to)| std::iter::once(from).chain(to));
     let mut excluded = options.exclude_vector_states.iter();
     if let Some(state) = excluded.find(|s| !states.clone().any(|k| k == *s)) {
-        return Err(invalid(format!(
-            "table '{table}' declares EXCLUDE VECTOR for '{state}', no state of its STATE MACHINE"
-        )));
+        return Err(Error::ExcludedStateUnknown {
+            table: named(),
+            state: excerpt(state),
+        });
     }
 
     let mut rules = Rules {
@@ -156,24 +150,21 @@ pub(super) fn of(
     for (columns, written) in of_columns.chain(of_table.map(|(columns, to)| (columns.clone(), to)))
     {
         // A self-reference is settled by this declaration; only other tables need a catalog.
-        let parent = match catalog.and_then(|catalog| catalog.table(&written.table)) {
+        let parent = match catalog {
             _ if written.table == *table => Some(&*meta),
-            Some(parent) => Some(&parent.meta),
-            None if catalog.is_none() => None,
-            None => return Err(Error::TableNotFound(written.table.clone())),
+            Some(catalog) => Some(&catalog.require_table(&written.table)?.meta),
+            None => None,
         };
-        let covers = |index: &crate::types::IndexDecl| {
+        let covers = |index: &IndexDecl| {
             let names = index.columns.iter().map(|(name, _)| name);
             is_rule(index) && names.eq(&written.columns)
         };
         if parent.is_some_and(|parent| !parent.indexes.iter().any(covers)) {
-            return Err(invalid(format!(
-                "table '{table}': REFERENCES {}({}) names columns that no PRIMARY KEY or \
-                 UNIQUE rule covers in that order; reference a key, or declare the UNIQUE rule on the parent \
-                 first",
-                written.table,
-                written.columns.join(", ")
-            )));
+            return Err(Error::ReferenceNotToKey {
+                table: named(),
+                parent: excerpt(&written.table),
+                columns: listed(&written.columns),
+            });
         }
         // A key matches only its own type, and REAL cannot be a key in any parent.
         for (n, (column, to)) in columns.iter().zip(&written.columns).enumerate() {
@@ -184,16 +175,17 @@ pub(super) fn of(
                 || meta.columns[at].column_type == ColumnType::Real
                 || target.is_some_and(|to| to.column_type != meta.columns[at].column_type)
             {
-                return Err(invalid(format!(
-                    "table '{table}': '{column}' REFERENCES {}, but its type or target columns cannot match a key",
-                    written.table
-                )));
+                return Err(Error::ReferenceTypesDiffer {
+                    table: named(),
+                    column: excerpt(column),
+                    parent: excerpt(&written.table),
+                });
             }
         }
         if written.follows_parent_purge {
             check_purge_parent(written, create, catalog)?;
         }
-        let leads = |index: &crate::types::IndexDecl| {
+        let leads = |index: &IndexDecl| {
             let names = index.columns.iter().map(|(name, _)| name);
             names.take(columns.len()).eq(&columns)
         };
@@ -224,10 +216,7 @@ pub(super) fn of(
         columns.any(|column| column.name == name && column.column_type == column_type)
     };
     if !rules.propagate_edges.is_empty() && !has("id", ColumnType::Uuid) {
-        return Err(invalid(format!(
-            "table '{table}' declares PROPAGATE ON EDGE, which finds a row's edges by its id: \
-             declare id UUID"
-        )));
+        return Err(Error::PropagateWithoutId { table: named() });
     }
     if has("source_id", ColumnType::Uuid)
         && has("target_id", ColumnType::Uuid)
@@ -247,21 +236,24 @@ pub(super) fn of(
             engine_index(table, meta, format!("__graph_edge_{name}"), columns, false)?;
         }
     } else if !meta.dag.is_empty() {
-        return Err(invalid(format!(
-            "table '{table}' declares DAG, which is for a table of edges: declare source_id UUID, \
-             target_id UUID and edge_type TEXT, or leave DAG out"
-        )));
+        return Err(Error::DagWithoutEdges { table: named() });
     }
 
     for (at, column) in create.columns.iter().enumerate() {
+        let found = meta.columns[at].column_type;
+        let typed = |rule, wanted: ColumnType| match found == wanted {
+            true => Ok(()),
+            false => Err(Error::RuleOnWrongType {
+                table: named(),
+                rule,
+                wanted,
+            }),
+        };
         if column.expires {
-            if rules.expires_column.replace(at).is_some()
-                || meta.columns[at].column_type != ColumnType::Timestamp
-            {
-                return Err(invalid(format!(
-                    "table '{table}': declare one TIMESTAMP EXPIRES column"
-                )));
+            if rules.expires_column.replace(at).is_some() {
+                return Err(Error::ExpiresTwice { table: named() });
             }
+            typed("EXPIRES", ColumnType::Timestamp)?;
             if meta.retain.is_some() {
                 let name = format!("__retain_{}", column.name);
                 engine_index(table, meta, name, vec![column.name.clone()], false)?;
@@ -283,19 +275,13 @@ pub(super) fn of(
                 || column.scope_labels.is_some()
                 || column.acl.is_some()
             {
-                let column = &column.name;
-                return Err(invalid(format!(
-                    "column '{table}.{column}' is a primary key or access column and cannot declare NOT IN EVENTS"
-                )));
+                return Err(Error::KeyColumnNotInEvents {
+                    table: named(),
+                    column: excerpt(&column.name),
+                });
             }
             rules.event_excluded_columns.push(at);
         }
-        let typed = |rule, wanted: ColumnType| match meta.columns[at].column_type == wanted {
-            true => Ok(()),
-            false => Err(invalid(format!(
-                "table '{table}': declare {rule} on a {wanted} column"
-            ))),
-        };
         if column.context_id {
             typed("CONTEXT_ID", ColumnType::Uuid)?;
             rules.context_column = Some(at);
@@ -359,38 +345,31 @@ pub(super) fn counts(
     let mut found = Vec::with_capacity(lists.len());
     for (at, list) in lists.iter().enumerate() {
         let names: Vec<&str> = list.iter().map(|(column, _)| column.as_str()).collect();
-        let index = meta
-            .indexes
-            .iter()
-            .position(|i| i.json_path.is_empty() && i.columns.starts_with(list));
-        let unled;
-        let refused = if lists[..at].contains(list) {
-            "is written twice; write it once"
-        } else if (1..names.len()).any(|at| names[..at].contains(&names[at])) {
-            "names a column twice; name it once"
-        } else if index.is_none() {
-            let looked: Vec<&str> = indexes().map(|index| index.name.as_str()).collect();
-            unled = format!(
-                "is led by none of the table's indexes ({}), so nothing could read the count; \
-                 declare a UNIQUE rule that begins with these columns, or leave the list out",
-                looked.join(", ")
-            );
-            &unled
-        } else if bounded(list) {
-            "holds every column of a key or a UNIQUE rule, which already says the count is at \
-             most one; leave the list out"
-        } else {
-            ""
-        };
         list.iter()
             .try_for_each(|(column, _)| position(table, meta, column).map(|_| ()))?;
-        if !refused.is_empty() {
-            return Err(invalid(format!(
-                "table '{table}': the MAINTAIN COUNT list ({}) {refused}",
-                names.join(", ")
-            )));
+        let named = || (excerpt(table), listed(&names));
+        if lists[..at].contains(list) {
+            let (table, columns) = named();
+            return Err(Error::CountListTwice { table, columns });
         }
-        let index = index.unwrap();
+        if (1..names.len()).any(|at| names[..at].contains(&names[at])) {
+            let (table, columns) = named();
+            return Err(Error::CountColumnTwice { table, columns });
+        }
+        let led = |i: &IndexDecl| i.json_path.is_empty() && i.columns.starts_with(list);
+        let Some(index) = meta.indexes.iter().position(led) else {
+            let (table, columns) = named();
+            let looked: Vec<&str> = indexes().map(|index| index.name.as_str()).collect();
+            return Err(Error::CountListNotIndexed {
+                table,
+                columns,
+                indexes: listed(&looked),
+            });
+        };
+        if bounded(list) {
+            let (table, columns) = named();
+            return Err(Error::CountListIsUnique { table, columns });
+        }
         let prefix = list.len();
         let id = match kept.iter().find(|c| c.index == index && c.prefix == prefix) {
             Some(count) => count.id,
@@ -414,31 +393,37 @@ fn rank_policy(
     catalog: Option<&Catalog>,
     quota: &Quota,
 ) -> Result<usize> {
-    let refuse = |reason: String| Error::RankPolicyInvalid {
-        index: VectorIndexRef {
-            table: table.to_owned(),
-            column: vector.to_owned(),
-        },
-        reason,
+    let index = || VectorIndexRef {
+        table: table.to_owned(),
+        column: vector.to_owned(),
     };
     let (joined, on) = (&policy.table, &policy.column);
     let other = catalog
         .and_then(|catalog| catalog.table(joined))
         .map(|other| &other.meta);
     if other.is_none() && (catalog.is_some() || joined == table) {
-        return Err(refuse(format!("it joins the unknown table '{joined}'")));
+        return Err(Error::RankPolicyTableNotFound {
+            index: index(),
+            joined: excerpt(joined),
+        });
     }
     let column = other.and_then(|other| other.columns.iter().find(|column| column.name == *on));
     if other.is_some() && column.is_none() {
-        return Err(refuse(format!("'{joined}' has no column '{on}'")));
+        return Err(Error::RankPolicyColumnNotFound {
+            index: index(),
+            joined: excerpt(joined),
+            column: excerpt(on),
+        });
     }
-    let leads = |index: &crate::types::IndexDecl| {
+    let leads = |index: &IndexDecl| {
         index.json_path.is_empty() && index.columns.first().is_some_and(|(name, _)| name == on)
     };
     if other.is_some_and(|other| !other.indexes.iter().any(leads)) {
-        return Err(refuse(format!(
-            "no index of '{joined}' leads with '{on}'; create one first"
-        )));
+        return Err(Error::RankPolicyNotIndexed {
+            index: index(),
+            joined: excerpt(joined),
+            column: excerpt(on),
+        });
     }
     let own = &meta.columns;
     let has = |name: &String| own.iter().any(|column| column.name == *name);
@@ -463,16 +448,20 @@ fn rank_policy(
         found.extend(key.map(|column| column.name.clone()));
     }
     let [anchor] = &found[..] else {
-        return Err(refuse(format!(
-            "'{table}' needs one column to find the row of '{joined}' by, and has {}: {}",
-            found.len(),
-            found.join(", ")
-        )));
+        return Err(Error::RankPolicyJoinUnclear {
+            index: index(),
+            joined: excerpt(joined),
+            found: found.len(),
+            columns: listed(&found),
+        });
     };
 
     let read = formula_reads(&policy.formula, quota).map_err(|error| match error {
         Error::MemoryLimitExceeded { .. } => error,
-        _ => refuse(format!("its FORMULA is not a formula: {error}")),
+        _ => Error::RankPolicyFormula {
+            index: index(),
+            error: Box::new(error),
+        },
     })?;
     for name in read.iter().filter(|name| *name != "vector_score") {
         let local = own.iter().find(|column| column.name == *name);
@@ -480,17 +469,19 @@ fn rank_policy(
             other.and_then(|other| other.columns.iter().find(|column| column.name == *name));
         let ambiguous = local.is_some() && (remote.is_some() || name == on);
         if ambiguous || (local.is_none() && remote.is_none() && other.is_some()) {
-            return Err(refuse(format!(
-                "its FORMULA reads '{name}', which is not a column of exactly one of '{table}' \
-                 and '{joined}'"
-            )));
+            return Err(Error::RankPolicyColumnUnclear {
+                index: index(),
+                joined: excerpt(joined),
+                column: excerpt(name),
+            });
         }
         use ColumnType::{Boolean, Integer, Real};
         let kind = local.or(remote).map(|column| column.column_type);
         if !matches!(kind, None | Some(Integer | Real | Boolean)) {
-            return Err(refuse(format!(
-                "its FORMULA reads '{name}', which is no numeric column"
-            )));
+            return Err(Error::RankPolicyColumnNotNumeric {
+                index: index(),
+                column: excerpt(name),
+            });
         }
     }
     position(table, meta, anchor)

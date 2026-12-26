@@ -51,11 +51,11 @@ total  (read 1, compared 0)
 
 SELECT qty limit FROM sales;
 ----
-error: ParseError
+error: UnexpectedWord
 
 SELECT qty FROM sales order;
 ----
-error: ParseError
+error: UnexpectedWord
 
 SELECT qty AS total FROM sales AS x WHERE x.id = 1;
 ----
@@ -81,7 +81,7 @@ error: ColumnNotFound
 
 SELECT UPPER(region) FROM sales WHERE id > 100;
 ----
-error: PlanError
+error: FunctionNotSupported
 
 # row_id is an ordinary column name: an unknown one is refused, and a declared one keeps its value.
 SELECT row_id FROM sales;
@@ -109,35 +109,35 @@ r | neg | pos | bound | unknown  (read 0, compared 0)
 # What does not fit a column, divides by zero or adds a number to text is refused, never wrapped.
 SELECT 9223372036854775807 + 1;
 ----
-error: PlanError
+error: IntegerOutOfRange
 
 SELECT -9223372036854775808 * -1;
 ----
-error: PlanError
+error: IntegerOutOfRange
 
 SELECT -(-9223372036854775808);
 ----
-error: ParseError | parse error: the whole number is out of range
+error: NumberOutOfRange | the number -9223372036854775808 is out of range
 
 SELECT 7 / 0;
 ----
-error: PlanError
+error: DivisionByZero
 
 SELECT 7 % 0;
 ----
-error: PlanError
+error: DivisionByZero
 
 SELECT 7.5 % 2;
 ----
-error: PlanError
+error: RemainderOfReal
 
 SELECT 7.0 / 0.0;
 ----
-error: PlanError
+error: DivisionByZero
 
 SELECT 7 + 'x';
 ----
-error: PlanError
+error: ArithmeticNeedsNumbers
 
 # The high bound of a BETWEEN and the items of an IN list may be scalar subqueries.
 SELECT id FROM sales WHERE id BETWEEN 1 AND (SELECT MAX(qty) FROM sales) ORDER BY id;

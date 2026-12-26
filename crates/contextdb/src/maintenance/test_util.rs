@@ -153,7 +153,7 @@ impl super::jobs::Jobs {
         }
         counts
             .deferred_deliveries
-            .ok_or_else(|| view.damaged("inconsistent sink position"))?;
+            .ok_or_else(|| view.damaged(crate::Damage::SinkPosition))?;
         let mut remaining = view.vector_number(crate::store::VectorNumber::Pending)?;
         let (mut parts, mut stalled) = (0, 0);
         for table in catalog.tables() {
@@ -163,9 +163,9 @@ impl super::jobs::Jobs {
                 for w in crate::vector::unindexed_work(&view, column, &mut memory, n)? {
                     let (left, building, blocked) =
                         crate::vector::progress(&w, &view, &catalog, &mut memory, n)?;
-                    remaining = remaining.checked_add(left).ok_or_else(|| {
-                        view.damaged("maintenance vectors remaining exceed their largest count")
-                    })?;
+                    remaining = remaining
+                        .checked_add(left)
+                        .ok_or_else(|| view.damaged(crate::Damage::VectorCount))?;
                     parts += building;
                     stalled += blocked;
                 }

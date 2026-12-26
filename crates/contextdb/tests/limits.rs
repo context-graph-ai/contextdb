@@ -50,10 +50,7 @@ fn store_wide_reports_require_an_unrestricted_table_list() {
         assert!(
             matches!(
                 limited.execute(sql, &params! {}),
-                Err(Error::ReadLimitExceeded {
-                    field: "tables",
-                    limit: 1
-                })
+                Err(Error::ReportNotAllowed)
             ),
             "{sql}"
         );
@@ -67,10 +64,7 @@ fn store_wide_reports_require_an_unrestricted_table_list() {
     }
     assert!(matches!(
         limited.event_bus_status(),
-        Err(Error::ReadLimitExceeded {
-            field: "tables",
-            limit: 1
-        })
+        Err(Error::ReportNotAllowed)
     ));
     assert!(matches!(
         scoped.event_bus_status(),

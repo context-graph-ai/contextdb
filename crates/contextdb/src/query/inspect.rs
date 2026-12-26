@@ -1,6 +1,8 @@
 //! One dispatcher for declared settings and table-driven reports.
 
-use crate::settings::{DiskLimit, MemoryLimit};
+use crate::settings::{DiskLimit, MemoryLimit, UnindexedVectorLimit};
+use crate::types::excerpt;
+use crate::user_texts::{PlanLine, Quantity, Recovery};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 
@@ -14,10 +16,10 @@ use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn};
 use crate::sql::ast::{Report, Show};
-use crate::sql::{Expr, Plan, not_supported};
+use crate::sql::{Expr, Plan};
 use crate::store::{Key, Read, ReportedJobs, VectorNumber};
 use crate::types::{
-    ColumnType, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode,
+    ColumnType, Damage, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode,
     run_state,
 };
 use crate::vector::{self, Inspected, Nearest, Route, State};
@@ -212,12 +214,12 @@ pub(super) fn show(
                 Some((view, figures)) => (view as &dyn Read, Some(*figures)),
                 None => (read, None),
             };
-            use crate::settings::{Declared, Kind, SETTINGS};
+            use crate::settings::{Declared, SETTINGS};
             let at = selected.start;
             let stored = read.setting(at)?;
             let value = stored.number().unwrap_or(SETTINGS[at].2);
             match SETTINGS[at].1 {
-                Kind::Bytes if at == MemoryLimit as usize || at == DiskLimit as usize => {
+                Quantity::Size if at == MemoryLimit as usize || at == DiskLimit as usize => {
                     let handle = quota.session();
                     let memory = at == MemoryLimit as usize;
                     let row = if memory {
@@ -244,7 +246,7 @@ pub(super) fn show(
                     push(row, None)?;
                     &MEMORY_FIELDS
                 }
-                Kind::Ratio(_) => {
+                Quantity::Ratio => {
                     for i in selected.clone() {
                         let n = read.setting(i)?;
                         let value = n.number().unwrap_or(SETTINGS[i].2);
@@ -262,12 +264,14 @@ pub(super) fn show(
                 }
                 kind => {
                     let value = match (kind, stored) {
-                        (Kind::Count, Declared::Default) => text("block"),
+                        (_, Declared::Default) if at == UnindexedVectorLimit as usize => {
+                            text("block")
+                        }
                         (_, Declared::Unlimited) => text(stored.word()),
                         _ => crate::settings::value(at, value),
                     };
                     push(vec![value], None)?;
-                    if matches!(kind, Kind::Seconds | Kind::Age) {
+                    if matches!(kind, Quantity::Time { .. }) {
                         &["milliseconds"][..]
                     } else {
                         &["limit"][..]
@@ -488,7 +492,7 @@ fn indexes(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     for (table, column) in columns(from.catalog, None, from.allowed)? {
         let parts = vector::partitions(read, column, table.dimension(column).get(), 0, None, held)?;
         let row = index_row(table, column, &parts);
-        let row = row.ok_or_else(|| read.damaged("vector index totals overflow"))?;
+        let row = row.ok_or_else(|| read.damaged(Damage::VectorCount))?;
         push(row, None)?;
     }
     Ok(())
@@ -568,9 +572,7 @@ fn columns<'a>(
     allowed: Option<&BTreeSet<String>>,
 ) -> Result<Vec<(&'a Table, &'a VectorColumn)>> {
     if let Some((table, column)) = named {
-        let table = catalog
-            .table(table)
-            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        let table = catalog.require_table(table)?;
         let index = VectorIndexRef {
             table: table.name.clone(),
             column: column.clone(),
@@ -624,12 +626,12 @@ fn state_name(state: State) -> &'static str {
 }
 
 /// What brings a partition, or a column, out of this state.
-fn recovery(state: State) -> &'static str {
+fn recovery(state: State) -> Recovery {
     match state {
-        State::Idle | State::Pending | State::Building => "none",
-        State::Stalled => "raise the memory limit",
-        State::Full(false) => "raise the disk limit or free space",
-        State::Full(true) => "free space on this disk",
+        State::Idle | State::Pending | State::Building => Recovery::Nothing,
+        State::Stalled => Recovery::RaiseMemoryLimit,
+        State::Full(false) => Recovery::RaiseDiskLimit,
+        State::Full(true) => Recovery::FreeDisk,
     }
 }
 
@@ -702,7 +704,7 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
         whole(unavailable),
         whole(count(|part| part.state >= State::Stalled)),
         text("fan_out"),
-        text(recovery(state)),
+        text(&recovery(state).to_string()),
     ])
 }
 
@@ -742,7 +744,7 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
         whole(part.total - part.done),
         ivf(part.groups),
         ivf(part.probes),
-        text(recovery(part.state)),
+        text(&recovery(part.state).to_string()),
     ]
 }
 
@@ -767,7 +769,7 @@ pub(crate) fn explain(
     let given = (catalog, read, reader, quota);
     let (said, mut held) = check_and_explain(plan, params, given, (now, allowed, parsing))?;
     if said.is_empty() {
-        return Err(not_supported("explaining this statement"));
+        return Err(Error::ExplainNotSupported);
     }
     let text = said.join("\n");
     drop(said);
@@ -791,17 +793,15 @@ pub(crate) fn check_function(
         .chain(&["raise", "row_number"])
         .any(|a| a.eq_ignore_ascii_case(name));
     if built_in || super::expression::scalar(name).is_some() {
-        return Err(Error::SchemaInvalid {
-            reason: format!("'{name}' is a function built into the engine"),
+        return Err(Error::FunctionBuiltIn {
+            name: excerpt(name),
         });
     }
     let mut held = quota.lease(0, "query")?;
     let mut params = HashMap::new();
     let mut has_text = false;
     if let RowRead::Columns { table, columns } = &function.reads {
-        let firing = catalog
-            .table(table)
-            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        let firing = catalog.require_table(table)?;
         let entry = crate::memory::node::<(String, Value)>() + 1;
         held.grow(
             columns
@@ -899,8 +899,7 @@ fn check_and_explain(
             )?);
         }
         Plan::Insert(insert) => {
-            let table = catalog.table(&insert.table);
-            let table = table.ok_or_else(|| Error::TableNotFound(insert.table.clone()))?;
+            let table = catalog.require_table(&insert.table)?;
             table.insert(insert)?;
             said.borrow_mut()
                 .push(format!("Insert(table={})", table.name));
@@ -919,8 +918,7 @@ fn check_and_explain(
 /// Says the path the rows of the table `name` that pass `filter` are read by, with no index
 /// over a column `set` assigns walked.
 fn path(given: &Given, name: &str, filter: Option<&Expr>, set: &[(String, Expr)]) -> Result<()> {
-    let table = given.catalog.table(name);
-    let table = table.ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
+    let table = given.catalog.require_table(name)?;
     let set = table.targets(set.iter().map(|(name, _)| name))?;
     let mut filter_lease = given.quota.lease(0, "query")?;
     let visible = Visible::new(table, given.catalog, given.reader, &mut filter_lease)?;
@@ -998,7 +996,10 @@ pub(super) fn searched(search: &Search) -> Result<String> {
         lines.insert(4, format!("aggregate_allowed_vectors: {allowed}"));
         lines.push(match &every {
             None => format!("partitions: {}", planned.len()),
-            Some(name) => format!("partitions: every partition (${name} is not bound)"),
+            Some(name) => {
+                let parameter = name.to_string();
+                PlanLine::EveryPartition { parameter }.to_string()
+            }
         });
     }
     let mut filter_lease = given.quota.lease(0, "query")?;
@@ -1070,20 +1071,27 @@ pub(super) fn searched(search: &Search) -> Result<String> {
         let wanted: Vec<&str> = wanted.map(String::as_str).collect();
         let uncountable = rest.is_some() && decided.iter().any(|d| d.path.is_none());
         if (uncountable || planned.is_empty() && path.is_none()) && !wanted.is_empty() {
-            let (name, list) = (&table.name, wanted.join(", "));
-            let index = format!("{name}_{}_idx", wanted.join("_"));
-            lines.push(format!("recovery: CREATE INDEX {index} ON {name} ({list})"));
+            let missing = PlanLine::IndexMissing {
+                index: format!("{}_{}_idx", table.name, wanted.join("_")),
+                table: table.name.clone(),
+                columns: wanted.join(", "),
+            };
+            lines.push(missing.to_string());
         }
     }
     // A narrowed handle is told the refusal that what it may see decides, and no other.
     let owned = source.screen_owned(scope.context_leads());
     let index = table.vector_ref(vector);
-    if let Err(refused) = search::check_reader_sees_partitions(mode, owned, index) {
-        lines.push(format!("refusal: {refused}"));
-    } else if !narrowed && keys.is_some() {
-        let refused = refused.map(|refused| refused.to_string());
-        let refused = refused.as_deref().unwrap_or("none");
-        lines.push(format!("refusal: {refused}"));
+    let unseen = search::check_reader_sees_partitions(mode, owned, index).err();
+    if unseen.is_some() || !narrowed && keys.is_some() {
+        match unseen.or(refused).map(|refused| refused.diagnostic()) {
+            Some(told) => {
+                lines.push(format!("refusal: {}", told.message));
+                lines.extend(told.note.map(|note| format!("note: {note}")));
+                lines.extend(told.help.iter().map(|help| format!("help: {help}")));
+            }
+            None => lines.push("refusal: none".into()),
+        }
     }
     Ok(lines.join("\n"))
 }

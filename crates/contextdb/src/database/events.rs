@@ -8,7 +8,7 @@ use crate::memory::Owned;
 use crate::schema::Named;
 use crate::store::{ChangeSet, SinkPosition, View};
 use crate::types::event::EventId;
-use crate::types::{Error, Principal, Result, SinkEvent};
+use crate::types::{Error, Principal, Result, SinkEvent, excerpt};
 use std::sync::{Arc, Weak};
 
 impl<A> Database<A> {
@@ -72,10 +72,11 @@ fn start_at(view: &View, to: Option<EventId>) -> Result<EventId> {
     }
     match view.newest_saved_event()? {
         Some(newest) if to <= newest => Ok(to.normalize_cursor()),
-        newest => Err(Error::EventNotSaved {
+        Some(newest) => Err(Error::EventNotSaved {
             requested: to,
             newest,
         }),
+        None => Err(Error::LogEmpty { requested: to }),
     }
 }
 
@@ -112,10 +113,10 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// `CallbackReentry` inside a sink's code, and `SinkNotDeclared` for an unknown sink. A `to`
+    /// `StatementInSink` inside a sink's code, and `SinkNotDeclared` for an unknown sink. A `to`
     /// before where the log begins returns `HistoryTrimmed`, and a `to` past the newest saved
     /// event returns `EventNotSaved`. With the log empty, every `to` at or past where it begins
-    /// returns `EventNotSaved`.
+    /// returns `LogEmpty`.
     pub fn seek_sink(&self, sink: &str, to: Option<EventId>) -> Result<()> {
         let open = self.control("seek_sink")?;
         let asked = asked_sink(&open, sink)?;
@@ -154,7 +155,7 @@ pub(super) fn seek_declared(
             let current = catalog.sink(sink).map(|(entry, _)| Arc::as_ptr(entry));
             if current.is_none() || asked.map(Weak::as_ptr) != current {
                 return Err(Error::SinkNotDeclared {
-                    sink_name: sink.into(),
+                    sink_name: excerpt(sink),
                 });
             }
             let base = changes.base();
@@ -175,8 +176,8 @@ pub(super) fn seek_declared(
 
 pub(super) fn outside_sink(open: &super::OpenStore, statement: &str) -> Result<()> {
     if open.deliveries.in_sink_call() {
-        let operation = format!("{statement} inside a sink");
-        return Err(Error::CallbackReentry { operation });
+        let statement = statement.to_owned();
+        return Err(Error::StatementInSink { statement });
     }
     Ok(())
 }

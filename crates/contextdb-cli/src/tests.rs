@@ -120,9 +120,18 @@ fn the_read_options_default_to_the_documented_values() {
 #[test]
 fn a_terminal_session_says_what_it_is_and_exits_zero_after_a_refusal() {
     use crate::shell::{banner, prompt, succeeded};
-    let said = |w: bool| format!("{:?}", [banner(w), prompt(w, false), prompt(w, true)]);
-    let rw = r#"["write session — mutations are enabled", "contextdb> ", "      ...> "]"#;
-    let ro = r#"["read-only session — pass --write to mutate", "contextdb(ro)> ", "      ...> "]"#;
+    let said = |w: bool| {
+        format!(
+            "{:?}",
+            [
+                banner(w).to_string().as_str(),
+                prompt(w, false),
+                prompt(w, true)
+            ]
+        )
+    };
+    let rw = r#"["this session can write", "contextdb> ", "      ...> "]"#;
+    let ro = r#"["this session only reads; --write opens the store for writing", "contextdb(ro)> ", "      ...> "]"#;
     assert_eq!(said(true), rw, "the write session's texts");
     assert_eq!(said(false), ro, "the read session's texts");
     // (terminal, refused, failed): only a pipe fails after a refusal.
@@ -141,11 +150,37 @@ fn a_refusal_is_put_in_the_class_of_what_the_caller_can_do() {
         (Error::OwnerNotServing, "io"),
         (
             Error::OwnerRefused {
-                reason: "busy".into(),
+                reason: contextdb::Diagnostic {
+                    message: "busy".into(),
+                    ..Default::default()
+                },
             },
             "io",
         ),
-        (Error::OwnerLimitExceeded, "io"),
+        (
+            Error::OwnerLimitExceeded {
+                part: "namespace",
+                bytes: 65536,
+                most: 65535,
+            },
+            "io",
+        ),
+        (
+            Error::OpenedPastDamage {
+                path: "tmp".into(),
+                error: Box::new(Error::DatabaseLocked { path: "tmp".into() }),
+            },
+            "io",
+        ),
+        (
+            Error::OpenedPastDamage {
+                path: "tmp".into(),
+                error: Box::new(Error::Raised {
+                    message: "no".into(),
+                }),
+            },
+            "sql",
+        ),
         (Error::OwnerDisconnected, "io"),
     ] {
         assert_eq!(crate::output::class(&error), wanted, "{error:?}");
@@ -332,4 +367,245 @@ fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
         3,
         "a finished statement re-arms the first threshold"
     );
+}
+
+#[test]
+fn every_flag_has_an_entry_and_every_entry_a_flag() {
+    use crate::user_texts::{Flag, ProgramCommand};
+    use clap::CommandFactory;
+    use std::collections::BTreeSet;
+    let mut root = crate::Args::command();
+    root.build();
+    let mut todo = vec![(&root, "contextdb".to_owned())];
+    let mut commands = BTreeSet::new();
+    let mut flags = BTreeSet::new();
+    while let Some((cmd, name)) = todo.pop() {
+        let children: Vec<_> = cmd
+            .get_subcommands()
+            .filter(|c| c.get_name() != "help")
+            .collect();
+        if name == "contextdb" || children.is_empty() {
+            assert!(commands.insert(name.clone()));
+        }
+        for child in children {
+            todo.push((child, format!("{name} {}", child.get_name())));
+        }
+        for arg in cmd.get_arguments().filter(|a| !a.is_positional()) {
+            let long = arg.get_long().expect("a flag needs a long name");
+            for word in std::iter::once(long).chain(arg.get_all_aliases().unwrap_or_default()) {
+                let flag = format!("--{word}");
+                let entry = Flag::help_entries()
+                    .find(|e| e.name == flag)
+                    .unwrap_or_else(|| panic!("no entry in user_texts.rs for {flag}"));
+                let tail = entry.usage.strip_prefix(&flag).unwrap().trim();
+                assert_eq!(
+                    arg.get_action().takes_values(),
+                    !tail.is_empty() && !tail.starts_with('|'),
+                    "{flag}"
+                );
+                if let Some(short) = arg.get_short() {
+                    assert!(tail.contains(&format!("-{short}")), "{flag}");
+                }
+                assert!(!entry.does.trim().is_empty(), "{flag}");
+                if name != "contextdb" && !matches!(word, "json" | "help" | "version") {
+                    let command = ProgramCommand::help_entries()
+                        .find(|e| e.name == name)
+                        .unwrap();
+                    assert!(
+                        command
+                            .usage
+                            .split_whitespace()
+                            .any(|w| w.trim_start_matches('[') == flag),
+                        "{name} {flag}"
+                    );
+                }
+                flags.insert(flag);
+            }
+        }
+    }
+    assert_eq!(
+        commands,
+        ProgramCommand::help_entries()
+            .map(|e| e.name.to_owned())
+            .collect()
+    );
+    assert_eq!(
+        flags,
+        Flag::help_entries().map(|e| e.name.to_owned()).collect()
+    );
+    assert_eq!(flags.len(), Flag::ALL.len());
+}
+
+#[test]
+fn every_spelling_of_a_command_is_read() {
+    use crate::user_texts::ShellCommand;
+    for &command in ShellCommand::ALL {
+        let entry = command.help_entry();
+        if entry.name.starts_with('.') {
+            let aliases = entry
+                .usage
+                .split_whitespace()
+                .skip(1)
+                .filter(|word| word.starts_with(['.', '\\']));
+            for word in std::iter::once(entry.name).chain(aliases) {
+                let input = format!("{word} rest");
+                let (read, rest) = ShellCommand::read(&input).unwrap();
+                assert_eq!(read, command, "{word}");
+                assert_eq!(rest.trim(), "rest");
+                assert!(ShellCommand::read(&format!("{word}x")).is_none(), "{word}");
+            }
+        } else {
+            assert_eq!(
+                ShellCommand::named(&entry.name.to_lowercase()),
+                Some(command)
+            );
+        }
+    }
+}
+
+#[test]
+fn every_open_option_has_a_flag_the_shell_takes() {
+    use crate::user_texts::Flag;
+    use contextdb::OpenOption;
+    for option in OpenOption::ALL {
+        let flags: Vec<_> = option
+            .flag()
+            .split_whitespace()
+            .filter(|word| word.starts_with("--"))
+            .map(|word| word.trim_end_matches(','))
+            .collect();
+        assert!(!flags.is_empty(), "{option:?}");
+        for flag in flags {
+            assert!(
+                Flag::help_entries().any(|entry| entry.name == flag),
+                "{flag}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_json_terminal_reports_the_session_and_unfinished_input_as_notices() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    // Feed terminal input through a pipe, so the editor reads the same two lines everywhere.
+    const MODE: &str = "CONTEXTDB_TEST_TERMINAL_NOTICES";
+    if let Some(mode) = std::env::var_os(MODE) {
+        let mut opened = store("terminal-notices", report::storage(|_| {}));
+        if mode == "read" {
+            opened.writer = None;
+        }
+        let output = Output {
+            json: true,
+            ..OUTPUT
+        };
+        crate::shell::run(&opened, output, false, true);
+        return;
+    }
+    for (mode, banner) in [
+        ("write", "this session can write"),
+        (
+            "read",
+            "this session only reads; --write opens the store for writing",
+        ),
+    ] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_json_terminal_reports_the_session_and_unfinished_input_as_notices",
+                "--nocapture",
+            ])
+            .env(MODE, mode)
+            .env("TERM", "dumb")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"SELECT\n42\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stream = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stream}");
+        let docs: Vec<serde_json::Value> = stream
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+            .collect();
+        assert_eq!(docs.len(), 2, "{stream}");
+        for (document, kind, message) in [
+            (&docs[0], "session", banner),
+            (
+                &docs[1],
+                "statement_not_ended",
+                "the last statement has no `;` and was not run",
+            ),
+        ] {
+            let notice = &document["notice"];
+            assert_eq!(notice["detail"]["kind"], kind, "{stream}");
+            assert_eq!(notice["message"], message, "{stream}");
+        }
+    }
+}
+
+#[test]
+fn every_rust_option_names_the_call_or_field_that_sets_it() {
+    use contextdb::OpenOption::*;
+    macro_rules! field {
+        ($kind:ident, $field:ident) => {{
+            let _ = $kind::default().$field;
+            concat!(stringify!($kind), "::", stringify!($field))
+        }};
+    }
+    for &option in contextdb::OpenOption::ALL {
+        let expected = match option {
+            Write => "Database::open",
+            Create => "Create::IfMissing",
+            MemoryLimit => field!(DatabaseOpenOptions, memory_limit),
+            DiskLimit => field!(DatabaseOpenOptions, disk_limit),
+            CacheShare => field!(ReadLimits, cache_share),
+            ResultRows => field!(ReadLimits, result_rows),
+            ResultBytes => field!(ReadLimits, result_bytes),
+            Work => field!(ReadLimits, work),
+            StatementTimeout => field!(ReadLimits, active),
+            Memory => field!(ReadLimits, memory),
+            CursorPageRows => field!(ReadLimits, cursor_page_rows),
+            CursorPageBytes => field!(ReadLimits, cursor_page_bytes),
+            CursorIdle => field!(ReadLimits, cursor_idle),
+            CursorLifetime => field!(ReadLimits, cursor_lifetime),
+        };
+        assert_eq!(option.rust_name(), expected);
+    }
+}
+
+#[test]
+fn a_shell_refusal_and_a_library_error_never_share_a_kind() {
+    // The macro writes each variant's name as its kind. Check the two lists together.
+    let source = include_str!("../../contextdb/src/user_texts.rs");
+    let mut seen = std::collections::BTreeSet::new();
+    for list in ["Error", "Refusal"] {
+        let start = format!("pub enum {list} {{");
+        let body = source
+            .split_once(&start)
+            .unwrap()
+            .1
+            .split_once("    } }")
+            .unwrap()
+            .0;
+        let mut errors = 0;
+        let mut variants = 0;
+        for line in body.lines().filter_map(|line| line.strip_prefix("    ")) {
+            errors += usize::from(line.starts_with("#[error("));
+            if line.starts_with(|c: char| c.is_ascii_uppercase()) {
+                let name = line.split([' ', ',']).next().unwrap();
+                assert!(seen.insert(name.to_lowercase()), "{list}::{name}");
+                variants += 1;
+            }
+        }
+        assert!(variants > 0, "no variants of {list}");
+        assert_eq!(variants, errors, "{list}");
+    }
 }

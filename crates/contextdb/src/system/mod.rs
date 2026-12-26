@@ -4,7 +4,7 @@
 mod launch;
 pub(crate) use launch::{Threads, launch, prepare_index};
 
-use crate::types::{Error, StoreId, Uuid};
+use crate::types::{Error, StoreId, Uuid, excerpt};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -186,8 +186,8 @@ pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
 
 /// A caught panic of maintenance as its failure.
 pub(crate) fn panicked(payload: &(dyn std::any::Any + Send)) -> Error {
-    Error::MaintenanceFailed {
-        reason: format!("panic: {}", panic_text(payload)),
+    Error::MaintenancePanicked {
+        panic: excerpt(panic_text(payload)),
     }
 }
 

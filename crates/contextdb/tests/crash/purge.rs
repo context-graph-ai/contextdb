@@ -460,15 +460,15 @@ fn a_purge_follows_every_generation_and_every_clause() {
         for (sql, reason) in [
             (
                 "PURGE FROM parents, parents",
-                "table parents is listed twice",
+                "table 'parents' is listed twice",
             ),
             (
                 "PURGE FROM loose",
-                "table loose has no declared erasure key",
+                "table 'loose' has no declared erasure key",
             ),
         ] {
             let refused = db.execute(sql, &params! {}).unwrap_err().to_string();
-            assert_eq!(refused, format!("schema invalid: {reason}"), "{name}");
+            assert_eq!(refused, reason, "{name}");
         }
         assert_eq!(
             int(&db, "SELECT COUNT(*) FROM parents"),

@@ -322,7 +322,10 @@ fn a_count_list_that_cannot_stand_is_refused_by_name_and_declares_nothing() {
     support::run(&db, "CREATE INDEX t_by_b ON t (b)");
     let declared = db.declaration("t").expect("the declaration of t");
     let reason_of = |sql: &str| match support::refusal(&db, sql) {
-        Error::SchemaInvalid { reason } => reason,
+        error @ (Error::CountListTwice { .. }
+        | Error::CountColumnTwice { .. }
+        | Error::CountListNotIndexed { .. }
+        | Error::CountListIsUnique { .. }) => error.to_string(),
         other => panic!("{sql}\nwas refused as {other:?}"),
     };
     let says = |reason: &str, words: &[&str]| {

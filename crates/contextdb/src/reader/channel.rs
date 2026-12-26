@@ -3,7 +3,8 @@ use super::ReadLimits;
 use crate::memory::{Lease, Quota};
 use crate::system::locked;
 use crate::system::{self, Clock};
-use crate::types::{Ceiling, Error, Result, StoreFormat};
+use crate::types::{Ceiling, Error, Result, StoreFormat, excerpt};
+use crate::user_texts::{Diagnostic, MemoryHelp, OpenOption};
 use std::cell::RefCell;
 use std::fs::{File, Permissions};
 use std::io::{Read, Write};
@@ -148,16 +149,26 @@ fn address_in(directory: &Path, name: &str, temp: &Path) -> std::io::Result<Path
     }
     let address = temp.join(hashed);
     if address.as_os_str().len() > 103 {
-        return Err(std::io::Error::other("channel address exceeds 103 bytes"));
+        return Err(std::io::Error::other(Error::WriterSockPathTooLong));
     }
     Ok(address)
 }
 fn io(error: std::io::Error) -> Error {
-    Error::StoreIo {
-        operation: "channel",
-        path: PathBuf::new(),
-        reason: crate::types::excerpt(error),
+    error
+        .downcast::<Error>()
+        .unwrap_or_else(|error| Error::StoreIo {
+            operation: "channel",
+            path: PathBuf::new(),
+            reason: excerpt(error),
+        })
+}
+/// Refuses a part of a request, or an answer, that is longer than `most` bytes.
+fn check_length(part: &'static str, bytes: usize, most: u64) -> Result<()> {
+    let bytes = bytes as u64;
+    if bytes > most {
+        return Err(Error::OwnerLimitExceeded { part, bytes, most });
     }
+    Ok(())
 }
 fn disconnected(_: std::io::Error) -> Error {
     Error::OwnerDisconnected
@@ -168,9 +179,7 @@ fn charge(quota: &Quota, bytes: usize) -> Result<Lease> {
     quota.lease(bytes as u64, "writer request channel")
 }
 fn wait_io(n: usize, w: Wait<'_>, f: impl FnMut(usize) -> std::io::Result<usize>) -> Result<()> {
-    let canceled = Error::QueryCanceled {
-        statement_timeout: true,
-    };
+    let canceled = Error::StatementTimeout;
     let late = || w.is_some_and(|(deadline, clock)| clock.monotonic() >= deadline);
     if late() {
         return Err(canceled);
@@ -179,7 +188,7 @@ fn wait_io(n: usize, w: Wait<'_>, f: impl FnMut(usize) -> std::io::Result<usize>
     waited.map_err(|_| canceled)
 }
 fn write_frame(stream: &mut UnixStream, bytes: &[u8], wait: Wait<'_>) -> Result<()> {
-    let length = u32::try_from(bytes.len()).map_err(|_| Error::OwnerLimitExceeded)?;
+    let length = u32::try_from(bytes.len()).expect("checked before it is sent");
     for bytes in [&length.to_be_bytes()[..], bytes] {
         wait_io(bytes.len(), wait, |at| stream.write(&bytes[at..]))?;
     }
@@ -187,16 +196,14 @@ fn write_frame(stream: &mut UnixStream, bytes: &[u8], wait: Wait<'_>) -> Result<
 }
 fn read_frame(
     stream: &mut UnixStream,
-    cap: u64,
+    (part, most): (&'static str, u64),
     quota: &Quota,
     wait: Wait<'_>,
 ) -> Result<(Vec<u8>, Lease)> {
     let mut header = [0; 4];
     wait_io(4, wait, |at| stream.read(&mut header[at..]))?;
     let length = u32::from_be_bytes(header) as usize;
-    if length as u64 > cap {
-        return Err(Error::OwnerLimitExceeded);
-    }
+    check_length(part, length, most)?;
     let held = charge(quota, length)?;
     let mut bytes = vec![0; length];
     wait_io(length, wait, |at| stream.read(&mut bytes[at..]))?;
@@ -359,9 +366,7 @@ impl Channel {
         quota: &Quota,
         retirements: &Arc<Retirements>,
     ) -> Result<Self> {
-        if namespace.len() > u16::MAX as usize {
-            return Err(Error::OwnerLimitExceeded);
-        }
+        check_length("namespace", namespace.len(), u16::MAX.into())?;
         let mut made = std::fs::DirBuilder::new();
         made.recursive(true)
             .mode(0o700)
@@ -512,7 +517,6 @@ fn serve(listener: UnixListener, pool: Arc<Pool>, slot: usize) {
             let (status, _held, bytes) = match handle(&mut stream, &pool) {
                 Ok(bytes) => (0, Some(charge(&pool.quota, bytes.len())?), bytes),
                 Err(Error::OwnerNotServing) => (1, None, Vec::new()),
-                Err(Error::OwnerLimitExceeded) => (3, None, Vec::new()),
                 Err(error @ Error::MemoryLimitExceeded { .. }) => return Err(error),
                 Err(error) => refusal(&error, &pool.quota).map(|(b, h)| (2, Some(h), b))?,
             };
@@ -533,28 +537,73 @@ fn serve(listener: UnixListener, pool: Arc<Pool>, slot: usize) {
         locked(&pool.streams)[slot] = None;
     }
 }
-// Host error formatting is bounded too: truncating after to_string would first allocate
-// the host's entire message. The four fixed scratch buffers fit the opening allowance.
+/// A refusal as it is sent: what is wrong, the note, the usage, then each help, a zero byte behind each,
+/// so one inside a text is sent as a space. It is cut at 65,535 bytes. What the host wrote is read
+/// where it stands, and never copied before the cut.
 fn refusal(error: &Error, quota: &Quota) -> Result<(Vec<u8>, Lease)> {
-    struct Reason([u8; u16::MAX as usize], usize);
-    impl std::fmt::Write for Reason {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            let mut end = text.len().min(self.0.len() - self.1);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.0[self.1..self.1 + end].copy_from_slice(&text.as_bytes()[..end]);
-            self.1 += end;
-            Ok(())
+    let told;
+    let what = match error {
+        Error::OwnerRefused { reason } => reason,
+        Error::Raised { message } => return sent([&**message].into_iter(), quota),
+        _ => {
+            told = error.diagnostic();
+            &told
         }
-    }
-    let mut reason = Reason([0; u16::MAX as usize], 0);
-    let _ = std::fmt::write(&mut reason, format_args!("{error}"));
-    let held = charge(quota, reason.1)?;
-    Ok((reason.0[..reason.1].to_vec(), held))
+    };
+    let [note, usage] = [&what.note, &what.usage].map(|part| part.as_deref().unwrap_or_default());
+    let help = what.help.iter().map(|help| &**help);
+    sent([&*what.message, note, usage].into_iter().chain(help), quota)
 }
-fn read_while_open(stream: &mut UnixStream, pool: &Pool, cap: u64) -> Result<(Vec<u8>, Lease)> {
-    read_frame(stream, cap, &pool.quota, None).map_err(|error| {
+fn sent<'a>(
+    parts: impl Iterator<Item = &'a str> + Clone,
+    quota: &Quota,
+) -> Result<(Vec<u8>, Lease)> {
+    let bytes = parts.clone().map(|part| part.len() + 1).sum::<usize>();
+    let bytes = bytes.min(u16::MAX as usize);
+    let held = charge(quota, bytes)?;
+    let mut sent = Vec::with_capacity(bytes);
+    for part in parts {
+        let Some(mut end) = (bytes - sent.len()).checked_sub(1) else {
+            break;
+        };
+        end = end.min(part.len());
+        while !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        sent.extend(
+            part.bytes()
+                .take(end)
+                .map(|b| if b == 0 { b' ' } else { b }),
+        );
+        sent.push(0);
+    }
+    Ok((sent, held))
+}
+/// A refusal as it was sent by [`refusal`]. The memory for its texts and their list is charged
+/// before they are made: a help of no letters takes one byte on the way and a whole `String` here.
+fn received(sent: &[u8], quota: &Quota) -> Result<Error> {
+    let text = String::from_utf8_lossy(sent);
+    let most = text.split_terminator('\0').count();
+    let _held = charge(quota, text.len() + most * size_of::<String>())?;
+    let mut parts = text.split_terminator('\0').map(str::to_owned);
+    let message = parts.next().unwrap_or_default();
+    let [note, usage] = [(); 2].map(|()| parts.next().filter(|part| !part.is_empty()));
+    let mut help = Vec::with_capacity(most.saturating_sub(3));
+    help.extend(parts);
+    let reason = Diagnostic {
+        message,
+        note,
+        help,
+        usage,
+    };
+    Ok(Error::OwnerRefused { reason })
+}
+fn read_while_open(
+    stream: &mut UnixStream,
+    pool: &Pool,
+    part: (&'static str, u64),
+) -> Result<(Vec<u8>, Lease)> {
+    read_frame(stream, part, &pool.quota, None).map_err(|error| {
         // Close stops the read. That answer is the writer closing, not a severed connection.
         if pool.cancel.is_cancelled() && matches!(error, Error::OwnerDisconnected) {
             Error::OwnerNotServing
@@ -563,37 +612,29 @@ fn read_while_open(stream: &mut UnixStream, pool: &Pool, cap: u64) -> Result<(Ve
         }
     })
 }
-/// A writer's refusal of an asker of another store format: nothing was changed, and the request
-/// goes from this writer's release.
-fn another_format(asker: &StoreFormat) -> Error {
-    let (this, id) = (StoreFormat::this(), crate::store::writer_id());
-    let reason = format!(
-        "the writer runs contextdb {} (store format {}, process {id}), and this contextdb {} \
-         uses format {}. Nothing was changed. Send the request from contextdb {}.",
-        this.release, this.number, asker.release, asker.number, this.release
-    );
-    Error::OwnerRefused { reason }
-}
 /// The first frame is the asker's store format line: an asker of another format is refused.
 fn handle(stream: &mut UnixStream, pool: &Pool) -> Result<Vec<u8>> {
-    let (line, _line) = read_while_open(stream, pool, 128)?;
+    let (line, _line) = read_while_open(stream, pool, ("store format", 128))?;
     let asker = String::from_utf8_lossy(&line).parse::<StoreFormat>();
-    let reason = "the request names no store format".into();
-    let asker = asker.map_err(|_| Error::OwnerRefused { reason })?;
+    let asker = asker.map_err(|_| Error::RequestWithoutFormat)?;
     if asker.number != StoreFormat::this().number {
-        return Err(another_format(&asker));
+        return Err(Error::OwnerFormatDiffers {
+            writer: crate::store::writer_id(),
+            release: asker.release,
+            format: asker.number,
+        });
     }
-    let (namespace, _name) = read_while_open(stream, pool, u16::MAX.into())?;
-    let (bytes, _held) = read_while_open(stream, pool, u32::MAX.into())?;
+    let (namespace, _name) = read_while_open(stream, pool, ("namespace", u16::MAX.into()))?;
+    let (bytes, _held) = read_while_open(stream, pool, ("request", u32::MAX.into()))?;
     if pool.cancel.is_cancelled() {
         return Err(Error::OwnerNotServing);
     }
     if namespace != pool.namespace.as_bytes() {
-        return Err(Error::OwnerRefused {
-            reason: "namespace has no handler".into(),
-        });
+        return Err(Error::NamespaceNotServed);
     }
-    pool.handler.handle(&pool.namespace, &bytes, &pool.cancel)
+    let answer = (pool.handler).handle(&pool.namespace, &bytes, &pool.cancel)?;
+    check_length("answer", answer.len(), u32::MAX.into())?;
+    Ok(answer)
 }
 /// Sends opaque bytes to the writer found through the store path, under this request's limits.
 /// No writer returns `OwnerNotRunning`; a cut connection returns `OwnerDisconnected`.
@@ -603,19 +644,15 @@ pub fn request_owner(
     bytes: &[u8],
     limits: &ReadLimits,
 ) -> Result<Vec<u8>> {
-    crate::settings::sized(limits.memory)?;
+    crate::settings::sized(limits.memory, OpenOption::Memory)?;
     let memory = crate::memory::reader_ceiling(limits.memory);
-    let size = namespace
-        .len()
-        .checked_add(bytes.len())
-        .ok_or(Error::OwnerLimitExceeded)?;
-    if namespace.len() > u16::MAX as usize
-        || bytes.len() > u32::MAX as usize
-        || matches!(memory, Ceiling::Bytes(m) if size as u64 > m)
-    {
-        return Err(Error::OwnerLimitExceeded);
+    check_length("namespace", namespace.len(), u16::MAX.into())?;
+    check_length("request", bytes.len(), u32::MAX.into())?;
+    let size = namespace.len() + bytes.len();
+    if let Ceiling::Bytes(memory) = memory {
+        check_length("request with namespace", size, memory)?;
     }
-    let quota = Quota::new(Ceiling::Unlimited)?;
+    let quota = Quota::for_request(memory);
     let _request = charge(&quota, size)?;
     let directory = crate::store::channel_directory(path.as_ref());
     let endpoint = Endpoint::new(&directory, path.as_ref()).map_err(|_| Error::OwnerNotRunning)?;
@@ -642,7 +679,7 @@ fn exchange(
     let sent = write_frame(&mut stream, line.as_bytes(), wait)
         .and_then(|()| write_frame(&mut stream, namespace.as_bytes(), wait))
         .and_then(|()| write_frame(&mut stream, bytes, wait));
-    if matches!(sent, Err(Error::QueryCanceled { .. })) {
+    if matches!(sent, Err(Error::StatementTimeout)) {
         return sent.map(|()| Vec::new());
     }
     let mut status = [0];
@@ -655,35 +692,35 @@ fn exchange(
         }
         let num = |at| u64::from_be_bytes(control[at..at + 8].try_into().expect("8"));
         return Err(Error::MemoryLimitExceeded {
-            subsystem: "writer request channel",
             operation: "writer request",
             requested_bytes: num(4),
             available_bytes: num(12),
             limit_bytes: num(20),
-            hint: "raise the writer memory limit or reduce the request",
+            help: MemoryHelp::RaiseMemoryLimitInWriter,
         });
     }
     let cap = match memory {
         Ceiling::Bytes(m) => m - (namespace.len() + bytes.len()) as u64,
         Ceiling::Unlimited => u64::MAX,
     };
-    let (answer, _answer) = read_frame(
-        &mut stream,
-        cap.min(if status[0] == 0 {
-            limits.result_bytes.unwrap_or(u64::MAX)
-        } else {
-            u16::MAX.into()
-        }),
-        quota,
-        wait,
-    )?;
+    let most = match status[0] {
+        0 => limits.result_bytes.unwrap_or(u64::MAX),
+        _ => u16::MAX.into(),
+    };
+    let (answer, _answer) = read_frame(&mut stream, ("answer", cap.min(most)), quota, wait)
+        .map_err(|error| match error {
+            Error::OwnerLimitExceeded { bytes, .. } if status[0] == 0 && bytes > most => {
+                Error::ReadLimitExceeded {
+                    option: OpenOption::ResultBytes,
+                    value: most,
+                }
+            }
+            error => error,
+        })?;
     match status[0] {
         0 => sent.map(|()| answer),
         1 => Err(Error::OwnerNotServing),
-        2 => Err(Error::OwnerRefused {
-            reason: String::from_utf8_lossy(&answer).into(),
-        }),
-        3 => Err(Error::OwnerLimitExceeded),
+        2 => Err(received(&answer, quota)?),
         _ => Err(Error::OwnerDisconnected),
     }
 }

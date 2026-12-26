@@ -680,7 +680,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     ] {
         assert!(matches!(
             db.execute(sql, &Default::default()),
-            Err(Error::PlanError(_))
+            Err(Error::CompactionRatios { .. })
         ));
     }
     for sql in [
@@ -696,7 +696,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     ] {
         assert!(matches!(
             db.execute(sql, &Default::default()),
-            Err(Error::PlanError(_))
+            Err(Error::CompactionRatios { .. })
         ));
     }
     for sql in [
@@ -729,7 +729,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
         refused
     });
     assert!(matches!(erased, Err(Error::StoreCorrupted { reason, .. })
-        if reason == "erased event bytes overflow"));
+        if reason == crate::Damage::EventCounts));
 
     // A start ratio equal to or below the stop ratio is damage, and so is a stop ratio at or
     // above the default start ratio, the pair a reset of the start ratio could once save.
@@ -759,7 +759,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     let db = open().unwrap();
     assert!(
         matches!(db.step_background_work(), Err(Error::StoreCorrupted { reason, .. })
-        if reason == "maintenance vectors remaining exceed their largest count")
+        if reason == crate::Damage::VectorCount)
     );
     db.close().unwrap();
     std::fs::remove_dir_all(&events).unwrap();
@@ -1347,6 +1347,9 @@ fn a_damaged_row_in_a_temporary_file_names_the_store_folder() {
     let Error::StoreCorrupted { path, reason } = error else {
         panic!("expected a damaged row: {error:?}");
     };
-    assert!(reason.contains("sort"), "{reason}");
+    assert!(
+        matches!(reason, crate::types::Damage::WorkRow { holder: "sort" }),
+        "{reason}"
+    );
     assert_eq!(path, folder);
 }

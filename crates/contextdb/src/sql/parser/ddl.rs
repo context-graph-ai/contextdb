@@ -5,28 +5,36 @@
 use std::num::NonZeroU32;
 
 use super::{
-    Pair, Rule, child, direction, expr, first_ident, has, ident, idents, number, refuse,
-    search_mode, signed, string, two_idents, unexpected,
+    Pair, Rule, child, direction, expr, first_ident, has, ident, idents, number, search_mode,
+    signed, string, two_idents, unexpected,
 };
 use crate::sql::ast::*;
-use crate::types::{CatchUpRange, Error, MissedTickPolicy, Result, RowOperation};
+use crate::types::{CatchUpRange, Error, MissedTickPolicy, Result, RowOperation, excerpt};
+use crate::user_texts::{Quantity, SqlStatement, Takes};
 
 /// A clause written twice is refused.
-fn once(written: bool, clause: &str) -> Result<()> {
+fn once(written: bool, clause: &'static str) -> Result<()> {
     match written {
-        true => Err(refuse(format!("duplicate {clause} clause"))),
+        true => Err(Error::DuplicateClause { clause }),
         false => Ok(()),
     }
 }
 
 /// A list that names a column twice is refused.
-fn distinct(what: &str, columns: &[String]) -> Result<()> {
+fn distinct(clause: &'static str, columns: &[String]) -> Result<()> {
     let twice = (columns.iter().enumerate())
         .find_map(|(at, column)| columns[..at].contains(column).then_some(column));
     match twice {
-        Some(twice) => Err(refuse(format!("{what} names '{twice}' twice"))),
+        Some(twice) => Err(Error::NamedTwice {
+            clause,
+            name: excerpt(twice),
+        }),
         None => Ok(()),
     }
+}
+
+fn words(words: &[&'static str]) -> Vec<Takes> {
+    words.iter().map(|word| Takes::Word { word }).collect()
 }
 
 /// The first part of what the grammar read as `pair`.
@@ -74,7 +82,7 @@ fn propagation(pair: Pair<'_>) -> Result<Propagation> {
         on_state,
         set,
         max_depth: child(pair.clone(), Rule::max_depth)
-            .map(|depth| number(&first(depth), "MAX DEPTH"))
+            .map(|depth| number(&first(depth)))
             .transpose()?,
         abort_on_failure: has(&pair, Rule::abort_on_failure),
     })
@@ -87,9 +95,7 @@ fn kept_counts(pair: Pair<'_>) -> Result<KeptCounts> {
             return match keyword(&part).as_str() {
                 "ALL" => Ok(KeptCounts::AllPrefixes),
                 "NONE" => Ok(KeptCounts::None),
-                _ => Err(refuse(
-                    "MAINTAIN COUNT DEFAULT takes a declared list away, and a new table has none",
-                )),
+                _ => Err(Error::NoCountListToDrop),
             };
         }
         // A list or a column written twice is read as written; the table's check refuses it.
@@ -130,11 +136,10 @@ pub(super) fn create_table(pair: Pair<'_>) -> Result<CreateTable> {
                 let [own, columns] = [(); 2].map(|()| idents(lists.next().expect("a list")));
                 distinct("FOREIGN KEY", &own)?;
                 if own.len() != columns.len() {
-                    return Err(refuse(format!(
-                        "FOREIGN KEY names {} columns and REFERENCES {}",
-                        own.len(),
-                        columns.len()
-                    )));
+                    return Err(Error::ReferenceColumnCount {
+                        own: own.len(),
+                        parent: columns.len(),
+                    });
                 }
                 let reference = Reference {
                     follows_parent_purge,
@@ -153,12 +158,13 @@ pub(super) fn create_table(pair: Pair<'_>) -> Result<CreateTable> {
     let lists = (unique.map(|columns| ("UNIQUE", columns)))
         .chain([("PRIMARY KEY", &table.primary_key)])
         .chain(foreign.map(|(own, _)| ("FOREIGN KEY", own)));
-    for (what, columns) in lists {
+    for (clause, columns) in lists {
         let declared = |name: &&String| table.columns.iter().any(|column| column.name == **name);
         if let Some(unknown) = columns.iter().find(|name| !declared(name)) {
-            return Err(refuse(format!(
-                "{what} constraint references unknown column '{unknown}'"
-            )));
+            return Err(Error::ConstraintColumnNotFound {
+                clause,
+                column: excerpt(unknown),
+            });
         }
     }
     Ok(table)
@@ -195,7 +201,7 @@ pub(super) fn table_option(part: Pair<'_>, options: &mut TableOptions) -> Result
         Rule::retain => {
             once(options.retain.is_some(), "RETAIN")?;
             let mut parts = part.into_inner();
-            let count = number(&parts.next().expect("a count"), "RETAIN")?;
+            let count = number(&parts.next().expect("a count"))?;
             let unit = keyword(&parts.next().expect("a unit"));
             let unit = match unit.trim_end_matches('S') {
                 "SECOND" => RetainUnit::Seconds,
@@ -209,9 +215,7 @@ pub(super) fn table_option(part: Pair<'_>, options: &mut TableOptions) -> Result
                     "PUSH" => "SYNC PUSH ONLY",
                     _ => "SYNC TWO WAY",
                 };
-                return Err(refuse(format!(
-                    "RETAIN names no direction: write {clause} as a clause of its own"
-                )));
+                return Err(Error::RetainNamesDirection { clause });
             }
             options.retain = Some(Retain {
                 count,
@@ -298,7 +302,7 @@ pub(super) fn column_def(pair: Pair<'_>) -> Result<ColumnDef> {
                     _ => vector.compaction = Some(compaction(clause)),
                 }
             }
-            DataType::Vector(number::<u32>(&dimension, "the VECTOR dimension")? as usize)
+            DataType::Vector(number::<u32>(&dimension)? as usize)
         }
         (None, "UUID") => DataType::Uuid,
         (None, "TEXT") => DataType::Text,
@@ -452,9 +456,7 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
         });
     };
     let [word] = &after.into_inner().collect::<Vec<_>>()[..] else {
-        return Err(Error::PlanError(
-            "AFTER takes one change per trigger".into(),
-        ));
+        return Err(Error::TriggerOnTwoChanges);
     };
     let [function] = function else {
         unreachable!("the function a trigger runs")
@@ -473,51 +475,39 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
 /// `EVERY <n> SECONDS` or `EVERY '<n> <unit>'`: a positive interval in milliseconds. A schedule
 /// with no callback saves ticks in whole seconds only.
 fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
-    use crate::settings::interval_ms;
-    let (every_ms, text) = match child(pair.clone(), Rule::schedule_seconds) {
-        Some(seconds) => {
-            let text = seconds.as_str().to_owned();
-            (
-                interval_ms(&format!("{} seconds", first(seconds).as_str())),
-                text,
-            )
-        }
-        None => {
-            let text = string(&child(pair.clone(), Rule::string).expect("the interval"));
-            (interval_ms(&text), text)
-        }
+    let every = match child(pair.clone(), Rule::schedule_seconds) {
+        Some(seconds) => format!("{} seconds", first(seconds).as_str()),
+        None => string(&child(pair.clone(), Rule::string).expect("the interval")),
     };
-    let text = crate::types::excerpt(&text);
-    match every_ms.filter(|ms| *ms > 0) {
-        Some(ms) if saves_ticks && ms % 1000 != 0 => Err(Error::PlanError(format!(
-            "a schedule without a callback runs in whole seconds: {text}"
-        ))),
-        Some(ms) => Ok(ms),
-        None => Err(Error::PlanError(format!(
-            "invalid schedule interval: {text}"
-        ))),
+    let every_ms = Quantity::Time { least: 1 }.read("EVERY", &every, &[])?;
+    match saves_ticks && every_ms % 1000 != 0 {
+        true => Err(Error::ScheduleNotWholeSeconds {
+            every: excerpt(&every),
+        }),
+        false => Ok(every_ms),
     }
 }
 
 /// `MISSED_TICK_POLICY '<policy>' [<range>]`: what a schedule does with runs it missed. Only
 /// `'catch-up'` takes a range, and it has to have one.
 fn missed_tick_policy(clause: Pair<'_>) -> Result<MissedTickPolicy> {
-    const CATCH_UP: &str = "'catch-up' ALL or 'catch-up' LAST n or 'catch-up' WITHIN n SECONDS \
-                            or 'catch-up' LAST n WITHIN n SECONDS";
     let policy = string(&first(clause.clone())).trim().to_ascii_lowercase();
-    let refused = |forms: &str| invalid_value("MISSED_TICK_POLICY", &policy, forms);
+    let refused = |takes| Error::invalid_value("MISSED_TICK_POLICY", &policy, takes);
     match (policy.as_str(), child(clause, Rule::catch_up_range)) {
         ("skip", None) => Ok(MissedTickPolicy::Skip),
         ("catch-up", Some(range)) => Ok(MissedTickPolicy::CatchUp(catch_up_range(&range)?)),
-        ("catch-up", None) => Err(refused(CATCH_UP)),
+        ("catch-up", None) => Err(refused(vec![Takes::CatchUpForms])),
         ("fail-and-audit", None) => Ok(MissedTickPolicy::FailAndAudit),
         ("skip" | "fail-and-audit", Some(range)) => Err(unexpected(
             range.line_col(),
             range.as_str().split_whitespace().next().unwrap_or_default(),
+            Some(SqlStatement::CreateSchedule),
         )),
-        _ => Err(refused(&format!(
-            "'skip' or {CATCH_UP} or 'fail-and-audit'"
-        ))),
+        _ => {
+            let mut takes = words(&["'skip'", "'fail-and-audit'"]);
+            takes.insert(1, Takes::CatchUpForms);
+            Err(refused(takes))
+        }
     }
 }
 
@@ -528,8 +518,10 @@ fn catch_up_range(range: &Pair<'_>) -> Result<CatchUpRange> {
             .map(|clause| {
                 let given = first(clause);
                 given.as_str().parse::<NonZeroU32>().map_err(|_| {
-                    let numbers = format!("a whole number from 1 to {}", u32::MAX);
-                    invalid_value(word, given.as_str(), &numbers)
+                    let (least, most) = (1, u32::MAX.into());
+                    let count = Quantity::Count { least, most };
+                    let takes = vec![Takes::Quantity { quantity: count }];
+                    Error::invalid_value(word, given.as_str(), takes)
                 })
             })
             .transpose()
@@ -542,12 +534,6 @@ fn catch_up_range(range: &Pair<'_>) -> Result<CatchUpRange> {
         (None, Some(seconds)) => CatchUpRange::Within { seconds },
         (Some(runs), Some(seconds)) => CatchUpRange::LastWithin { runs, seconds },
     })
-}
-
-/// The refusal of a value that `of` does not take, with the ones it does.
-fn invalid_value(of: &str, given: &str, takes: &str) -> Error {
-    let given = crate::types::excerpt(given);
-    Error::PlanError(format!("invalid value for {of}: '{given}'; give {takes}"))
 }
 
 /// Reads the sink's action and policies. Each policy can be declared once.
@@ -565,26 +551,25 @@ fn sink(pair: Pair<'_>, name: String) -> Result<crate::types::SinkDecl> {
             }
             Rule::max_waiting_bytes => {
                 once(max_waiting_bytes.is_some(), "MAX_WAITING_BYTES")?;
-                let bytes = crate::settings::parse_size(first(clause).as_str())
-                    .map_err(|_| refuse("MAX_WAITING_BYTES is not a size in bytes, K, M or G"))?;
-                max_waiting_bytes = Some(bytes as u64);
+                let bytes = first(clause);
+                let read = Quantity::Size.read("MAX_WAITING_BYTES", bytes.as_str(), &[]);
+                max_waiting_bytes = Some(read?);
             }
             Rule::overflow_policy => {
                 once(overflow_policy.is_some(), "OVERFLOW_POLICY")?;
-                overflow_policy =
-                    Some(match string(&first(clause)).to_ascii_lowercase().as_str() {
-                        "drop-oldest" => SinkOverflowPolicy::DropOldest,
-                        "refuse-writes" => SinkOverflowPolicy::RefuseWrites,
-                        _ => {
-                            return Err(refuse(
-                                "OVERFLOW_POLICY takes 'drop-oldest' or 'refuse-writes'",
-                            ));
-                        }
-                    });
+                let policy = string(&first(clause));
+                overflow_policy = Some(match policy.to_ascii_lowercase().as_str() {
+                    "drop-oldest" => SinkOverflowPolicy::DropOldest,
+                    "refuse-writes" => SinkOverflowPolicy::RefuseWrites,
+                    _ => {
+                        let takes = words(&["'drop-oldest'", "'refuse-writes'"]);
+                        return Err(Error::invalid_value("OVERFLOW_POLICY", policy, takes));
+                    }
+                });
             }
             Rule::suspend_after_failures => {
                 once(suspend_after_failures.is_some(), "SUSPEND_AFTER_FAILURES")?;
-                suspend_after_failures = Some(number(&first(clause), "SUSPEND_AFTER_FAILURES")?);
+                suspend_after_failures = Some(number(&first(clause))?);
             }
             _ => {}
         }
@@ -611,10 +596,7 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
             if child(pair.clone(), Rule::function_arguments)
                 .is_some_and(|arguments| has(&arguments, Rule::function_argument_text))
             {
-                return Err(Error::PlanError(
-                    "a function with arguments is not supported in this version of the library"
-                        .into(),
-                ));
+                return Err(Error::FunctionArgumentsNotSupported);
             }
             Function(FunctionDecl {
                 name,
@@ -679,7 +661,7 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
                 name,
                 every_ms,
                 suspend_after_failures: child(pair.clone(), Rule::suspend_after_failures)
-                    .map(|p| number(&first(p), "SUSPEND_AFTER_FAILURES"))
+                    .map(|p| number(&first(p)))
                     .transpose()?,
                 kind,
             })

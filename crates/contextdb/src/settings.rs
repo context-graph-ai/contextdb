@@ -1,12 +1,11 @@
 //! Declared settings: one slot, reader and check for every policy.
 use crate::types::event::SettingValue;
-use crate::types::{Ceiling, MemoryLimit};
+pub(crate) use crate::types::quantity::{RESET, UNLIMITED};
+use crate::types::{Ceiling, MemoryLimit, excerpt};
+use crate::user_texts::{OpenOption, Quantity, Takes};
 use crate::{Error, Result};
 
 pub(crate) type Values = [Declared; SETTINGS.len()];
-/// The stored numbers for `DEFAULT` and for no ceiling, the one place they are written down.
-pub(crate) const RESET: u64 = u64::MAX - 1;
-pub(crate) const UNLIMITED: u64 = u64::MAX;
 /// What a statement or the store declares for a setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Declared {
@@ -36,7 +35,7 @@ impl Declared {
 }
 /// The ratio a setting at `at` stores, or `None` when the setting holds a whole number.
 fn ratio(at: usize, number: u64) -> Option<f64> {
-    matches!(SETTINGS[at].1, Ratio(_)).then(|| f64::from_bits(number))
+    matches!(SETTINGS[at].1, Quantity::Ratio).then(|| f64::from_bits(number))
 }
 /// The declared value a setting change records.
 pub(crate) fn event_value(at: usize, declared: Declared) -> SettingValue {
@@ -91,6 +90,22 @@ impl Setting {
         SETTINGS[self as usize].2
     }
 
+    /// The name that a statement gives it.
+    fn name(self) -> &'static str {
+        &SETTINGS[self as usize].0[4..]
+    }
+
+    /// The words that a statement may give it in place of a quantity: a size and the age of
+    /// events have no ceiling under `UNLIMITED`, and a disk limit, which is a size or no limit,
+    /// has no default to go back to.
+    fn words(self) -> &'static [&'static str] {
+        match (SETTINGS[self as usize].1, self) {
+            (_, DiskLimit) => &["UNLIMITED"],
+            (Quantity::Size, _) | (_, EventRetentionAge) => &["UNLIMITED", "DEFAULT"],
+            _ => &["DEFAULT"],
+        }
+    }
+
     /// Resolves a numeric default. Only an explicit `UNLIMITED` has no number.
     /// Memory and disk resolve their nonnumeric defaults separately.
     pub(crate) fn effective(self, value: Declared) -> Option<u64> {
@@ -108,44 +123,41 @@ impl Setting {
         }
     }
 }
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    Bytes,
-    /// A ratio and the other of its pair.
-    Ratio(Setting),
-    Seconds,
-    Age,
-    Count,
-    /// A count that may be 0.
-    Many,
-}
-use Kind::*;
+/// A time of any length, and one above zero.
+const TIME: Quantity = Quantity::Time { least: 0 };
+const WAIT: Quantity = Quantity::Time { least: 1 };
+const COUNT: Quantity = Quantity::Count {
+    least: 0,
+    most: u32::MAX as u64,
+};
 const START: u64 = 0.05f64.to_bits();
 const STOP: u64 = 0.02f64.to_bits();
-const DAY_MS: u64 = 86_400_000;
-/// Each setting's statement, kind and default number. Memory and disk have no default number:
-/// memory's default is a share of the machine, and the disk's is no ceiling.
-pub(crate) const SETTINGS: [(&str, Kind, u64); Setting::ALL.len()] = [
-    ("SET MEMORY_LIMIT", Bytes, 0),
-    ("SET DISK_LIMIT", Bytes, 0),
+/// Each setting's statement, what it takes and its default number. Memory and disk have no default
+/// number: memory's default is a share of the machine, and the disk's is no ceiling.
+pub(crate) const SETTINGS: [(&str, Quantity, u64); Setting::ALL.len()] = [
+    ("SET MEMORY_LIMIT", Quantity::Size, 0),
+    ("SET DISK_LIMIT", Quantity::Size, 0),
+    ("SET STORAGE_COMPACTION START_RATIO", Quantity::Ratio, START),
+    ("SET STORAGE_COMPACTION STOP_RATIO", Quantity::Ratio, STOP),
+    ("SET STORAGE_COMPACTION MIN_INTERVAL", TIME, 60_000),
     (
-        "SET STORAGE_COMPACTION START_RATIO",
-        Ratio(CompactionStop),
-        START,
+        "SET UNINDEXED_VECTOR_LIMIT",
+        Quantity::Count {
+            least: 1,
+            most: u32::MAX as u64,
+        },
+        0,
     ),
+    ("SET STATEMENT_STATISTICS_LIMIT", COUNT, 1024),
+    ("SET MAINTENANCE_POLL_INTERVAL", WAIT, 60_000),
     (
-        "SET STORAGE_COMPACTION STOP_RATIO",
-        Ratio(CompactionStart),
-        STOP,
+        "SET EVENT_RETENTION_SIZE",
+        Quantity::Size,
+        64 * crate::types::MIB,
     ),
-    ("SET STORAGE_COMPACTION MIN_INTERVAL", Seconds, 60_000),
-    ("SET UNINDEXED_VECTOR_LIMIT", Count, 0),
-    ("SET STATEMENT_STATISTICS_LIMIT", Many, 1024),
-    ("SET MAINTENANCE_POLL_INTERVAL", Seconds, 60_000),
-    ("SET EVENT_RETENTION_SIZE", Bytes, 64 * crate::types::MIB),
-    ("SET EVENT_RETENTION_AGE", Age, 7 * DAY_MS),
-    ("SET CASCADE_DEPTH_LIMIT", Many, 16),
-    ("SET EVENT_INLINE_LIMIT", Bytes, crate::types::KIB),
+    ("SET EVENT_RETENTION_AGE", TIME, 7 * 86_400_000),
+    ("SET CASCADE_DEPTH_LIMIT", COUNT, 16),
+    ("SET EVENT_INLINE_LIMIT", Quantity::Size, crate::types::KIB),
 ];
 impl From<Declared> for MemoryLimit {
     fn from(declared: Declared) -> Self {
@@ -186,158 +198,83 @@ pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
     let name = &name.split_whitespace().collect::<Vec<_>>().join(" ");
     Setting::ALL
         .into_iter()
-        .find(|at| SETTINGS[*at as usize].0[4..].eq_ignore_ascii_case(name))
+        .find(|at| at.name().eq_ignore_ascii_case(name))
         .ok_or_else(|| match name.to_ascii_uppercase().as_str() {
-            "READ_CACHE_SHARE" | "VECTOR_SERVING_CACHE" => crate::types::not_carried(
-                name,
-                "the page cache share is set when a reader opens: ReadLimits::cache_share",
-            ),
-            "STORAGE_COMPACTION MAX_SWEEPS" => crate::types::not_carried(
-                name,
-                "a background job compacts in small steps and VACUUM compacts at once",
-            ),
-            _ => crate::types::not_supported(&format!("{verb} {name}")),
+            "READ_CACHE_SHARE" | "VECTOR_SERVING_CACHE" => Error::SettingGivenAtOpen {
+                setting: name.to_owned(),
+            },
+            "STORAGE_COMPACTION MAX_SWEEPS" => Error::MaxSweepsNotSupported,
+            _ => Error::NotSupported {
+                what: excerpt(format_args!("{verb} {name}")),
+            },
         })
 }
-/// Reads bytes for command-line options using the same byte reader as SQL settings.
-pub fn parse_size(text: &str) -> Result<usize> {
-    let end = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
-    let factor = match text[end..].to_ascii_uppercase().as_str() {
-        "" => 1,
-        "K" => crate::types::KIB as usize,
-        "M" => crate::types::MIB as usize,
-        "G" => crate::types::GIB as usize,
-        _ => 0,
-    };
-    text[..end]
-        .parse::<usize>()
-        .ok()
-        .and_then(|n| n.checked_mul(factor))
-        .filter(|_| factor != 0)
-        .ok_or_else(|| Error::ParseError(format!("'{text}' is not a size in bytes, K, M or G")))
+/// Reads a size as SQL settings read it: bytes, or a number with K, M, G or T.
+pub fn parse_size(text: &str) -> Result<u64> {
+    Quantity::Size.read("size", text, &[])
 }
 impl std::str::FromStr for MemoryLimit {
     type Err = Error;
-    /// A size as [`parse_size`] reads it, `unlimited` or `default`, in any letter case.
+    /// What `SET MEMORY_LIMIT` takes: a size, `unlimited` or `default`, in any letter case.
     fn from_str(text: &str) -> Result<Self> {
-        match text.to_ascii_lowercase().as_str() {
-            "default" => Ok(MemoryLimit::Default),
-            "unlimited" => Ok(MemoryLimit::Unlimited),
-            _ => parse_size(text)
-                .ok()
-                .map(|n| MemoryLimit::Bytes(n as u64))
-                .filter(|limit| sized(*limit).is_ok())
-                .ok_or_else(|| {
-                    Error::ParseError(format!(
-                        "'{text}' is not a size in bytes, K, M or G, unlimited or default"
-                    ))
-                }),
-        }
+        read(Setting::MemoryLimit, text).map(Into::into)
     }
 }
 impl std::str::FromStr for crate::types::DiskLimit {
     type Err = Error;
-    /// A size as [`parse_size`] reads it, or `unlimited`, in any letter case.
+    /// What `SET DISK_LIMIT` takes: a size or `unlimited`, in any letter case.
     fn from_str(text: &str) -> Result<Self> {
-        match text.to_ascii_lowercase().as_str() {
-            "unlimited" => Ok(Self::Unlimited),
-            _ => parse_size(text)
-                .ok()
-                .map(|n| n as u64)
-                .filter(|n| *n < RESET)
-                .map(Self::Bytes)
-                .ok_or_else(|| {
-                    Error::ParseError(format!(
-                        "'{text}' is not a size in bytes, K, M or G, or unlimited"
-                    ))
-                }),
-        }
+        let limit = read(DiskLimit, text)?.number();
+        Ok(limit.map_or(Self::Unlimited, Self::Bytes))
     }
 }
 /// Refuses `Bytes(u64::MAX)`, which a quota would read as no ceiling while sizing caches from it.
-/// `RESET` is a valid ceiling for a session; only a stored declaration refuses it (`check`).
-pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
+/// `option` is the one the limit was given with.
+pub(crate) fn sized(limit: MemoryLimit, option: OpenOption) -> Result<()> {
     if limit == MemoryLimit::Bytes(UNLIMITED) {
-        return Err(Error::PlanError(
-            "a memory limit of u64::MAX bytes is not a size; use MemoryLimit::Unlimited".into(),
-        ));
+        let word = "MemoryLimit::Unlimited";
+        let takes = vec![Takes::FewerBytes, Takes::Word { word }];
+        return Err(Error::invalid_value(option.rust_name(), UNLIMITED, takes));
     }
     Ok(())
 }
-/// The interval shared by settings and schedules.
-pub(crate) fn interval_ms(text: &str) -> Option<u64> {
-    let (count, unit) = text.trim().split_once(char::is_whitespace)?;
-    let factor = match unit.trim().to_ascii_lowercase().as_str() {
-        "millisecond" | "milliseconds" => 1,
-        "second" | "seconds" => 1000,
-        "minute" | "minutes" => 60_000,
-        "hour" | "hours" => 3_600_000,
-        "day" | "days" => DAY_MS,
-        _ => return None,
-    };
-    count.parse::<u64>().ok()?.checked_mul(factor)
-}
+/// Reads what a setting is set to: one of its words, or the quantity it takes.
 pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
-    let row = &SETTINGS[at as usize];
-    let text = text.trim().trim_matches('\'');
-    // A disk limit is a size or no limit: it has no default to go back to.
-    if at != DiskLimit && text.eq_ignore_ascii_case("DEFAULT") {
-        return Ok(Declared::Default);
-    }
-    if matches!(row.1, Bytes | Age) && text.eq_ignore_ascii_case("UNLIMITED") {
-        return Ok(Declared::Unlimited);
-    }
-    let bad = || Error::PlanError(format!("{} has an invalid value", row.0));
-    let n = match row.1 {
-        Bytes
-            if matches!(at, EventRetentionSize | EventInlineLimit)
-                || text.ends_with(['K', 'M', 'G']) =>
-        {
-            parse_size(text).map(|n| n as u64).map_err(|_| bad())
-        }
-        Bytes => Err(bad()),
-        Ratio(_) => text.parse::<f64>().map(f64::to_bits).map_err(|_| bad()),
-        Seconds | Age => interval_ms(text).ok_or_else(bad),
-        Count | Many => text.parse().map_err(|_| bad()),
-    };
-    n.map(Declared::Value)
+    let word = at.words().iter().find(|w| w.eq_ignore_ascii_case(text));
+    Ok(match word {
+        Some(&"DEFAULT") => Declared::Default,
+        Some(_) => Declared::Unlimited,
+        None => Declared::Value(SETTINGS[at as usize].1.read(at.name(), text, at.words())?),
+    })
 }
+/// Checks a declaration, and a compaction ratio against the other ratio in `values`.
 pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<()> {
-    let slot = at as usize;
-    let fits_peer = match SETTINGS[slot].1 {
-        Ratio(other) => {
-            let peer = f64::from_bits(values[other as usize].number().unwrap_or(other.default()));
-            let next = f64::from_bits(declared.number().unwrap_or(at.default()));
-            if at == CompactionStart {
-                next > peer
-            } else {
-                next < peer
-            }
-        }
-        _ => true,
+    if let Declared::Value(number) = declared {
+        SETTINGS[at as usize]
+            .1
+            .check(at.name(), number, at.words())?;
+    }
+    let ratio = |of: Setting| {
+        let declared = if of == at {
+            declared
+        } else {
+            values[of as usize]
+        };
+        f64::from_bits(declared.number().unwrap_or(of.default()))
     };
-    if !fits_peer || stored(slot, declared).is_none() {
-        return Err(Error::PlanError(format!(
-            "{} is out of range or crosses the other ratio",
-            SETTINGS[at as usize].0
-        )));
+    let (start, stop) = (ratio(CompactionStart), ratio(CompactionStop));
+    if matches!(at, CompactionStart | CompactionStop) && start <= stop {
+        return Err(Error::CompactionRatios { start, stop });
     }
     Ok(())
 }
 
 /// Checks a single stored declaration without its peer.
 pub(crate) fn stored(slot: usize, declared: Declared) -> Option<Declared> {
-    use Declared::{Default, Unlimited, Value};
-    let valid = match (SETTINGS[slot].1, declared) {
-        (_, Default) | (Bytes | Age, Unlimited) => true,
-        (_, Unlimited) => false,
-        (Bytes | Age, Value(n)) => n < RESET,
-        (Ratio(_), Value(n)) => (0.0..=1.0).contains(&f64::from_bits(n)),
-        (Seconds, Value(n)) => (n > 0 || slot == CompactionInterval as usize) && n < RESET,
-        (Count, Value(n)) => (1..=u32::MAX as u64).contains(&n),
-        (Many, Value(n)) => n <= u32::MAX as u64,
+    let valid = match declared {
+        Declared::Default => true,
+        Declared::Unlimited => Setting::ALL[slot].words().contains(&"UNLIMITED"),
+        Declared::Value(number) => SETTINGS[slot].1.holds(number),
     };
     valid.then_some(declared)
 }

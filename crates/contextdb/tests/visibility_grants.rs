@@ -134,11 +134,11 @@ fn a_broken_grant_table_refuses_a_reader_who_needs_grants_by_its_first_flaw() {
     let folder = support::folder("grants-broken-table");
     let db = support::open(&folder);
     let reader = agent(&db, "a");
-    let missing = |g: usize, role: &str, column: &str, wanted: &str| {
-        format!("ACL grant table 'g{g}' is missing {role} column '{column}' (expected {wanted})")
+    let missing = |g: usize, _role: &str, column: &str, wanted: &str| {
+        format!("ACL grant table 'g{g}' is missing column '{column}' (expected {wanted})")
     };
-    let typed = |g: usize, role: &str, column: &str, wanted: &str, found: &str| {
-        format!("ACL grant table 'g{g}' {role} column '{column}' must be {wanted}, found {found}")
+    let typed = |g: usize, _role: &str, column: &str, wanted: &str, found: &str| {
+        format!("ACL grant table 'g{g}' column '{column}' must be {wanted}, found {found}")
     };
     let swap = |g, column: &str, kind: &str| {
         format!(
@@ -189,8 +189,12 @@ fn a_broken_grant_table_refuses_a_reader_who_needs_grants_by_its_first_flaw() {
             format!("DELETE FROM t{g}"),
         ] {
             match reader.run(&sql, &params! { "acl" => acl(1) }) {
-                Err(Error::SchemaInvalid { reason: said }) => assert_eq!(said, reason, "{sql}"),
-                other => panic!("{sql}\ngave {other:?}; SchemaInvalid was wanted"),
+                Err(
+                    error @ (Error::GrantTableNotFound { .. }
+                    | Error::GrantColumnNotFound { .. }
+                    | Error::GrantColumnType { .. }),
+                ) => assert_eq!(error.message(), reason, "{sql}"),
+                other => panic!("{sql}\ngave {other:?}; a grant error was wanted"),
             }
         }
         assert_eq!(

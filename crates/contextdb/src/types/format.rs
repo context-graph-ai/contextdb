@@ -1,4 +1,4 @@
-//! The store format: the number a store's data file carries, and why a store is refused for it.
+//! The store format: the number a store's data file carries.
 
 use std::fmt;
 use std::str::FromStr;
@@ -46,13 +46,4 @@ impl FromStr for StoreFormat {
             release,
         })
     }
-}
-
-/// Why a store is refused for its format. The store is never damaged by it and never changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FormatRefusal {
-    /// A later release marked the store with a format this release cannot read.
-    Newer(StoreFormat),
-    /// The data file carries no line: no contextdb release made it.
-    NoLine,
 }

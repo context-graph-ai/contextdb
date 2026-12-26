@@ -20,7 +20,11 @@ impl DatabasePlugin for Probe {
     fn before_commit(&self, changes: &ChangeSet, _: CommitSource) -> Result<()> {
         assert!(!changes.is_empty());
         match *self.0.lock().unwrap() {
-            "veto" => return Err(Error::PlanError("host veto".into())),
+            "veto" => {
+                return Err(Error::Raised {
+                    message: "host veto".into(),
+                });
+            }
             "panic" => panic!("host panic"),
             _ => {}
         }
@@ -73,7 +77,9 @@ fn a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirm
         armed.store(false, SeqCst);
         assert_eq!(result.is_ok(), outcome == "commit");
         if outcome == "veto" {
-            assert!(matches!(result, Err(Error::PlanError(s)) if s == "host veto"));
+            assert!(
+                matches!(result, Err(Error::Raised { message: s }) if s.as_ref() == "host veto")
+            );
             let failed = probe.3.lock().unwrap();
             assert!(
                 failed[0].contains("host veto"),
@@ -290,7 +296,9 @@ fn a_ddl_veto_only_hears_declarations_the_transaction_can_run() {
         fn on_ddl(&self, sql: &str) -> Result<()> {
             if sql.starts_with("DROP") || sql.contains("blocked") {
                 self.0.lock().unwrap().push(sql.into());
-                return Err(Error::PlanError("veto".into()));
+                return Err(Error::Raised {
+                    message: "veto".into(),
+                });
             }
             Ok(())
         }
@@ -333,7 +341,7 @@ fn a_ddl_veto_only_hears_declarations_the_transaction_can_run() {
     ]);
     let tx = db.transaction().unwrap();
     let allowed = "CREATE TABLE blocked (id INT PRIMARY KEY)";
-    assert!(matches!(refusal(&tx, allowed), Error::PlanError(s) if s == "veto"));
+    assert!(matches!(refusal(&tx, allowed), Error::Raised { message: s } if s.as_ref() == "veto"));
     run(&tx, "INSERT INTO t VALUES (1)");
     refused_in_write(&tx);
     tx.commit().unwrap();

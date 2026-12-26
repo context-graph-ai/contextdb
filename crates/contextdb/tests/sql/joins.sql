@@ -64,7 +64,7 @@ error: ColumnNotFound
 # A join condition that cannot be worked out is a refusal, never fewer rows.
 SELECT i.id FROM items i JOIN tags t ON -t.label > 0;
 ----
-error: PlanError
+error: NotComparable
 
 # Three tables: an inner join and a left join after it, each table under an alias. A tag with
 # no note is kept with NULL.
@@ -90,11 +90,11 @@ id | label  (read 6, compared 0)
 # A name two relations give is refused, and so is a table named twice.
 SELECT id FROM items LEFT JOIN tags ON items.id = tags.item_id;
 ----
-error: PlanError
+error: AmbiguousColumn
 
 SELECT * FROM items JOIN items ON items.id = items.id;
 ----
-error: PlanError
+error: TableNamedTwice
 
 # A WHERE with a SELECT in it filters a join.
 SELECT i.id, t.label FROM items i JOIN tags t ON i.id = t.item_id

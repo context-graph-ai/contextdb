@@ -30,10 +30,10 @@ pub(crate) enum Found {
 const PLANNING_COPIES: u64 = 3;
 
 impl List {
-    pub(super) fn small(&self) -> Result<&[Value]> {
+    pub(super) fn small(&self) -> &[Value] {
         match self {
-            Self::Memory(values) => Ok(values),
-            Self::Held(..) => Err(Error::PlanError("a held list is read by membership".into())),
+            Self::Memory(values) => values,
+            Self::Held(..) => unreachable!("only the list of an IN is held on disk"),
         }
     }
 

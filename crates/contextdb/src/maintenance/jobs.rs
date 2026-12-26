@@ -16,6 +16,7 @@ use crate::{
         Error, Result, ScheduleDecl, ScheduleKind, SinkDecl, SinkType, Value,
         event::{Change, Commit, EventId},
     },
+    user_texts::{Awaited, DiskHelp},
 };
 use std::sync::{
     Arc, Mutex, Weak,
@@ -725,7 +726,7 @@ impl Failure {
     pub(crate) fn text(&self) -> String {
         match self {
             Self::Reported(r) => r.to_string(),
-            Self::NeedsReopen(_) => "open the store again".into(),
+            Self::NeedsReopen(_) => DiskHelp::ReopenStore.to_string(),
             Self::Other(error) => error.to_string(),
         }
     }
@@ -925,10 +926,7 @@ fn steps(
     {
         let now = open.cancels(0);
         if *generation.get_or_insert(now) != now {
-            return Error::QueryCanceled {
-                statement_timeout: false,
-            }
-            .into();
+            return Error::QueryCanceled.into();
         }
         if matches!(
             key,
@@ -1018,9 +1016,9 @@ impl WaitsFor {
             Time { at_ms } => at_ms.to_string(),
             Interval { ms } => format!("{ms} ms"),
             Response { event_id } => format!("response to {event_id}"),
-            EndOfCode => "end of its code".into(),
+            EndOfCode => Awaited::EndOfCode.to_string(),
             Code => "code".into(),
-            RoomInSink { sink } => format!("room in sink {sink}"),
+            RoomInSink { sink } => Awaited::RoomInSink { sink: sink.clone() }.to_string(),
             Memory { bytes } => format!("memory: {bytes} bytes"),
             DiskLimit => "DISK_LIMIT".into(),
             DiskFull => "disk full".into(),
@@ -1094,11 +1092,8 @@ impl Jobs {
         }
         Ok(rows)
     }
-    pub(super) fn rows(&self, held: &mut Lease) -> Result<Vec<JobRow>> {
-        let open = self.store.upgrade().ok_or(Error::MaintenanceFailed {
-            reason: "store closed".into(),
-        })?;
-        let rows = self.report(&open, held)?;
+    pub(super) fn rows(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<JobRow>> {
+        let rows = self.report(open, held)?;
         let catalog = ordered(&open.newest).catalog.clone();
         let can_run = |job: &JobName| match job {
             JobName::Sink { sink } => {
@@ -1140,7 +1135,7 @@ impl Jobs {
     fn write(&self, open: &OpenStore) -> std::io::Result<()> {
         let snapshot = || {
             let mut held = open.quota.lease(0, "jobs").ok()?;
-            let rows = self.rows(&mut held).ok()?;
+            let rows = self.rows(open, &mut held).ok()?;
             serde_json::to_vec(&rows).ok()
         };
         if snapshot().is_some_and(|bytes| open.store.write_jobs(&bytes).is_ok()) {
@@ -1225,9 +1220,7 @@ impl Jobs {
                     // Stop asking for more pages, but let a save already moving them finish.
                     *locked(&self.state.vacuum) = Vacuum::Idle;
                     if !compact.is_some_and(|s| s.running) {
-                        break Err(Error::QueryCanceled {
-                            statement_timeout: false,
-                        });
+                        break Err(Error::QueryCanceled);
                     }
                 }
                 if let Some(s) = recovery

@@ -6,7 +6,8 @@ use super::{Catalog, Table};
 use crate::memory::{self, Lease, Owned, Quota};
 use crate::sql::{self, Plan};
 use crate::store::Read;
-use crate::types::{Error, FunctionDecl, Result, Value};
+use crate::types::excerpt;
+use crate::types::{Damage, Error, FunctionDecl, Result, Value};
 
 /// The values of the firing row that a function's statement reads.
 pub(crate) enum RowRead {
@@ -64,18 +65,16 @@ pub(crate) struct Function {
 
 impl Function {
     /// Plans the function's text and says which row values it reads, charged to what it holds.
-    /// A `$name` not written `$table.column`, and the names of two tables, are refused with
-    /// `PlanError`. The tables and columns are not looked up here.
+    /// A `$name` not written `$table.column`, and the names of two tables, are refused. The tables and columns are not looked up here.
     pub(super) fn planned(declared: &FunctionDecl, quota: &Quota) -> Result<(Function, Lease)> {
         let body = sql::function_body(&declared.text, quota)?;
         let mut reads = RowRead::Nothing;
         for name in body.names {
             let Some((table, column)) = name.split_once('.') else {
-                return Err(Error::PlanError(format!(
-                    "${name} in function '{}' names no column of the firing row: write \
-                     $table.column",
-                    declared.name
-                )));
+                return Err(Error::FunctionParameter {
+                    function: excerpt(&declared.name),
+                    parameter: excerpt(name),
+                });
             };
             match &mut reads {
                 RowRead::Nothing => {
@@ -89,11 +88,11 @@ impl Function {
                     columns.push(column.to_owned());
                 }
                 RowRead::Columns { table: read, .. } => {
-                    return Err(Error::PlanError(format!(
-                        "function '{}' reads the rows of two tables, '{read}' and '{table}': a \
-                         function reads the one row that fired it",
-                        declared.name
-                    )));
+                    return Err(Error::FunctionReadsTwoTables {
+                        function: excerpt(&declared.name),
+                        first: excerpt(read),
+                        second: excerpt(table),
+                    });
                 }
             }
         }
@@ -110,8 +109,7 @@ impl Function {
         let RowRead::Columns { table, columns } = &self.reads else {
             return Ok(());
         };
-        let found = catalog.table(table);
-        let found = found.ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        let found = catalog.require_table(table)?;
         columns
             .iter()
             .try_for_each(|column| found.column(column).map(drop))
@@ -133,6 +131,6 @@ impl Catalog {
     ) -> Result<&Arc<Owned<Function>>> {
         self.functions
             .get(name)
-            .ok_or_else(|| from.damaged("invalid stored event dependency"))
+            .ok_or_else(|| from.damaged(Damage::StoredLink))
     }
 }

@@ -102,23 +102,29 @@ fn a_search_is_explained_with_its_mode_and_partition_key() {
         "SELECT id FROM docs WHERE tag >= 5 ORDER BY v <=> [1.0, 0.0, 0.0] LIMIT 2 OFFSET 2",
         &["filter_route: direct"],
     );
-    // Refused as running is; an unbound $x is a PlanError, open only as a search's vector or key.
+    // Refused as running is; an unbound $x is a ParameterNotBound error, open only as a search's vector or key.
     let mut told = Vec::new();
     for (head, kind) in [
         ("SELECT nope FROM docs @ LIMIT 3", "ColumnNotFound"),
-        ("SELECT id FROM docs WHERE 1 = 'x' @ LIMIT 3", "PlanError"),
+        (
+            "SELECT id FROM docs WHERE 1 = 'x' @ LIMIT 3",
+            "NotComparable",
+        ),
         (
             "SELECT id FROM docs @ USE RANK nothing LIMIT 3",
             "RankPolicy",
         ),
-        ("SELECT id FROM docs WHERE tag = $x @ LIMIT 3", "PlanError"),
-        ("SELECT id, $x FROM docs @ LIMIT 3", "PlanError"),
+        (
+            "SELECT id FROM docs WHERE tag = $x @ LIMIT 3",
+            "ParameterNotBound",
+        ),
+        ("SELECT id, $x FROM docs @ LIMIT 3", "ParameterNotBound"),
         (
             "SELECT id FROM docs WHERE ctx LIKE $x @ LIMIT 3",
-            "PlanError",
+            "ParameterNotBound",
         ),
-        ("SELECT id FROM docs WHERE id = $x", "PlanError"),
-        ("DELETE FROM docs WHERE id = $x", "PlanError"),
+        ("SELECT id FROM docs WHERE id = $x", "ParameterNotBound"),
+        ("DELETE FROM docs WHERE id = $x", "ParameterNotBound"),
     ] {
         let sql = head.replace('@', "ORDER BY v <=> $q");
         let error = format!("{:?}", db.explain(&sql).err());
@@ -256,14 +262,21 @@ fn a_narrowed_reader_sees_only_the_refusal_its_permissions_decide() {
         let refusals: Vec<_> = text
             .lines()
             .map(str::trim)
-            .filter(|s| s.starts_with("refusal:"))
+            .filter(|s| s.starts_with("refusal:") || s.starts_with("help:"))
             .collect();
         if table == "docs" {
             assert!(
                 matches!(error, contextdb::Error::VectorIndexedNarrowed { .. }),
                 "{error:?}"
             );
-            assert_eq!(refusals, [format!("refusal: {error}")], "{text}");
+            assert_eq!(
+                refusals,
+                [
+                    format!("refusal: {}", error.message()),
+                    "help: use EXACT or AUTO".to_string()
+                ],
+                "{text}"
+            );
         } else {
             assert!(
                 matches!(
@@ -453,9 +466,15 @@ fn search_lines(db: &Database, sql: &str) -> Vec<String> {
         .lines()
         .map(str::trim)
         .filter(|s| {
-            ["search: ", "requested_mode: ", "route: ", "refusal: "]
-                .iter()
-                .any(|prefix| s.starts_with(prefix))
+            [
+                "search: ",
+                "requested_mode: ",
+                "route: ",
+                "refusal: ",
+                "help: ",
+            ]
+            .iter()
+            .any(|prefix| s.starts_with(prefix))
         })
         .map(str::to_owned)
         .collect()
@@ -526,7 +545,8 @@ fn an_indexed_search_in_a_filter_reports_its_runtime_refusal() {
             "search: docs.v",
             "requested_mode: INDEXED",
             "route: indexed",
-            &format!("refusal: {error}")
+            &format!("refusal: {}", error.message()),
+            "help: try again when it is built, or use EXACT or AUTO"
         ]
     );
 }
@@ -546,7 +566,7 @@ fn each_search_names_its_table_and_column_before_its_mode() {
     let text = explained(&db, sql);
     let lines: Vec<_> = text.lines().collect();
     let mut blocks: Vec<_> = lines
-        .split_inclusive(|line| line.starts_with("refusal: "))
+        .chunk_by(|_, next| !next.starts_with("search: "))
         .collect();
     assert_eq!(blocks.len(), 2, "{text}");
     blocks.sort();
@@ -559,6 +579,8 @@ fn each_search_names_its_table_and_column_before_its_mode() {
         blocks[1].starts_with(&["search: notes.embedding", "requested_mode: INDEXED"]),
         "{text}"
     );
-    let refusal = format!("refusal: notes.embedding{}", support::INDEXED_REFUSED);
-    assert_eq!(blocks[1].last(), Some(&refusal.as_str()), "{text}");
+    let (message, advice) = support::INDEXED_REFUSED.split_once("; ").unwrap();
+    let refusal = format!("refusal: notes.embedding{message}");
+    let help = format!("help: {advice}");
+    assert!(blocks[1].ends_with(&[&refusal, &help]), "{text}");
 }

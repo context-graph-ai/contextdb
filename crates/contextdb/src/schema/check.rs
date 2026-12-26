@@ -3,28 +3,21 @@
 use super::{Catalog, Compaction, Quantization, RESERVED_PREFIXES, Table, VectorColumn, rules};
 use crate::memory::Quota;
 use crate::sql::ast::{self, CompactionClause, Expr};
-use crate::sql::not_carried;
 use crate::sql::plan::{CreateIndexPlan, CreateTablePlan};
 use crate::store::{IndexId, TableId, VectorId};
 use crate::types::{
     ColumnDef, ColumnDefault, ColumnType, Error, IndexDecl, Result, SortDirection, TableMeta,
-    Value, VectorIndexRef, VectorPartitionDeclarationIssue as PartitionIssue,
-    VectorPolicyDeclarationIssue as PolicyIssue,
+    Value, VectorIndexRef, excerpt,
 };
+use crate::user_texts::{Quantity, Takes};
 
 pub(super) const MAX_VECTOR_DIMENSIONS: usize = 65_536;
+/// The largest of the numbers that are kept in four bytes.
+const MOST: u64 = u32::MAX as u64;
 
 pub(super) fn allocate_id(next: &mut u32) -> Result<u32> {
-    let following = next.checked_add(1).ok_or_else(exhausted)?;
+    let following = next.checked_add(1).ok_or(Error::SchemaNumbersUsedUp)?;
     Ok(std::mem::replace(next, following))
-}
-
-fn exhausted() -> Error {
-    invalid("the store has exhausted its schema numbers".into())
-}
-
-pub(super) fn invalid(reason: String) -> Error {
-    Error::SchemaInvalid { reason }
 }
 
 /// Checks a table declaration; its identity is assigned when the declaration is staged.
@@ -37,10 +30,10 @@ pub(super) fn new_table(
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(create.columns.len());
     for declared in &create.columns {
         if columns.iter().any(|earlier| earlier.name == declared.name) {
-            return Err(invalid(format!(
-                "table '{table}' declares the column '{}' twice",
-                declared.name
-            )));
+            return Err(Error::ColumnDeclaredTwice {
+                table: excerpt(table),
+                column: excerpt(&declared.name),
+            });
         }
         columns.push(column(table, declared)?);
     }
@@ -48,10 +41,9 @@ pub(super) fn new_table(
     let key = columns.iter().filter(|column| column.primary_key);
     let mut key: Vec<String> = key.map(|column| column.name.clone()).collect();
     if key.len() + usize::from(!create.primary_key.is_empty()) > 1 {
-        return Err(invalid(format!(
-            "table '{table}' declares more than one PRIMARY KEY: write one, over one column or \
-             several"
-        )));
+        return Err(Error::PrimaryKeyTwice {
+            table: excerpt(table),
+        });
     }
     key.extend(create.primary_key.iter().cloned());
     for column in columns
@@ -156,68 +148,63 @@ fn vector_column(
         table: table.to_owned(),
         column: declared.name.clone(),
     };
-    let policy = |issue| Error::InvalidVectorPolicyDeclaration {
-        index: index.clone(),
-        issue,
+    let refused = |option, value: &dyn std::fmt::Display, takes| Error::InvalidVectorOption {
+        index: Box::new(index.clone()),
+        option,
+        value: excerpt(value),
+        takes,
     };
-    match declared.data_type {
-        ColumnType::Vector(0) => return Err(policy(PolicyIssue::DimensionsNotPositive)),
-        ColumnType::Vector(n) if n > MAX_VECTOR_DIMENSIONS => {
-            return Err(invalid(format!(
-                "column '{table}.{}' exceeds the maximum of {MAX_VECTOR_DIMENSIONS} vector dimensions",
-                declared.name
-            )));
+    // A number of 1 or more, and what else may stand in its place.
+    let number = |option, written: &str, most, instead: Option<Takes>| -> Result<u64> {
+        let quantity = Quantity::Count { least: 1, most };
+        let number = written.parse().ok().filter(|n| quantity.holds(*n));
+        number.ok_or_else(|| {
+            let takes = Some(Takes::Quantity { quantity }).into_iter();
+            refused(option, &written, takes.chain(instead).collect())
+        })
+    };
+    if let ColumnType::Vector(dimensions) = declared.data_type {
+        let most = MAX_VECTOR_DIMENSIONS as u64;
+        let quantity = Quantity::Count { least: 1, most };
+        if !quantity.holds(dimensions as u64) {
+            let takes = vec![Takes::Quantity { quantity }];
+            return Err(refused("VECTOR dimensions", &dimensions, takes));
         }
-        _ => {}
     }
-    let max_partitions = partitions(declared, columns).map_err(|issue| {
-        Error::InvalidVectorPartitionDeclaration {
-            index: index.clone(),
-            issue,
+    partition_key(&index, declared, columns)?;
+    let max_partitions = match &declared.vector.max_partitions {
+        Some(_) if declared.vector.partition_key.is_empty() => {
+            return Err(Error::MaxPartitionsWithoutKey { index });
         }
-    })?;
+        Some(written) => Some(number("MAX_PARTITIONS", written, MOST, None)? as u32),
+        None => None,
+    };
     let written = declared.vector.quantization.as_deref();
     let quantization = match written.map(str::to_ascii_uppercase).as_deref() {
         None | Some("F32") => Quantization::F32,
         Some("SQ8") => Quantization::Sq8,
-        Some("SQ4") => {
-            let instead = "write 'SQ8' to store one byte a component, or leave the clause out to \
-                           store each vector as given";
-            return Err(not_carried("WITH (quantization = 'SQ4')", instead));
-        }
+        Some("SQ4") => return Err(Error::Sq4NotSupported),
         Some(_) => {
-            let member = "quantization";
-            return Err(policy(PolicyIssue::InvalidMember { member }));
+            let takes = ["'F32'", "'SQ8'"].map(|word| Takes::Word { word });
+            let written = written.unwrap_or_default();
+            return Err(refused("quantization", &written, takes.to_vec()));
         }
     };
-    let indexing_threshold = match &declared.vector.indexing_threshold {
-        None => None,
-        Some(written) => match written.parse::<u64>() {
-            Ok(at) if at > 0 => Some(at),
-            Err(_) if !written.starts_with('-') => {
-                return Err(policy(PolicyIssue::IndexingThresholdOutOfRange));
-            }
-            _ => return Err(policy(PolicyIssue::IndexingThresholdNotPositive)),
-        },
-    };
-    let probes = match declared.vector.probes.as_deref().map(str::parse::<u32>) {
-        Some(Ok(n @ 1..)) => Some(n),
-        None => None,
-        Some(_) => return Err(policy(PolicyIssue::ProbesNotPositive)),
-    };
-    let percent = |written: &Option<String>| match written {
-        None => Ok(None),
-        Some(written) => match written.parse::<u8>() {
-            Ok(percent @ 1..=100) => Ok(Some(percent)),
-            _ => Err(policy(PolicyIssue::CompactionPercentOutOfRange)),
-        },
+    let default = Some(Takes::NoClause);
+    let threshold = declared.vector.indexing_threshold.as_ref();
+    let threshold = threshold.map(|n| number("INDEXING_THRESHOLD", n, u64::MAX, default));
+    let probes = declared.vector.probes.as_ref();
+    let probes = probes.map(|n| number("PROBES", n, MOST, default));
+    let percent = |option, written: &Option<String>| {
+        let percent = written.as_ref().map(|n| number(option, n, 100, None));
+        Ok::<_, Error>(percent.transpose()?.map(|percent| percent as u8))
     };
     let compaction = match &declared.vector.compaction {
         None => None,
         Some(CompactionClause::None) => Some(Compaction::None),
         Some(CompactionClause::Percent { change, tombstone }) => Some(Compaction::Percent {
-            change: percent(change)?,
-            tombstone: percent(tombstone)?,
+            change: percent("CHANGE_PERCENT", change)?,
+            tombstone: percent("TOMBSTONE_PERCENT", tombstone)?,
         }),
     };
     Ok(VectorColumn {
@@ -226,52 +213,41 @@ fn vector_column(
         partition_key: declared.vector.partition_key.clone(),
         max_partitions,
         search_mode: declared.vector.search_mode,
-        indexing_threshold,
-        probes,
+        indexing_threshold: threshold.transpose()?,
+        probes: probes.transpose()?.map(|probes| probes as u32),
         compaction,
         quantization,
     })
 }
 
-/// Checks the PARTITION_KEY and the MAX_PARTITIONS of a VECTOR column and gives the limit it
-/// declares, `None` when it declares none.
-fn partitions(
+/// Checks the PARTITION_KEY of the VECTOR column `declared`.
+fn partition_key(
+    index: &VectorIndexRef,
     declared: &ast::ColumnDef,
     columns: &[ColumnDef],
-) -> std::result::Result<Option<u32>, PartitionIssue> {
+) -> Result<()> {
     let key = &declared.vector.partition_key;
     for (at, name) in key.iter().enumerate() {
         let column = columns.iter().find(|column| column.name == *name);
-        let issue = match column {
-            _ if key[..at].contains(name) => PartitionIssue::DuplicatePartitionKeyColumn,
-            _ if *name == declared.name => PartitionIssue::VectorColumnInPartitionKey,
-            None => PartitionIssue::UnknownPartitionKeyColumn,
+        let index = || index.clone();
+        return Err(match column {
+            _ if key[..at].contains(name) => Error::PartitionColumnTwice { index: index() },
+            _ if *name == declared.name => Error::PartitionByItself { index: index() },
+            None => Error::PartitionColumnNotFound { index: index() },
             // Two values of a key column are one partition or they are not: a REAL has two
             // zeros and a NaN, and JSON and VECTOR values have no order to be keyed by.
             Some(ColumnDef {
                 column_type: ColumnType::Real | ColumnType::Json | ColumnType::Vector(_),
                 ..
-            }) => PartitionIssue::UnsupportedPartitionKeyColumnType,
+            }) => Error::PartitionColumnType { index: index() },
             // The primary key column holds no NULL, written NOT NULL or not.
             Some(column) if column.nullable && !column.primary_key => {
-                PartitionIssue::NullablePartitionKeyColumn
+                Error::PartitionColumnNullable { index: index() }
             }
             Some(_) => continue,
-        };
-        return Err(issue);
+        });
     }
-    let Some(written) = &declared.vector.max_partitions else {
-        return Ok(None);
-    };
-    if key.is_empty() {
-        return Err(PartitionIssue::MaxPartitionsWithoutPartitionKey);
-    }
-    match written.parse::<u32>() {
-        Ok(limit) if limit > 0 => Ok(Some(limit)),
-        Ok(_) => Err(PartitionIssue::MaxPartitionsNotPositive),
-        Err(_) if written.starts_with('-') => Err(PartitionIssue::MaxPartitionsNotPositive),
-        Err(_) => Err(PartitionIssue::MaxPartitionsOutOfRange),
-    }
+    Ok(())
 }
 
 /// Refuses a CREATE INDEX whose name begins as the names of the engine's own indexes do.
@@ -281,8 +257,8 @@ pub(super) fn check_index_name(create: &CreateIndexPlan) -> Result<()> {
         .find(|prefix| create.name.starts_with(*prefix));
     if let Some(prefix) = reserved {
         return Err(Error::ReservedIndexName {
-            table: create.table.clone(),
-            name: create.name.clone(),
+            table: excerpt(&create.table),
+            name: excerpt(&create.name),
             prefix: prefix.to_owned(),
         });
     }
@@ -292,10 +268,7 @@ pub(super) fn check_index_name(create: &CreateIndexPlan) -> Result<()> {
 /// The table a CREATE INDEX names, with the new index as its last.
 pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<Table> {
     check_index_name(create)?;
-    let mut table = catalog
-        .table(&create.table)
-        .ok_or_else(|| Error::TableNotFound(create.table.clone()))?
-        .clone();
+    let mut table = catalog.require_table(&create.table)?.clone();
     let index = IndexDecl {
         name: create.name.clone(),
         columns: create.columns.clone(),
@@ -309,8 +282,8 @@ pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<
         .any(|other| other.name == index.name)
     {
         return Err(Error::DuplicateIndex {
-            table: table.name,
-            index: index.name,
+            table: excerpt(&table.name),
+            index: excerpt(&index.name),
         });
     }
     let mut next = catalog.numbers[1];
@@ -326,18 +299,17 @@ pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<
 /// `rule` says the index is the one behind a key or a UNIQUE rule.
 fn check_columns(table: &str, meta: &TableMeta, index: &IndexDecl, rule: bool) -> Result<()> {
     if index.columns.len() > 32 {
-        return Err(invalid(format!(
-            "table '{table}': '{}' names {} columns, and a key, a UNIQUE rule or an index names \
-             at most 32; name fewer",
-            index.name,
-            index.columns.len()
-        )));
+        return Err(Error::IndexTooWide {
+            table: excerpt(table),
+            index: excerpt(&index.name),
+            columns: index.columns.len(),
+        });
     }
     for (name, _) in &index.columns {
         let column = meta.columns.iter().find(|column| column.name == *name);
         let column = column.ok_or_else(|| Error::ColumnNotFound {
-            table: table.to_owned(),
-            column: name.clone(),
+            table: excerpt(table),
+            column: excerpt(name),
         })?;
         // JSON and VECTOR have no order to keep an index by; a path into a JSON column has,
         // and only a JSON column has a path. A REAL has an order, and is still no identity for
@@ -350,8 +322,8 @@ fn check_columns(table: &str, meta: &TableMeta, index: &IndexDecl, rule: bool) -
         };
         if refused {
             return Err(Error::ColumnNotIndexable {
-                table: table.to_owned(),
-                column: name.clone(),
+                table: excerpt(table),
+                column: excerpt(name),
                 column_type: column.column_type,
             });
         }
@@ -362,12 +334,9 @@ fn check_columns(table: &str, meta: &TableMeta, index: &IndexDecl, rule: bool) -
 /// One column as the catalog keeps it.
 fn column(table: &str, declared: &ast::ColumnDef) -> Result<ColumnDef> {
     let default = match &declared.default {
-        Some(expr) => Some(default(expr).ok_or_else(|| {
-            invalid(format!(
-                "the DEFAULT of '{table}.{}' must be NULL, TRUE, FALSE, a number, quoted text \
-                 or NOW()",
-                declared.name
-            ))
+        Some(expr) => Some(default(expr).ok_or_else(|| Error::DefaultNotConstant {
+            table: excerpt(table),
+            column: excerpt(&declared.name),
         })?),
         None => None,
     };

@@ -18,8 +18,8 @@ use pest::Parser;
 use pest::error::{InputLocation, LineColLocation};
 
 use super::ast::*;
-use super::{not_carried, not_supported};
-use crate::types::{Error, Result};
+use crate::types::{Error, Result, excerpt};
+use crate::user_texts::SqlStatement;
 use select::select;
 
 #[derive(pest_derive::Parser)]
@@ -34,7 +34,8 @@ type Pair<'a> = pest::iterators::Pair<'a, Rule>;
 pub(crate) const MAX_EXPR_NESTING: usize = 64;
 
 /// Whether a read session answers this statement, read from its words and charging nothing:
-/// `SELECT`, `WITH`, `EXPLAIN`, and a `SHOW` of what is not a setting.
+/// `SELECT`, `WITH`, `EXPLAIN`, and a `SHOW` of what is not a setting. A read session answers the
+/// `SHOW` of a setting too, and this gives `false` for it.
 pub fn read_session_answers(text: &str) -> bool {
     let mut words = Tokens::new(text);
     match words.next().map(str::to_ascii_uppercase).as_deref() {
@@ -144,17 +145,13 @@ fn refuse_later(part: &Pair) -> Result<()> {
             words.join(" ").to_ascii_uppercase()
         }
         Rule::subquery => "INSERT ... SELECT".to_owned(),
-        Rule::vector_options => "USE VECTOR with options".to_owned(),
+        Rule::vector_options => "USE VECTOR (...)".to_owned(),
         _ => return Ok(()),
     };
-    if matches!(&*later, "IVF" | "SEARCH") {
-        let instead = "the index sizes its own groups and measures how far a search scans; \
-                       for the true nearest rows write USE VECTOR EXACT or SEARCH_MODE EXACT, \
-                       to move the size from which AUTO uses the index write INDEXING_THRESHOLD, \
-                       and to bound how far a search scans write PROBES n";
-        return Err(not_carried(&format!("{later} (...)"), instead));
-    }
-    Err(not_supported(&later))
+    Err(match &*later {
+        "IVF" | "SEARCH" => Error::IndexOptionsNotSupported { clause: later },
+        _ => Error::NotSupported { what: later },
+    })
 }
 
 /// The statement one rule of the grammar matched.
@@ -224,7 +221,9 @@ fn statement(pair: Pair) -> Result<Statement> {
             let at = crate::settings::named("SET", parts.next().unwrap().as_str())?;
             let value = parts.next().unwrap().into_inner();
             let words: Vec<_> = value.map(|p| p.as_str()).collect();
-            crate::settings::read(at, &words.join(" ")).map(|n| Statement::SetSetting(at, n))
+            let text = words.join(" ");
+            let quoted = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\''));
+            crate::settings::read(at, quoted.unwrap_or(&text)).map(|n| Statement::SetSetting(at, n))
         }
         Rule::show_setting => {
             let name = pair.clone().into_inner().next().unwrap();
@@ -233,21 +232,23 @@ fn statement(pair: Pair) -> Result<Statement> {
                 .find(|report| report.entry().statement[5..].eq_ignore_ascii_case(name.as_str()))
             {
                 let mut names = idents(pair.clone()).into_iter();
-                let count = |rule, what| {
+                let count = |rule| {
                     child(pair.clone(), rule)
-                        .map(|clause| number(&clause.into_inner().next().unwrap(), what))
+                        .map(|clause| number(&clause.into_inner().next().unwrap()))
                         .transpose()
                 };
                 return Ok(Statement::ShowReport(Show {
                     report,
                     column: names.next().zip(names.next()),
                     filter: where_clause(pair.clone())?,
-                    limit: count(Rule::limit_clause, "LIMIT")?,
-                    offset: count(Rule::offset_clause, "OFFSET")?.unwrap_or(0),
+                    limit: count(Rule::limit_clause)?,
+                    offset: count(Rule::offset_clause)?.unwrap_or(0),
                 }));
             }
             if pair.clone().into_inner().count() != 1 {
-                return Err(refuse("this setting has no report options"));
+                return Err(Error::SettingTakesNoClause {
+                    statement: recognize(pair.as_str()),
+                });
             }
             let selected = if name.as_str().eq_ignore_ascii_case("STORAGE_COMPACTION") {
                 CompactionStart as usize..CompactionInterval as usize + 1
@@ -265,13 +266,6 @@ fn statement(pair: Pair) -> Result<Statement> {
     }
 }
 
-/// The refusal for a CREATE SINK the grammar does not read. It lists the clauses a sink takes
-/// and repeats none of the statement's text, which can hold a secret.
-const SINK_CLAUSES: &str = "invalid CREATE SINK clause; after its name a sink may take TYPE \
-                            callback or FUNCTION function, then MAX_WAITING_BYTES size, \
-                            OVERFLOW_POLICY 'drop-oldest' or 'refuse-writes' (which needs \
-                            MAX_WAITING_BYTES) and SUSPEND_AFTER_FAILURES n, each optional";
-
 /// The refusal for text the grammar does not read: where it stopped and the word it stopped at.
 /// In a CREATE SINK statement, or when the statement it stopped in is not known, no word is
 /// shown: a sink clause can hold a secret.
@@ -279,71 +273,88 @@ fn syntax_error(text: &str, error: &pest::error::Error<Rule>) -> Error {
     let (LineColLocation::Pos((line, column)) | LineColLocation::Span((line, column), _)) =
         error.line_col;
     let (InputLocation::Pos(at) | InputLocation::Span((at, _))) = error.location;
-    let place = format!("syntax error at line {line}, column {column}");
-    let start = text.get(..at).map(|before| {
+    let start = text.get(..at).and_then(|before| {
         let prefix = SqlParser::parse(Rule::diagnostic_prefix, before);
-        prefix
-            .ok()
-            .and_then(|mut read| read.next())
-            .map(|read| read.as_span().end())
+        let start = prefix.ok()?.next()?.as_span().end();
+        let mut after = Tokens::new(&text[start..]);
+        after.next().and(Some(start))
     });
-    match start
-        .flatten()
-        .and_then(|start| creates_sink(&text[start..]))
-    {
-        Some(true) => return refuse(format!("{place}: {SINK_CLAUSES}")),
-        None => return refuse(place),
-        Some(false) => {}
+    let Some(statement) = start.map(|start| recognize(&text[start..])) else {
+        return Error::SyntaxError { line, column };
+    };
+    if statement == Some(SqlStatement::CreateSink) {
+        return Error::InvalidCreateSink { line, column };
     }
     let rest = &text[at..];
     let segment = rest.find(';').map_or(rest, |end| &rest[..=end]);
     let word = segment.split_whitespace().next().unwrap_or_default();
-    if word.is_empty() {
-        refuse(format!(
-            "syntax error at line {line}, column {column}: the statement ends too soon"
-        ))
-    } else {
-        unexpected((line, column), word)
+    match word.is_empty() {
+        true => Error::StatementEndsTooSoon {
+            line,
+            column,
+            statement,
+        },
+        false => unexpected((line, column), word, statement),
     }
 }
 
 /// The refusal of a word that cannot stand where it stands.
-fn unexpected((line, column): (usize, usize), word: &str) -> Error {
-    let word = crate::types::excerpt(word);
-    refuse(format!(
-        "syntax error at line {line}, column {column}: unexpected '{word}'"
-    ))
+fn unexpected(
+    (line, column): (usize, usize),
+    word: &str,
+    statement: Option<SqlStatement>,
+) -> Error {
+    let word = excerpt(word);
+    Error::UnexpectedWord {
+        line,
+        column,
+        word,
+        statement,
+    }
 }
 
-/// Whether the statement `text` begins with is a CREATE SINK, after any number of EXPLAIN, or
-/// `None` when nothing but comments and space is left to tell.
-fn creates_sink(text: &str) -> Option<bool> {
-    // The grammar accepts adjacent keywords. Redact even EXPLAINCreateSinkx.
-    let mut tokens = Tokens::new(text);
-    let mut rest = "";
-    let mut word = |keyword: &str| {
-        if rest.is_empty() {
-            rest = tokens.next()?;
-        }
-        let matches = rest
-            .get(..keyword.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(keyword));
-        if matches {
-            rest = &rest[keyword.len()..];
-        }
-        Some(matches)
-    };
-    while word("EXPLAIN")? {}
-    if !word("CREATE")? || (word("OR").unwrap_or(false) && !word("REPLACE").unwrap_or(false)) {
-        return Some(false);
+/// The statement that `text` begins, read past comments and EXPLAIN. The grammar lets words stand
+/// with no space between them, so letters are compared and not words.
+pub(crate) fn recognize(text: &str) -> Option<SqlStatement> {
+    // No name is longer, with OR REPLACE and an EXPLAIN before it.
+    const LETTERS: usize = 64;
+    let mut read = Tokens::new(text).flat_map(str::chars);
+    let (mut letters, mut explained) = (String::new(), false);
+    loop {
+        letters.extend(read.by_ref().take(LETTERS.saturating_sub(letters.len())));
+        letters.make_ascii_uppercase();
+        let Some(rest) = letters.strip_prefix("EXPLAIN") else {
+            break;
+        };
+        (letters, explained) = (rest.to_owned(), true);
     }
-    Some(word("SINK").unwrap_or(false))
+    let letters = letters.replacen("CREATEORREPLACE", "CREATE", 1);
+    let all = || SqlStatement::ALL.iter().copied();
+    // The longest name counts: SHOW STATEMENT_STATISTICS begins SHOW STATEMENT_STATISTICS_LIMIT,
+    // which is known as SET STATEMENT_STATISTICS_LIMIT.
+    let set = letters.replacen("SHOW", "SET", 1);
+    let named = all().filter_map(|one| {
+        let name = one.help_entry().name.replace(' ', "");
+        (letters.starts_with(&name) || set.starts_with(&name)).then_some((name.len(), one))
+    });
+    // DELETE, INSERT and PURGE are known without the word behind them, which is easily left out.
+    let verb = |one: &SqlStatement| {
+        let mut words = one.help_entry().name.split(' ');
+        words.next().is_some_and(|word| letters.starts_with(word))
+    };
+    let longest = named.max_by_key(|(length, _)| *length);
+    longest
+        .map(|(_, one)| one)
+        .or_else(|| letters.starts_with("WITH").then_some(SqlStatement::Select))
+        .or_else(|| all().find(verb).filter(|_| all().filter(verb).count() == 1))
+        .or(explained.then_some(SqlStatement::Explain))
 }
 
 pub(crate) fn depth_error(depth: usize) -> Error {
-    refuse(format!(
-        "nesting of {depth} is deeper than the limit of {MAX_EXPR_NESTING}"
-    ))
+    Error::NestingTooDeep {
+        depth,
+        most: MAX_EXPR_NESTING,
+    }
 }
 
 /// The words and marks of a statement, without its comments. A quoted text or name comes as its
@@ -505,10 +516,6 @@ pub(super) fn formula(text: &str) -> Result<Expr> {
     expr::additive_expr(read.flatten().nth(1).expect("a formula is one sum"))
 }
 
-fn refuse(message: impl Into<String>) -> Error {
-    Error::ParseError(message.into())
-}
-
 /// A name in lower case, or what is between the double quotes of a quoted one. What the
 /// grammar reads `as_written` keeps its letters without quotes too.
 fn ident(pair: &Pair<'_>) -> String {
@@ -555,15 +562,15 @@ fn has(pair: &Pair<'_>, rule: Rule) -> bool {
 }
 
 /// A number the grammar read as digits, refused when it does not fit the type it is for.
-fn number<T: FromStr>(pair: &Pair<'_>, what: &str) -> Result<T> {
-    pair.as_str().parse().map_err(|_| out_of_range(pair, what))
+fn number<T: FromStr>(pair: &Pair<'_>) -> Result<T> {
+    let number = pair.as_str();
+    number.parse().map_err(|_| out_of_range(number))
 }
 
-fn out_of_range(pair: &Pair<'_>, what: &str) -> Error {
-    refuse(format!(
-        "{what} {} is out of range",
-        crate::types::excerpt(pair.as_str())
-    ))
+fn out_of_range(number: impl std::fmt::Display) -> Error {
+    Error::NumberOutOfRange {
+        number: excerpt(number),
+    }
 }
 
 fn insert(pair: Pair<'_>) -> Result<Insert> {

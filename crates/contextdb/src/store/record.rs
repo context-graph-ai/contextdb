@@ -23,10 +23,10 @@ use std::io::Write;
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 
 use super::disk::SLICE;
-use super::failure::{Stored, unsound};
+use super::failure::Stored;
 use super::{Beside, Cell, Compact, Row};
 use crate::memory::{Lease, PeakLease};
-use crate::types::{self, TxId, Uuid, Value};
+use crate::types::{self, Damage, TxId, Uuid, Value};
 
 /// A text, JSON or vector value that takes more bytes than this is kept beside its row.
 pub(super) const BESIDE_FROM: usize = 1024;
@@ -379,7 +379,7 @@ pub(super) fn plain<'a>(
     };
     let len = u64::from(u32::from_le_bytes(*len));
     Ok(unsqueeze(block, len, |bytes| cover.cover(bytes))?
-        .ok_or_else(unsound)?
+        .ok_or(Damage::Record)?
         .into())
 }
 
@@ -403,7 +403,7 @@ pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
         Some(([WRITTEN, s @ ..], rest)) => (Some(u32::from_le_bytes(*s)), rest),
         _ => (None, row.as_ref()),
     };
-    let (count, bytes) = super::most(cells).ok_or_else(unsound)?;
+    let (count, bytes) = super::most(cells).ok_or(Damage::Record)?;
     let bytes = bytes + row.len() as u64 * u64::from(matches!(row, std::borrow::Cow::Owned(_)));
     cover.cover(bytes)?;
     Ok(Row {
@@ -416,14 +416,14 @@ pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
 pub(super) fn decode_row(mut row: &[u8], count: usize) -> Stored<Vec<Cell>> {
     let mut cells = Vec::with_capacity(count);
     while !row.is_empty() {
-        let tag = take(&mut row, 1).ok_or_else(unsound)?[0];
+        let tag = take(&mut row, 1).ok_or(Damage::Record)?[0];
         let cell = if tag == BESIDE {
             Cell::Beside(Beside {
-                bytes: u64::from_le_bytes(take_array(&mut row).ok_or_else(unsound)?),
-                place: u64::from_le_bytes(take_array(&mut row).ok_or_else(unsound)?),
+                bytes: u64::from_le_bytes(take_array(&mut row).ok_or(Damage::Record)?),
+                place: u64::from_le_bytes(take_array(&mut row).ok_or(Damage::Record)?),
             })
         } else {
-            Cell::Here(take_value(tag, &mut row).ok_or_else(unsound)?)
+            Cell::Here(take_value(tag, &mut row).ok_or(Damage::Record)?)
         };
         cells.push(cell);
     }
@@ -476,11 +476,11 @@ fn skip_cell(row: &mut &[u8]) -> Option<Option<Beside>> {
 
 fn from_cell(mut row: &[u8], slot: usize) -> Stored<&[u8]> {
     if row.first() == Some(&WRITTEN) {
-        skip_cell(&mut row).ok_or_else(unsound)?;
+        skip_cell(&mut row).ok_or(Damage::Record)?;
     }
     for _ in 0..slot {
         if !row.is_empty() {
-            skip_cell(&mut row).ok_or_else(unsound)?;
+            skip_cell(&mut row).ok_or(Damage::Record)?;
         }
     }
     Ok(row)
@@ -493,7 +493,7 @@ pub(super) fn without_cell(row: &[u8], slot: usize) -> Stored<Option<(Vec<u8>, O
     if rest.is_empty() {
         return Ok(None);
     }
-    let kept = skip_cell(&mut rest).ok_or_else(unsound)?;
+    let kept = skip_cell(&mut rest).ok_or(Damage::Record)?;
     Ok(Some(([&row[..start], rest].concat(), kept)))
 }
 
@@ -509,31 +509,26 @@ pub(super) fn without_cell(row: &[u8], slot: usize) -> Stored<Option<(Vec<u8>, O
 ///
 /// The inner error is the reason a record's own bytes do not support the length it gives:
 /// the store is damaged. Nothing is allocated from such a length.
-pub(super) fn load(
-    mut stored: Vec<u8>,
-    lease: &mut Lease,
-) -> types::Result<Result<Value, &'static str>> {
+pub(super) fn load(mut stored: Vec<u8>, lease: &mut Lease) -> types::Result<Result<Value, Damage>> {
     let Some(front) = stored.first_chunk::<FRONT>() else {
-        return Ok(Err("a large value is shorter than its tag and length"));
+        return Ok(Err(Damage::LargeValueFront));
     };
     if front[0] == REDUCED {
         let count = u64::from_le_bytes(front[1..].try_into().expect("a checked front"));
         if (stored.len() as u64).checked_sub(REDUCED_FRONT) != Some(count) {
-            return Ok(Err("a reduced vector gives a length its bytes are not"));
+            return Ok(Err(Damage::ReducedVectorLength));
         }
         // The numbers are four bytes each where the record has one.
         lease.grow(4 * count)?;
         let value = decode_value(&stored);
         lease.shrink(REDUCED_FRONT - FRONT as u64 + count);
-        return Ok(value.ok_or("a reduced vector is not a value"));
+        return Ok(value.ok_or(Damage::ReducedVector));
     }
     if front[0] & COMPRESSED != 0 {
         let len = u64::from_le_bytes(front[1..].try_into().expect("a checked front"));
         let grow = |bytes| lease.grow(bytes);
         let Some(mut plain) = unpack(front, &stored[FRONT..], len, grow)? else {
-            return Ok(Err(
-                "a compressed large value does not decode to the length it gives",
-            ));
+            return Ok(Err(Damage::LargeValueCompressed));
         };
         plain[0] &= !COMPRESSED;
         lease.shrink(stored.len() as u64);
@@ -541,12 +536,12 @@ pub(super) fn load(
     }
     let len = u64::from_le_bytes(stored[1..FRONT].try_into().expect("a checked front"));
     if len != (stored.len() - FRONT) as u64 {
-        return Ok(Err("a large value gives a length its bytes are not"));
+        return Ok(Err(Damage::LargeValueLength));
     }
     if stored[0] == TEXT {
         stored.drain(..FRONT);
         let text = String::from_utf8(stored).map(Value::Text);
-        return Ok(text.map_err(|_| "a large text is not text"));
+        return Ok(text.map_err(|_| Damage::LargeText));
     }
     let bytes = stored.len() as u64;
     let value = if matches!(stored[0], JSON | VECTOR) {
@@ -556,7 +551,7 @@ pub(super) fn load(
     };
     drop(stored);
     lease.shrink(bytes);
-    Ok(value.ok_or("a large value is not text, JSON or a vector"))
+    Ok(value.ok_or(Damage::LargeValueType))
 }
 
 /// `front` and the `len` bytes an LZ4 block decodes to, or `None`. `grow` is asked for them before

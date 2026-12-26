@@ -19,7 +19,7 @@ use super::train;
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, reading};
-use crate::types::{Error, Result, VectorSearchMode};
+use crate::types::{Damage, Error, Result, VectorSearchMode};
 
 /// What a search is asked for.
 pub(crate) struct Nearest<'a> {
@@ -191,11 +191,6 @@ struct Asked<'a> {
     screen: &'a Screen,
 }
 
-/// What a store is told when the binary codes of a block are missing or are not one for each of
-/// the block's slots.
-pub(super) const BINARY_CODES: &str =
-    "the codes of a block of the vector part are not one for each slot";
-
 /// Hands `each` the records of binary codes of the blocks kept under `number` from block `from`
 /// on, each with its block's number and how many binary codes it holds, while it answers true.
 /// A record it asks for that is not there, or is not whole, is damage.
@@ -209,7 +204,7 @@ fn codes(
     let first = VectorRecord::Binary(asked.vector, number, from);
     asked.read.vectors(first, &mut |record, bytes| {
         if record != VectorRecord::Binary(asked.vector, number, at) {
-            return Err(asked.read.damaged(BINARY_CODES));
+            return Err(asked.read.damaged(Damage::BlockCodes));
         }
         let (codes, count) = pack::codes(asked.read, bytes, asked.dimension)?;
         more = each(at, &codes, count)?;
@@ -217,7 +212,7 @@ fn codes(
         Ok(more)
     })?;
     if more {
-        return Err(asked.read.damaged(BINARY_CODES));
+        return Err(asked.read.damaged(Damage::BlockCodes));
     }
     Ok(())
 }
@@ -342,7 +337,7 @@ pub(super) fn gap_needed(
                 slot: slots.len() as u32 - 1,
             };
             if ivf.starts.last().is_none_or(|end| last >= *end) {
-                return Err(read.damaged(super::block::BROKEN));
+                return Err(read.damaged(Damage::Block));
             }
             for slot in 0..slots.len() {
                 let (_, high, near) = screen.range(slots.slot(slot));
@@ -460,7 +455,7 @@ pub(super) fn kept_by_width(
         let record = VectorRecord::Block(vector, grouped.number, places[0].0.block);
         pack::with_block(read, record, dimension, &mut |block| {
             if places.iter().any(|slot| slot.0.slot >= block.len() as u32) {
-                return Err(read.damaged("a vector slot is outside its block"));
+                return Err(read.damaged(Damage::BlockSlots));
             }
             for (place, middle, quarter) in places {
                 let slot = block.slot(place.slot as usize);
@@ -943,7 +938,7 @@ impl Found<'_> {
         asked.read.vectors(from, &mut |record, slot| match record {
             VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
                 if !super::slot::valid_slot(slot, asked.dimension) {
-                    return Err(asked.read.damaged("a pending record is not a slot"));
+                    return Err(asked.read.damaged(Damage::PendingSlot));
                 }
                 self.look(asked, slot, key).map(|()| true)
             }

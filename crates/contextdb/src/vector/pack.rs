@@ -3,34 +3,25 @@
 //! takes a binary code's estimate to be, and putting the IVF in force.
 
 use super::binary::{Codes, WIDEST, code_len};
-use super::block::{BLOCK_BYTES, BROKEN, BlockReader, BlockWriter};
+use super::block::{BLOCK_BYTES, BlockReader, BlockWriter};
 use super::build::{
     Build, Ground, MEASURED, Phase, STEP_COMPARISONS, STEP_SLOTS, Step, left_at, moved,
 };
 use super::directory::{Grouped, Partition, kept};
 use super::ivf::{Ivf, Place, centroids, centroids_per_record, mean, nearest};
 use super::seal::put_block;
-use super::search::{BINARY_CODES, gap_needed, kept_by_width};
+use super::search::{gap_needed, kept_by_width};
 use super::slot::slot_len;
 use super::train;
 use crate::memory::Lease;
 use crate::store::{Key, Read, VectorId, VectorRecord};
-use crate::types::Result;
+use crate::types::{Damage, Result};
 
 /// More bytes than the fields of a build's record take besides its lists.
 const FIELDS: u64 = 256;
 
 /// The most `Left` records one step removes.
 const SWEPT: usize = 4096;
-
-/// What a store is told when a build's record of the groups of a block's slots is not two
-/// bytes for each slot of the block.
-pub(super) const ASSIGNED: &str =
-    "the groups a build of the vector part gave a block are not one for each slot";
-
-/// What a store is told when a build's `Assigned` records give the groups of a step more
-/// slots than the build counted for them.
-const COUNTED: &str = "a build of the vector part was given more slots than it counted";
 
 /// A copy of the build for a step to move on. What its lists can come to (a count and a
 /// place a group, ten places a question) is taken twice first: for the copy, and for the
@@ -70,7 +61,7 @@ fn ivf_of(build: &Build, step: &mut Step, (gap, probes, width): (u32, u32, u8)) 
 pub(super) fn block<'a>(read: &dyn Read, v: &'a [u8], dim: usize) -> Result<BlockReader<'a>> {
     #[cfg(test)]
     super::tests::BLOCKS_READ.with(|read| read.set(read.get() + 1));
-    let (r, err) = (BlockReader::new(v, dim), || read.damaged(BROKEN));
+    let (r, err) = (BlockReader::new(v, dim), || read.damaged(Damage::Block));
     r.is_whole().then_some(r).ok_or_else(err)
 }
 
@@ -80,7 +71,7 @@ pub(super) fn codes<'a>(read: &dyn Read, v: &'a [u8], dim: usize) -> Result<(Cod
         v.len().saturating_sub(4) / code_len(dim),
         Codes::new(v, dim),
     );
-    let err = || read.damaged(BINARY_CODES);
+    let err = || read.damaged(Damage::BlockCodes);
     c.is_whole(n).then_some((c, n)).ok_or_else(err)
 }
 
@@ -91,7 +82,8 @@ pub(super) fn with_block<T>(
     dim: usize,
     each: &mut dyn FnMut(&BlockReader<'_>) -> Result<T>,
 ) -> Result<T> {
-    kept(read, record, |v| each(&block(read, v, dim)?))?.ok_or_else(|| read.damaged(BROKEN))?
+    kept(read, record, |v| each(&block(read, v, dim)?))?
+        .ok_or_else(|| read.damaged(Damage::Block))?
 }
 
 /// Validates a block and its companion codes against their partition or build owner.
@@ -117,10 +109,10 @@ pub(super) fn companions<T>(
     } else if let Some(g) = groups.into_iter().flatten().find(|g| g.number == n) {
         (0..g.blocks, g.groups > 1)
     } else {
-        return Err(read.damaged("a vector block has no owner"));
+        return Err(read.damaged(Damage::BlockOwner));
     };
     if !span.contains(&at) {
-        return Err(read.damaged("a vector block is outside its owner"));
+        return Err(read.damaged(Damage::BlockOwner));
     }
     let mut pair = |r: &BlockReader<'_>| {
         let whole = |v: &[u8]| codes(read, v, dim).map(|(_, len)| len == r.len());
@@ -130,7 +122,8 @@ pub(super) fn companions<T>(
                 .transpose()?
                 .unwrap_or(!many),
         };
-        ok.then_some(()).ok_or_else(|| read.damaged(BINARY_CODES))?;
+        ok.then_some(())
+            .ok_or_else(|| read.damaged(Damage::BlockCodes))?;
         each(r)
     };
     match lent.filter(|_| matches!(record, VectorRecord::Block(..))) {
@@ -187,7 +180,7 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
             return Ok(false);
         }
         let (groups, []) = given.as_chunks::<2>() else {
-            return Err(read.damaged(ASSIGNED));
+            return Err(read.damaged(Damage::BuildGroups));
         };
         let to = |at: usize| u32::from(u16::from_le_bytes(groups[at]));
         if !(0..groups.len()).any(|at| (group..end).contains(&to(at))) {
@@ -196,11 +189,11 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
         let block = build.block(vector, number, place);
         with_block(read, block, dimension, &mut |block| {
             if given.len() != 2 * block.len() {
-                return Err(read.damaged(ASSIGNED));
+                return Err(read.damaged(Damage::BuildGroups));
             }
             for at in (0..groups.len()).filter(|at| (group..end).contains(&to(*at))) {
                 if found.len() == total {
-                    return Err(read.damaged(COUNTED));
+                    return Err(read.damaged(Damage::BuildSlots));
                 }
                 let key = block.key(at);
                 held.grow(key.as_bytes().len() as u64)?;
@@ -212,7 +205,7 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
         Ok(true)
     })?;
     if found.len() != total {
-        return Err(read.damaged(COUNTED));
+        return Err(read.damaged(Damage::BuildSlots));
     }
     if build.groups > 1 {
         step.held.grow(
@@ -250,11 +243,11 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
         let last = VectorRecord::Block(vector, build.number, place.block);
         let open = |b: &[u8]| {
             if block(read, b, dimension)?.len() != place.slot as usize {
-                return Err(read.damaged(BROKEN));
+                return Err(read.damaged(Damage::Block));
             }
             Ok(BlockWriter::new(dimension, Some(b), &keys))
         };
-        kept(read, last, open)?.ok_or_else(|| read.damaged(BROKEN))??
+        kept(read, last, open)?.ok_or_else(|| read.damaged(Damage::Block))??
     };
     let put = |step: &mut Step, build: &Build, block, writer| {
         let centroid = |(block, slot): (u32, u32)| {
@@ -278,7 +271,8 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
             if writer.len() > 0 {
                 put(step, &build, place.block, writer)?;
             }
-            place.block = super::block::next(place.block).ok_or_else(|| read.damaged(BROKEN))?;
+            place.block =
+                super::block::next(place.block).ok_or_else(|| read.damaged(Damage::Block))?;
             place.slot = 0;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
         }
@@ -346,14 +340,14 @@ fn question(
         let mut at = Some(u64::from(slot) + ordinal);
         while let Some(place) = at {
             if block >= end.blocks() {
-                return Err(ground.read.damaged(COUNTED));
+                return Err(ground.read.damaged(Damage::BuildSlots));
             }
             let record = VectorRecord::Block(vector, build.number, block);
             with_block(ground.read, record, ground.dimension, &mut |data| {
                 at = place.checked_sub(data.len() as u64);
                 if at.is_none() {
                     if block == end.block && place >= u64::from(end.slot) {
-                        return Err(ground.read.damaged(COUNTED));
+                        return Err(ground.read.damaged(Damage::BuildSlots));
                     }
                     train::add(&mut sum, data.slot(place as usize));
                 }

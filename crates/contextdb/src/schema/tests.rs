@@ -156,7 +156,7 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
     let check = |what, at, bytes, must_fail: bool| match load_with(bytes) {
         Err(Error::StoreCorrupted { path, reason }) => {
             assert_eq!(path, folder, "{what} ({at})");
-            assert!(!reason.is_empty(), "{what} ({at})");
+            assert!(!reason.to_string().is_empty(), "{what} ({at})");
             true
         }
         Ok(catalog) if !must_fail => {
@@ -198,8 +198,7 @@ fn the_index_clauses_of_a_vector_column_give_the_numbers_in_force() {
     assert!(Database::declared_table("CREATE TABLE t (v VECTOR(65536))").is_ok());
     assert!(matches!(
         Database::declared_table("CREATE TABLE t (v VECTOR(65537))"),
-        Err(Error::SchemaInvalid { reason })
-            if reason == "column 't.v' exceeds the maximum of 65536 vector dimensions"
+        Err(Error::InvalidVectorOption { index, option:"VECTOR dimensions", value,.. }) if index.table=="t" && index.column=="v" && value=="65537"
     ));
     let column = |id, indexing_threshold, compaction, quantization| VectorColumn {
         id: VectorId(id),
@@ -299,7 +298,7 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
     assert!(matches!(
         tx.execute("INSERT INTO t VALUES (2, 2, [1.0, 0.0, 0.0, 0.0])", &HashMap::new()),
         Err(Error::StoreCorrupted { path, reason })
-            if path == folder && reason == "a vector partition count is out of range"
+            if path == folder && reason == crate::Damage::VectorCount
     ));
     tx.rollback();
     db.close().unwrap();

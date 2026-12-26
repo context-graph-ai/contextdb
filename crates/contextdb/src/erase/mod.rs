@@ -6,6 +6,7 @@ use crate::schema::{Catalog, Reference, Table};
 use crate::sql::{Expr, Plan, ast::Delete};
 use crate::stage::{self, Given, Rules};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, View};
+use crate::types::excerpt;
 use crate::types::{Error, Result, TxId, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -45,16 +46,13 @@ pub(crate) fn stage(
     // Every table named is checked before anything is selected.
     let mut tables: Vec<&Table> = Vec::new();
     for selection in selections {
-        let named = given.catalog.table(&selection.table);
-        let named = named.ok_or_else(|| Error::TableNotFound(selection.table.clone()))?;
-        let refused = match () {
-            () if tables.iter().any(|t| t.id == named.id) => "is listed twice",
-            () if purge && named.key.is_empty() => "has no declared erasure key",
-            () => "",
-        };
-        if !refused.is_empty() {
-            let reason = format!("table {} {refused}", selection.table);
-            return Err(Error::SchemaInvalid { reason });
+        let named = given.catalog.require_table(&selection.table)?;
+        let table = || excerpt(&selection.table);
+        if tables.iter().any(|t| t.id == named.id) {
+            return Err(Error::TableListedTwice { table: table() });
+        }
+        if purge && named.key.is_empty() {
+            return Err(Error::NoErasureKey { table: table() });
         }
         tables.push(named);
     }

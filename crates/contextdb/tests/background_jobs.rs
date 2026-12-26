@@ -125,12 +125,12 @@ fn asking(db: &Database, sink: &str) -> Receiver<Given> {
     calls
 }
 
-/// Connects code to `sink` that says `success` to each event at once and then tells the test.
+/// Tell the test first. Success lets the next delivery start before this callback returns.
 fn answering(db: &Database, sink: &str) -> Receiver<SinkEvent> {
     let (told, events) = channel();
     let connected = db.connect_sink(sink, None, move |_, event, response| {
-        response.success();
         told.send(event).ok();
+        response.success();
     });
     connected.expect("connect code that answers at once");
     events
@@ -599,8 +599,8 @@ fn a_sinks_code_cannot_move_its_own_sink() {
                 answers.push((sql.to_owned(), db.execute(sql, &params! {}).err()));
             }
         }
-        response.success();
         told.send((id_of(&event), answers)).ok();
+        response.success();
     });
     drop(code.unwrap());
     insert_row(&db, "fed", 1);
@@ -608,7 +608,7 @@ fn a_sinks_code_cannot_move_its_own_sink() {
     let (_, answers) = events.try_recv().expect("the code is called");
     for (asked, answer) in answers {
         assert!(
-            matches!(answer, Some(Error::CallbackReentry { .. })),
+            matches!(answer, Some(Error::StatementInSink { .. })),
             "{asked}: {answer:?}"
         );
     }
@@ -683,7 +683,9 @@ fn only_what_the_code_reports_counts() {
             let word = schedule_words.lock().unwrap().1;
             match word {
                 "success" => Ok(()),
-                "failure" => Err(Error::PlanError("nothing to tidy with".into())),
+                "failure" => Err(Error::Raised {
+                    message: "nothing to tidy with".into(),
+                }),
                 _ => panic!("tidy went wrong"),
             }
         });
@@ -2093,7 +2095,7 @@ fn letting_go_ends_a_long_read() {
         assert_eq!(ids(&db, "SELECT id FROM fed"), [1]);
         let answer = answer.recv().unwrap();
         assert!(
-            matches!(answer, Some(Error::QueryCanceled { .. })),
+            matches!(answer, Some(Error::QueryCanceled)),
             "{code}, {way}: {answer:?}"
         );
     }
@@ -2411,7 +2413,7 @@ fn a_write_without_room_is_answered() {
     let row = params! {"body" => letters(1, 3000)};
     let refused = db.execute("INSERT INTO t VALUES (1, $body)", &row);
     assert!(
-        matches!(&refused, Err(Error::DiskLimitExceeded { hint, .. }) if hint.contains("reader")),
+        matches!(&refused, Err(Error::DiskLimitExceeded { help, .. }) if help.to_string().contains("reader")),
         "no job can free what a reader holds, and the answer says so: {refused:?}"
     );
     drop(reader);
@@ -2526,7 +2528,12 @@ fn vacuum_gives_back_what_lies_under_the_share() {
         save.go.send(()).unwrap();
         vacuum.join().unwrap()
     });
-    assert!(cancelled.to_string().contains("57014"), "{cancelled}");
+    assert!(
+        cancelled
+            .to_string()
+            .contains("canceling statement due to user request"),
+        "{cancelled}"
+    );
 
     let before = data_file(&folder);
     let answer = shown(&db, "VACUUM").remove(0);
@@ -2643,10 +2650,7 @@ fn a_vacuum_that_waits_for_memory_can_be_cancelled() {
         assert!(matches!(waits[..], [WaitsFor::Memory { .. }]), "{waits:?}");
         answer
     });
-    assert!(
-        matches!(answer, Err(Error::QueryCanceled { .. })),
-        "{answer:?}"
-    );
+    assert!(matches!(answer, Err(Error::QueryCanceled)), "{answer:?}");
 }
 
 /// The records of a dropped table are being removed: their job is not done.
@@ -2751,11 +2755,10 @@ fn show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit() 
         assert_eq!(shown(&roomy, sql)[0]["state"], text(state), "{sql}");
         let error = refusal(&tight, sql);
         let Error::MemoryLimitExceeded {
-            subsystem: "memory",
             limit_bytes,
             requested_bytes,
             available_bytes,
-            hint,
+            help: hint,
             ..
         } = &error
         else {
@@ -2764,10 +2767,13 @@ fn show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit() 
         assert_eq!(*requested_bytes, report_bytes, "{sql}: {error}");
         assert_eq!(*limit_bytes, limit as u64, "{sql}");
         assert!(requested_bytes > available_bytes, "{sql}: {error}");
-        assert!(hint.contains("SET MEMORY_LIMIT"), "{sql}: {error}");
+        assert!(
+            hint.to_string().contains("SET MEMORY_LIMIT"),
+            "{sql}: {error}"
+        );
         let message = error.to_string();
         assert!(
-            message.contains(&limit.to_string()) && message.contains(hint),
+            message.contains(&limit.to_string()) && message.contains(&hint.to_string()),
             "{sql}: {message}"
         );
     }
@@ -2812,13 +2818,7 @@ fn a_shell_beside_the_program_sees_its_jobs() {
     let nobody_runs = |when: &str| {
         let refused = refusal(&shell, "SHOW MAINTENANCE_JOBS");
         assert!(
-            matches!(
-                refused,
-                Error::JobsUnknown {
-                    program_running: false,
-                    ..
-                }
-            ),
+            matches!(refused, Error::JobsUnknown { .. }),
             "{when}: {refused:?}"
         );
     };
@@ -2945,6 +2945,28 @@ fn locks_are_taken_in_one_order() {
         4,
         "in both stores"
     );
+    close(db);
+}
+
+#[test]
+fn an_unreadable_report_names_the_running_writer() {
+    if let Some(role) = role() {
+        let reader = ReadSession::open(&role.folder, ReadLimits::default()).unwrap();
+        let error = refusal(&reader, "SHOW MAINTENANCE_JOBS");
+        assert!(matches!(error, Error::JobsNotWritten { .. }), "{error}");
+        assert_eq!(error.note().as_deref(), Some("the drive may be full"));
+        say("report refused");
+        return;
+    }
+    let (folder, db) = held("broken-report", DatabaseOpenOptions::default());
+    std::fs::write(folder.join("jobs"), b"{").unwrap();
+    let mut reader = Child::start(
+        "an_unreadable_report_names_the_running_writer",
+        "reader",
+        &folder,
+    );
+    reader.expect("report refused");
+    reader.end();
     close(db);
 }
 
@@ -3155,7 +3177,11 @@ fn another_program_sees_a_suspended_schedule_in_both_reports() {
         return;
     }
     let (now, mut options) = still_clock();
-    options.schedule("advance", |_| Err(Error::PlanError("down".into())));
+    options.schedule("advance", |_| {
+        Err(Error::Raised {
+            message: "down".into(),
+        })
+    });
     let (path, db) = held("suspended-schedule", options);
     run(
         &db,

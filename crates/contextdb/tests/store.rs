@@ -21,7 +21,7 @@ fn a_fresh_store_is_one_folder_and_works_with_no_configuration() {
         support::names(&db)
     );
     match support::refusal(&db, "SELECT * FROM notes") {
-        Error::TableNotFound(table) => assert_eq!(table, "notes"),
+        Error::TableNotFound { name: table } => assert_eq!(table, "notes"),
         other => panic!("a fresh store answered {other:?} when asked for a table"),
     }
 
@@ -558,13 +558,17 @@ struct Hooks {
 impl contextdb::DatabasePlugin for Hooks {
     fn on_open(&self) -> contextdb::Result<()> {
         self.open
-            .then(|| Error::PlanError("open hook".into()))
+            .then(|| Error::Raised {
+                message: "open hook".into(),
+            })
             .map_or(Ok(()), Err)
     }
     fn on_close(&self) -> contextdb::Result<()> {
         self.closes.fetch_add(1, SeqCst);
         self.close
-            .then(|| Error::PlanError("close hook".into()))
+            .then(|| Error::Raised {
+                message: "close hook".into(),
+            })
             .map_or(Ok(()), Err)
     }
     fn on_query(&self, sql: &str) -> contextdb::Result<()> {
@@ -627,7 +631,7 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
         match (fails, hook) {
             ("", false) => assert!(result.is_ok(), "a sound close succeeds: {result:?}"),
             ("", true) => assert!(
-                matches!(&result, Err(Error::PlanError(m)) if m == "close hook"),
+                matches!(&result, Err(Error::Raised { message: m }) if m.as_ref() == "close hook"),
                 "a hook that fails on a sound drive is what the last close returns: {result:?}"
             ),
             _ => assert!(
@@ -713,7 +717,7 @@ fn an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_caus
                 "the error names the store: {path:?}"
             );
             assert!(
-                matches!(*error, Error::PlanError(ref cause) if cause == "open hook"),
+                matches!(*error, Error::Raised { message: ref cause } if cause.as_ref() == "open hook"),
                 "the error carries the cause of the failed open: {error:?}"
             );
         }
@@ -864,13 +868,13 @@ fn a_folder_that_is_no_store_is_told_its_data_file_was_not_changed() {
         let reader = ReadSession::open(folder, Default::default()).err();
         for error in [writer, reader] {
             let error = error.expect("the open is refused");
-            assert!(matches!(error, Error::StoreFormat { .. }), "{error:?}");
+            assert!(matches!(error, Error::NotAStore { .. }), "{error:?}");
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "cannot open {}: its data file carries no contextdb store format number, so no \
-                 contextdb release made it. `data` was not changed. Give the path of a store \
-                 contextdb made.",
+                    "cannot open {}: its file `data` carries no contextdb store format number, so no \
+                 contextdb release made it; `data` was not changed; give the path of a store \
+                 contextdb made",
                     folder.display()
                 )
             );
@@ -894,7 +898,7 @@ fn a_store_this_release_did_not_mark_is_refused_by_its_line_and_left_unchanged()
         "contextdb 9.9.9 marked it with store format 2",
         "not damaged",
         "nothing was changed",
-        "Install contextdb 9.9.9 or newer",
+        "install that release of contextdb, or a newer one",
     ];
     let data = std::fs::read(newer.join("data")).unwrap();
     let writer = support::open_with(&newer, DatabaseOpenOptions::default()).err();
@@ -1061,7 +1065,9 @@ fn an_open_refused_while_saving_the_disk_limit_reports_the_dropped_commit() {
             _: &contextdb::ChangeSet,
             _: contextdb::CommitSource,
         ) -> contextdb::Result<()> {
-            Err(Error::PlanError("limit refused".into()))
+            Err(Error::Raised {
+                message: "limit refused".into(),
+            })
         }
     }
     let folder = support::folder("disk-limit-past-damage");
@@ -1082,7 +1088,7 @@ fn an_open_refused_while_saving_the_disk_limit_reports_the_dropped_commit() {
     };
     assert_eq!(path, store);
     assert!(
-        matches!(*error, Error::PlanError(ref cause) if cause == "limit refused"),
+        matches!(*error, Error::Raised { message: ref cause } if cause.as_ref() == "limit refused"),
         "{error:?}"
     );
 }

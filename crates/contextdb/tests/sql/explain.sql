@@ -203,7 +203,7 @@ id | name | tag  (read 3, compared 0)
 
 EXPLAIN DELETE FROM t WHERE id IN (SELECT name FROM t);
 ----
-error: PlanError
+error: NotComparable
 
 EXPLAIN INSERT INTO t (id, name) VALUES (9, name);
 ----
@@ -219,11 +219,11 @@ error: ColumnNotFound
 
 EXPLAIN INSERT INTO t (id, name) VALUES (1);
 ----
-error: PlanError
+error: InsertValueCount
 
 EXPLAIN INSERT INTO t (id, name, tag) VALUES (9, 'n', 1) ON CONFLICT (tag) DO UPDATE SET name = 'x';
 ----
-error: PlanError
+error: ConflictTargetNotUnique
 
 # A COUNT(*) whose filter is not a declared prefix of MAINTAIN COUNT is counted by reading.
 CREATE TABLE m (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, conn TEXT NOT NULL, UNIQUE (ctx, id)) MAINTAIN COUNT (ctx);

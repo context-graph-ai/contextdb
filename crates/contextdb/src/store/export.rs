@@ -6,12 +6,11 @@ use super::disk::{
     COMMIT, EVENT, NEXT_PLACE, OWED, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
     STORE_ID_LOW, check_key, checked_entry, entry_of,
 };
-use super::failure::unsound;
 use super::{
     ChangeSet, CountId, IndexId, Key, Read, TableId, VectorId, View, counts, drop, keys, record,
 };
 use crate::memory::Quota;
-use crate::types::{Result, StoreId};
+use crate::types::{Damage, Result, StoreId};
 
 /// Where a record walk found a pair, in the walk's order: a table of the store, the vectors table
 /// told apart by a key's first byte into its records, event records and owed marks, then what
@@ -48,7 +47,7 @@ impl View {
                 Owed => {
                     let mark = self.told(drop::read_mark(key, value))?;
                     if mark.source == drop::SLICES && mark.bound > self.number(NEXT_PLACE)? {
-                        return Err(self.damaged("owed slices exceed allocated places"));
+                        return Err(self.damaged(Damage::RemovalPastEnd));
                     }
                     return Ok(());
                 }
@@ -61,7 +60,7 @@ impl View {
             let id = key
                 .get(at..)
                 .and_then(<[u8]>::first_chunk::<4>)
-                .ok_or_else(|| m.damaged("a record key lacks its owner"))?;
+                .ok_or_else(|| m.damaged(Damage::KeyOwner))?;
             let source = match kind {
                 Index => drop::INDEX,
                 Counts => drop::KEPT,
@@ -72,7 +71,7 @@ impl View {
                 let (row, commit) = key
                     .split_last_chunk::<8>()
                     .filter(|(row, _)| row.len() >= 4)
-                    .ok_or_else(|| m.damaged("an invalid version key"))?;
+                    .ok_or_else(|| m.damaged(Damage::VersionKey))?;
                 (row, Some(u64::from_be_bytes(*commit)))
             } else {
                 (key, None)
@@ -86,10 +85,10 @@ impl View {
                 return Ok(());
             }
             if vector {
-                let record = keys::vector_of(key, &mut lent)
-                    .ok_or_else(|| m.damaged("an invalid vector record key"))?;
+                let record =
+                    keys::vector_of(key, &mut lent).ok_or_else(|| m.damaged(Damage::VectorKey))?;
                 if keys::vector(record) != key || keys::with_blocks(key[0]) != (kind == Blocks) {
-                    return Err(m.damaged("a vector record is under the wrong key"));
+                    return Err(m.damaged(Damage::VectorUnderWrongKey));
                 }
                 let id = VectorId(u32::from_be_bytes(*id));
                 f(Record::Vector(id, kind == Blocks, record, value), bytes)?;
@@ -124,7 +123,7 @@ impl View {
                     self.told(record::decode_record(value, &mut cover))?,
                 ),
                 _ => {
-                    self.told(counts::read(value).ok_or_else(unsound))?;
+                    self.told(counts::read(value).ok_or(Damage::Record))?;
                     Record::Count(CountId(id))
                 }
             };
@@ -179,11 +178,10 @@ impl View {
             match kind {
                 Index => {
                     let id = u32::from_be_bytes(
-                        *k.first_chunk()
-                            .ok_or_else(|| m.damaged("an invalid index key"))?,
+                        *k.first_chunk().ok_or_else(|| m.damaged(Damage::IndexKey))?,
                     );
                     let joined = &k[4..];
-                    let entry = self.told(entry_of(joined, v).ok_or_else(unsound))?;
+                    let entry = self.told(entry_of(joined, v).ok_or(Damage::Record))?;
                     changes.write_room(super::STAGED_BYTES + joined.len() as u64)?;
                     changes
                         .index
@@ -194,14 +192,14 @@ impl View {
                 Blocks | Vectors => {
                     let _scratch = quota.lease(k.len() as u64, "export")?;
                     let mut key = Key(Vec::with_capacity(k.len()));
-                    let record = self.told(keys::vector_of(k, &mut key).ok_or_else(unsound))?;
+                    let record = self.told(keys::vector_of(k, &mut key).ok_or(Damage::Record))?;
                     changes.write_room(super::STAGED_BYTES + bytes)?;
                     changes
                         .vectors
                         .insert(Key(keys::vector(record)), Some(v.to_vec()));
                 }
                 Schema => {
-                    let name = self.told(std::str::from_utf8(k).map_err(|_| unsound()))?;
+                    let name = self.told(std::str::from_utf8(k).map_err(|_| Damage::Record))?;
                     changes.write_room(super::STAGED_BYTES + bytes)?;
                     changes.schema.insert(name.to_owned(), Some(v.to_vec()));
                 }

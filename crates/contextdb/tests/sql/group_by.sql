@@ -128,7 +128,7 @@ NULL
 # An ungrouped column outside an aggregate is refused during planning.
 SELECT ctx, conn, COUNT(*) FROM plain GROUP BY ctx;
 ----
-error: PlanError
+error: ColumnNotGrouped
 
 # A count list declared DESC leaves its groups greatest first, NULL last.
 CREATE TABLE days (id INTEGER PRIMARY KEY, day INTEGER NOT NULL);
@@ -151,7 +151,7 @@ half | n  (read 4, compared 0)
 # A window function is not a condition on groups.
 SELECT day FROM days GROUP BY day HAVING ROW_NUMBER() OVER (ORDER BY day) = 1;
 ----
-error: PlanError
+error: AggregateMisplaced
 
 # A column named twice groups once.
 CREATE TABLE pair (id INTEGER PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b, id)) MAINTAIN COUNT (a, b);
@@ -181,7 +181,7 @@ c | 1
 # A number in GROUP BY is not a column's place: it is refused (row 55 of the differences).
 SELECT COUNT(*) AS n FROM plain GROUP BY 1;
 ----
-error: PlanError
+error: ColumnNumberNotSupported
 
 # AVG stays finite when a sum or a difference of the inputs would overflow.
 CREATE TABLE big (id INTEGER PRIMARY KEY, x INTEGER, r REAL, s REAL, a REAL, b REAL);

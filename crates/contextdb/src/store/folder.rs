@@ -249,7 +249,7 @@ pub(crate) fn remove_stale_socket(path: &Path) -> io::Result<()> {
         Err(error) => Err(error),
         Ok(found) if !found.file_type().is_socket() => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "channel path is not a socket",
+            Error::WriterSockNotASocket,
         )),
         Ok(_) => match fs::remove_file(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -328,7 +328,7 @@ impl DataFile {
     ) -> io::Result<DataFile> {
         // What a folder reads as differs between systems, so nothing is asked of one.
         if !file.metadata()?.is_file() {
-            return Err(io::Error::other("the store's data file is not a file"));
+            return Err(io::Error::other(Error::DataIsNotAFile));
         }
         let backend: Box<dyn StorageBackend> = match storage {
             Some(wrap) => wrap(file)?,
@@ -342,8 +342,8 @@ impl DataFile {
     }
 
     fn sound(&self) -> io::Result<&dyn StorageBackend> {
-        if self.1.2.closed.load(Ordering::Acquire) {
-            return Err(io::Error::other("the writer is closed"));
+        if let Some(path) = self.1.2.closed.get().cloned() {
+            return Err(io::Error::other(Error::StoreClosed { path }));
         }
         sound(&self.1).map(|()| &*self.0)
     }
@@ -357,7 +357,7 @@ impl DataFile {
 
 pub(super) fn sound(maps: &MapCover) -> io::Result<()> {
     match maps.1.load(Ordering::Acquire) {
-        true => Err(io::Error::other("a failed growth could not be cut back")),
+        true => Err(io::Error::other(Error::GrowthNotCutBack)),
         false => Ok(()),
     }
 }
@@ -678,7 +678,7 @@ impl Room {
         let page = file.metadata()?.len() >= system::SharedPage::BYTES;
         let page = page.then(|| system::SharedPage::map(&file)).transpose()?;
         let page = page.filter(|page| page.number(COUNTED).load(Ordering::Acquire) == MARK);
-        let page = page.ok_or_else(|| io::Error::other("the room is not counted"))?;
+        let page = page.ok_or_else(|| io::Error::other(Error::DiskUsageNotCounted))?;
         Ok(Room(page, AtomicU64::new(0), true))
     }
 

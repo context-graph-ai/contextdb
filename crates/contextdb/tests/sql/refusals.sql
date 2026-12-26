@@ -6,23 +6,23 @@ INSERT INTO notes (id, tag) VALUES (1, 'a');
 # Text that is not a statement is refused before anything runs.
 SELEC id FROM notes;
 ----
-error: ParseError
+error: UnexpectedWord
 
 SELECT id FROM;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 CREATE USER someone;
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE ROLE someone;
 ----
-error: ParseError
+error: UnexpectedWord
 
 GRANT SELECT ON notes TO someone;
 ----
-error: ParseError
+error: UnexpectedWord
 
 # A column the table does not have is never answered with a missing or made-up column.
 SELECT nope FROM notes;
@@ -41,7 +41,7 @@ error: ColumnNotFound
 # no function of that name.
 SELECT tag FROM notes ORDER BY UPPER(tag);
 ----
-error: PlanError
+error: FunctionNotSupported
 
 # A key that names no row is an empty answer.
 SELECT id, tag FROM notes WHERE id = 404;
@@ -53,32 +53,32 @@ SELECT id, tag FROM notes ORDER BY id;
 id | tag  (read 1, compared 0)
 1 | a
 
-# A parameter with no value is refused with PlanError when the statement is planned, as Postgres
+# A parameter with no value is refused with ParameterNotBound when the statement is planned, as Postgres
 # refuses an undefined parameter: before a row is read, whatever the statement, and nothing of
 # the statement is written.
 SELECT id FROM notes WHERE id = $id;
 ----
-error: PlanError
+error: ParameterNotBound
 
 SELECT id FROM notes WHERE id = 404 AND tag = $tag;
 ----
-error: PlanError
+error: ParameterNotBound
 
 SELECT id FROM notes ORDER BY id LIMIT $n;
 ----
-error: PlanError
+error: ParameterNotBound
 
 INSERT INTO notes (id, tag) VALUES (2, $tag);
 ----
-error: PlanError
+error: ParameterNotBound
 
 UPDATE notes SET tag = $tag WHERE id = 404;
 ----
-error: PlanError
+error: ParameterNotBound
 
 DELETE FROM notes WHERE id = $id;
 ----
-error: PlanError
+error: ParameterNotBound
 
 SELECT id, tag FROM notes ORDER BY id;
 ----
@@ -90,7 +90,7 @@ id | tag  (read 1, compared 0)
 # from their blocks.
 SET READ_CACHE_SHARE 50;
 ----
-error: PlanError
+error: SettingGivenAtOpen
 
 SHOW READ_CACHE_SHARE;
 ----
@@ -101,15 +101,15 @@ SET STORAGE_COMPACTION MIN_INTERVAL 10 MINUTES;
 
 SET STORAGE_COMPACTION MAX_SWEEPS 4;
 ----
-error: PlanError
+error: MaxSweepsNotSupported
 
 SET VECTOR_SERVING_CACHE '64M';
 ----
-error: PlanError
+error: SettingGivenAtOpen
 
 SHOW VECTOR_SERVING_CACHE;
 ----
-error: PlanError
+error: SettingGivenAtOpen
 
 # A duplicate under a UNIQUE rule of three columns is refused; one column of the three differing
 # is no duplicate.
@@ -132,11 +132,11 @@ CREATE TABLE ledger (id INTEGER PRIMARY KEY, entry TEXT NOT NULL);
 INSERT INTO ledger (id, entry) VALUES (1, 'first'), (2, 'second');
 CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER);
 ----
-error: SchemaInvalid
+error: TableExists
 
 CREATE TABLE ledger (id INTEGER PRIMARY KEY, entry TEXT NOT NULL);
 ----
-error: SchemaInvalid
+error: TableExists
 
 SELECT amount FROM ledger;
 ----
@@ -150,8 +150,8 @@ id | entry  (read 2, compared 0)
 
 CREATE TABLE wrong_expiry (id INT EXPIRES);
 ----
-error: SchemaInvalid
+error: RuleOnWrongType
 
 CREATE TABLE two_expiries (a TIMESTAMP EXPIRES, b TIMESTAMP EXPIRES);
 ----
-error: SchemaInvalid
+error: ExpiresTwice

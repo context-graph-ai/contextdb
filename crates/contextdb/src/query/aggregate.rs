@@ -20,10 +20,10 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
-use crate::sql::{AGGREGATES, Expr, inside_mut, not_supported, try_inside_mut};
+use crate::sql::{AGGREGATES, Expr, inside_mut, try_inside_mut};
 use crate::store::{self, CountId, Read};
 use crate::types::heap_bytes;
-use crate::types::{ColumnDef, ColumnType, Error, Result, SortDirection, Value};
+use crate::types::{ColumnDef, ColumnType, Damage, Error, Result, SortDirection, Value, excerpt};
 
 /// How a grouped statement is answered: what its rows are grouped by, the aggregates it
 /// writes, and its HAVING, ORDER BY and select list written over a row of one group, which
@@ -302,18 +302,13 @@ fn over_group(
     let (function, name, args) = match (function, &mut *expr) {
         (Some(function), Expr::FunctionCall { name, args }) => (function, name, args),
         (_, Expr::Column(column)) => {
-            outside.get_or_insert_with(|| {
-                Error::PlanError(format!(
-                    "the column {} must be in GROUP BY or inside an aggregate",
-                    column.column
-                ))
+            outside.get_or_insert_with(|| Error::ColumnNotGrouped {
+                column: excerpt(&column.column),
             });
             return Ok(());
         }
         (_, Expr::RowNumber { .. }) => {
-            outside.get_or_insert_with(|| {
-                not_supported("ROW_NUMBER() OVER beside GROUP BY or an aggregate")
-            });
+            outside.get_or_insert(Error::WindowBesideGroupsNotSupported);
             return Ok(());
         }
         (_, other) => {
@@ -323,7 +318,9 @@ fn over_group(
         }
     };
     let [of] = args.as_slice() else {
-        return Err(Error::PlanError(format!("{name} takes one argument")));
+        return Err(Error::AggregateArgumentCount {
+            function: excerpt(name),
+        });
     };
     let every_row =
         function == Function::Count && matches!(of, Expr::Column(column) if column.column == "*");
@@ -338,17 +335,15 @@ fn over_group(
         (Function::Sum | Function::Avg, Expr::Column(column), kind)
             if !matches!(kind, Some(ColumnType::Integer | ColumnType::Real)) =>
         {
-            return Err(Error::PlanError(format!(
-                "{} needs numbers, and the column {} holds none",
-                name.to_uppercase(),
-                column.column
-            )));
+            return Err(Error::AggregateNeedsNumbers {
+                function: name.to_uppercase(),
+                column: excerpt(&column.column),
+            });
         }
         (Function::Min | Function::Max, _, Some(ColumnType::Vector(_))) => {
-            return Err(Error::PlanError(format!(
-                "function {}(vector) does not exist",
-                name.to_lowercase()
-            )));
+            return Err(Error::AggregateOfVectors {
+                function: name.to_lowercase(),
+            });
         }
         (_, _, kind) => function.result_type().or(kind).unwrap_or(ColumnType::Text),
     };
@@ -429,7 +424,7 @@ impl Source for Entries<'_, '_> {
         let as_is = |_: &mut Vec<Value>, bytes, _: &mut Lease| Ok(bytes);
         let done = (|| {
             if let Some(kept) = &grouped.kept {
-                let damaged = || read.damaged("a kept count's record does not hold its values");
+                let damaged = || read.damaged(Damage::KeptCountRecord);
                 let end = kept.given.prefix_end();
                 let end = end.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
                 for record in read.kept(kept.count, Bound::Included(&kept.given), end)? {
@@ -569,5 +564,5 @@ fn average(total: &Value, value: &Value, count: &mut Value) -> Result<Value> {
 }
 
 fn sql_count(read: &dyn Read, rows: u64) -> Result<i64> {
-    i64::try_from(rows).map_err(|_| read.damaged("a row count exceeds the range of INTEGER"))
+    i64::try_from(rows).map_err(|_| read.damaged(Damage::RowCountRange))
 }

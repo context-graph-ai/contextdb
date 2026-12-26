@@ -1,7 +1,13 @@
 //! Answers are values; only render chooses JSON or text and the destination stream.
+use crate::shell::fetched;
+use crate::user_texts::{Notice, Refusal, ShellCommand};
 pub(crate) use contextdb::serde_json::{Map, Value as Json, json};
-use contextdb::{ColumnDefault, Error, QueryResult, TableMeta, Value};
+use contextdb::{
+    ColumnDefault, Diagnostic, Error, HelpEntry, MemoryHelp, OpenOption, QueryResult, SqlStatement,
+    TableMeta, Value,
+};
 use std::io::{Result, Write, stderr, stdout};
+use std::process::ExitCode;
 #[derive(Clone, Copy)]
 pub struct Output {
     pub json: bool,
@@ -104,10 +110,42 @@ impl Output {
     pub fn explain(lines: &str) -> Json {
         json!({"lines":lines.lines().collect::<Vec<_>>()})
     }
-    pub fn help(self, lines: &[&str]) -> Result<()> {
-        self.render("help", json!(lines))
+    /// All that the list says of each entry: `.help` for a thing, and `contextdb --help`.
+    pub fn help(self, entries: &[HelpEntry]) -> Result<()> {
+        if self.json {
+            return self.render("help", json!(entries));
+        }
+        entries
+            .iter()
+            .try_for_each(|entry| write!(stdout(), "{entry}"))
     }
-    pub fn notice(self, kind: &str, message: &str) {
+    /// `.help` alone: a line for each thing that can be typed, its name and what it does.
+    pub fn help_list(self, entries: &[HelpEntry]) -> Result<()> {
+        if self.json {
+            return self.help(entries);
+        }
+        let width = entries.iter().map(|entry| entry.name.len()).max();
+        let width = width.unwrap_or(0);
+        let mut each = entries.iter();
+        each.try_for_each(|e| writeln!(stdout(), "{:width$}  {}", e.name, e.does))
+    }
+    pub fn notice(self, notice: &Notice) {
+        let kind = match notice {
+            Notice::CanWrite | Notice::OnlyReads => "session",
+            Notice::Created { .. } => "created",
+            Notice::WaitingForWriter { .. } | Notice::WaitingForReaders { .. } => "waiting",
+            Notice::OpenedPastDamage { .. } | Notice::NewestCommitDropped => "opened_past_damage",
+            Notice::WriterStopped { .. } | Notice::WriterBack { .. } => "writer",
+            Notice::StillReading { .. } => "statement_progress",
+            Notice::StoreAboveDiskLimit | Notice::DiskShorterThanLimit { .. } => "disk_limit",
+            Notice::AlreadyInTransaction | Notice::NoTransaction => "warning",
+            Notice::StatementNotEnded => "statement_not_ended",
+            Notice::NothingToCorrect { .. } => "doctor",
+            Notice::StoreReset { .. } => "reset",
+            Notice::UsageInHelp { .. } => "usage",
+            Notice::Trace { .. } => "trace",
+        };
+        let message = notice.to_string();
         let note = json!({"class":"io","message":message,"detail":{"kind":kind}});
         let _ = self.render("notice", note);
     }
@@ -123,21 +161,11 @@ impl Output {
             return;
         };
         if used > limit {
-            self.notice(
-                "disk_limit",
-                "the file is already over this limit. It will not grow.",
-            );
+            self.notice(&Notice::StoreAboveDiskLimit);
         }
         if free < limit.saturating_sub(used) {
-            let short = "The store will run out of disk before it reaches its limit.";
-            self.notice(
-                "disk_limit",
-                &format!("this disk has only {free} bytes free. {short}"),
-            );
+            self.notice(&Notice::DiskShorterThanLimit { available: free });
         }
-    }
-    pub fn warning(self, message: &str) {
-        self.notice("warning", &format!("warning: {message}"));
     }
     pub fn cursor(self, r: &QueryResult, more: bool) -> Result<()> {
         self.report("cursor", r, Some(more))
@@ -155,134 +183,48 @@ impl Output {
     pub fn status(self, kind: &str, value: impl serde::Serialize) -> Result<()> {
         self.render(kind, json!(value))
     }
-    pub fn error(self, error: &Error, at: Option<(u64, &str)>) {
-        let line = at.map(|a| a.0);
-        let mut detail = Map::new();
-        detail.insert("kind".to_owned(), json!(kind(error)));
-        if let Error::MemoryLimitExceeded {
-            requested_bytes,
-            available_bytes,
-            limit_bytes,
-            ..
-        } = error
+    /// Prints a refusal: each part of it on a line of its own, or all of them as one JSON document.
+    /// `at` is the line that it stands at and what was typed there.
+    pub fn error(self, refusal: &Refusal, at: Option<(u64, &str)>) {
+        let mut told = refusal.diagnostic_with(OpenOption::flag);
+        if let Refusal::Engine {
+            error:
+                Error::MemoryLimitExceeded {
+                    help: MemoryHelp::RaiseMemoryLimit,
+                    limit_bytes,
+                    ..
+                },
+        } = refusal
         {
-            detail.insert("requested_bytes".to_owned(), json!(requested_bytes));
-            detail.insert("available_bytes".to_owned(), json!(available_bytes));
-            detail.insert("limit_bytes".to_owned(), json!(limit_bytes));
+            let read = self.read.filter(|(limit, _)| limit == limit_bytes);
+            told.help = vec![format!("raise {}", read.map_or("--memory-limit", |r| r.1))];
         }
-        if let Error::DiskFull { current_bytes, .. } = error {
-            detail.insert("current_bytes".to_owned(), json!(current_bytes));
-        }
-        if let Error::DiskLimitExceeded {
-            current_bytes,
-            limit_bytes,
-            ..
-        } = error
-        {
-            detail.insert("current_bytes".to_owned(), json!(current_bytes));
-            detail.insert("limit_bytes".to_owned(), json!(limit_bytes));
-        }
-        if let (Error::ReadLimitExceeded { field, limit }, Some((_, sql))) = (error, at) {
-            let fetch = sql
-                .get(..5)
-                .is_some_and(|w| w.eq_ignore_ascii_case("FETCH"));
-            let page = *field == "result_rows" && fetch;
-            let rows = field.starts_with("result_") && !fetch && !sql.starts_with(['.', '\\']);
-            detail.extend(rows.then(|| ("statement".into(), json!(sql))));
-            let remedy = match sql.split_whitespace().last() {
-                Some(name) if page => format!("FETCH {limit} FROM {name}"),
-                _ => format!("DECLARE c CURSOR FOR {sql}"),
-            };
-            detail.extend((page || rows).then(|| ("remedy_command".into(), json!(remedy))));
-        }
-        // Where an option of this program is the way on, the sentence is the program's own:
-        // the library's does not know the options.
-        let message = match error {
-            Error::StoreMissing { path } => format!(
-                "there is no store at this path: {}; --write creates it",
-                path.display()
-            ),
-            Error::ReadOnlySession => {
-                "this statement writes and this session only reads; rerun with --write".to_owned()
+        // The error stream is there to say what went wrong; when it is gone, nobody listens.
+        let _ = if self.json {
+            let mut error = json!(told);
+            error["class"] = json!(refusal_class(refusal));
+            error["detail"] = detail(refusal, at.map(|at| at.1));
+            if let Some((line, _)) = at {
+                error["line"] = json!(line);
             }
-            Error::MemoryLimitExceeded { hint, .. } => {
-                let s = error.to_string();
-                let s = s.trim_end_matches(hint).trim_end_matches([' ', '.']);
-                let f = self.read.filter(|r| detail["limit_bytes"] == r.0);
-                format!("{s}; raise it with {}", f.map_or("--memory-limit", |r| r.1))
-            }
-            Error::StoreCorrupted { path, .. } => {
-                let p = path.display();
-                format!("{error} (contextdb doctor {p}, then contextdb reset {p} --force)")
-            }
-            Error::ReadLimitExceeded { field, limit } => format!(
-                "read limit {field} exceeded ({limit}); raise it with --read-{}",
-                field.replace('_', "-")
-            ),
-            // The library's way on is a call; here it is a flag.
-            other => other
-                .to_string()
-                .replace("open a read session", "open it without --write")
-                .replace("ReadLimits::active", "--read-active-ms")
-                .replace("ReadLimits::result_bytes", "--read-result-bytes")
-                .replace("ReadLimits::cache_share", "--read-cache-share"),
-        };
-        self.refused(class(error), &message, detail, line);
-    }
-
-    /// A metadata answer longer than `result_bytes`, refused at its line with nothing printed.
-    pub fn too_large(self, required: u64, line: u64) {
-        let (limit, setting) = (self.result, format!("effective result_bytes >= {required}"));
-        let message = format!("read limit result_bytes exceeded ({limit}); {setting}");
-        let detail = json!({"kind": "read_limit_exceeded", "limit": "result_bytes", "value": limit,
-            "required_bytes": required, "required_setting": setting});
-        let detail = detail.as_object().cloned().unwrap_or_default();
-        self.refused("io", &message, detail, Some(line));
-    }
-    pub fn refusal(self, class: &str, message: &str) {
-        self.refused(class, message, Map::new(), None);
-    }
-    /// The shell's own refusal: its kind is in `detail.kind`.
-    pub fn shell_refusal(self, kind: &str, message: &str, line: impl Into<Option<u64>>) {
-        let class = match kind {
-            "usage" | "unknown_command" => "usage",
-            "cursor_not_found" => "io",
-            _ => "sql",
-        };
-        let detail = Map::from_iter([("kind".into(), json!(kind))]);
-        self.refused(class, message, detail, line.into());
-    }
-    pub fn unknown_command(self, line: &str, usage: Option<&str>) {
-        let message = match usage {
-            Some(usage) => format!("Usage: {usage}"),
-            None => format!("Unknown command: {line}. Type \\? for help."),
-        };
-        if self.json {
-            self.shell_refusal("unknown_command", &message, None);
+            writeln!(stderr().lock(), "{}", json!({ "error": error }))
         } else {
-            eprintln!("{message}");
-        }
+            print_lines(&told, at.map(|at| at.0), stderr().lock())
+        };
+    }
+    /// What refuses the command line itself, which ends the program with status 2.
+    pub fn usage(self, refusal: &Refusal) -> ExitCode {
+        self.error(refusal, None);
+        ExitCode::from(2)
     }
 
-    fn refused(self, class: &str, message: &str, detail: Map<String, Json>, line: Option<u64>) {
-        let mut error = json!({"class":class,"message":message});
-        match line {
-            Some(n) if self.json => error["line"] = json!(n),
-            Some(n) => error["message"] = json!(format!("line {n}: {message}")),
-            None => {}
-        }
-        if !detail.is_empty() {
-            error["detail"] = json!(detail);
-        }
-        let _ = self.render("error", error);
-    }
     fn render(self, kind: &str, value: Json) -> Result<()> {
-        let mut out: Box<dyn Write> =
-            if matches!(kind, "notice" | "error") || (kind == "trace" && value.is_object()) {
-                Box::new(stderr())
-            } else {
-                Box::new(stdout())
-            };
+        let mut out: Box<dyn Write> = if kind == "notice" || (kind == "trace" && value.is_object())
+        {
+            Box::new(stderr())
+        } else {
+            Box::new(stdout())
+        };
         self.draw(kind, value, &mut out)
     }
     /// Writes one answer, as JSON or text, to `out`.
@@ -309,11 +251,11 @@ impl Output {
         }
         match kind {
             "notice" => return writeln!(out, "{}", value["message"].as_str().unwrap_or("")),
-            "error" => return writeln!(out, "Error: {}", value["message"].as_str().unwrap_or("")),
             "rows_affected" => return writeln!(out, "ok (rows_affected={value})"),
             "schema" => return writeln!(out, "{}", value["ddl"].as_str().unwrap_or("").trim_end()),
             "trace" if value.is_string() => {
-                return writeln!(out, "Trace is {}.", value.as_str().unwrap_or(""));
+                let state = value.as_str().unwrap_or_default().to_owned();
+                return writeln!(out, "{}", Notice::Trace { state });
             }
             "command" => return writeln!(out, "{}", value.as_str().unwrap_or("")),
             _ => {}
@@ -321,7 +263,6 @@ impl Output {
         let lines = match kind {
             "tables" => value["items"].as_array(),
             "explain" => value["lines"].as_array(),
-            "help" => value.as_array(),
             _ => None,
         };
         if let Some(lines) = lines {
@@ -359,49 +300,125 @@ impl Output {
         write!(out, "{}", table(&columns, &rows))
     }
 }
-/// The class of a refusal, by what the caller can do: io for the store and the writer it reaches,
-/// usage for misuse of the shell, sql for the statement.
-pub(crate) fn class(error: &Error) -> &'static str {
-    match error {
-        Error::StoreMissing { .. }
-        | Error::DatabaseLocked { .. }
-        | Error::HeldByReaders { .. }
-        | Error::StoreCorrupted { .. }
-        | Error::StoreFormat { .. }
-        | Error::StoreIo { .. }
-        | Error::MemoryLimitExceeded { .. }
-        | Error::DiskLimitExceeded { .. }
-        | Error::DiskFull { .. }
-        | Error::ReadLimitExceeded { .. }
-        | Error::OwnerNotRunning
-        | Error::OwnerNotServing
-        | Error::OwnerRefused { .. }
-        | Error::OwnerLimitExceeded
-        | Error::OwnerDisconnected => "io",
-        Error::CursorInvalidStatement => "usage",
-        Error::OpenedPastDamage { error, .. } => class(error),
-        _ => "sql",
+/// A refusal at a terminal. A syntax of more than four lines is not repeated behind a slip: the
+/// line says which `.help` shows it.
+fn print_lines(told: &Diagnostic, line: Option<u64>, mut out: impl Write) -> Result<()> {
+    let line = line
+        .map(|line| format!("line {line}: "))
+        .unwrap_or_default();
+    writeln!(out, "Error: {line}{}", told.message)?;
+    if let Some(note) = &told.note {
+        writeln!(out, "note:  {note}")?;
+    }
+    for help in &told.help {
+        writeln!(out, "help:  {help}")?;
+    }
+    let Some(usage) = &told.usage else {
+        return Ok(());
+    };
+    let mut entries = SqlStatement::help_entries().chain(ShellCommand::help_entries());
+    match entries.find(|entry| told.short_usage().is_none() && entry.usage == **usage) {
+        Some(entry) => {
+            let words = entry.name.to_lowercase();
+            writeln!(out, "usage: {}", Notice::UsageInHelp { words })
+        }
+        None => writeln!(out, "usage: {}", usage.replace('\n', "\n       ")),
     }
 }
-fn kind(error: &Error) -> String {
+/// The class of an error, by what the caller can do: io for the store and the writer it reaches,
+/// command for misuse of the shell, sql for the statement.
+pub(crate) fn class(error: &Error) -> &'static str {
     match error {
-        Error::StoreMissing { .. } => "store_not_found".to_owned(),
-        Error::DatabaseLocked { .. } => "held_by_writer".to_owned(),
-        Error::ReadOnlySession => "write_requires_flag".to_owned(),
-        other => {
-            let mut word = String::new();
-            for c in format!("{other:?}")
-                .chars()
-                .take_while(char::is_ascii_alphanumeric)
-            {
-                if c.is_ascii_uppercase() && !word.is_empty() {
-                    word.push('_');
-                }
-                word.push(c.to_ascii_lowercase());
-            }
-            word
-        }
+        // What is wrong is what refused the open; the damage it passed is told beside it.
+        Error::OpenedPastDamage { error, .. } => class(error),
+        error => error.class(),
     }
+}
+fn refusal_class(refusal: &Refusal) -> &'static str {
+    match refusal {
+        Refusal::Engine { error } | Refusal::AnswerTooLarge { error, .. } => class(error),
+        own => own.class(),
+    }
+}
+/// What a program reads beside the sentences: which refusal it is, its numbers, and for an answer
+/// over a limit of its rows or bytes the statement to run in its place.
+fn detail(refusal: &Refusal, typed: Option<&str>) -> Json {
+    let mut detail = Map::new();
+    let mut put = |key: &str, value: Json| detail.insert(key.to_owned(), value);
+    let error = match refusal {
+        Refusal::Engine { error } => error,
+        Refusal::AnswerTooLarge { error, bytes } => {
+            put("required_bytes", json!(bytes));
+            error
+        }
+        own => {
+            put("kind", json!(snake_case(own.name())));
+            return Json::Object(detail);
+        }
+    };
+    put("kind", json!(snake_case(error.name())));
+    match error {
+        Error::MemoryLimitExceeded {
+            requested_bytes,
+            available_bytes,
+            limit_bytes,
+            ..
+        } => {
+            put("requested_bytes", json!(requested_bytes));
+            put("available_bytes", json!(available_bytes));
+            put("limit_bytes", json!(limit_bytes));
+        }
+        Error::DiskFull { current_bytes, .. } => {
+            put("current_bytes", json!(current_bytes));
+        }
+        Error::DiskLimitExceeded {
+            current_bytes,
+            limit_bytes,
+            ..
+        } => {
+            put("current_bytes", json!(current_bytes));
+            put("limit_bytes", json!(limit_bytes));
+        }
+        Error::ReadLimitExceeded { option, value } => {
+            put("limit", json!(option.rust_name().rsplit("::").next()));
+            put("value", json!(value));
+            let remedy = typed.and_then(|typed| remedy_command(typed, *option, *value));
+            if let Some((statement, command)) = remedy {
+                if statement {
+                    put("statement", json!(typed));
+                }
+                put("remedy_command", json!(command));
+            }
+        }
+        _ => {}
+    }
+    Json::Object(detail)
+}
+/// What to run in place of what was typed when its answer is over a limit, and whether that was a
+/// statement and not a FETCH.
+fn remedy_command(typed: &str, option: OpenOption, limit: u64) -> Option<(bool, String)> {
+    match (fetched(typed), option) {
+        (Some(cursor), OpenOption::ResultRows) => {
+            Some((false, format!("FETCH {limit} FROM {cursor}")))
+        }
+        (None, OpenOption::ResultRows | OpenOption::ResultBytes)
+            if !typed.starts_with(['.', '\\']) =>
+        {
+            Some((true, format!("DECLARE c CURSOR FOR {typed}")))
+        }
+        _ => None,
+    }
+}
+/// The name of an error as a program reads it: `ReadLimitExceeded` is `read_limit_exceeded`.
+fn snake_case(name: &str) -> String {
+    let mut word = String::new();
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && !word.is_empty() {
+            word.push('_');
+        }
+        word.push(c.to_ascii_lowercase());
+    }
+    word
 }
 
 /// One value as JSON.

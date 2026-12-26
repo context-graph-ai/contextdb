@@ -32,7 +32,8 @@ use crate::store::{
     read_record, reading,
 };
 use crate::types::event::{EventId, EventType};
-use crate::types::{ContentSize, Kind, Result, Value, VerifyReport};
+use crate::types::excerpt;
+use crate::types::{ContentSize, Damage, Kind, Result, Value, VerifyReport};
 use crate::vector::{Owners, verify_record};
 
 /// Checks every record of `view` against `catalog` and against each other, and answers the
@@ -45,7 +46,7 @@ pub(crate) fn verify(
     view.settings()?;
     view.store_id()?;
     if view.schema_commit()? > view.commit() {
-        return Err(view.damaged("the schema commit is newer than the store commit"));
+        return Err(view.damaged(Damage::SchemaCommit));
     }
     let mut walk = Walk::start(view, catalog, quota)?;
     view.records(quota, |record, bytes| walk.meet(record, bytes))?;
@@ -181,7 +182,7 @@ impl<'a> Walk<'a> {
             }
             Record::Sink(key, value) => {
                 let record = read_record(key, value);
-                self.sink(record.ok_or_else(|| view.damaged("an invalid sink record"))?)
+                self.sink(record.ok_or_else(|| view.damaged(Damage::SinkRecord))?)
             }
             Record::Schedule(name, _) => {
                 match self
@@ -190,7 +191,9 @@ impl<'a> Walk<'a> {
                     .contains_key(&(Kind::Schedule, name.into()))
                 {
                     true => Ok(()),
-                    false => Err(view.damaged(&format!("undeclared schedule cursor '{name}'"))),
+                    false => Err(view.damaged(Damage::ScheduleUndeclared {
+                        name: excerpt(name),
+                    })),
                 }
             }
             Record::Event(id, value) => self.events.meet(view, id, value, &mut loaded),
@@ -214,7 +217,7 @@ impl<'a> Walk<'a> {
         let at = self.table_at(id)?;
         let table = self.tables[at];
         if row.cells.len() > table.meta.columns.len() {
-            return Err(view.damaged("a row has undeclared cells"));
+            return Err(view.damaged(Damage::RowCells));
         }
         load_beside(view, row, loaded)?;
         for (index, id) in table.index_ids.iter().enumerate() {
@@ -237,7 +240,7 @@ impl<'a> Walk<'a> {
     fn version(&mut self, id: TableId, row: &Row, bytes: u64, loaded: &mut Lease) -> Result<()> {
         let at = self.table_at(id)?;
         if row.cells.len() > self.tables[at].meta.columns.len() {
-            return Err(self.view.damaged("a version has undeclared cells"));
+            return Err(self.view.damaged(Damage::VersionCells));
         }
         load_beside(self.view, row, loaded)?;
         self.report.tables[at].versions += bytes;
@@ -259,7 +262,11 @@ impl<'a> Walk<'a> {
         let (at, index) = (check.table, check.place);
         let table = self.tables[at];
         let name = index_name(table, index);
-        let damage = || view.damaged(&format!("index {name} disagrees with its rows"));
+        let damage = || {
+            view.damaged(Damage::IndexRows {
+                index: excerpt(name),
+            })
+        };
         let key = Key::from_bytes(&joined.as_bytes()[length..]);
         let row = view
             .row(table.id, &key, &mut self.cover)?
@@ -348,9 +355,9 @@ impl<'a> Walk<'a> {
             if position.waiting.checked_add(pending) != Some(owed.deliveries)
                 || position.waiting_bytes.checked_add(pending_bytes) != Some(owed.bytes)
             {
-                let damage =
-                    format!("sink {sink} has an inconsistent count of queued deliveries or bytes");
-                return Err(self.view.damaged(&damage));
+                return Err(self.view.damaged(Damage::SinkCounts {
+                    sink: excerpt(sink),
+                }));
             }
         }
         for (at, table) in self.tables.iter().enumerate() {
@@ -364,14 +371,14 @@ impl<'a> Walk<'a> {
     fn table_totals(&self, at: usize, table: &Table) -> Result<()> {
         let view = self.view;
         if self.row_counts[at] != view.count(table.id)? {
-            let name = &table.name;
-            return Err(view.damaged(&format!("row count of {name} differs from its rows")));
+            let table = excerpt(&table.name);
+            return Err(view.damaged(Damage::RowCount { table }));
         }
         for (index, id) in table.index_ids.iter().enumerate() {
             let check = &self.indexes[id];
             if check.called_for != check.met {
-                let name = index_name(table, index);
-                return Err(view.damaged(&format!("index {name} has a different entry count")));
+                let index = excerpt(index_name(table, index));
+                return Err(view.damaged(Damage::IndexCount { index }));
             }
         }
         for count in &table.rules.counts {
@@ -380,8 +387,7 @@ impl<'a> Walk<'a> {
                 ended_run(view, count.id, &check.group, check.group_rows)?;
             }
             if check.groups_ended + u64::from(check.group_rows > 0) != check.records {
-                let id = count.id;
-                return Err(view.damaged(&format!("kept count {id:?} has a group with no rows")));
+                return Err(view.damaged(Damage::KeptCountEmpty { count: count.id.0 }));
             }
         }
         Ok(())
@@ -395,8 +401,9 @@ impl<'a> Walk<'a> {
         match record {
             SinkRecord::Position(sink, position) => {
                 if self.catalog.require_sink(sink).is_err() {
-                    let damage = format!("a place is kept for sink {sink}, which is not declared");
-                    return Err(view.damaged(&damage));
+                    return Err(view.damaged(Damage::SinkUndeclared {
+                        sink: excerpt(sink),
+                    }));
                 }
                 self.held.grow(
                     sink.len() as u64 + crate::memory::node::<(String, SinkPosition, u64, u64)>(),
@@ -418,7 +425,7 @@ impl<'a> Walk<'a> {
             }
             SinkRecord::Pending(id, delivery) => {
                 let place = self.sinks.get_mut(id.sink);
-                let bad = || view.damaged("a pending delivery names no saved event for its sink");
+                let bad = || view.damaged(Damage::PendingWithoutEvent);
                 let (position, pending, pending_bytes) = place.ok_or_else(bad)?;
                 let mut routed = 0;
                 let mut bill = 0;
@@ -450,7 +457,7 @@ impl<'a> Walk<'a> {
 }
 
 fn undeclared(view: &View) -> crate::types::Error {
-    view.damaged("a record has no declared owner")
+    view.damaged(Damage::Owner)
 }
 
 fn load_beside(view: &View, row: &Row, loaded: &mut Lease) -> Result<()> {
@@ -478,7 +485,7 @@ impl EventsMet {
     /// the event before it. Inside a commit the indexes rise across gaps left by retention.
     /// A retained commit ends with its summary.
     fn meet(&mut self, view: &View, id: EventId, value: &[u8], lease: &mut Lease) -> Result<()> {
-        let invalid = || view.damaged("an invalid event record");
+        let invalid = || view.damaged(Damage::EventRecord);
         if id.commit() == crate::types::TxId(0) || id.commit() > view.commit() {
             return Err(invalid());
         }
@@ -496,7 +503,7 @@ impl EventsMet {
             Some((last, false)) => id.commit() == last.commit() && id.index() > last.index(),
         };
         if !follows {
-            return Err(view.damaged("a saved event is missing"));
+            return Err(view.damaged(Damage::EventMissing));
         }
         self.first.get_or_insert(id);
         self.last = Some((id, summary));
@@ -512,7 +519,7 @@ impl EventsMet {
         if oldest.index() == u32::MAX
             || oldest.commit().get() > view.commit().get().saturating_add(1)
         {
-            return Err(view.damaged("an invalid oldest-event mark"));
+            return Err(view.damaged(Damage::OldestEvent));
         }
         let bytes = view.saved_event_bytes()?;
         let sound = match (self.first, self.last) {
@@ -520,7 +527,7 @@ impl EventsMet {
             _ => bytes == 0,
         };
         if !sound {
-            return Err(view.damaged("the saved events disagree with their counts"));
+            return Err(view.damaged(Damage::EventCounts));
         }
         Ok(())
     }
@@ -530,7 +537,7 @@ impl EventsMet {
 fn ended_run(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
     let mut found = view.kept(id, Included(key), Included(key))?;
     if found.next().transpose()?.is_none_or(|(_, n)| n != rows) {
-        return Err(view.damaged(&format!("kept count {id:?} differs from its rows")));
+        return Err(view.damaged(Damage::KeptCountRows { count: id.0 }));
     }
     Ok(())
 }

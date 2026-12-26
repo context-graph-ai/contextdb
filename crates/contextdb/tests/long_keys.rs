@@ -728,7 +728,7 @@ fn a_unique_rule_over_long_values_refuses_the_same_value_and_takes_one_that_diff
     note(1, &value).expect("a child naming a stored long value");
     let missing = format!("{}#", &early_differs[..LEN - 1]);
     match note(2, &missing) {
-        Err(Error::ForeignKeyViolation { table, .. }) => assert_eq!(table, "notes"),
+        Err(Error::ParentRowMissing { table, .. }) => assert_eq!(table, "notes"),
         other => panic!("a child naming a long value no row holds gave {other:?}"),
     }
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM notes"), 1);

@@ -474,7 +474,7 @@ fn bound_limit_and_offset_answer_as_the_literals_and_refuse_what_is_not_a_count(
             (Value::Int64(5), bad.clone()),
         ] {
             match db.execute(bound, &params! { "n" => n, "m" => m }) {
-                Err(Error::PlanError(_)) => {}
+                Err(Error::CountParameterInvalid { .. }) => {}
                 other => panic!("with {bad:?} bound, not refused as a plan error: {other:?}"),
             }
         }
@@ -488,7 +488,7 @@ fn a_parameter_nothing_binds_is_a_plan_error_naming_it_before_any_row_is_read() 
     support::insert_together(&db, 1..=100);
     let before = db.work_done().unwrap().rows_read;
     match db.execute("SELECT id FROM t WHERE id > $floor", &params! {}) {
-        Err(Error::PlanError(text)) => assert!(
+        Err(Error::ParameterNotBound { name: text }) => assert!(
             text.contains("floor"),
             "the error must name the parameter: {text}"
         ),
@@ -766,7 +766,17 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
     let on = "ON COALESCE(l.n, l.t) = COALESCE(r.n, r.u) AND r.pad <> ''";
     // What each reader gives: two numbers, or a refusal that says this. A reader on disk refuses
     // a key whose values the bytes there do not find as SQL does.
-    let (both, refused) = (|n| [Ok(n), Ok(n)], |n| [Ok(n), Err("is not supported")]);
+    let (both, refused) = (
+        |n| [Ok(n), Ok(n)],
+        |n| {
+            [
+                Ok(n),
+                Err(
+                    "cannot have values of two types in one place of its key, or a VECTOR with NaN",
+                ),
+            ]
+        },
+    );
     let cases = [
         (
             format!("SELECT COUNT(*), MAX(r.id) FROM l JOIN r {on}"),
@@ -904,7 +914,8 @@ fn an_in_list_keeps_the_rows_and_the_refusals_of_its_order_by() {
     ] {
         let both = ids(&sql);
         assert!(
-            both.iter().all(|answer| matches!(answer, Err(Error::PlanError(why)) if why.contains("division by zero"))),
+            both.iter()
+                .all(|answer| matches!(answer, Err(Error::DivisionByZero))),
             "{sql}: {both:?}"
         );
     }
@@ -1187,7 +1198,7 @@ fn block_comments_nest_64_deep_and_the_next_level_is_refused() {
     for depth in [65, 4096] {
         let error = support::refusal(&db, &nested(depth));
         assert!(
-            matches!(&error, Error::ParseError(why) if why.contains("deeper than the limit of 64")),
+            matches!(&error, Error::NestingTooDeep { depth, most: 64 } if *depth > 64),
             "{error}"
         );
     }

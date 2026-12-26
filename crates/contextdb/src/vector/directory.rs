@@ -7,7 +7,7 @@ use std::collections::btree_map::Entry;
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
-use crate::types::Result;
+use crate::types::{Damage, Result};
 
 use super::block::{BLOCK_BYTES, MAX_SLOTS, MIN_SLOT_BYTES};
 
@@ -122,10 +122,10 @@ impl Partition {
         record: &[u8],
     ) -> Result<Partition> {
         if !tuple.has_arity(column.partition_key.len()) {
-            return Err(read.damaged("a vector partition tuple differs from its declared arity"));
+            return Err(read.damaged(Damage::PartitionTuple));
         }
         if record.len() != ENTRY {
-            return Err(read.damaged("a partition record of the vector part is not 105 bytes"));
+            return Err(read.damaged(Damage::PartitionLength));
         }
         let short = |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| record[at + byte]));
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| record[at + byte]));
@@ -170,7 +170,7 @@ impl Partition {
             || partition.pending_bytes > BLOCK_BYTES as u64 - 4
             || partition.building.is_some_and(|b| b.1 > read.commit().0)
         {
-            return Err(read.damaged("a partition record of the vector part disagrees with itself"));
+            return Err(read.damaged(Damage::Partition));
         }
         Ok(partition)
     }
@@ -178,9 +178,6 @@ impl Partition {
 
 /// Bytes of a partition's record.
 const ENTRY: usize = 105;
-
-/// What a store is told when a count the vector part keeps is below what it counts.
-pub(super) const SHORT: &str = "a count of the vector part is below what it counts";
 
 /// The partition a column has under a key tuple at the committed moment, `None` when it has
 /// none.

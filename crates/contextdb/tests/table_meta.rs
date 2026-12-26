@@ -211,7 +211,7 @@ fn table_meta_gives_each_tables_rules() {
     }
 
     // A table that is not there, by name; and the same descriptions after close and open.
-    assert!(matches!(db.table_meta("nope"), Err(Error::TableNotFound(name)) if name == "nope"));
+    assert!(matches!(db.table_meta("nope"), Err(Error::TableNotFound { name }) if name == "nope"));
     for (i, members) in ["b, a, b", "a, b", "b"].iter().enumerate() {
         support::run(
             &db,
@@ -233,7 +233,7 @@ fn table_meta_gives_each_tables_rules() {
     let session = contextdb::ReadSession::open_with_options(&folder, options).unwrap();
     assert!(matches!(
         session.table_meta("plain"),
-        Err(Error::ReadLimitExceeded { .. })
+        Err(Error::TableNotAllowed { table }) if table == "plain"
     ));
     for (table, before) in &fields {
         assert_eq!(&format!("{:?}", session.table_meta(table).unwrap()), before);

@@ -433,8 +433,8 @@ fn a_write_waits_for_a_triggers_code_by_the_time_that_passed() {
     support::run(&*db, "INSERT INTO notes VALUES (1)");
     let error = received.try_recv().expect("the trigger tried a write");
     assert!(
-        matches!(&error, contextdb::Error::CallbackActive { operation }
-            if operation.contains("derive") && operation.ends_with(" for 17 ms")),
+        matches!(&error, contextdb::Error::CallbackActive { callback, waited_ms: 17 }
+            if callback.contains("derive") && error.to_string().contains("waited 17 ms")),
         "{error:?}"
     );
 }

@@ -119,9 +119,9 @@ fn an_aborting_propagation_names_its_table_and_undoes_its_statement_and_no_other
     let before = tasks_after(&[], Some(1500));
 
     let aborted = |error: Error, how: &str| match error {
-        Error::PropagationAborted { table, reason } => {
+        Error::PropagationAborted { table, state } => {
             assert_eq!(table, "tasks", "{how}");
-            assert!(!reason.is_empty(), "{how}: the refusal gives no reason");
+            assert_eq!(state, "invalidated", "{how}");
         }
         other => panic!("a propagation that cannot move a row, {how}, gave {other:?}"),
     };

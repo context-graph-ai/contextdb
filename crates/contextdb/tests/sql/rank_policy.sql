@@ -49,7 +49,7 @@ id | confidence | v  (read 11, compared 6)
 SELECT t.id FROM tasks t JOIN tasks a ON a.id = t.id
 ORDER BY t.v <=> [-1.0, 0.0] USE RANK effective_confidence LIMIT 1;
 ----
-error: NotAVectorSearch | USE RANK needs a search for the nearest rows of one table, and this SELECT has a JOIN; write the search as a SELECT of its own, with FROM one table, ORDER BY column <=> vector, USE RANK and LIMIT n, and put it into a WITH to do more with its rows; or leave USE RANK out: then the rows come in the order of their distance
+error: NotAVectorSearch | USE RANK needs a search for the nearest rows of one table, and this SELECT has a JOIN; write the search as a SELECT of its own, with FROM one table, ORDER BY column <=> vector, USE RANK and LIMIT n, and put it into a WITH to do more with its rows; leave USE RANK out: then the rows come in the order of their distance
 
 WITH ranked AS (SELECT id FROM tasks ORDER BY v <=> [-1.0, 0.0] USE RANK effective_confidence LIMIT 1)
 SELECT t.id FROM ranked t JOIN tasks a ON a.id = t.id;
@@ -76,7 +76,7 @@ error: RankPolicyNotFound
 
 SELECT id FROM tasks ORDER BY v <=> ROW_VECTOR('tasks', 'v', 1) LIMIT 2;
 ----
-error: PlanError
+error: RowVectorNotSupported
 
 # Task 1's lowest-key result (20, success) ranks it, though the index also holds success.
 CREATE TABLE runs (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, success BOOLEAN NOT NULL);
@@ -116,15 +116,15 @@ SELECT id FROM ents ORDER BY v <=> [1.0, 0.0] USE RANK s LIMIT 3;
 
 CREATE TABLE rp1 (id INTEGER PRIMARY KEY, v VECTOR(2) RANK_POLICY (JOIN results ON id AND task_id = 1, FORMULA '{vector_score}', SORT_KEY s));
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE rp2 (id INTEGER PRIMARY KEY, v VECTOR(2) RANK_POLICY (JOIN results ON id, task_id, FORMULA '{vector_score}', SORT_KEY s));
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE rp3 (id INTEGER PRIMARY KEY, v VECTOR(2) RANK_POLICY (JOIN results ON id, FORMULA '{vector_score}', SORT_KEY s) ORDER BY id);
 ----
-error: ParseError
+error: UnexpectedWord
 
 # NaN outranks positive infinity and equal NaNs leave in key order.
 CREATE TABLE pn (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, r REAL, v VECTOR(2) RANK_POLICY (

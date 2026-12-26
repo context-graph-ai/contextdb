@@ -452,7 +452,7 @@ create_sink_stmt = {
     ~ (max_waiting_bytes | overflow_policy | suspend_after_failures)*
 }
 max_waiting_bytes = { ^"MAX_WAITING_BYTES" ~ sink_size }
-sink_size = @{ ASCII_DIGIT+ ~ (^"K" | ^"M" | ^"G")? }
+sink_size = @{ ASCII_DIGIT ~ (ASCII_ALPHANUMERIC | ".")* }
 overflow_policy = { ^"OVERFLOW_POLICY" ~ string }
 suspend_after_failures = { ^"SUSPEND_AFTER_FAILURES" ~ integer }
 vacuum_stmt = { ^"VACUUM" }

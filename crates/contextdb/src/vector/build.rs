@@ -17,9 +17,8 @@ use super::train::{
 use super::{pack, seal};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
-use crate::sql::not_supported;
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
-use crate::types::{Result, VectorSearchMode};
+use crate::types::{Damage, Result, VectorSearchMode};
 
 /// The most slots one step gives a group or packs, unless one group is larger.
 pub(super) const STEP_SLOTS: u64 = 4096;
@@ -318,7 +317,7 @@ impl Build {
             Ok(Build::decode(v, n))
         })?
         .transpose()?;
-        let damage = "the record of a build of the vector part disagrees with itself";
+        let damage = Damage::Build;
         found
             .map(|b| b.ok_or_else(|| read.damaged(damage)))
             .transpose()
@@ -727,9 +726,8 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         }
         let next = VectorNumber::NextPartition(vector);
         let number = changes.vector_number(next)?;
-        let number = u32::try_from(number).map_err(|_| {
-            not_supported("more than 4,294,967,296 partitions over the life of a VECTOR column")
-        })?;
+        let number =
+            u32::try_from(number).map_err(|_| crate::types::Error::PartitionNumbersUsedUp)?;
         changes.put_vector_number(next, u64::from(number) + 1)?;
         let slots = partition.ivf.map_or(0, |ivf| ivf.slots) + partition.slots;
         let stale = slots + pending > partition.live;
@@ -833,7 +831,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         // The tail blocks the build read go with the switch, and their slots with them.
         let read = build.slots - build.from.map_or(0, |from| from.slots);
         let slots = partition.slots.checked_sub(read);
-        partition.slots = slots.ok_or_else(|| changes.damaged(directory::SHORT))?;
+        partition.slots = slots.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         partition.assigned = if build.reusing {
             partition.assigned + build.outside
         } else {
@@ -1123,7 +1121,7 @@ pub(super) fn left_at(read: &dyn Read, p: &Partition, value: &[u8]) -> Result<[(
     });
     let sound = |&(s, f): &(u64, u64)| s <= p.sealed && f <= read.commit().0;
     let sound = |pairs: &[(u64, u64); 2]| pairs[0].1 > 0 && pairs.iter().all(sound);
-    let damage = "a record of a row that left its slot disagrees with its owner";
+    let damage = Damage::LeftSlot;
     pairs.filter(sound).ok_or_else(|| read.damaged(damage))
 }
 
@@ -1166,7 +1164,7 @@ fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<()> {
             let earlier = matches!(record, VectorRecord::Assigned(column, number, place)
                 if (column, number) == (vector, build.number) && place < next);
             if earlier && (given.len() % 2 != 0 || given.len() as u64 / 2 > MAX_SLOTS) {
-                return Err(read.damaged(pack::ASSIGNED));
+                return Err(read.damaged(Damage::BuildGroups));
             }
             sealed += u64::from(earlier) * given.len() as u64 / 2;
             Ok(earlier)
@@ -1207,7 +1205,7 @@ fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<()> {
                     let count = &mut after.counts[usize::from(group)];
                     *count = count
                         .checked_add(1)
-                        .ok_or_else(|| read.damaged(pack::ASSIGNED))?;
+                        .ok_or_else(|| read.damaged(Damage::BuildGroups))?;
                     after.outside += u64::from(place >= inside);
                 }
                 given.extend(group.to_le_bytes());

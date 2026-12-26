@@ -2,7 +2,7 @@
 pub mod channel_support;
 mod support;
 use channel_support::{Hook, NAMESPACE, PAYLOAD, answering, assert_kind, hook, request};
-use contextdb::Error::QueryCanceled;
+use contextdb::Error::StatementTimeout;
 use contextdb::{CloseError, Database, Error, RequestConnection};
 use contextdb::{DatabaseOpenOptions, ReadLimits, ReadSession, request_owner};
 use std::io::Read;
@@ -173,7 +173,21 @@ fn connections_are_driven_from_the_handler_its_callbacks_and_a_second_process(fo
     let (handler, noted) = reentering(&db);
     let oversized = "x".repeat(65536);
     let refused = db.serve_requests(&oversized, handler);
-    assert!(matches!(refused, Err(Error::OwnerLimitExceeded)));
+    let Err(error) = refused else {
+        panic!("oversized namespace accepted")
+    };
+    assert!(matches!(
+        error,
+        Error::OwnerLimitExceeded {
+            bytes: 65536,
+            most: 65535,
+            ..
+        }
+    ));
+    assert!(
+        error.message().contains("namespace has 65536 bytes"),
+        "{error}"
+    );
     let connected = noted.lock().unwrap().take().unwrap().unwrap();
     assert_eq!(ask(), "reentered");
     connected.disconnect();
@@ -322,9 +336,7 @@ fn each_way_a_request_fails_has_its_kind() {
                     ..ReadLimits::default()
                 };
                 let answer = request_owner(&role.folder, NAMESPACE, b"hold", &limits);
-                assert!(
-                    matches!(answer, Err(QueryCanceled { statement_timeout }) if statement_timeout)
-                );
+                assert!(matches!(answer, Err(StatementTimeout)));
                 support::say("timed out");
             }
             "committed" => assert_eq!(request(&role.folder, b"commit_hold").unwrap(), b"ok"),
@@ -366,7 +378,7 @@ fn each_way_a_request_fails_has_its_kind() {
     let reader = contextdb::ReadSession::open(&folder, ReadLimits::default()).unwrap();
     for (n, (bytes, limits, kind)) in [
         (b"refuse".as_slice(), ReadLimits::default(), "refused"),
-        (b"answer".as_slice(), small_answer, "large"),
+        (b"answer".as_slice(), small_answer, "result"),
         ([0_u8; 64].as_slice(), small_request, "large"),
     ]
     .into_iter()
@@ -388,29 +400,24 @@ fn each_way_a_request_fails_has_its_kind() {
     };
     assert_kind(
         request_owner(&folder, NAMESPACE, &over, &default).unwrap_err(),
-        "large",
+        "over default",
     );
     let max = ReadLimits {
         memory: contextdb::MemoryLimit::Bytes(u64::MAX),
         ..ReadLimits::default()
     };
     let refused = request_owner(&folder, NAMESPACE, b"x", &max);
-    assert!(matches!(refused, Err(Error::PlanError(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(Error::InvalidValue { .. })),
+        "{refused:?}"
+    );
     // A deadline that has passed before the owner could serve the request is a timeout, not a hang.
     let expired = ReadLimits {
         active: Some(Duration::ZERO),
         ..ReadLimits::default()
     };
     let late = request_owner(&folder, NAMESPACE, b"answer", &expired);
-    assert!(
-        matches!(
-            late,
-            Err(QueryCanceled {
-                statement_timeout: true
-            })
-        ),
-        "{late:?}"
-    );
+    assert!(matches!(late, Err(StatementTimeout)), "{late:?}");
     writer.ask("tight", "ready");
     for bytes in [[0; 512].as_slice(), b"huge"] {
         let limits = ReadLimits {
@@ -454,10 +461,10 @@ fn each_way_a_request_fails_has_its_kind() {
         writer.ask("commit", "committed");
     }
     assert!(
-        matches!(request_owner(&folder, "wrong", b"", &ReadLimits::default()), Err(contextdb::Error::OwnerRefused { reason }) if reason.contains("namespace"))
+        matches!(request_owner(&folder, "wrong", b"", &ReadLimits::default()), Err(contextdb::Error::OwnerRefused { reason }) if reason.message.contains("namespace"))
     );
     assert!(
-        matches!(request(&folder, b"unicode"), Err(contextdb::Error::OwnerRefused { reason }) if reason.len() <= u16::MAX as usize && reason.ends_with('é'))
+        matches!(request(&folder, b"unicode"), Err(contextdb::Error::OwnerRefused { reason }) if reason.message.len() <= u16::MAX as usize && reason.message.ends_with('é'))
     );
     #[cfg(target_os = "linux")]
     {
@@ -561,7 +568,7 @@ fn each_way_a_request_fails_has_its_kind() {
         let db = support::open(&folder);
         assert!(matches!(
             channel_support::register(&db),
-            Err(contextdb::Error::StoreIo { .. })
+            Err(contextdb::Error::WriterSockNotASocket)
         ));
         support::close(db);
         std::fs::remove_dir(socket).unwrap();
@@ -685,8 +692,8 @@ fn a_writer_refuses_a_request_that_names_another_store_format() {
     for says in [
         format!("contextdb {release} (store format 1, process {process})"),
         "this contextdb 9.9.9 uses format 2".to_owned(),
-        "Nothing was changed".to_owned(),
-        format!("Send the request from contextdb {release}"),
+        "nothing was changed".to_owned(),
+        format!("send the request from contextdb {release}"),
     ] {
         assert!(reason.contains(&says), "{says:?}: {reason}");
     }
@@ -694,4 +701,116 @@ fn a_writer_refuses_a_request_that_names_another_store_format() {
     assert!(!damage, "a format refusal never reads as damage: {reason}");
     drop(serving);
     support::close(db);
+}
+
+#[test]
+fn the_writer_sends_the_parts_of_a_refusal() {
+    let folder = support::folder("writer-refusal");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE parent (id INTEGER PRIMARY KEY)");
+    support::run(
+        &db,
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id))",
+    );
+    let writer = db.clone();
+    let connected = db
+        .serve_requests(
+            NAMESPACE,
+            hook(move |_| {
+                writer
+                    .execute("DROP TABLE parent", &contextdb::params! {})
+                    .map(|_| Vec::new())
+            }),
+        )
+        .unwrap();
+    let error = request(&folder, b"drop").unwrap_err();
+    assert_eq!(error.name(), "OwnerRefused");
+    assert_eq!(
+        error.message(),
+        "the writer refused: table 'parent' is referenced by table 'child', so it was not dropped"
+    );
+    assert_eq!(error.help(), ["drop table 'child' first"]);
+    connected.disconnect();
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_reply_too_long_for_the_wire_reports_its_size() {
+    let folder = support::folder("reply-too-long");
+    let mut options = DatabaseOpenOptions::default();
+    options.memory_limit = contextdb::MemoryLimit::Unlimited;
+    let db = support::open_with(&folder, options).unwrap();
+    let connected = db
+        .serve_requests(NAMESPACE, hook(|_| Ok(vec![0; 1 << 32])))
+        .unwrap();
+    let error = request(&folder, b"large").unwrap_err();
+    assert_eq!(error.name(), "OwnerRefused");
+    assert!(error.message().contains("4294967296"), "{error}");
+    connected.disconnect();
+}
+
+#[test]
+fn the_askers_memory_bounds_the_list_of_helps_it_receives() {
+    let folder = support::folder("refusal-memory");
+    let db = support::open(&folder);
+    let connected = db
+        .serve_requests(
+            NAMESPACE,
+            hook(|_| {
+                Err(Error::OwnerRefused {
+                    reason: contextdb::Diagnostic {
+                        message: "refused".into(),
+                        help: vec![String::new(); 1024],
+                        ..Default::default()
+                    },
+                })
+            }),
+        )
+        .unwrap();
+    let limits = ReadLimits {
+        memory: contextdb::MemoryLimit::Bytes(2048),
+        ..ReadLimits::default()
+    };
+    // The packet fits, but the 1024 String headers alone need much more.
+    let error = request_owner(&folder, NAMESPACE, b"", &limits).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::MemoryLimitExceeded {
+                limit_bytes: 2048,
+                ..
+            }
+        ),
+        "{}",
+        error.name()
+    );
+    assert_eq!(request(&folder, b"").unwrap_err().help().len(), 1024);
+    connected.disconnect();
+}
+
+#[test]
+fn a_zero_byte_in_a_writers_diagnostic_arrives_as_a_space() {
+    let folder = support::folder("refusal-parts");
+    let db = support::open(&folder);
+    let connected = db
+        .serve_requests(
+            NAMESPACE,
+            hook(|_| {
+                Err(Error::OwnerRefused {
+                    reason: contextdb::Diagnostic {
+                        message: "bad\0name".into(),
+                        note: Some("one\0two".into()),
+                        help: vec!["first".into(), "then\0this".into()],
+                        usage: Some("write\0this".into()),
+                    },
+                })
+            }),
+        )
+        .unwrap();
+    let fault = request(&folder, b"").unwrap_err().diagnostic();
+    assert_eq!(fault.message, "the writer refused: bad name");
+    assert_eq!(fault.note.as_deref(), Some("one two"));
+    assert_eq!(fault.help, ["first", "then this"]);
+    assert_eq!(fault.usage.as_deref(), Some("write this"));
+    connected.disconnect();
 }

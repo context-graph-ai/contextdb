@@ -11,7 +11,7 @@ use crate::memory::{Lease, Quota};
 use crate::query::{self, Reader, equal};
 use crate::schema::{Catalog, Reference, Table};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, RowGuard, StagedValues, TableId, View};
-use crate::types::{Error, Result, Value, shown};
+use crate::types::{Error, Result, Value, excerpt, listed, shown};
 
 pub(crate) fn stage_retention(
     changes: &mut ChangeSet,
@@ -74,7 +74,7 @@ pub(crate) fn stage_retention(
 /// For every commit, a reference is checked both ways over the complete set, so a parent may
 /// be written after the row that names it: a staged row whose reference has no NULL must find
 /// its parent row, and a parent row that was removed, or lost the values it was named by, must
-/// be named by no row. Both are `ForeignKeyViolation`.
+/// be named by no row: `ParentRowMissing` and `RowStillReferenced`.
 ///
 /// For an overtaken one, also: a key or unique value that the other commit took is refused
 /// with `UniqueViolation`, and an edge that closes a cycle with the other commit's edges with
@@ -154,7 +154,12 @@ pub(crate) fn check_at_commit(
                     )?
                     && !parent(table, &reference.parent_columns, &old, changes, &given)?
                 {
-                    return Err(refused(child, reference, true, &old));
+                    return Err(Error::RowStillReferenced {
+                        table: excerpt(&child.name),
+                        columns: column_names(child, reference),
+                        parent: excerpt(&reference.parent),
+                        key: shown(&old),
+                    });
                 }
             }
         }
@@ -180,7 +185,12 @@ pub(crate) fn check_at_commit(
                 None => false,
             };
             if !found {
-                return Err(refused(table, reference, false, &values));
+                return Err(Error::ParentRowMissing {
+                    table: excerpt(&table.name),
+                    columns: column_names(table, reference),
+                    parent: excerpt(&reference.parent),
+                    key: shown(&values),
+                });
             }
         }
         if before.is_none() {
@@ -352,15 +362,9 @@ fn holds(
     Ok(found.is_some())
 }
 
-/// The refusal of a reference of `table`, whose columns hold `key`.
-fn refused(table: &Table, reference: &Reference, still: bool, key: &[Value]) -> Error {
+/// The referencing columns, as `reference` of `table` lists them.
+fn column_names(table: &Table, reference: &Reference) -> String {
     let columns = reference.columns.iter();
     let names = columns.map(|&at| &*table.meta.columns[at].name);
-    Error::ForeignKeyViolation {
-        table: table.name.clone(),
-        columns: names.collect::<Vec<_>>().join(", "),
-        parent: reference.parent.clone(),
-        still_referenced: still,
-        key: shown(key),
-    }
+    listed(&names.collect::<Vec<_>>())
 }

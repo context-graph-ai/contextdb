@@ -172,7 +172,7 @@ n  (read 5, compared 0)
 # A property no node table carries is refused in full; a node is an id, and the edge table's INTEGER id is no node table.
 SELECT x FROM GRAPH_TABLE(links MATCH (a)-[:LINKS]->(b) COLUMNS (b.edge_type AS x));
 ----
-error: PlanError | plan error: project column not found: b.edge_type
+error: GraphColumnNotFound | project column not found: b.edge_type
 
 # A table whose UNIQUE rule is exactly the three values holds one edge for each.
 CREATE TABLE uniq (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL, UNIQUE (source_id, target_id, edge_type));
@@ -211,7 +211,7 @@ CREATE TABLE pairs (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id U
 
 SELECT b_id FROM GRAPH_TABLE(pairs MATCH (a)-[]->(b) COLUMNS (b.id AS b_id));
 ----
-error: PlanError
+error: NotAnEdgeTable
 
 # A table of exactly the three columns, with no key, holds edges; the wrong type for one holds none.
 CREATE TABLE bare (source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL);
@@ -224,7 +224,7 @@ SELECT b_id FROM GRAPH_TABLE(bare MATCH (a)-[:E]->(b) COLUMNS (b.id AS b_id));
 CREATE TABLE badtype (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type INTEGER NOT NULL);
 SELECT b_id FROM GRAPH_TABLE(badtype MATCH (a)-[]->(b) COLUMNS (b.id AS b_id));
 ----
-error: PlanError
+error: NotAnEdgeTable
 
 # With no node named an undirected hop gives each edge both ways round and a self-loop once:
 # 3 edges between two nodes and 1 loop.
@@ -236,20 +236,20 @@ count  (read 5, compared 0)
 # A step is followed at least once, and its lower bound is not above its upper.
 SELECT b_id FROM GRAPH_TABLE(links MATCH (a)-[:LINKS]->{0,2}(b) COLUMNS (b.id AS b_id));
 ----
-error: PlanError
+error: GraphStepBounds
 
 SELECT b_id FROM GRAPH_TABLE(links MATCH (a)-[:LINKS]->{3,2}(b) COLUMNS (b.id AS b_id));
 ----
-error: PlanError
+error: GraphStepBounds
 
 # A label on a node would select nothing, so it is refused.
 SELECT b_id FROM GRAPH_TABLE(links MATCH (a:Doc)-[:LINKS]->(b) COLUMNS (b.id AS b_id));
 ----
-error: PlanError
+error: NodeLabelNotSupported
 
 # Two node tables that disagree on the property's type: refused, a join gives it.
 CREATE TABLE notes (id UUID PRIMARY KEY, title INTEGER);
 
 SELECT t FROM GRAPH_TABLE(links MATCH (a)-[:LINKS]->(b) COLUMNS (b.title AS t));
 ----
-error: PlanError
+error: GraphColumnTypesDiffer

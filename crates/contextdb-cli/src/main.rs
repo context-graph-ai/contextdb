@@ -7,49 +7,40 @@ mod progress;
 mod shell;
 #[cfg(test)]
 mod tests;
+mod user_texts;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::error::{ContextKind, ErrorKind};
+use clap::{Parser, Subcommand};
 use contextdb::{
-    Database, DatabaseOpenOptions, DiskLimit, Error, MemoryLimit, ReadLimits, ReadSession,
-    ReadSessionOptions,
+    Database, DatabaseOpenOptions, Diagnostic, DiskLimit, Error, MemoryLimit, Quantity, ReadLimits,
+    ReadSession, ReadSessionOptions, Takes,
 };
 use output::Output;
 use std::{
+    error::Error as _,
     io::IsTerminal,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     time::Duration,
 };
+use user_texts::{Flag, Notice, ProgramCommand, Refusal, program_help};
 
 #[derive(Parser)]
-#[command(
-    name = "contextdb",
-    version,
-    after_help = "SQL ends at ;. .help lists shell commands. Refusals continue by default and fail piped runs.
-Read sessions create nothing. --write creates a missing store.
-It waits as long as another program writes the store, or a reader keeps it from opening.
-Read statements have no row or byte ceiling unless given; time defaults to 5,000 ms; read memory to 16 MiB.
-Exit: 0 success; 1 refused input or storage failure; 2 invalid arguments; 130 interrupted."
-)]
+#[command(name = "contextdb", version)]
 struct Args {
-    /// Store folder.
     #[arg(env = "CONTEXTDB_DB_PATH")]
     path: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
-    /// Open for writing, creating a missing store.
     #[arg(long)]
     write: bool,
-    /// One JSON document per answer; diagnostics go to stderr.
     #[arg(long, global = true)]
     json: bool,
-    #[arg(long, default_value = "default")]
+    #[arg(long, default_value = "default", value_parser = memory_limit)]
     memory_limit: MemoryLimit,
-    /// The store's disk limit, a size or unlimited, saved as SET DISK_LIMIT saves it.
     #[arg(long, requires = "write")]
     disk_limit: Option<DiskLimit>,
-    /// A file of declarations, applied when the store is opened. May be given more than once.
     #[arg(long, requires = "write")]
     definition: Vec<PathBuf>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..), requires="write")]
@@ -64,7 +55,7 @@ struct Args {
     read_work: Option<u64>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
     read_active_ms: Option<u64>,
-    #[arg(long, default_value = "default")]
+    #[arg(long, default_value = "default", value_parser = memory_limit)]
     read_memory: MemoryLimit,
     #[arg(long, value_parser=clap::value_parser!(u64).range(0..=100))]
     read_cache_share: Option<u64>,
@@ -81,7 +72,6 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Erase a table's rows in one commit.
     Purge {
         path: PathBuf,
         #[arg(long)]
@@ -89,19 +79,17 @@ enum Command {
         #[arg(long, required = true)]
         force: bool,
     },
-    /// Export a committed snapshot.
     Snapshot {
         #[command(subcommand)]
         command: Snapshot,
     },
-    /// Inspect current values, also beside a live writer.
     Inspect {
         #[command(subcommand)]
         command: Inspect,
     },
-    /// Check every stored record without changing data.
-    Doctor { path: PathBuf },
-    /// Recreate an existing store, destroying its data.
+    Doctor {
+        path: PathBuf,
+    },
     Reset {
         path: PathBuf,
         #[arg(long, required = true)]
@@ -159,7 +147,22 @@ impl Args {
     }
 }
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) if error.kind() == ErrorKind::DisplayVersion => error.exit(),
+        Err(error) => {
+            let output = Output {
+                json: std::env::args_os().any(|arg| arg == "--json"),
+                read: None,
+                result: u64::MAX,
+            };
+            if error.kind() != ErrorKind::DisplayHelp {
+                return output.usage(&command_line(&error));
+            }
+            let printed = output.help(&program_help(&command_in_usage(&error.to_string())));
+            return ExitCode::from(u8::from(printed.is_err()));
+        }
+    };
     let l = args.limits();
     let snap = matches!(args.command, Some(Command::Snapshot { .. }));
     let both = l.memory == args.memory_limit;
@@ -173,33 +176,13 @@ fn main() -> ExitCode {
         },
         result: l.result_bytes.unwrap_or(u64::MAX),
     };
-    let invalid = l.memory == MemoryLimit::Bytes(0)
-        || (args.read_cursor_page_rows.and(l.result_rows))
-            .is_some_and(|rows| l.cursor_page_rows > rows)
-        || l.result_bytes
-            .is_some_and(|bytes| l.cursor_page_bytes > bytes)
-        || l.cursor_idle.unwrap_or(Duration::MAX) > l.cursor_lifetime.unwrap_or(Duration::MAX);
-    if invalid {
-        Args::command()
-            .error(
-                clap::error::ErrorKind::ValueValidation,
-                "invalid read memory or cursor limit relationships",
-            )
-            .exit();
-    }
     let path = args.path.as_ref();
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
-        eprintln!(
-            "give a store path; this program has no server or sync (use ./server for that folder)"
-        );
-        return ExitCode::from(2);
+        return output.usage(&Refusal::NoStoreNamed);
     }
     let definitions = match definitions(&args.definition) {
         Ok(definitions) => definitions,
-        Err(refusal) => {
-            eprintln!("{refusal}");
-            return ExitCode::from(2);
-        }
+        Err(refusal) => return output.usage(&refusal),
     };
     let result = match &args.command {
         Some(command) => commands::run(command, &args, output).map(|ok| u8::from(!ok)),
@@ -213,6 +196,72 @@ fn main() -> ExitCode {
         }
     })
 }
+/// A memory limit as its flag takes it. In no memory at all nothing can be read.
+fn memory_limit(text: &str) -> contextdb::Result<MemoryLimit> {
+    let limit = text.parse()?;
+    if limit == MemoryLimit::Bytes(0) {
+        let size = Quantity::Size;
+        let words = ["UNLIMITED", "DEFAULT"].map(|word| Takes::Word { word });
+        return Err(Error::InvalidValue {
+            name: "MEMORY_LIMIT".into(),
+            value: text.into(),
+            takes: [vec![Takes::Quantity { quantity: size }], words.into()].concat(),
+        });
+    }
+    Ok(limit)
+}
+/// What clap refuses on the command line, as the diagnostic that every other refusal is.
+fn command_line(error: &clap::Error) -> Refusal {
+    let part = |kind| error.get(kind).map(ToString::to_string).unwrap_or_default();
+    let [value, flag] = [ContextKind::InvalidValue, ContextKind::InvalidArg].map(part);
+    let entry = Flag::help_entries().find(|entry| flag.split(' ').next() == Some(entry.name));
+    let value_refused = [ErrorKind::ValueValidation, ErrorKind::InvalidValue];
+    if let Some(entry) = entry.filter(|_| value_refused.contains(&error.kind())) {
+        let ours = error.source().and_then(|e| e.downcast_ref::<Error>());
+        let reason = ours.map_or_else(
+            || Diagnostic {
+                note: error.source().map(ToString::to_string),
+                ..Default::default()
+            },
+            Error::diagnostic,
+        );
+        return Refusal::FlagValue {
+            value,
+            flag: entry.name,
+            reason: Box::new(Diagnostic {
+                usage: Some(entry.usage.into_owned()),
+                ..reason
+            }),
+        };
+    }
+    let text = error.to_string();
+    let command = command_in_usage(&text);
+    if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return Refusal::CommandMissing { command };
+    }
+    let message = text.split("\n\n").next().unwrap_or(&text);
+    let message = message.trim_start_matches("error: ").split_whitespace();
+    let usage = ProgramCommand::help_entries().find(|entry| entry.name == command);
+    let tip = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("tip: "));
+    let reason = Diagnostic {
+        message: message.collect::<Vec<_>>().join(" "),
+        note: None,
+        help: tip.into_iter().map(str::to_owned).collect(),
+        usage: usage.map(|entry| entry.usage.into_owned()),
+    };
+    Refusal::CommandLine { reason }
+}
+/// The command that clap was reading, as its line of usage begins: `contextdb purge`. That line is
+/// the last of its kind: a value that the user typed can stand above it.
+fn command_in_usage(text: &str) -> String {
+    let mut lines = text.lines().rev();
+    let usage = lines.find_map(|line| line.trim().strip_prefix("Usage: "));
+    let words = usage.unwrap_or("contextdb").split(' ');
+    let words = words.take_while(|word| !word.starts_with(['[', '<', '-']));
+    words.collect::<Vec<_>>().join(" ")
+}
 /// A definition file as read: its name without its folder, which a refusal names, and its text.
 struct DefinitionFile {
     name: String,
@@ -221,7 +270,7 @@ struct DefinitionFile {
 
 /// Each definition file, read once. A file that cannot be read is refused; two files of one
 /// name are refused by the open.
-fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, String> {
+fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refusal> {
     let mut read: Vec<DefinitionFile> = Vec::new();
     for file in files {
         let name = file.file_name().unwrap_or(file.as_os_str());
@@ -230,13 +279,12 @@ fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, String> {
         // open would refuse them too, but here it is a mistake in the command line: it ends
         // the run with status 2, as an unreadable file does, before the store is opened.
         if read.iter().any(|known| known.name == name) {
-            return Err(format!(
-                "two definition files are named '{name}': --definition knows a file by its \
-                 name alone, not its folder, so rename one of them, or give the file once"
-            ));
+            return Err(Refusal::DefinitionFileTwice { name });
         }
-        let text = std::fs::read_to_string(file);
-        let text = text.map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let text = std::fs::read_to_string(file).map_err(|e| Refusal::FileUnreadable {
+            file: file.display().to_string(),
+            reason: e.to_string(),
+        })?;
         read.push(DefinitionFile { name, text });
     }
     Ok(read)
@@ -246,7 +294,7 @@ fn run(
     args: &Args,
     definitions: &[DefinitionFile],
     output: Output,
-) -> contextdb::Result<u8> {
+) -> Result<u8, Refusal> {
     let terminal = std::io::stdin().is_terminal();
     let writer = if args.write {
         let mut options = DatabaseOpenOptions::default();
@@ -260,10 +308,7 @@ fn run(
             output.limit_notes(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
         }
         if db.created()? {
-            output.notice(
-                "created",
-                &format!("created a new store at {}", path.display()),
-            );
+            output.notice(&Notice::Created { path: path.into() });
         }
         if let Some(n) = args.maintenance_poll_ms {
             db.execute(
@@ -314,39 +359,38 @@ fn open(
         Err(Error::OpenedPastDamage { error, .. }) => (Some(&**error), true),
         opened => (opened.as_ref().err(), false),
     };
-    let holder = match refused {
-        Some(Error::DatabaseLocked { .. }) => Some("the program that writes"),
-        Some(Error::HeldByReaders { .. }) if for_readers => Some("the programs that read"),
+    let held = path.to_owned();
+    let waiting = match refused {
+        Some(Error::DatabaseLocked { .. }) => Some(Notice::WaitingForWriter { path: held }),
+        Some(Error::HeldByReaders { .. }) if for_readers => {
+            Some(Notice::WaitingForReaders { path: held })
+        }
         _ => None,
     };
-    let db = match holder {
-        Some(holder) => {
+    let db = match waiting {
+        Some(waiting) => {
             if dropped {
                 // The next open finds a whole store and tells nothing.
-                opened_past_damage("the commit before it", out);
+                out.notice(&Notice::NewestCommitDropped);
             }
-            let waiting = format!("waiting for {holder} {}", path.display());
-            out.notice("waiting", &waiting);
+            out.notice(&waiting);
             options.deadline = None;
             Database::open_with_options(path, options)
         }
         None => first,
     }?;
-    if let Some(n) = db.opened_past_damage()? {
-        opened_past_damage(&format!("commit {}", n.get()), out);
-    }
+    opened_past_damage(db.opened_past_damage()?, out);
     Ok(db)
 }
 /// Every read session the shell opens on a store, which tells as a writer's open does.
 fn read(path: &Path, options: ReadSessionOptions, out: Output) -> contextdb::Result<ReadSession> {
     let session = ReadSession::open_with_options(path, options)?;
-    if let Some(n) = session.opened_past_damage()? {
-        opened_past_damage(&format!("commit {}", n.get()), out);
-    }
+    opened_past_damage(session.opened_past_damage()?, out);
     Ok(session)
 }
-/// The notice of an open that dropped a damaged newest commit and stands on `before`.
-fn opened_past_damage(before: &str, out: Output) {
-    let said = "the newest saved commit was damaged on disk and dropped; the store opened on";
-    out.notice("opened_past_damage", &format!("{said} {before}"));
+/// The notice of an open that dropped a damaged newest commit for the commit before it.
+fn opened_past_damage(commit: Option<contextdb::TxId>, out: Output) {
+    if let Some(commit) = commit {
+        out.notice(&Notice::OpenedPastDamage { commit });
+    }
 }

@@ -9,7 +9,7 @@ ALTER TABLE t ADD d INTEGER DEFAULT -9223372036854775808;
 ALTER TABLE t ADD COLUMN e TEXT NOT NULL DEFAULT 'none';
 ALTER TABLE t ADD COLUMN too_large REAL DEFAULT 1e400;
 ----
-error: ParseError | parse error: the number 1e400 is out of range
+error: NumberOutOfRange | the number 1e400 is out of range
 
 SELECT id, a, b, c, d, e FROM t ORDER BY id;
 ----
@@ -35,15 +35,15 @@ id  (read 3, compared 0)
 # A column that may hold no NULL needs a default when the table has rows.
 ALTER TABLE t ADD COLUMN f TEXT NOT NULL;
 ----
-error: SchemaInvalid
+error: AddedNotNull
 
 ALTER TABLE t ADD COLUMN a TEXT;
 ----
-error: SchemaInvalid
+error: ColumnDeclaredTwice
 
 ALTER TABLE t ADD COLUMN k INTEGER PRIMARY KEY;
 ----
-error: SchemaInvalid
+error: AddedPrimaryKey
 
 ALTER TABLE nope ADD COLUMN a TEXT;
 ----
@@ -139,7 +139,7 @@ error: ColumnInIndex
 
 ALTER TABLE t RENAME COLUMN title TO e;
 ----
-error: SchemaInvalid
+error: ColumnExists
 
 ALTER TABLE t RENAME COLUMN nope TO other;
 ----
@@ -148,15 +148,15 @@ error: ColumnNotFound
 # A column of the primary key is neither dropped nor renamed.
 ALTER TABLE t DROP COLUMN id;
 ----
-error: SchemaInvalid
+error: ColumnInKey
 
 ALTER TABLE t DROP COLUMN id CASCADE;
 ----
-error: SchemaInvalid
+error: ColumnInKey
 
 ALTER TABLE t RENAME COLUMN id TO key;
 ----
-error: SchemaInvalid
+error: ColumnInKey
 
 SELECT id, title, c, e, slug FROM t ORDER BY id;
 ----
@@ -203,19 +203,19 @@ error: VectorPartitionKeyInUse
 
 ALTER TABLE docs ALTER COLUMN tenant SET DATA TYPE INTEGER;
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE docs ALTER COLUMN tenant SET NOT NULL;
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE docs ALTER COLUMN v SET PARTITION_KEY (id);
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE docs ALTER COLUMN loose SET PARTITION_KEY (tenant);
 ----
-error: ParseError
+error: UnexpectedWord
 
 # The limit on partitions is raised, and the next partition is then accepted.
 INSERT INTO docs (id, tenant, v) VALUES (1, 'north', [1.0, 0.0, 0.0]);
@@ -227,15 +227,15 @@ ALTER TABLE docs ALTER COLUMN v SET MAX_PARTITIONS 2;
 INSERT INTO docs (id, tenant, v) VALUES (2, 'south', [0.0, 1.0, 0.0]);
 ALTER TABLE docs ALTER COLUMN v SET MAX_PARTITIONS 0;
 ----
-error: InvalidVectorPartitionDeclaration
+error: InvalidVectorOption
 
 ALTER TABLE docs ALTER COLUMN v SET MAX_PARTITIONS -1;
 ----
-error: InvalidVectorPartitionDeclaration
+error: InvalidVectorOption
 
 ALTER TABLE docs ALTER COLUMN loose SET MAX_PARTITIONS 4;
 ----
-error: InvalidVectorPartitionDeclaration
+error: MaxPartitionsWithoutKey
 
 # The column's search mode is changed, and the next search runs in it. A column too small to
 # have an IVF has nothing for INDEXED to choose among, and INDEXED searches it as EXACT does.
@@ -297,28 +297,28 @@ docs | v | * | * | * | * | * | * | * | * | NULL | 100000 | NULL | NULL | NULL | 
 # A value CREATE TABLE refuses is refused here, and the declaration stays as it was.
 CREATE TABLE p0 (id INTEGER PRIMARY KEY, v VECTOR(2) PROBES 0);
 ----
-error: InvalidVectorPolicyDeclaration
+error: InvalidVectorOption
 
 ALTER TABLE docs ALTER COLUMN v SET INDEXING_THRESHOLD 0;
 ----
-error: InvalidVectorPolicyDeclaration
+error: InvalidVectorOption
 
 ALTER TABLE docs ALTER COLUMN v SET RANK_POLICY (JOIN results ON id, FORMULA '1.0', SORT_KEY s);
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE docs ALTER COLUMN v SET COMPACTION (CHANGE_PERCENT = 101);
 ----
-error: InvalidVectorPolicyDeclaration
+error: InvalidVectorOption
 
 # SEARCH and IVF tune what the lean index measures for itself: no version reads them.
 ALTER TABLE docs ALTER COLUMN v SET SEARCH DEFAULT;
 ----
-error: PlanError
+error: IndexOptionsNotSupported
 
 ALTER TABLE docs ALTER COLUMN v SET IVF (LISTS = 64, PROBES = 8);
 ----
-error: PlanError
+error: IndexOptionsNotSupported
 
 # A VECTOR column is added with its whole declaration. A row written before has no vector and
 # is in no search until it is given one.
@@ -355,15 +355,15 @@ error: VectorPartitionLimitExceeded
 # An added VECTOR column is refused what a declared one is.
 ALTER TABLE passages ADD COLUMN w VECTOR(2) NOT NULL;
 ----
-error: SchemaInvalid
+error: AddedNotNull
 
 ALTER TABLE passages ADD COLUMN w VECTOR(2) PARTITION_KEY (body);
 ----
-error: InvalidVectorPartitionDeclaration
+error: PartitionColumnNullable
 
 ALTER TABLE passages ADD COLUMN w VECTOR(0);
 ----
-error: InvalidVectorPolicyDeclaration
+error: InvalidVectorOption
 
 SELECT w FROM passages;
 ----
@@ -377,38 +377,38 @@ ALTER TABLE scratch SET RETAIN 7 DAYS;
 ALTER TABLE scratch SET RETAIN 24 HOURS SYNC SAFE;
 ALTER TABLE scratch SET SYNC PULL ONLY;
 ----
-error: SchemaInvalid
+error: SyncSafeWithoutDelivery
 
 ALTER TABLE scratch SET SYNC OFF;
 ----
-error: SchemaInvalid
+error: SyncSafeWithoutDelivery
 
 ALTER TABLE scratch SET SYNC PUSH ONLY;
 ALTER TABLE scratch DROP RETAIN;
 ALTER TABLE scratch SET SYNC PULL ONLY;
 ALTER TABLE scratch SET RETAIN 1 DAYS SYNC SAFE;
 ----
-error: SchemaInvalid
+error: SyncSafeWithoutDelivery
 
 ALTER TABLE scratch SET RETAIN 1 DAYS;
 ALTER TABLE scratch SET SYNC OFF;
 ALTER TABLE scratch SET SYNC TWO WAY;
 ALTER TABLE scratch SET RETAIN 24 HOURS SYNC SAFE PUSH ONLY;
 ----
-error: ParseError
+error: RetainNamesDirection
 
 # Which write wins, and how many versions are kept. Keeping only the current version is
 # refused, by every statement that could bring it about, on a table that sends its rows out
 # and keeps the first write.
 ALTER TABLE scratch SET HISTORY CURRENT ONLY;
 ----
-error: SchemaInvalid
+error: CurrentOnlyKeepsFirst
 
 ALTER TABLE scratch SET SYNC CONFLICT KEEP LATEST;
 ALTER TABLE scratch SET HISTORY CURRENT ONLY;
 ALTER TABLE scratch SET SYNC CONFLICT KEEP FIRST;
 ----
-error: SchemaInvalid
+error: CurrentOnlyKeepsFirst
 
 ALTER TABLE scratch SET HISTORY ALL;
 ALTER TABLE scratch SET SYNC CONFLICT KEEP FIRST;
@@ -416,11 +416,11 @@ ALTER TABLE scratch SET SYNC OFF;
 ALTER TABLE scratch SET HISTORY CURRENT ONLY;
 ALTER TABLE scratch SET SYNC TWO WAY;
 ----
-error: SchemaInvalid
+error: CurrentOnlyKeepsFirst
 
 ALTER TABLE scratch SET SYNC PUSH ONLY;
 ----
-error: SchemaInvalid
+error: CurrentOnlyKeepsFirst
 
 SELECT id, body FROM scratch;
 ----
@@ -431,11 +431,11 @@ id | body  (read 1, compared 0)
 CREATE TABLE ledger (id INTEGER PRIMARY KEY, body TEXT) IMMUTABLE SYNC OFF;
 ALTER TABLE ledger SET RETAIN 7 DAYS;
 ----
-error: SchemaInvalid
+error: ImmutableWithRetain
 
 ALTER TABLE ledger SET HISTORY CURRENT ONLY;
 ----
-error: SchemaInvalid
+error: ImmutableWithHistory
 
 ALTER TABLE ledger SET HISTORY ALL;
 
@@ -470,11 +470,11 @@ n  (read 3, compared 0)
 
 ALTER TABLE events SET MAINTAIN COUNT (connector_id);
 ----
-error: SchemaInvalid
+error: CountListNotIndexed
 
 ALTER TABLE events SET MAINTAIN COUNT (id);
 ----
-error: SchemaInvalid
+error: CountListIsUnique
 
 # A column named like a clause is still a column: it is added, renamed and dropped by its name.
 CREATE TABLE words (id INTEGER PRIMARY KEY, state TEXT, retain TEXT);
@@ -489,4 +489,4 @@ id | sync | history  (read 1, compared 0)
 
 ALTER TABLE passages ADD COLUMN w VECTOR(2) NOT NULL;
 ----
-error: SchemaInvalid
+error: AddedNotNull

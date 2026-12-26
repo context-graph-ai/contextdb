@@ -107,7 +107,7 @@ SELECT r.b_id, t.status FROM GRAPH_TABLE(
   edges MATCH (a)-[:DEPENDS_ON]->(b) COLUMNS (b.id AS b_id)
 ) AS r JOIN tasks t ON t.id = r.b_id;
 ----
-error: ParseError
+error: UnexpectedWord
 
 WITH start AS (SELECT id FROM tasks WHERE id = '00000000-0000-0000-0000-000000000001')
 SELECT e.target_id FROM start s JOIN edges e ON e.source_id = s.id WHERE e.edge_type = 'DEPENDS_ON';

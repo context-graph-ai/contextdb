@@ -32,7 +32,9 @@ use crate::settings::{DiskLimit, EventInlineLimit, EventRetentionAge, EventReten
 use crate::sql::ast::NamedDeclaration::Sink;
 use crate::store::{DELETE_BATCH_KEYS, DiskMeasurement, Retention};
 use crate::types::event::{Commit, CommitCause, PrincipalRef};
+use crate::types::excerpt;
 use crate::types::{Principal, SinkDecl};
+use crate::user_texts::DiskHelp;
 
 /// Writers and at most one job queue in arrival order. Each departing job lets one more join.
 #[derive(Default)]
@@ -421,11 +423,12 @@ impl Turn {
             };
             let waited = now.saturating_sub(*first.get_or_insert(now));
             let Some(left) = open.callback_wait.checked_sub(waited) else {
-                let waited = waited.as_millis();
-                let operation = format!("a write behind callback {callback} for {waited} ms");
                 taken.leave(mine);
                 this.1.notify_all();
-                return Err(Error::CallbackActive { operation });
+                return Err(Error::CallbackActive {
+                    callback: excerpt(callback),
+                    waited_ms: waited.as_millis() as u64,
+                });
             };
             taken = system::wait_at_most(&this.1, taken, left);
         }
@@ -743,11 +746,8 @@ impl OpenStore {
                 .sink_position(&sink.name, &mut self.quota.lease(0, "sink position")?)?
                 .is_some_and(|position| position.waiting > 0)
         {
-            return Err(Error::SchemaInvalid {
-                reason: format!(
-                    "sink '{}' has waiting deliveries and cannot change delivery kind",
-                    sink.name
-                ),
+            return Err(Error::SinkKindInUse {
+                sink: excerpt(&sink.name),
             });
         }
         Ok(())
@@ -927,8 +927,8 @@ impl OpenStore {
             .map(|next| self.quota.lowering(next))
             .transpose()?;
         let written = to_store(self, changes).map_err(|mut error| {
-            if let (Some(_), Error::DiskLimitExceeded { hint, .. }) = (&raised, &mut error) {
-                *hint = RAISE_REFUSED;
+            if let (Some(_), Error::DiskLimitExceeded { help, .. }) = (&raised, &mut error) {
+                *help = DiskHelp::RaiseFurther;
                 changes.missing_pages = None;
             }
             error
@@ -1135,11 +1135,6 @@ struct StoreCommit {
     commit: TxId,
     disk: Option<DiskMeasurement>,
 }
-
-/// The hint of a raised disk limit refused for room. The commit that saves the raise does not
-/// fit even under the higher limit, and no saved event is deleted to make it fit.
-pub(crate) const RAISE_REFUSED: &str =
-    "saving the higher disk limit needs more room than it gives; raise it further or remove data";
 
 /// A disk limit raised for this writer alone, under its turn, while the commit that saves the
 /// raise runs. When it is dropped, the raise is taken away, whether the commit went in or not.

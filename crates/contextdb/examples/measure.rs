@@ -1389,7 +1389,7 @@ fn main() -> Fallible<()> {
             sinks(count.parse()?, *slow == "1", events, seconds, folder)?;
         }
         ["spill", _] => spill(create(folder)?)?,
-        ["opens", size, _] => opens(contextdb::parse_size(size)? as u64, create(folder)?)?,
+        ["opens", size, _] => opens(contextdb::parse_size(size)?, create(folder)?)?,
         ["camera", rate, seconds, _] => {
             camera(rate.parse()?, seconds.parse()?, None, create(folder)?)?
         }

@@ -321,7 +321,11 @@ fn row_versions_refuses_a_wrong_key_values_past_the_memory_limit_and_a_hidden_ve
     let db = support::open(&folder);
     updated(&db, "plain", "SYNC OFF", 0);
     for (key, n) in [(vec![], 1), (vec![Value::Int64(1), Value::Int64(2)], 1)] {
-        let text = format!("{:?}", db.row_versions("plain", &key, 8).err());
+        let error = db.row_versions("plain", &key, 8).err().unwrap();
+        assert!(
+            matches!(&error, contextdb::Error::KeyValueCount { table, values } if table == "plain" && *values == n)
+        );
+        let text = error.message();
         assert!(
             text.contains("plain's key takes 1 value(s), in key order"),
             "{n}: {text}"

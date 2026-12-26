@@ -293,4 +293,4 @@ CREATE TABLE lax_tasks (
   project_id INTEGER REFERENCES gate_projects(id) ON STATE archived PROPAGATE SET invalidated
 ) STATE MACHINE (status: active -> [invalidated]);
 ----
-error: SchemaInvalid
+error: ImmutableState

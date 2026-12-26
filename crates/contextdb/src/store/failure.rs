@@ -3,7 +3,8 @@
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use crate::types::Error;
+use crate::types::{Damage, Error, excerpt};
+use crate::user_texts::DiskHelp;
 
 /// What a call into the storage library gives, before it is told as the engine tells it.
 pub(super) type Stored<T> = std::result::Result<T, Failed>;
@@ -11,6 +12,7 @@ pub(super) type Stored<T> = std::result::Result<T, Failed>;
 #[derive(Debug)]
 pub(super) enum Failed {
     Storage(redb::Error),
+    Damaged(Damage),
     Quota(Error),
 }
 macro_rules! storage_errors {
@@ -28,6 +30,11 @@ storage_errors!(
     redb::BackendError,
     io::Error
 );
+impl From<Damage> for Failed {
+    fn from(damage: Damage) -> Self {
+        Self::Damaged(damage)
+    }
+}
 impl From<Error> for Failed {
     fn from(error: Error) -> Self {
         Self::Quota(error)
@@ -59,28 +66,27 @@ pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Fa
                 return Error::DiskFull {
                     operation,
                     current_bytes,
-                    hint: "free space on this disk, then run the statement again",
                 };
             }
             Error::DiskLimitExceeded {
                 operation,
                 current_bytes,
                 limit_bytes,
-                hint: "raise or clear DISK_LIMIT, or let maintenance free pages",
+                help: DiskHelp::RaiseOrMaintain,
             }
         }
 
         Failed::Storage(redb::Error::Io(error))
-            if matches!(
-                error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                Some(Error::MemoryLimitExceeded { .. })
-            ) =>
+            if error.get_ref().is_some_and(|e| e.is::<Error>()) =>
         {
             *error.into_inner().unwrap().downcast::<Error>().unwrap()
         }
-        Failed::Storage(redb::Error::Corrupted(reason)) => Error::StoreCorrupted {
+        Failed::Damaged(reason) => Error::StoreCorrupted { path, reason },
+        Failed::Storage(redb::Error::Corrupted(said)) => Error::StoreCorrupted {
             path,
-            reason: crate::types::excerpt(reason),
+            reason: Damage::Storage {
+                said: excerpt(said),
+            },
         },
         // A read that came back short, or bytes the storage library does not know as its own,
         // are damage too.
@@ -92,18 +98,15 @@ pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Fa
         {
             Error::StoreCorrupted {
                 path,
-                reason: crate::types::excerpt(error),
+                reason: Damage::Storage {
+                    said: excerpt(error),
+                },
             }
         }
         Failed::Storage(other) => Error::StoreIo {
             operation,
             path,
-            reason: crate::types::excerpt(other),
+            reason: excerpt(other),
         },
     }
-}
-
-/// What a record that is not one the store wrote is told as: a failed check.
-pub(super) fn unsound() -> Failed {
-    redb::Error::Corrupted("a stored record is not one the store wrote".to_owned()).into()
 }

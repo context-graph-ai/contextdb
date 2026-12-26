@@ -198,7 +198,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     match db.seek_sink("early", Some(past)) {
         Err(Error::EventNotSaved {
             requested,
-            newest: Some(kept),
+            newest: kept,
         }) => {
             assert_eq!((requested, kept), (past, newest));
         }
@@ -363,7 +363,7 @@ fn an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under() {
         let sql = format!("CREATE EVENT TYPE {name} WHEN INSERT ON t");
         let refused = refusal(&db, &sql);
         assert!(
-            matches!(refused, Error::SchemaInvalid { .. }),
+            matches!(refused, Error::ReservedEventType { .. }),
             "{name}: {refused:?}"
         );
     }
@@ -397,9 +397,9 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
         "{refused:?}"
     );
     let dropped = refusal(&db, "DROP FUNCTION record_run");
-    let reason = "function 'record_run' is run by sink 'runner'; drop or replace the sink first";
+    let reason = "function 'record_run' is used by sink 'runner', so it was not dropped; drop sink 'runner' first";
     assert!(
-        matches!(&dropped, Error::SchemaInvalid { reason: r } if r == reason),
+        matches!(&dropped, Error::DeclarationStillUsed { .. }) && dropped.to_string() == reason,
         "{dropped:?}"
     );
     // The jobs are committed; the runs wait for delivery.
@@ -894,7 +894,7 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
     let reason = "route 'jobs_to_recorder' supplies table 'jobs' to function 'record', which \
                   reads a row of table 'other'";
     assert!(
-        matches!(&replaced, Error::SchemaInvalid { reason: r } if r == reason),
+        matches!(&replaced, Error::RouteFunctionTable { .. }) && replaced.to_string() == reason,
         "{replaced:?}"
     );
     assert_eq!(saved_events(&db), saved, "the replacement deleted nothing");
@@ -920,7 +920,7 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
     for drop in ["DROP SINK recorder", "DROP EVENT TYPE job_made"] {
         let refused = refusal(&db, drop);
         assert!(
-            matches!(&refused, Error::SchemaInvalid { reason } if reason.ends_with("drop the route first")),
+            matches!(&refused, Error::DeclarationStillUsed { .. } if refused.to_string().ends_with("drop route 'jobs_to_recorder' first")),
             "{drop}: {refused:?}"
         );
         assert_eq!(saved_events(&db), saved, "{drop} deleted nothing");
@@ -971,7 +971,7 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
     let narrowed = narrowed.expect("connect code that reads as an agent");
     db.finish_background_work().unwrap();
     assert!(
-        matches!(sink_state(&db,"second"), contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::SchemaInvalid{..}))
+        matches!(sink_state(&db,"second"), contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::GrantColumnType{..}))
     );
     assert_eq!(row_ids(&first.events), [1]);
     assert_eq!(sink_row(&db, "first")["waiting"], Value::Int64(0));
@@ -993,7 +993,9 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
             _: contextdb::CommitSource,
         ) -> contextdb::Result<()> {
             if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                return Err(Error::PlanError("flush refused".into()));
+                return Err(Error::Raised {
+                    message: "flush refused".into(),
+                });
             }
             Ok(())
         }
@@ -1024,7 +1026,7 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
         .unwrap();
     db.finish_background_work().unwrap();
     assert!(
-        matches!(sink_state(&db,"a"),contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::PlanError(msg) if msg=="flush refused"))
+        matches!(sink_state(&db,"a"),contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::Raised { message: msg } if msg.as_ref() =="flush refused"))
     );
     assert_eq!(row_ids(&seen), [1]);
     assert_eq!(sink_row(&db, "a")["waiting"], Value::Int64(1));

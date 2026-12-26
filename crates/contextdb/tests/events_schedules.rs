@@ -30,12 +30,16 @@ fn a_schedule_runs_its_callback_on_any_handle() {
             options.schedule("advance", move |save| {
                 save.execute("UPDATE ticks SET calls = calls + 1", &params! {})?;
                 if refusing.load(SeqCst) {
-                    return Err(Error::PlanError("callback refused".into()));
+                    return Err(Error::Raised {
+                        message: "callback refused".into(),
+                    });
                 }
                 Ok(())
             });
             options.schedule("other", |_| {
-                Err(Error::PlanError("not this schedule's TX".into()))
+                Err(Error::Raised {
+                    message: "not this schedule's TX".into(),
+                })
             });
             options
         };
@@ -338,7 +342,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         ),
         (
             "DROP SCHEDULE beat",
-            "schedule 'beat' is used by event type 'also_due'; drop or replace the event type first",
+            "schedule 'beat' is used by event type 'also_due', so it was not dropped; drop event type 'also_due' first",
         ),
         (
             "CREATE SCHEDULE beat EVERY '1 minute' EXECUTE CALLBACK advance",
@@ -364,10 +368,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
             continue;
         }
         let error = refusal(&db, sql);
-        assert!(
-            matches!(&error, Error::SchemaInvalid { reason: r } if r == reason),
-            "{sql}: {error:?}"
-        );
+        assert!(error.to_string() == reason, "{sql}: {error:?}");
     }
     // Either interval form serves both kinds; a schedule that saves ticks runs in whole seconds.
     let declared = now.load(SeqCst);
@@ -397,7 +398,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     let error = refusal(&db, "CREATE SCHEDULE half_beat EVERY '1500 milliseconds'");
     let whole = "a schedule without a callback runs in whole seconds: 1500 milliseconds";
     assert!(
-        matches!(&error, Error::PlanError(detail) if detail == whole),
+        matches!(&error, Error::ScheduleNotWholeSeconds { .. } if error.message() == whole),
         "{error:?}"
     );
     let names: Vec<_> = rows(&db, "SHOW SCHEDULES")
@@ -548,7 +549,11 @@ fn a_failed_run_can_age_out_before_the_next_open() {
     let path = folder("failed-run-ages-out");
     let now = Arc::new(AtomicU64::new(100));
     let mut options = clock_options(Arc::new(At(now.clone())));
-    options.schedule("advance", |_| Err(Error::PlanError("cannot run".into())));
+    options.schedule("advance", |_| {
+        Err(Error::Raised {
+            message: "cannot run".into(),
+        })
+    });
     let db = open_with(&path, options).unwrap();
     run(
         &db,

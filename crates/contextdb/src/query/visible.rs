@@ -10,6 +10,7 @@ use crate::memory::{Lease, PeakLease};
 use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
 use crate::store::Read;
+use crate::types::excerpt;
 use crate::types::{
     ColumnType, ContextId, Error, Principal, Result, ScopeLabel, Subject, Uuid, Value,
 };
@@ -156,8 +157,7 @@ impl<'a> Visible<'a> {
             .map_or(Ok(()), Err)
     }
 
-    /// The refusal of the first rule that keeps the reader from `row`, whose values are in
-    /// column order: its Context, then its label, then its grant.
+    /// Whether the reader may see a row whose values are in column order.
     pub(crate) fn sees<'v>(
         &mut self,
         read: &dyn Read,
@@ -167,6 +167,9 @@ impl<'a> Visible<'a> {
             .map(|refusal| refusal.is_none())
     }
 
+    /// The refusal of the first rule that keeps the reader from a row, whose values are in
+    /// column order: its Context, then its label, then its grant. It has the table's whole name,
+    /// under which refused writes are counted.
     fn refusal<'v>(
         &mut self,
         value: impl Fn(usize) -> Option<&'v Value>,
@@ -229,33 +232,37 @@ fn grant_table<'a>(
             table: table.name.clone(),
         });
     };
-    let invalid = |reason: String| Error::SchemaInvalid { reason };
     let protected = &table.meta.columns[*column].name;
-    let grants = catalog.table(from).ok_or_else(|| {
-        invalid(format!(
-            "ACL REFERENCES '{from}.{access}' on '{}.{protected}': grant table '{from}' does not exist",
-            table.name
-        ))
-    })?;
-    let column = |role: &str, name: &str, wanted: ColumnType| {
+    let grants = catalog
+        .table(from)
+        .ok_or_else(|| Error::GrantTableNotFound {
+            table: excerpt(&table.name),
+            column: excerpt(protected),
+            grants: excerpt(from),
+            access: excerpt(access),
+        })?;
+    let column = |name: &str, wanted: ColumnType| {
         let found = grants.meta.columns.iter().position(|c| c.name == name);
-        let at = found.ok_or_else(|| {
-            invalid(format!(
-                "ACL grant table '{from}' is missing {role} column '{name}' (expected {wanted})"
-            ))
+        let at = found.ok_or_else(|| Error::GrantColumnNotFound {
+            grants: excerpt(from),
+            column: excerpt(name),
+            wanted,
         })?;
         match grants.meta.columns[at].column_type {
             actual if actual == wanted => Ok(at),
-            actual => Err(invalid(format!(
-                "ACL grant table '{from}' {role} column '{name}' must be {wanted}, found {actual}"
-            ))),
+            actual => Err(Error::GrantColumnType {
+                grants: excerpt(from),
+                column: excerpt(name),
+                wanted,
+                actual,
+            }),
         }
     };
     Ok(Some(GrantTable {
         table: grants,
-        access_column: column("access ID", access, ColumnType::Uuid)?,
-        issuer_column: column("issuer", "issuer", ColumnType::Text)?,
-        subject_column: column("subject", "subject", ColumnType::Text)?,
+        access_column: column(access, ColumnType::Uuid)?,
+        issuer_column: column("issuer", ColumnType::Text)?,
+        subject_column: column("subject", ColumnType::Text)?,
         reader_issuer: issued.issuer(),
         reader_subject: issued.name(),
     }))

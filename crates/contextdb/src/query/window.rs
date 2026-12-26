@@ -74,21 +74,19 @@ fn numbered(expr: &mut Expr, found: &mut Option<Expr>) -> Result<()> {
     else {
         return try_inside_mut(expr, |inner| numbered(inner, found));
     };
-    let refused = |form: &str| {
-        let form = form.to_owned();
-        Err(Error::WindowFunctionNotSupported { form })
+    let refused = || {
+        let function = "ROW_NUMBER".to_owned();
+        Err(Error::WindowFunctionNotSupported { function })
     };
     let mut named = partition_by
         .iter()
         .chain(order_by.iter().map(|key| &key.expr));
     if !named.all(|expr| matches!(expr, Expr::Column(_))) {
-        return refused("a computed partition or order expression");
+        return refused();
     }
     let window = std::mem::replace(expr, made(Some(NUMBER), NUMBER).1);
     match found {
-        Some(first) if format!("{first:?}") != format!("{window:?}") => {
-            refused("several different windows in one SELECT")
-        }
+        Some(first) if format!("{first:?}") != format!("{window:?}") => refused(),
         _ => {
             *found = Some(window);
             Ok(())

@@ -13,9 +13,8 @@ use super::tally::{position, tuples};
 use super::{pack, seal};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
-use crate::sql::not_supported;
 use crate::store::{Cell, ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
-use crate::types::{Error, Result, Value};
+use crate::types::{Damage, Error, Result, Value};
 
 /// Derived column totals, reconstructed once at open and published only after a commit.
 /// This handle state is covered by the open's fixed 1 MiB allowance.
@@ -60,7 +59,7 @@ impl Totals {
 pub(super) fn plus(read: &dyn Read, count: u64, more: u64) -> Result<u64> {
     count
         .checked_add(more)
-        .ok_or_else(|| read.damaged("a count of the vector part is too large"))
+        .ok_or_else(|| read.damaged(Damage::VectorCount))
 }
 
 /// The totals of the columns a commit changed, to publish after the storage commit, and
@@ -230,20 +229,20 @@ fn apply_moves<S: AsRef<[u8]>>(
         let (table, column) = catalog.vector(moved.vector).expect("a staged column");
         let left = &mut touch(&mut touched, &*changes, column, tuple, &mut held)?.now;
         let fewer = left.live.checked_sub(1);
-        left.live = fewer.ok_or_else(|| changes.damaged(directory::SHORT))?;
+        left.live = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         let unindexed = VectorRecord::Pending(moved.vector, left.number, &moved.row);
         if directory::kept(&*changes, unindexed, |_| ())?.is_some() {
             changes.delete_vector(unindexed)?;
             left.pending_bytes = left
                 .pending_bytes
                 .checked_sub(seal::bytes(table.dimension(column).get(), &moved.row))
-                .ok_or_else(|| changes.damaged(directory::SHORT))?;
+                .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
             left.unindexed = left
                 .unindexed
                 .checked_sub(1)
-                .ok_or_else(|| changes.damaged(directory::SHORT))?;
+                .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
             let fewer = pending.checked_sub(1);
-            pending = fewer.ok_or_else(|| changes.damaged(directory::SHORT))?;
+            pending = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         } else {
             // The row leaves a sealed slot: every slot of its key sealed so far is stale. A
             // running build keeps the departure in force at its source view.
@@ -272,9 +271,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             let next = VectorNumber::NextPartition(moved.vector);
             // A number is never given twice, and a column has 4,294,967,296 of them.
             let number = plus(changes, changes.vector_number(next)?, count.made)?;
-            entered.number = u32::try_from(number).map_err(|_| {
-                not_supported("more than 4,294,967,296 partitions over the life of a VECTOR column")
-            })?;
+            entered.number = u32::try_from(number).map_err(|_| Error::PartitionNumbersUsedUp)?;
             (count.change, count.made) = (count.change + 1, count.made + 1);
         }
         let more = seal::bytes(table.dimension(column).get(), &moved.row);
@@ -314,7 +311,7 @@ fn apply_moves<S: AsRef<[u8]>>(
         entered.unindexed = entered
             .unindexed
             .checked_add(1)
-            .ok_or_else(|| changes.damaged(directory::SHORT))?;
+            .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         let unindexed = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
         changes.put_vector(unindexed, moved.slot.as_ref().to_vec())?;
         pending = plus(changes, pending, 1)?;
@@ -356,7 +353,7 @@ fn apply_moves<S: AsRef<[u8]>>(
         let now = changes
             .vector_number(partitions)?
             .checked_add_signed(count.change)
-            .ok_or_else(|| changes.damaged(directory::SHORT))?;
+            .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         changes.put_vector_number(partitions, now)?;
         if count.made == 0 {
             continue;
@@ -384,7 +381,7 @@ fn apply_moves<S: AsRef<[u8]>>(
         let total = total.or_insert_with(|| before.live(*vector));
         let left = total
             .checked_sub(partition.was.map_or(0, |was| was.live))
-            .ok_or_else(|| changes.damaged(directory::SHORT))?;
+            .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         *total = plus(changes, left, partition.now.live)?;
     }
     for ((vector, _), partition) in &touched {
@@ -509,7 +506,7 @@ fn slot_of(
         None => None,
     };
     let Value::Vector(numbers) = loaded.as_ref().unwrap_or(&values[at]) else {
-        return Err(base.damaged("a staged vector is not a vector"));
+        return Err(base.damaged(Damage::StagedVector));
     };
     let mut slot = vec![0; slot_len(numbers.len())];
     write_slot(numbers, &mut slot);
@@ -876,7 +873,7 @@ fn regroup(
                 if (from.block == block && from.slot > len)
                     || (end.block == block && end.slot > len)
                 {
-                    return Err(changes.damaged("a group's bounds exceed its block"));
+                    return Err(changes.damaged(Damage::GroupBounds));
                 }
                 for slot in
                     (lo as usize..hi as usize).filter(|at| !owned.key(*at).as_bytes().is_empty())

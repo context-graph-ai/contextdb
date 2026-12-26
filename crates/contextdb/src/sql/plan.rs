@@ -261,7 +261,7 @@ pub(crate) struct KeptPlans(pub(crate) Mutex<Kept>, Lease);
 impl KeptPlans {
     pub(crate) fn new(quota: &Quota, limit: Option<u64>) -> Result<Self> {
         let cap = crate::memory::statement_plan_cache_bytes(limit);
-        let held = quota.lease(cap, "statement plan cache needed to open the store")?;
+        let held = quota.lease(cap, "statement plan cache")?;
         Ok(Self(Mutex::new((Vec::with_capacity(PLANS_KEPT), 0)), held))
     }
 

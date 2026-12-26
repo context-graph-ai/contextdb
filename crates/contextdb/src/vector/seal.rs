@@ -1,7 +1,7 @@
 //! Sealing: moving the vectors on pending lists into blocks.
 
 use super::binary::{code_len, codes_of};
-use super::block::{self, BLOCK_BYTES, BROKEN, BlockReader, BlockWriter};
+use super::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
 use super::build::Work;
 use super::directory::{self, Partition};
 use super::ivf;
@@ -10,11 +10,7 @@ use super::slot::slot_len;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
-use crate::types::Result;
-
-/// What a store is told when a pending record is not of a row that has a vector in a
-/// partition of a VECTOR column, which [`super::track_unindexed`] keeps true of every one.
-const UNINDEXED: &str = "a pending record of the vector part is of no row with a vector";
+use crate::types::{Damage, Result};
 
 /// Find a partition whose waiting list has reached the declared limit. The scan does
 /// not need the writer's turn. Recheck it under the turn in seal.
@@ -104,7 +100,7 @@ pub(super) fn seal_partition(
                 return Ok(false);
             }
             if !super::slot::valid_slot(slot, dimension) {
-                return Err(changes.damaged(UNINDEXED));
+                return Err(changes.damaged(Damage::PendingVector));
             }
             held.room(&mut keys, most)?;
             held.grow((key.as_bytes().len() + slot.len()) as u64)?;
@@ -139,7 +135,7 @@ pub(super) fn seal_partition(
     let open = partition.blocks > partition.closed && partition.tail_room > 0;
     let mut block = match partition.blocks.checked_sub(1) {
         Some(last) if open => last,
-        Some(last) => block::next(last).ok_or_else(|| changes.damaged(BROKEN))?,
+        Some(last) => block::next(last).ok_or_else(|| changes.damaged(Damage::Block))?,
         None => 0,
     };
     let begun = |b: &[u8]| {
@@ -147,7 +143,7 @@ pub(super) fn seal_partition(
     };
     let (mut writer, mut left) = if open {
         let last = VectorRecord::Block(vector, number, block);
-        directory::kept(&*changes, last, begun)?.ok_or_else(|| changes.damaged(BROKEN))??
+        directory::kept(&*changes, last, begun)?.ok_or_else(|| changes.damaged(Damage::Block))??
     } else {
         BlockWriter::new(dimension, None, &keys)
     };
@@ -157,7 +153,7 @@ pub(super) fn seal_partition(
             if writer.len() > 0 {
                 put(changes, held, block, writer)?;
             }
-            block = block::next(block).ok_or_else(|| changes.damaged(BROKEN))?;
+            block = block::next(block).ok_or_else(|| changes.damaged(Damage::Block))?;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
         }
         writer.push_slot(key, slot);
@@ -176,14 +172,14 @@ pub(super) fn seal_partition(
     partition.pending_bytes = partition
         .pending_bytes
         .checked_sub(moved_bytes)
-        .ok_or_else(|| changes.damaged(directory::SHORT))?;
+        .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
     partition.unindexed = partition
         .unindexed
         .checked_sub(keys.len() as u32)
-        .ok_or_else(|| changes.damaged(directory::SHORT))?;
+        .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
     changes.put_vector(VectorRecord::Partition(vector, tuple), partition.encode())?;
     let left = remaining.checked_sub(sealed);
-    let left = left.ok_or_else(|| changes.damaged(directory::SHORT))?;
+    let left = left.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
     changes.put_vector_number(VectorNumber::Pending, left)?;
     Ok(sealed)
 }

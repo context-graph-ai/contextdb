@@ -13,7 +13,7 @@ CREATE INDEX by_tag ON notes (tag);
 CREATE INDEX by_tag ON tags (tag);
 DROP INDEX IF EXISTS by_tag;
 ----
-error: PlanError | plan error: index name "by_tag" is ambiguous: tables notes, tags; write ON <table>
+error: AmbiguousIndex | index name "by_tag" is ambiguous: tables notes, tags; usage: DROP INDEX [IF EXISTS] name [ON table]
 
 DROP INDEX by_tag ON notes;
 SELECT id FROM notes WHERE tag = 'a' ORDER BY id;
@@ -130,11 +130,11 @@ CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES pare
 INSERT INTO parents (id) VALUES (1);
 DROP TABLE parents;
 ----
-error: SchemaInvalid
+error: TableStillReferenced
 
 DROP TABLE IF EXISTS parents;
 ----
-error: SchemaInvalid
+error: TableStillReferenced
 
 SELECT id FROM parents;
 ----
@@ -155,15 +155,15 @@ CREATE TABLE edges (
 ) DAG('DEPENDS_ON');
 ALTER TABLE edges DROP COLUMN edge_type;
 ----
-error: SchemaInvalid
+error: ColumnOfEdges
 
 ALTER TABLE edges DROP COLUMN source_id CASCADE;
 ----
-error: SchemaInvalid
+error: ColumnOfEdges
 
 ALTER TABLE edges RENAME COLUMN target_id TO goal;
 ----
-error: SchemaInvalid
+error: ColumnOfEdges
 
 ALTER TABLE edges DROP COLUMN note;
 CREATE TABLE links (
@@ -182,13 +182,13 @@ id | source_id | target_id  (read 1, compared 0)
 
 SELECT a_id FROM GRAPH_TABLE(links MATCH (a)-[]->(b) COLUMNS (a.id AS a_id));
 ----
-error: PlanError | plan error: links holds no edges: a graph pattern needs a table with source_id UUID, target_id UUID and edge_type TEXT
+error: NotAnEdgeTable | links holds no edges: a graph pattern needs a table with source_id UUID, target_id UUID and edge_type TEXT
 
 CREATE TABLE plain_edges (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL);
 ALTER TABLE plain_edges RENAME COLUMN target_id TO goal;
 SELECT a_id FROM GRAPH_TABLE(plain_edges MATCH (a)-[]->(b) COLUMNS (a.id AS a_id));
 ----
-error: PlanError | plan error: plain_edges holds no edges: a graph pattern needs a table with source_id UUID, target_id UUID and edge_type TEXT
+error: NotAnEdgeTable | plain_edges holds no edges: a graph pattern needs a table with source_id UUID, target_id UUID and edge_type TEXT
 
 # What a rank policy reads is not dropped while the policy stands: the table it joins, the
 # index it joins through, and the columns its formula and its join name.

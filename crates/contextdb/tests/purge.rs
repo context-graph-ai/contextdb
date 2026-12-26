@@ -196,8 +196,7 @@ fn refused_standalone_declarations_leave_expired_events_saved() {
     );
     let invalid_alter = "ALTER TABLE ledger RENAME COLUMN note TO id";
     assert!(
-        matches!(refusal(&db, invalid_alter), Error::SchemaInvalid { reason }
-        if reason.contains("already has a column 'id'"))
+        matches!(refusal(&db, invalid_alter), Error::ColumnExists { column,.. } if column=="id")
     );
     assert_eq!(
         rows(&db, SAVED),
@@ -206,7 +205,7 @@ fn refused_standalone_declarations_leave_expired_events_saved() {
     );
     let invalid_function = "CREATE FUNCTION broken AS 'UPDATE nowhere SET note = NULL'";
     assert!(
-        matches!(refusal(&db, invalid_function), Error::TableNotFound(table) if table == "nowhere")
+        matches!(refusal(&db, invalid_function), Error::TableNotFound { name: table } if table == "nowhere")
     );
     assert_eq!(
         rows(&db, SAVED),
@@ -230,9 +229,7 @@ fn a_row_transaction_overtaken_by_ddl_leaves_expired_events_saved() {
     let before = rows(&db, SAVED);
     assert!(!before.is_empty());
     now.fetch_add(2 * 24 * 60 * 60, SeqCst);
-    assert!(
-        matches!(tx.commit(), Err(Error::SchemaInvalid { reason }) if reason.contains("while this transaction was open"))
-    );
+    assert!(matches!(tx.commit(), Err(Error::SchemaChanged)));
     assert_eq!(rows(&db, SAVED), before);
     assert_eq!(ids(&db, "SELECT id FROM ledger ORDER BY id"), [1]);
     run(&db, "INSERT INTO ledger VALUES (3, 'fresh')");
@@ -266,7 +263,7 @@ fn a_schema_transaction_refuses_to_remove_a_column_its_new_function_reads() {
         run(&tx, alter);
         let error = refusal(&tx, "CREATE SINK stale FUNCTION f");
         assert!(
-            matches!(error, Error::SchemaInvalid { .. }),
+            matches!(error, Error::FunctionCannotRun { .. }),
             "{alter}: {error:?}"
         );
         tx.rollback();

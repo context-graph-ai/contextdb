@@ -301,17 +301,21 @@ fn explain_prints_how_each_partition_is_searched() {
         run.stdout
     );
 
-    // A statement that reads no stored table is refused in one line; the session goes on.
+    // A statement that reads no stored table is refused with its usage; the session goes on.
     let other = ".explain SELECT 1\n";
     let next = "SELECT id FROM notes WHERE id = 5;\n";
     let run = run_read(&dir, &store, format!("{other}{next}"));
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     let refusals: Vec<&str> = run.stderr.lines().collect();
-    assert_eq!(refusals.len(), 1, "{}", run.stderr);
+    assert_eq!(refusals.len(), 2, "{}", run.stderr);
+    assert_eq!(
+        refusals[1],
+        "usage: EXPLAIN select | insert | update | delete"
+    );
     assert!(
         refusals[0].starts_with("Error: ")
             && refusals[0].contains(
-                "explaining this statement is not supported in this version of the library"
+                "EXPLAIN of this statement is not supported in this version of the library"
             ),
         "{}",
         run.stderr
@@ -375,21 +379,20 @@ INSERT INTO notes (id, tag) VALUES (1, 'a'), (2, 'b');
     assert_eq!(count.last().unwrap(), &["2"], "{}", asked.stdout);
 
     let help = run_read(&dir, &store, ".help\n");
-    let trigger_syntax = "CREATE TRIGGER <name> AFTER INSERT|UPDATE|DELETE [OR ...] \
-                          ON <table> FOR EACH ROW EXECUTE FUNCTION <f>();";
+    let trigger = run_read(&dir, &store, ".help create trigger\n").ok().stdout;
     assert!(
-        help.stdout
-            .lines()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|lines| lines
-                == [
-                    trigger_syntax,
-                    "  AFTER takes one change per trigger. Use separate triggers instead of OR."
-                ]),
-        "{}",
-        help.stdout
+        trigger.contains("CREATE TRIGGER name AFTER INSERT | UPDATE | DELETE ON table"),
+        "{trigger}"
     );
+    assert!(
+        trigger.contains("FOR EACH ROW EXECUTE FUNCTION function()"),
+        "{trigger}"
+    );
+    assert!(
+        trigger.contains("CREATE TRIGGER name ON table WHEN INSERT | UPDATE | DELETE"),
+        "{trigger}"
+    );
+    assert!(!trigger.contains("[OR ...]"), "{trigger}");
     assert!(
         help.stdout.lines().any(|line| line.starts_with(".explain")),
         "{}",

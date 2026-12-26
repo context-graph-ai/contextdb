@@ -155,8 +155,8 @@ at once, and a schedule wakes when due.
 Failure text can contain row values. Protect the store folder, including the file `jobs`
 that the shell reads. `PURGE` clears the text both there and in memory. A clean close
 removes the file. With no writer, `SHOW MAINTENANCE_JOBS` returns `JobsUnknown`.
-It also returns `JobsUnknown` with `program_running` true if the program is running
-but the shell cannot read its report. Use `SHOW SINKS` and `SHOW SCHEDULES` for the saved
+It returns `JobsNotWritten` if the program is running but the shell cannot read its
+report. Use `SHOW SINKS` and `SHOW SCHEDULES` for the saved
 positions and failure counts: with no report they give the `state` as `unknown`.
 
 From another program `SHOW SINKS`, `SHOW SCHEDULES` and `.events status` read the same report.
@@ -171,7 +171,9 @@ Rust 1.90 or newer; Linux and macOS. Licence: Apache-2.0. It is developed in the
 
 ## Statements
 
-Syntax reference: brackets mark optional clauses and names stand for your own identifiers.
+Syntax reference, the same list as the shell's `.help`: brackets mark optional clauses, `|` stands
+between two of which one is written, and names stand for your own identifiers. A statement in the
+shell or in a file ends at `;`. A refusal of how a statement is written shows its entry here.
 Vector options belong to the type and occur in the order shown, before column constraints:
 `embedding VECTOR(3) PARTITION_KEY (context_id) NOT NULL`. Put `RANK_POLICY` on the vector
 column searched with `USE RANK`. Either compaction percentage may stand alone, or both may
@@ -183,17 +185,18 @@ CREATE TABLE [IF NOT EXISTS] name (
   column type [PRIMARY KEY] [NOT NULL] [UNIQUE] [DEFAULT value] [IMMUTABLE]
          [REFERENCES table (column) [FOLLOWS PARENT PURGE]
             [ON STATE state PROPAGATE SET state [MAX DEPTH n] [ABORT ON FAILURE]]]
-         [EXPIRES]  -- one TIMESTAMP column; acts only with RETAIN
+         [EXPIRES]                                               -- one TIMESTAMP column, with RETAIN
          [CONTEXT_ID]
          [SCOPE_LABEL ('label', ...) | SCOPE_LABEL_READ ('label', ...) WRITE ('label', ...)]
          [ACL REFERENCES table (column)] [NOT IN EVENTS],
-  column VECTOR(n) [WITH (quantization = 'F32' | 'SQ8')]             -- F32 when left out
-                   [PARTITION_KEY (column, ...) [MAX_PARTITIONS m]]  -- m is 256 when left out
-                   [SEARCH_MODE AUTO | EXACT | INDEXED]
-                   [INDEXING_THRESHOLD a]                                 -- a is 100000 when left out
-                   [COMPACTION NONE | COMPACTION (CHANGE_PERCENT = c, TOMBSTONE_PERCENT = t)]
-                   [NOT NULL] [DEFAULT value] [IMMUTABLE] [NOT IN EVENTS]
-                   [RANK_POLICY (JOIN table ON column, FORMULA 'formula', SORT_KEY name)],
+  column VECTOR(n) [WITH (quantization = 'F32' | 'SQ8')]         -- F32 when left out
+         [PARTITION_KEY (column, ...) [MAX_PARTITIONS m]]        -- 256
+         [SEARCH_MODE AUTO | EXACT | INDEXED]                    -- AUTO
+         [INDEXING_THRESHOLD a]                                  -- 100000
+         [PROBES p]                                              -- measured by the index
+         [COMPACTION NONE | (CHANGE_PERCENT = c, TOMBSTONE_PERCENT = t)]     -- 20 and 10
+         [NOT NULL] [DEFAULT value] [IMMUTABLE] [NOT IN EVENTS]
+         [RANK_POLICY (JOIN table ON column, FORMULA 'formula', SORT_KEY name)],
   ...,
   [PRIMARY KEY (column, ...)],
   [UNIQUE (column, ...)],
@@ -207,80 +210,105 @@ CREATE TABLE [IF NOT EXISTS] name (
   [PROPAGATE ON STATE state EXCLUDE VECTOR]
   [RETAIN n SECONDS | MINUTES | HOURS | DAYS [SYNC SAFE]]
   [HISTORY ALL | CURRENT ONLY]
-  [SYNC OFF | PUSH ONLY | PULL ONLY | TWO WAY]
-  [SYNC CONFLICT KEEP FIRST | KEEP LATEST]
   [MAINTAIN COUNT (column, ...) [, (column, ...)] | ALL PREFIXES | NONE]
-  [DELIVERY MANIFEST OVER table, ...]
-  [EDGE DISCARD NEVER | AFTER OUTCOME | ALWAYS];
-CREATE INDEX name ON table (column [ASC | DESC], ...);
-CREATE INDEX name ON table ((column -> 'key'));
-ALTER TABLE table ADD [COLUMN] column type ... [NOT IN EVENTS];
-ALTER TABLE table DROP [COLUMN] column [RESTRICT | CASCADE];
-ALTER TABLE table RENAME COLUMN column TO column;
+  [SYNC OFF | PUSH ONLY | PULL ONLY | TWO WAY]                   -- this and the next three are kept
+  [SYNC CONFLICT KEEP FIRST | KEEP LATEST]                       -- in the declaration; nothing acts
+  [DELIVERY MANIFEST OVER table, ...]                            -- on them in this version
+  [EDGE DISCARD NEVER | AFTER OUTCOME | ALWAYS]
+ALTER TABLE table ADD [COLUMN] column type ...
+ALTER TABLE table DROP [COLUMN] column [RESTRICT | CASCADE]
+ALTER TABLE table RENAME COLUMN column TO column
 ALTER TABLE table SET RETAIN ... | SET HISTORY ... | SET SYNC ... | SET SYNC CONFLICT ...
-                      | SET MAINTAIN COUNT ...;
-ALTER TABLE table DROP RETAIN;
-ALTER TABLE table ALTER COLUMN column SET MAX_PARTITIONS m | SET SEARCH_MODE mode
-  | SET INDEXING_THRESHOLD a | SET INDEXING_THRESHOLD DEFAULT
-  | SET COMPACTION NONE | SET COMPACTION (CHANGE_PERCENT = c, TOMBSTONE_PERCENT = t)
-  | SET COMPACTION DEFAULT;
-DROP TABLE [IF EXISTS] table;
-DROP INDEX [IF EXISTS] name ON table;
-INSERT INTO table (column, ...) VALUES (value, ...), (value, ...)
+  | SET MAINTAIN COUNT ... | SET MAINTAIN COUNT DEFAULT
+ALTER TABLE table DROP RETAIN
+ALTER TABLE table ALTER COLUMN vector_column SET MAX_PARTITIONS m
+  | SET SEARCH_MODE AUTO | EXACT | INDEXED
+  | SET INDEXING_THRESHOLD a | DEFAULT
+  | SET PROBES p | DEFAULT
+  | SET COMPACTION NONE | (CHANGE_PERCENT = c, TOMBSTONE_PERCENT = t) | DEFAULT
+DROP TABLE [IF EXISTS] table
+CREATE INDEX name ON table (column [ASC | DESC], ...)
+CREATE INDEX name ON table ((column -> 'key' [-> 'key' ...]))
+DROP INDEX [IF EXISTS] name [ON table]
+SELECT [DISTINCT] expression [AS name], ... | *
+  [FROM source [[INNER | LEFT] JOIN source ON condition | CROSS JOIN source] ...]
+  [WHERE condition] [GROUP BY expression, ...] [HAVING condition] [UNION [ALL] SELECT ...]
+  [ORDER BY expression [ASC | DESC], ...] [LIMIT n] [OFFSET m]
+SELECT column, ... | * FROM table [WHERE condition] ORDER BY column <=> [0.1, 0.2, ...]
+  [USE VECTOR AUTO | EXACT | INDEXED] [USE RANK name] [LIMIT n] [OFFSET m]    -- USE RANK needs a LIMIT
+SELECT ... FROM GRAPH_TABLE (edge_table MATCH (a)-[:TYPE]->{1,n}(b) [WHERE condition]
+  COLUMNS (a.id AS name, b.id AS name, depth AS name))
+WITH name AS (select), ... SELECT ...
+INSERT INTO table [(column, ...)] VALUES (value, ...), ...
   [ON CONFLICT (column, ...) DO UPDATE SET column = value, ...
-   | ON CONFLICT [(column, ...)] DO NOTHING];
-UPDATE table SET column = value, ... [WHERE condition];
-DELETE FROM table [WHERE condition];
-PURGE FROM table [WHERE condition], ...;
-[WITH name AS (select), ...]
-SELECT [DISTINCT] expression [AS name], ... | * [FROM table [alias]
-    [[INNER | LEFT] JOIN table [alias] ON condition | CROSS JOIN table [alias]] ...]
-  [WHERE condition] [GROUP BY expression, ...] [HAVING condition]
-  [UNION [ALL] SELECT ...]
-  [ORDER BY expression [ASC | DESC], ...] [LIMIT n] [OFFSET m];
-SELECT ... FROM GRAPH_TABLE(edge_table MATCH (a)-[:TYPE]->{1,n}(b) [WHERE condition]
-  COLUMNS (a.id AS name, b.id AS name, depth AS name));
-SELECT column, ... | * FROM table [WHERE condition]
-  ORDER BY column <=> vector [USE VECTOR AUTO | EXACT | INDEXED] [USE RANK name] [LIMIT k] [OFFSET m];
-                                                           -- USE RANK needs a LIMIT
-EXPLAIN select | insert | update | delete;
-SET MEMORY_LIMIT 512M;   SET MEMORY_LIMIT UNLIMITED;   SHOW MEMORY_LIMIT;
-SET DISK_LIMIT 1G;       SET DISK_LIMIT UNLIMITED;     SHOW DISK_LIMIT;
-SHOW VECTOR_INDEXES;
-SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
-SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
-SHOW EVENTS [WHERE condition] [LIMIT count [OFFSET start]];
-SHOW SINKS;   SHOW SCHEDULES;   SHOW STORE_ID;   SHOW MAINTENANCE_JOBS;   VACUUM;
-SET EVENT_RETENTION_SIZE size | UNLIMITED;
-SET EVENT_RETENTION_AGE 'duration' | UNLIMITED;
-SET CASCADE_DEPTH_LIMIT count;
-SET EVENT_INLINE_LIMIT size | UNLIMITED;
-REGENERATE STORE_ID;
-SET STATEMENT_STATISTICS_LIMIT count;
-CREATE TRIGGER name ON table WHEN INSERT | UPDATE | DELETE [INCLUDING SYNC];
-CREATE TRIGGER name AFTER INSERT | UPDATE | DELETE ON table FOR EACH ROW EXECUTE FUNCTION function();
-CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete';
-DROP FUNCTION [IF EXISTS] name;
-SHOW FUNCTIONS;
-CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table [INCLUDE (column, ...)];
-CREATE EVENT TYPE name WHEN PURGE ON table;
-CREATE EVENT TYPE name WHEN SCHEDULE schedule [MISSED | SUSPENDED];
-CREATE EVENT TYPE name WHEN SINK sink SUSPENDED;
+   | ON CONFLICT [(column, ...)] DO NOTHING]
+UPDATE table SET column = value, ... [WHERE condition]
+DELETE FROM table [WHERE condition]
+PURGE FROM table [WHERE condition], ...
+EXPLAIN select | insert | update | delete
+CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete'
+DROP FUNCTION [IF EXISTS] name
+CREATE TRIGGER name AFTER INSERT | UPDATE | DELETE ON table
+  FOR EACH ROW EXECUTE FUNCTION function()
+CREATE TRIGGER name ON table WHEN INSERT | UPDATE | DELETE
+  [INCLUDING SYNC]                                               -- kept; nothing acts on it in this version
+DROP TRIGGER [IF EXISTS] name [ON table]
+CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table [INCLUDE (column, ...)]
+CREATE EVENT TYPE name WHEN PURGE ON table
+CREATE EVENT TYPE name WHEN SCHEDULE schedule [MISSED | SUSPENDED]
+CREATE EVENT TYPE name WHEN SINK sink SUSPENDED
+DROP EVENT TYPE [IF EXISTS] name
 CREATE [OR REPLACE] SINK name [TYPE callback | FUNCTION function]
-  [MAX_WAITING_BYTES size] [OVERFLOW_POLICY 'drop-oldest' | 'refuse-writes'] [SUSPEND_AFTER_FAILURES n];
-ALTER SINK name SKIP EVENT 'commit.index' [ROUTE route];
-ALTER SINK name RESUME;
-CREATE ROUTE name EVENT event_type TO sink [WHERE column IN (value, ...)];
-CREATE SCHEDULE name EVERY n SECONDS | 'duration';
-CREATE SCHEDULE name EVERY n SECONDS | 'duration' EXECUTE CALLBACK callback
-  [MISSED_TICK_POLICY 'skip' | 'catch-up' ALL | 'catch-up' LAST n | 'catch-up' WITHIN n SECONDS
-   | 'catch-up' LAST n WITHIN n SECONDS | 'fail-and-audit'] [SUSPEND_AFTER_FAILURES n];
-ALTER SCHEDULE name RESUME;
-DROP TRIGGER [IF EXISTS] name [ON table];
-DROP ROUTE [IF EXISTS] name;
-DROP SINK [IF EXISTS] name;
-DROP EVENT TYPE [IF EXISTS] name;
-DROP SCHEDULE [IF EXISTS] name;
+  [MAX_WAITING_BYTES size] [OVERFLOW_POLICY 'drop-oldest' | 'refuse-writes'] [SUSPEND_AFTER_FAILURES n]
+ALTER SINK name SKIP EVENT 'commit.index' [ROUTE route]
+ALTER SINK name RESUME
+DROP SINK [IF EXISTS] name
+CREATE ROUTE name EVENT event_type TO sink [WHERE column IN ('text', ...)]
+DROP ROUTE [IF EXISTS] name
+CREATE SCHEDULE name EVERY n SECONDS | 'duration'
+  [EXECUTE CALLBACK callback
+   [MISSED_TICK_POLICY 'skip' | 'catch-up' ALL | 'catch-up' LAST n | 'catch-up' WITHIN n SECONDS
+    | 'catch-up' LAST n WITHIN n SECONDS | 'fail-and-audit'] [SUSPEND_AFTER_FAILURES n]]
+ALTER SCHEDULE name RESUME
+DROP SCHEDULE [IF EXISTS] name
+SET MEMORY_LIMIT size | UNLIMITED | DEFAULT
+SHOW MEMORY_LIMIT
+SET DISK_LIMIT size | UNLIMITED
+SHOW DISK_LIMIT
+SET STORAGE_COMPACTION START_RATIO share | DEFAULT
+SHOW STORAGE_COMPACTION [START_RATIO]
+SET STORAGE_COMPACTION STOP_RATIO share | DEFAULT
+SHOW STORAGE_COMPACTION [STOP_RATIO]
+SET STORAGE_COMPACTION MIN_INTERVAL 'duration' | DEFAULT
+SHOW STORAGE_COMPACTION [MIN_INTERVAL]
+SET UNINDEXED_VECTOR_LIMIT count | DEFAULT
+SHOW UNINDEXED_VECTOR_LIMIT
+SET MAINTENANCE_POLL_INTERVAL 'duration' | DEFAULT
+SHOW MAINTENANCE_POLL_INTERVAL
+SET EVENT_RETENTION_SIZE size | UNLIMITED | DEFAULT
+SHOW EVENT_RETENTION_SIZE
+SET EVENT_RETENTION_AGE 'duration' | UNLIMITED | DEFAULT
+SHOW EVENT_RETENTION_AGE
+SET EVENT_INLINE_LIMIT size | UNLIMITED | DEFAULT
+SHOW EVENT_INLINE_LIMIT
+SET CASCADE_DEPTH_LIMIT count | DEFAULT
+SHOW CASCADE_DEPTH_LIMIT
+SET STATEMENT_STATISTICS_LIMIT count | DEFAULT
+SHOW STATEMENT_STATISTICS_LIMIT
+SHOW VECTOR_INDEXES
+SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT n [OFFSET m]]
+SHOW EVENTS [WHERE condition] [LIMIT n [OFFSET m]]
+SHOW SINKS
+SHOW FUNCTIONS
+SHOW SCHEDULES
+SHOW MAINTENANCE_JOBS
+VACUUM
+SHOW CONTENT_SIZE
+SHOW STATEMENT_STATISTICS [LIMIT n [OFFSET m]]
+RESET STATEMENT_STATISTICS
+SHOW READ_CACHE_SHARE
+SHOW STORE_ID
+REGENERATE STORE_ID
 ```
 
 - The unit behind `RETAIN`, `EVERY n` and `WITHIN n` is taken without its S too: `RETAIN 1 DAY`,
@@ -300,13 +328,15 @@ DROP SCHEDULE [IF EXISTS] name;
   so `5` equals `5.0`, and sort as Postgres `jsonb` sorts them: null, string, number, boolean,
   array, object; an array or an object by its size first; an object's keys shorter first, then
   by their bytes. `<` and `>` between JSON values are refused. A statement nests at most 64
-  levels of parentheses, `NOT`, unary minus and subqueries; one deeper is a `ParseError`.
+  levels of parentheses, `NOT`, unary minus and subqueries; one deeper is refused with
+  `NestingTooDeep`.
   An index over a field, `CREATE INDEX name ON table ((column -> 'key'))`, answers a condition on
   that field and follows the rows it indexes.
 - `x IN (a, b, ...)` and `x NOT IN (a, b, ...)` test a value against a list, and
   `(x, y) IN ((a, b), (c, d), ...)` tests several columns at once, both as standard SQL has
   them. `x IN (SELECT ...)` and `(SELECT ...)` as one value take a subquery that does not read
-  the outer row; one that does, and `EXISTS`, are refused (`SubqueryNotSupported`).
+  the outer row; one that does, and `EXISTS`, are refused (`CorrelatedSubqueryNotSupported`,
+  `ExistsNotSupported`).
 - `SELECT` takes `COUNT(*)`, `COUNT(column)`, `SUM`, `MIN`, `MAX` and `AVG`, with `GROUP BY` and
   `HAVING`, `DISTINCT`, and `AS` to name a column of the result. `ORDER BY` takes any
   expression of the select list or the table; `LIMIT` and `OFFSET` take a number or a `$name`.
@@ -325,7 +355,7 @@ DROP SCHEDULE [IF EXISTS] name;
   a function by its name (`ROW_NUMBER()` is `row_number`, `COUNT(*)` is `count`), and a
   subquery that gives one item by that item (`SELECT *` gives `?column?`). A bare `ORDER BY` name that the select list gives is that output column; one that
   two different items give, as in `SELECT t.id, id FROM t ORDER BY id`, is refused as ambiguous
-  (`PlanError`), where Postgres answers. The same `SELECT` item written twice in `GROUP BY`, `DISTINCT` or `ORDER BY` is one expression.
+  (`AmbiguousOrderBy`), where Postgres answers. The same `SELECT` item written twice in `GROUP BY`, `DISTINCT` or `ORDER BY` is one expression.
 - **A whole number and a REAL** are compared by exact value, not as two doubles: a stored
   9007199254740992.0 is not equal to 9007199254740993, which Postgres calls equal. The two differ only
   past 2^53, and equality stays transitive across `UNION`, `GROUP BY` and `DISTINCT`.
@@ -377,7 +407,7 @@ than `ROW_NUMBER`, `CREATE PROCEDURE`, `CREATE UNIQUE INDEX`
 Most are refused by name; this is the sentence the refusal prints:
 
 ```text
-plan error: INSERT ... SELECT is not supported in this version of the library
+INSERT ... SELECT is not supported in this version of the library
 ```
 
 ## Column types
@@ -423,7 +453,7 @@ CREATE TABLE chunks (
   made of the number of the transaction that wrote the row and a count within it, which is not a
   column and which no statement can name. A key, a `UNIQUE` rule or an index has a limit on the
   columns it may name, and a row key a limit on its length; a declaration or a write past
-  either is refused (`SchemaInvalid`, `KeyTooLong`). An index entry is never refused for a long
+  either is refused (`IndexTooWide`, `KeyTooLong`). An index entry is never refused for a long
   value: it keeps the first 256 bytes of a long text and a digest of the whole, and a read checks the
   row, so no answer changes.
 - **References.** `REFERENCES parent(column)` on a column, or `FOREIGN KEY (a, b) REFERENCES
@@ -513,7 +543,7 @@ Error: column type mismatch: people.born expected INTEGER, got Text
 contextdb> INSERT INTO people (id) VALUES (4);
 Error: column people.name is NOT NULL
 contextdb> INSERT INTO people (id, name, name) VALUES (5, 'c', 'd');
-Error: plan error: name is named twice as a column people is written in
+Error: name is named twice as a column people is written in
 ```
 
 `INSERT ... ON CONFLICT (columns) DO UPDATE SET ...` requires the columns of the primary key
@@ -543,7 +573,7 @@ writes nothing and ends the transaction.
 
 A refused growth writes nothing and leaves the store usable; a failed write or sync, or a write to
 the file that panicked part way, makes the handle refuse every call that reads or writes the store (the
-panic with `StoreCorrupted`, "a commit did not finish; reopen the store to recover"), and after
+panic with `CommitNotFinished`), and after
 closing and reopening, the store shows the state before or after that commit.
 
 Two open transactions that take the same key, the same `UNIQUE` value, or change the same row do
@@ -664,8 +694,8 @@ counts, and opening again without the later one puts the earlier one's text back
 that no definition names stays in the store.
 
 Everything new or replaced is saved in one commit; when nothing is, no commit is made. A refused
-statement refuses the open with `SchemaInvalid`, whose reason begins `<name>, line <n>: `, or with
-`ParseError` for text that does not read. A refusal for memory, for the disk or by a cancel is its
+statement refuses the open with `DefinitionLineRefused`, which holds the name, the line and the
+statement's own error, and text that does not read with `DefinitionRefused`. A refusal for memory, for the disk or by a cancel is its
 own kind. None of the declarations and none of their events is then saved, and a store this open
 would have created is not left behind; with `Create::Fresh`, the store that was there stays. The
 definitions are checked in full before the writer's turn is taken, so a refused one deletes no
@@ -779,7 +809,7 @@ while the code runs, the sink waits for the answer and then discards it. If a sa
 room, the engine keeps the answer and tries to save it again. The shell connects no code.
 
 `DROP SINK` runs only as a statement of its own. Like `PURGE`, it returns
-`RequiresStandaloneExecution` inside a transaction or a trigger's save and `CallbackReentry`
+`RequiresStandaloneExecution` inside a transaction or a trigger's save and `StatementInSink`
 inside a sink's code. It removes the sink's
 place and pending deliveries in its own commit, and disconnects its code, so its function may
 then be dropped, and a sink declared again under the name starts at the next event saved for it
@@ -834,7 +864,8 @@ a positive count. Setting changes require an admin and save a `setting.set` even
 
 `seek_sink(name, Some(event_id))` sends a sink back or forward to hand it its
 events from that one on, and `seek_sink(name, None)` from the oldest kept; a place before the
-oldest event kept is refused with `HistoryTrimmed`, one past the newest with `EventNotSaved`.
+oldest event kept is refused with `HistoryTrimmed`, one past the newest with
+`EventNotSaved`, and any place in an empty log with `LogEmpty`.
 `SHOW SINKS` prints, for each declared sink, `name`, `type` (`callback` or `function`),
 `connected` (false for a function sink, NULL without live connection data),
 `next_event`, `waiting` (the deliveries it is still
@@ -855,18 +886,18 @@ Rust `SinkMetrics` reports `waiting_bytes`, `missed_deliveries`, `missed_before`
 `blocked_on_event` with the same meanings. Its in-memory `entries_examined` diagnostic resets
 for the sink after a successful `seek_sink` and on reopen. Failed seeks and `ALTER SINK SKIP EVENT`
 preserve it.
-`CREATE EVENT TYPE` returns `SchemaInvalid` for the reserved name `commit` and names beginning
+`CREATE EVENT TYPE` returns `ReservedEventType` for the reserved name `commit` and names beginning
 with `setting.`, `schema.`, `row.`, `sink.`, `schedule.` or `access.`.
 <!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, vacuum_inside_a_sink_does_not_wait_for_the_call, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_job_finishes, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all, skip_and_resume_advance_a_suspended_sink -->
 
 
 `DROP TRIGGER`, `DROP ROUTE`, `DROP SINK`, `DROP EVENT TYPE` and `DROP SCHEDULE` accept
 `IF EXISTS`; `DROP TRIGGER ... ON table` checks that the trigger belongs to that table. A sink a
-route sends to, or an event type a route sends, is refused with `SchemaInvalid` (`sink 's' is the
-target of route 'r'; drop the route first`) until the route is dropped, and the refusal deletes
+route sends to, or an event type a route sends, is refused with `DeclarationStillUsed` (`sink 's' is
+used by route 'r', so it was not dropped; drop route 'r' first`) until the route is dropped, and the refusal deletes
 no saved event for room, also when it comes at the commit of a transaction that another write
 overtook with a new route. A schedule an event type uses is refused the same way (`schedule 'b'
-is used by event type 'e'; drop or replace the event type first`). Dropping an event type leaves
+is used by event type 'e', so it was not dropped; drop event type 'e' first`). Dropping an event type leaves
 the events it saved in the log. A schedule declared
 again under the same name replaces its declaration and resets its first due time.
 <!-- enforced by: declared_events_and_a_create_tables_table_are_read_from_the_store, every_script_gives_its_expected_output -->
@@ -986,7 +1017,7 @@ same change set the trigger callbacks prepared and may refuse it before final va
 `ChangeSet::is_empty()` inspects that set; its storage mutators stay private. `commit_failed`
 receives the original refusal. `after_commit` runs after the disk confirms and the commit lock
 is released; a notification panic cannot turn durable success into a refusal. Hooks cannot
-reenter the same database: its calls return `CallbackReentry`. `on_open` and `on_close`
+reenter the same database: its calls return `ControlInCallback`. `on_open` and `on_close`
 follow the shared open's lifetime: `on_close` runs once, when the last handle lets the store
 go, and a drop ignores its result. `on_query`, `post_query` and `on_ddl`
 observe submitted statements; the declaration hook takes their SQL text. `plugin_health()`
@@ -1128,7 +1159,7 @@ db.connect_sink("understand", None, move |db, event, response| {
 ```
 - **contextdb sets no time limit.** Put one on your own call, and say `failure` when it has passed.
 - **The code uses the database as any program does,** with every statement and call. While it is being called, five are refused on its thread with
-  `CallbackReentry`: `PURGE`, `DROP SINK`, `ALTER SINK .. SKIP EVENT`, `REGENERATE STORE_ID` and `Database::seek_sink`.
+  `StatementInSink`: `PURGE`, `DROP SINK`, `ALTER SINK .. SKIP EVENT`, `REGENERATE STORE_ID` and `Database::seek_sink`.
 - **Code that never comes back** holds up its own sink alone. `ALTER SINK embed SKIP EVENT '812.0'` passes over the event, and the sink goes on; so do
   `seek_sink`, new code for the sink, and `DROP SINK` with `CREATE SINK`. The old code runs on beside the new, and its response counts for nothing.
 - **Do slow work with no transaction open.** Read, ask the model, then begin the transaction that saves, with the guard in it.
@@ -1188,8 +1219,8 @@ A table opts in by declaring a column:
   `Principal::of(Subject::id("service", "billing")?)` matches `('service', 'billing')`. A
   principal made with `Principal::delegated` is matched by its actor, not by whom it acts for.
   A grant table that is missing or lacks one of those three columns, or has one of the wrong
-  type, refuses a handle that needs grants with `SchemaInvalid` naming the first flaw, for reads
-  and writes alike. A handle that declares no principal (`None`), no Contexts and no labels skips
+  type, refuses a handle that needs grants (`GrantTableNotFound`, `GrantColumnNotFound`,
+  `GrantColumnType`), for reads and writes alike. A handle that declares no principal (`None`), no Contexts and no labels skips
   grants. A handle that declares Contexts or labels needs a principal with an issuer and a name:
   with `None` it is refused with `PrincipalRequired`. `Some(Principal::HOST)` has neither, so it
   is refused the same way, with or without Contexts or labels.
@@ -1323,11 +1354,12 @@ contextdb> SELECT id, owner FROM docs;
 contextdb> ALTER TABLE docs RENAME COLUMN title TO heading;
 ok (rows_affected=0)
 contextdb> ALTER TABLE docs RENAME COLUMN id TO ident;
-Error: schema invalid: column 'docs.id' is in the PRIMARY KEY, which stays as the table declared it, so it is neither dropped nor renamed
+Error: column 'docs.id' is in the PRIMARY KEY, which stays as the table declared it, so it is neither dropped nor renamed
 contextdb> CREATE INDEX docs_by_heading ON docs (heading);
 ok (rows_affected=0)
 contextdb> ALTER TABLE docs DROP COLUMN heading;
-Error: column docs.heading is used by the index docs_by_heading; drop the index first, or write CASCADE
+Error: column docs.heading is used by the index docs_by_heading
+help:  drop the index first, or write CASCADE
 contextdb> ALTER TABLE docs DROP COLUMN heading CASCADE;
 +-----------------+
 | dropped_indexes |
@@ -1336,7 +1368,8 @@ contextdb> ALTER TABLE docs DROP COLUMN heading CASCADE;
 +-----------------+
 (1 row)
 contextdb> DROP TABLE docs;
-Error: schema invalid: table 'docs' is referenced by table 'chunks', so it was not dropped; drop that table first
+Error: table 'docs' is referenced by table 'chunks', so it was not dropped
+help:  drop table 'chunks' first
 ```
 
 - `ADD COLUMN` writes no row again: a row written before it reads the column's `DEFAULT` (NULL
@@ -1460,7 +1493,7 @@ FROM notes ORDER BY distance LIMIT 10;
   the column's index (a narrowed handle needs wholly visible partitions, as described above); `AUTO`, the default, is `EXACT` until a column is large and then uses the
   index (the paragraph on modes below).
 
-Only `<=>`, cosine, is here: pgvector's `<->` and `<#>` are a parse error. A distance is a value
+Only `<=>`, cosine, is here: pgvector's `<->` and `<#>` do not read. A distance is a value
 of the row, so `<=>` stands wherever an expression may in a `SELECT`: in `WHERE`, in the select
 list, farthest first (`DESC`), as one of several sort keys, between two columns, and with no
 `LIMIT`, which orders every row that has a vector. A search takes `OFFSET` after its `LIMIT`. It is
@@ -1478,9 +1511,9 @@ row is compared. `USE RANK` is refused the same way; without it the rows come in
 Typed search refusals (`UnknownVectorIndex`, `VectorIndexDimensionMismatch`,
 `InvalidVectorValue`) apply to a single-table, nearest-first distance search with `LIMIT`,
 without joins, unions, grouping or `DISTINCT`, whose query vector reads no row column.
-Quoted vectors with non-finite components give `PlanError`, including in nearest-first searches.
-Other distance expressions give `PlanError` for non-vector operands, non-finite components or
-mismatched lengths when the distance is evaluated. An empty result can leave a mismatch undetected.
+Quoted vectors with non-finite components give `VectorNotFinite`, including in nearest-first searches.
+Other distance expressions give `DistanceNeedsVectors`, `VectorNotFinite` or `VectorLengthsDiffer`
+when the distance is evaluated. An empty result can leave a mismatch undetected.
 
 `ORDER BY column <=> vector USE RANK name LIMIT n` orders the rows by the formula of the
 column's `RANK_POLICY` instead of by distance, highest rank first, before `LIMIT` and `OFFSET`
@@ -1734,9 +1767,10 @@ refusal: none
 `search` is the table and the column searched, `lists` the groups of the IVF in force and `probes` the most of them a search scanned
 for the questions its build made, `unindexed_rows` the slots in blocks written since (stale ones
 included) plus the vectors still unindexed, and `route` is `exact` or `indexed`; `refusal` is `none` or, for INDEXED over a partition that is
-behind its writes, or whose filter on rows no index or key serves, the sentence the search would be
-refused with; a narrowed handle is given a `refusal` line only when it is refused every `INDEXED`
-search of the column, whatever the index holds. A statement that names a partition with a `$name` has nothing to select
+behind its writes, or whose filter on rows no index or key serves, what the search would be
+refused with, its advice on a line of its own behind `help:`; a narrowed handle is given a
+`refusal` line only when it is refused every `INDEXED` search of the column, whatever the index
+holds. A statement that names a partition with a `$name` has nothing to select
 with, when `Database::explain` is given no value for it: it lists every partition of the column and says so,
 `partitions: every partition ($t is not bound)`.
 
@@ -1895,20 +1929,24 @@ on an undeclared store and `MemoryLimit::Unlimited` for no limit, including expl
 `UNLIMITED`; it never gives `MemoryLimit::Default`.
 Maintenance commits can advance the watermark without
 a host write. `memory_used` includes plan-cache, trigger and request-buffer memory.
-Database control and inspection calls also return `CallbackReentry` on the firing thread
+Database control and inspection calls also return `ControlInCallback` on the firing thread
 during dispatch. `plugin_health` and `plugin_describe` are infallible.
 
 `Error` is `#[non_exhaustive]`: include a wildcard arm when matching it. A program
 matches on the kind (`Error::UniqueViolation { table, column, key }`, `Error::ColumnNotNullable`,
 `Error::TableNotFound`, `Error::DatabaseLocked`, `Error::MemoryLimitExceeded`, and the rest
-listed on the `Error` type); a person reads the sentence it prints:
+listed on the `Error` type); a person reads the line it prints:
 
 ```text
 unique constraint violation: notes (id) = (5b1f0a9e-3c47-4d2a-9e51-8f0c6a2d7b14)
 column notes.body is NOT NULL
 column not found: notes.nothing
-parse error: syntax error at line 1, column 1: unexpected 'SELEC'
+sink not declared: mail; declare it with CREATE SINK
 ```
+
+`Error::diagnostic()` gives the parts of that line on their own, for a program with a layout of its
+own: `message` says what is wrong, `note` is a fact beside it, each `help` is one thing to do, and
+`usage` is how the refused statement is written.
 
 ## One writer, many readers
 
@@ -1941,10 +1979,10 @@ Read sessions default to 500 result rows, 4 MiB of result bytes, 5,000 active mi
 16 MiB of memory. Work (rows read plus distance evaluations) has no limit unless a caller
 declares one.
 Equality is accepted; exceeding a result or work limit gives `ReadLimitExceeded` with its
-name, exceeding memory gives `MemoryLimitExceeded`, and time or cancellation gives
-`QueryCanceled` (SQLSTATE 57014). The time limit counts the time that passed: a machine's clock
-that is set forward or back neither ends a read nor lets it run on. On Linux the time in which
-the machine sleeps does not count. The session remains usable. `ReadSession::cancel()` ends
+name, exceeding memory gives `MemoryLimitExceeded`, running out of time gives
+`StatementTimeout`, and cancellation gives `QueryCanceled`. The time limit counts the time that
+passed: a machine's clock that is set forward or back neither ends a read nor lets it run on. On
+Linux the time in which the machine sleeps does not count. The session remains usable. `ReadSession::cancel()` ends
 statements already running through it; later statements can run. The shell lifts the result-row
 and result-byte limits, while retaining the time and memory defaults.
 <!-- enforced by: each_read_limit_refuses_by_name, progress_reports_the_read_and_time_or_cancel_ends_only_its_statement, the_time_of_a_read_is_not_the_time_of_day, a_read_times_out_even_when_the_time_of_day_stands_still -->
@@ -1963,9 +2001,11 @@ can declare contexts, scope labels and a principal.
 and assign fields before `ReadSession::open_with_options(path, options)`. The enforced
 `ReadLimits` fields include `result_rows`, `result_bytes`, `work`, `active`, `memory`,
 the cursor page sizes, `cursor_idle`, `cursor_lifetime` and `tables`; the times are a
-`Duration`, and `None` lifts a limit. `ReadLimitExceeded.field` names the exceeded limit,
-including table admission and cursor page limits; a cursor time is named `cursor_idle_ms` or
-`cursor_lifetime_ms` and its limit given in milliseconds. A finite memory limit sizes a page
+`Duration`, and `None` lifts a limit. A table outside `tables` is refused with `TableNotAllowed`, and
+a report on the whole store with `ReportNotAllowed`. `ReadLimitExceeded.option` names the exceeded limit,
+including cursor page limits, and `value` is the limit in force, for a cursor time in milliseconds.
+Of a page limit and the limit of the whole answer the lower counts: `fetch(None)` with `result_rows`
+50 gives at most 50 rows, whatever `cursor_page_rows` is. A finite memory limit sizes a page
 cache from a quarter of the limit, so a huge value can fail to open.
 <!-- enforced by: progress_reports_the_read_and_time_or_cancel_ends_only_its_statement -->
 
@@ -1991,7 +2031,8 @@ it keeps its starting view and staged changes until then.
 A host may connect `db.serve_requests(namespace, handler)` to receive opaque requests on four
 listeners. Another process calls `request_owner(path, namespace, bytes, &limits)` with its own
 `ReadLimits`; request and answer buffers obey its memory limit, and `result_bytes` caps the
-answer. Handlers implement `OwnerRequestHandler` and return when `OwnerReadCancellation` fires.
+answer. What the handler refuses with comes back as `OwnerRefused`, with its message, its note and
+its advice each apart. Handlers implement `OwnerRequestHandler` and return when `OwnerReadCancellation` fires.
 One handler is connected at a time. `serve_requests` returns a `RequestConnection`, whose
 `disconnect()`, from any thread, the handler's own included, removes the endpoint at once, so
 another handler may connect, then cancels the handler's requests and joins its listeners;
@@ -2013,13 +2054,12 @@ A statement that would pass the limit is refused and committed rows stay as they
 memory limit reached during transaction: 30000210 bytes were needed and 7340032 bytes of the 16777216-byte limit were free. select or write less at once, or raise the limit with SET MEMORY_LIMIT or the memory_limit open option
 ```
 
-SQL memory literals are digits followed by uppercase `K`, `M` or `G` (powers of 1024),
-or `UNLIMITED`; `=` and single quotes are optional. Raw bytes and lowercase suffixes
-produce the unsupported-setting `PlanError`; `64MiB` instead gives `ParseError` after
-matching its `64M` prefix. Neither form is accepted.
-The CLI `--memory-limit` and `--read-memory` also accept raw bytes and lowercase suffixes, and
-`unlimited` and `default` in any letter case. `db.set_memory_limit(MemoryLimit::Default)` is
-`SET MEMORY_LIMIT DEFAULT`.
+A size is a whole number of bytes, or a number with `K`, `M`, `G` or `T` (powers of 1024). Every
+setting, `parse_size` and the shell's flags read it alike: in either letter case, with or without a
+`B` at the end, and between quotes with a space before the unit, so `536870912`, `512m`, `512MB`
+and `'512 MB'` are the same size. `1.5G` and `64MiB` are refused, and the refusal says what the
+setting takes. `UNLIMITED` and `DEFAULT` stand in place of a size, and `=` and single quotes are
+optional. `db.set_memory_limit(MemoryLimit::Default)` is `SET MEMORY_LIMIT DEFAULT`.
 
 With nothing declared, a writer takes a quarter of the memory the process may use, never
 below the 10 MiB and 768 KiB an open sets aside, or 2 GiB when that cannot be read. The
@@ -2139,7 +2179,7 @@ The two forms did the same work, three rows examined each, so they come in the o
 
 Use a fresh store for this development engine. Data from an earlier build is recreated
 from source; there is no in-place format upgrade or migration command. A store from a
-build that wrote no store format number is refused as `StoreFormat`, and a schema record
+build that wrote no store format number is refused as `NotAStore`, and a schema record
 from an incompatible build can be refused as `StoreCorrupted`; neither refusal alone
 establishes that the old file suffered physical damage. Preserve any old folder before
 creating the new one.
@@ -2272,7 +2312,7 @@ stood, and `PURGE` removes a purged row's versions. `verify` counts their bytes 
 lists one row's kept versions newest first in a `RowVersions`: each the row as it stood before a
 commit replaced or removed it, with the column `replaced_by_commit` before the table's columns,
 at most `n` of them in `rows`, and `more` true when there are others. `key` is the primary key's
-values in key order; a key of another length is refused with `PlanError`, and a version the
+values in key order; a key of another length is refused with `KeyValueCount`, and a version the
 reader may not see refuses the call with its row rule's refusal.
 <!-- enforced by: a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_goes_in_cycles, a_cleanup_goes_in_batches_that_each_leave_the_store_whole, row_versions_refuses_a_wrong_key_values_past_the_memory_limit_and_a_hidden_version_beyond_the_limit, a_purge_of_kept_versions_reads_only_what_it_tests_within_the_memory_limit -->
 
@@ -2316,14 +2356,14 @@ there is `StoreCorrupted` when read, and a damaged header slot there refuses the
 
 A store's `data` carries its store format number, written and flushed to disk (fsync) when the
 store is created; `ReadSession::store_format()` returns it as a `StoreFormat`, the number and the
-contextdb release that wrote it. An open for writing or for reading refuses with `StoreFormat`, and
-changes no byte, a store a later release marked with a format this release cannot read, and a file
-contextdb did not make: one the storage library made on its own, or one too short to hold the
+contextdb release that wrote it. An open for writing or for reading refuses, and changes no byte:
+with `StoreFormatNewer` a store a later release marked with a format this release cannot read, and
+with `NotAStore` a file contextdb did not make: one the storage library made on its own, or one too short to hold the
 number. Neither refusal is damage. The number is kept in two copies, each with its own check: a
 store with one copy damaged opens on the other, and a store with no copy that passes its check is
 refused with `StoreCorrupted`, naming bytes 3840 to 4095 of `data`, and is left unchanged. For a
-later format the message names the release that marked the store, says `The store is not damaged
-and nothing was changed.` and ends `Install contextdb <release> or newer.`; for a file contextdb
+later format the message names the release that marked the store and says `the store is not damaged
+and nothing was changed`, and its help is `install that release of contextdb, or a newer one`; for a file contextdb
 did not make it says that no contextdb release made it. A read session already open when a later
 release raises the number meets the same refusal at its next read. A request on the channel from a
 process of another store format is refused with `OwnerRefused`, naming the release and the format
@@ -2361,8 +2401,9 @@ A statement ends at `;`. `BEGIN;`, `COMMIT;` and `ROLLBACK;`, each also with `TR
 `WORK` behind it, run a transaction, which needs `--write`; a `BEGIN` inside a transaction, and a
 `COMMIT` or `ROLLBACK` outside one, change nothing, answer `ok` and print a `warning:` line on the
 error stream; `.tables` lists the tables, `.schema <table>` prints a table's declaration,
-`.explain <sql>` prints how a statement would be answered without running it, and `.help` lists the
-commands.
+`.explain <sql>` prints how a statement would be answered without running it. `.help` lists
+everything that can be typed, `.help create sink` shows how one thing is written and what it does,
+and `.help vector` shows the lines of each statement that have the word.
 A table's name behind `.schema`, `\d`, `purge --table` and `inspect key --table` is read as SQL
 reads it: lower case without quotes, as written between double quotes, as in `.schema "My Table"`.
 A terminal takes one pair of quotes away, so there it is `--table '"My Table"'`. Text that is not
@@ -2378,20 +2419,26 @@ transaction and `BEGIN` with a cursor open are refused, and so are `SCROLL` and 
 name with no cursor is refused with `cursor "<name>" does not exist`; `CLOSE ALL` always
 succeeds and leaves a transaction as it was. With
 statements piped in there is no prompt, and a refusal does not stop what comes after it. A
-refused statement or command is one line on the error stream, `Error: ` and then the refusal's
-sentence, or the program's own sentence where one of its options is the way on; a line that
-starts like a command and is not one is answered with `Unknown command:`. The rest still run. A
+refused statement or command is told on the error stream: `Error: ` with what is wrong, then a
+line each for what else there is to say, `note:` a fact, `help:` one thing to do, and `usage:`
+how it is written, when that is what was wrong. A syntax of more than four lines is not repeated
+there; the line says which `.help` shows it. A limit that was reached names the flag that raises
+it. The rest still run. A
 piped run exits 1 if any statement or command was refused, an unknown command and `.schema` of
 a table that is not there included, and 0 otherwise. A piped run that meets a line that is not
-text ends there with `Error: line 4 of the input is not text, so the run ends there` (the line's
-number), exit status 1, and a transaction it had open is not committed. An output pipe closed
+text ends there with `Error: line 4 of the input is not text` (the line's
+number) and the reason, exit status 1, and a transaction it had open is not committed. An output pipe closed
 by the reader is not an error: the program stops and exits 0. However the input arrives, the exit status is 1 when the
 store could not be opened or closed, and 2 when the command line itself is refused. `--json`
-prints one JSON document per statement or command and each refusal as a JSON document on the
-error stream. A vector in a result is a JSON array of numbers, each written at the full
+prints one JSON document per statement or command, and on the error stream one for each refusal
+and for whatever the shell says by itself. A refusal is
+`{"error":{"message","note","help","usage","class","detail","line"}}`: `detail.kind` is the
+error's name, such as `table_not_found`, with its numbers beside it, and `class` says what to look
+at, `sql` the statement, `io` the store and who holds it, `command` what was typed to the shell, and
+`not_supported` a command that this version does not have. A vector in a result is a JSON array of numbers, each written at the full
 precision of the 32-bit value that is stored, so a number may print with more digits than
 were typed, where the table a person reads shows `[0.1, ...]`. `contextdb --help` has the
-options, the exit statuses and the JSON forms.
+commands, the flags and the exit statuses.
 
 ## Numbers
 
@@ -2435,4 +2482,4 @@ A write that would grow the file past its limit is refused with `DiskLimitExceed
 that fits in free pages inside the file still succeeds. A write that would grow the file when the
 disk has no room is refused with `DiskFull`, the file keeps its old length, and the handle stays
 usable; free space on the disk and run the statement again. Both leave committed work intact.
-`parse_size` reads byte counts for CLI options through the shared reader.
+`parse_size` reads a size in bytes as the settings read it.

@@ -422,3 +422,38 @@ fn the_pages_say_purge_is_logical_erasure_and_not_forensic_deletion() {
         assert!(page.contains(said), "PURGE is logical erasure; say: {said}");
     }
 }
+
+#[test]
+fn the_readme_has_the_syntax_list() {
+    let readme = include_str!("../README.md");
+    let heading = "\n## Statements\n";
+    assert_eq!(readme.matches(heading).count(), 1);
+    let section = readme
+        .split_once(heading)
+        .unwrap()
+        .1
+        .split("\n## ")
+        .next()
+        .unwrap();
+    let syntax = section
+        .split_once("\n```text\n")
+        .unwrap()
+        .1
+        .split_once("\n```\n")
+        .unwrap()
+        .0;
+    let wanted = contextdb::SqlStatement::help_entries()
+        .map(|entry| entry.usage.into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if syntax != wanted {
+        let at = syntax
+            .lines()
+            .zip(wanted.lines())
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1;
+        panic!("syntax differs at line {at}, expected\n```text\n{wanted}\n```");
+    }
+    assert_eq!(readme.matches(&wanted).count(), 1);
+}

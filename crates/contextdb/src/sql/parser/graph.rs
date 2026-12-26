@@ -3,7 +3,6 @@
 use super::select::column;
 use super::{Pair, Rule, child, first_ident, has, ident, idents, number, where_clause};
 use crate::sql::ast::{EdgeDirection, EdgeStep, GraphTable, NodePattern};
-use crate::sql::not_supported;
 use crate::types::{Error, Result};
 
 /// The most hops one step of a pattern may ask for.
@@ -27,7 +26,7 @@ pub(super) fn graph_table(pair: Pair<'_>) -> Result<GraphTable> {
         }
     }
     if graph.columns.is_empty() {
-        return Err(not_supported("a graph pattern with no COLUMNS"));
+        return Err(Error::GraphWithoutColumns);
     }
     Ok(graph)
 }
@@ -40,7 +39,7 @@ fn label(pair: Pair<'_>) -> Option<String> {
 /// The name written in a node's parentheses. A label there would select nothing: refused.
 fn node(pair: Pair<'_>) -> Result<NodePattern> {
     if label(pair.clone()).is_some() {
-        return Err(not_supported("a label on a node of a pattern"));
+        return Err(Error::NodeLabelNotSupported);
     }
     let alias = idents(pair).pop();
     Ok(NodePattern { alias })
@@ -65,7 +64,7 @@ fn step(pair: Pair<'_>) -> Result<EdgeStep> {
             let (Some(min), Some(max)) = (bounds.next(), bounds.next()) else {
                 return Err(Error::UnboundedTraversal);
             };
-            (number(&min, "hop count")?, number(&max, "hop count")?)
+            (number(&min)?, number(&max)?)
         }
     };
     if max > MAX_HOPS {

@@ -6,7 +6,7 @@ CREATE TABLE handles (id INTEGER PRIMARY KEY, produced_by JSON) IMMUTABLE;
 INSERT INTO handles VALUES (1, '{"model":"encoder"}');
 UPDATE handles SET produced_by = produced_by;
 ----
-error: ImmutableTable
+error: ImmutableTable | table handles is IMMUTABLE: an UPDATE may set only its VECTOR columns, and DELETE and ON CONFLICT DO UPDATE are refused
 
 CREATE TABLE documents (
   id UUID PRIMARY KEY,
@@ -102,11 +102,11 @@ id | data | title  (read 2, compared 0)
 # stands with neither clause. Each clause stands without it.
 CREATE TABLE expiring_log (id INTEGER PRIMARY KEY, note TEXT) IMMUTABLE RETAIN 1 DAYS;
 ----
-error: SchemaInvalid
+error: ImmutableWithRetain
 
 CREATE TABLE current_log (id INTEGER PRIMARY KEY, note TEXT) IMMUTABLE HISTORY CURRENT ONLY SYNC OFF;
 ----
-error: SchemaInvalid
+error: ImmutableWithHistory
 
 CREATE TABLE expiring (id INTEGER PRIMARY KEY, note TEXT) RETAIN 1 DAYS;
 CREATE TABLE current (id INTEGER PRIMARY KEY, note TEXT) HISTORY CURRENT ONLY SYNC OFF;
@@ -194,7 +194,7 @@ error: ImmutableColumn
 
 ALTER TABLE tasks ALTER COLUMN task_type SET DATA TYPE INTEGER;
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE tasks RENAME COLUMN description TO summary;
 ----
@@ -202,7 +202,7 @@ error: ImmutableColumn
 
 ALTER TABLE tasks ALTER COLUMN task_type SET DATA TYPE INTEGER;
 ----
-error: ParseError
+error: UnexpectedWord
 
 SELECT task_type, description FROM tasks WHERE id = 2;
 ----

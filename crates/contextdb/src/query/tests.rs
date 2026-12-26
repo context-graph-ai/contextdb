@@ -73,7 +73,7 @@ fn a_json_literal_is_read_once_for_one_statement() {
         table: Some(table),
     };
     let reading = crate::query::filter::read(Some(expression), &columns, &ctx).unwrap();
-    let why = Some("a JSON field's key is not the field");
+    let why = Some(crate::user_texts::WhyUnused::JsonKey);
     let held = reading.parts.iter().filter(|p| p.kept == why).count();
     let cached = || kept.values.borrow().len();
     let facts = (reading.cases.len(), reading.cases[0].len(), held, cached());
@@ -103,7 +103,7 @@ fn a_json_literal_is_read_once_for_one_statement() {
         let result = db.execute(sql, &no);
         assert!(
             matches!(&result, Err(crate::Error::StoreCorrupted { reason, .. })
-            if reason == "a row count exceeds the range of INTEGER"),
+            if *reason == crate::Damage::RowCountRange),
             "{sql}: {result:?}"
         );
     }
@@ -229,4 +229,34 @@ fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_
         "one row in the room of the values"
     );
     assert_eq!(answers(&one, enough + 400 * value - 1), None);
+}
+
+#[test]
+fn a_hidden_row_hides_only_a_failure_of_its_values() {
+    use super::of_values;
+    use crate::{Error, MemoryHelp};
+    for refused in [
+        Error::DivisionByZero,
+        Error::Raised {
+            message: "private".into(),
+        },
+    ] {
+        assert!(of_values(&refused), "{refused}");
+    }
+    for refused in [
+        Error::TableNotAllowed {
+            table: "forbidden".into(),
+        },
+        Error::MemoryLimitExceeded {
+            operation: "a query",
+            requested_bytes: 123,
+            available_bytes: 12,
+            limit_bytes: 234,
+            help: MemoryHelp::OpenWithLimit,
+        },
+        Error::StatementTimeout,
+        Error::QueryCanceled,
+    ] {
+        assert!(!of_values(&refused), "{refused}");
+    }
 }

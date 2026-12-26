@@ -3,6 +3,7 @@ use super::held::Rows;
 use super::*;
 use crate::settings::MemoryLimit;
 use crate::store::View;
+use crate::user_texts::OpenOption;
 use std::sync::Arc;
 
 pub(crate) struct CursorRows {
@@ -95,6 +96,8 @@ impl CursorRows {
     }
     pub(crate) fn page(&mut self, rows: u64, bytes: u64, work: &Work<'_>) -> Result<QueryResult> {
         self.view.valid()?;
+        // A page is never longer than an answer may be.
+        let full = bytes.min(work.limits.result_bytes.unwrap_or(u64::MAX));
         if self.whole.is_none() && self.events.is_none() && !matches!(self.plan, Plan::Select(_)) {
             self.whole = inspect::show(
                 &self.plan,
@@ -107,7 +110,7 @@ impl CursorRows {
             )?;
         }
         if let Some(whole) = &mut self.whole {
-            let page = whole.take_page(rows, bytes, work)?;
+            let page = whole.take_page(rows, (bytes, full), work)?;
             return Ok(page.measured(&self.quota, &self.reader));
         }
         if let Some((columns, answer, next)) = &mut self.answer {
@@ -121,10 +124,10 @@ impl CursorRows {
             answer.take(*next, &mut held, &mut |row, _, held| {
                 let values = row.iter().map(crate::types::heap_bytes);
                 let charge = row_overhead(row.len()) + values.sum::<u64>();
-                if rows == 0 || !page.is_empty() && published + charge > bytes {
+                if rows == 0 || !page.is_empty() && published + charge > full {
                     return Ok((false, false));
                 }
-                limit("cursor_page_bytes", charge, Some(bytes))?;
+                limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
                 work.result_row(charge)?;
                 published += charge;
                 held.room(&mut page, usize::MAX)?;
@@ -132,7 +135,7 @@ impl CursorRows {
                 Ok((true, (page.len() as u64) < rows))
             })?;
             if rows == 0 && *next < answer.len() {
-                limit("cursor_page_rows", 1, Some(rows))?;
+                limit(OpenOption::CursorPageRows, 1, Some(rows))?;
             }
             *next += page.len();
             let mut page = QueryResult::answer(columns.clone(), page, held);
@@ -189,12 +192,16 @@ impl CursorRows {
         let mut published = 0;
         let pending = self.pending.take();
         let mut take = |row: Vec<Value>, charge: u64, held: &mut Lease| -> Result<bool> {
-            if !page.is_empty() && published + charge > bytes {
+            if !page.is_empty() && published + charge > full {
                 self.pending = Some((row, charge));
                 return Ok(false);
             }
-            limit("cursor_page_bytes", charge, Some(bytes))?;
-            limit("cursor_page_rows", page.len() as u64 + 1, Some(rows))?;
+            limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
+            limit(
+                OpenOption::CursorPageRows,
+                page.len() as u64 + 1,
+                Some(rows),
+            )?;
             work.result_row(charge)?;
             published += charge;
             held.room(&mut page, usize::MAX)?;
@@ -222,7 +229,7 @@ impl CursorRows {
 }
 
 impl QueryResult {
-    fn take_page(&mut self, rows: u64, bytes: u64, work: &Work<'_>) -> Result<Self> {
+    fn take_page(&mut self, rows: u64, (bytes, full): (u64, u64), work: &Work<'_>) -> Result<Self> {
         let (mut count, mut published) = (0, 0);
         for row in self
             .rows
@@ -231,16 +238,16 @@ impl QueryResult {
         {
             let charge =
                 row_overhead(row.len()) + row.iter().map(crate::types::heap_bytes).sum::<u64>();
-            if count > 0 && published + charge > bytes {
+            if count > 0 && published + charge > full {
                 break;
             }
-            limit("cursor_page_bytes", charge, Some(bytes))?;
+            limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
             work.result_row(charge)?;
             published += charge;
             count += 1;
         }
         if rows == 0 && !self.rows.is_empty() {
-            limit("cursor_page_rows", 1, Some(rows))?;
+            limit(OpenOption::CursorPageRows, 1, Some(rows))?;
         }
         let copied = columns_bytes(self.columns.len(), self.columns.iter().map(String::len))
             + (count * size_of::<Vec<Value>>()) as u64;

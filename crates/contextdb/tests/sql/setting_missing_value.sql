@@ -1,49 +1,49 @@
 # A missing value is a syntax error for every declared setting.
 SET MEMORY_LIMIT;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET DISK_LIMIT;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET STORAGE_COMPACTION   START_RATIO;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET STORAGE_COMPACTION
     STOP_RATIO;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET STORAGE_COMPACTION MIN_INTERVAL;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET MAINTENANCE_POLL_INTERVAL;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET UNINDEXED_VECTOR_LIMIT;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET STATEMENT_STATISTICS_LIMIT;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET EVENT_RETENTION_SIZE;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET EVENT_RETENTION_AGE;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET CASCADE_DEPTH_LIMIT;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 SET EVENT_INLINE_LIMIT;
 ----
-error: ParseError
+error: StatementEndsTooSoon

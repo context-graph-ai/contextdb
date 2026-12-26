@@ -41,7 +41,8 @@ use crate::store::{
     Beside, Cell, ChangeSet, Compact, Entry, IndexId, KEY_LIMIT, Key, Read, Row, join_cells,
 };
 use crate::types::{
-    self, ColumnDefault, ColumnType, Error, Result, SortDirection, TxId, Value, shown, typed,
+    self, ColumnDefault, ColumnType, Error, Result, SortDirection, TxId, Value, excerpt, listed,
+    shown, typed,
 };
 use crate::vector::{Reduced, Tally};
 
@@ -132,8 +133,7 @@ pub(crate) fn apply(
     partitions: &mut Tally,
 ) -> Result<u64> {
     let (name, ..) = plan.written().expect("an INSERT, UPDATE or DELETE");
-    let table = given.catalog.table(name);
-    let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
+    let table = given.catalog.require_table(name)?;
     let mut rules = Rules::of(table, given)?;
     rules.changeable(plan)?;
     rules.from = changes.queued;
@@ -755,7 +755,7 @@ impl<'a> Rules<'a> {
                         each((table.id, &key, None, false))
                     })
             {
-                let Error::ForeignKeyViolation { .. } = err else {
+                let Error::RowStillReferenced { .. } = err else {
                     return Err(err);
                 };
                 changes.rewind(mark);
@@ -835,8 +835,8 @@ impl<'a> Rules<'a> {
         let bytes = crate::store::encoded_len(values);
         if bytes > KEY_LIMIT {
             return Err(Error::KeyTooLong {
-                table: self.table.name.clone(),
-                key: what(),
+                table: excerpt(&self.table.name),
+                key: types::truncate(1024, what()),
                 bytes: bytes as u64,
                 limit: KEY_LIMIT as u64,
             });
@@ -857,8 +857,8 @@ impl<'a> Rules<'a> {
         let value = typed(&self.table.name, column, value)?;
         if matches!(value, Value::Null) && (!column.nullable || self.table.key.contains(&at)) {
             return Err(Error::ColumnNotNullable {
-                table: self.table.name.clone(),
-                column: column.name.clone(),
+                table: excerpt(&self.table.name),
+                column: excerpt(&column.name),
             });
         }
         let own = self.given.number;
@@ -1063,8 +1063,8 @@ impl<'a> Rules<'a> {
             .map(|&at| &*self.table.meta.columns[at].name)
             .collect();
         Error::UniqueViolation {
-            table: self.table.name.clone(),
-            column: names.join(", "),
+            table: excerpt(&self.table.name),
+            column: listed(&names),
             key: shown(&pick(columns, row)),
         }
     }

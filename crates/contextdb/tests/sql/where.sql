@@ -162,4 +162,4 @@ id  (read 4, compared 0)
 
 SELECT -tag FROM readings;
 ----
-error: PlanError | plan error: cannot negate a value that is not a number
+error: NegateNeedsNumber | cannot negate a value that is not a number

@@ -51,10 +51,11 @@ pub(crate) use visible::{Reader, Visible};
 use crate::memory::Owned;
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
-use crate::sql::{Plan, not_supported};
+use crate::sql::Plan;
 use crate::store::{Read, View, Working};
 use crate::system::Clock;
 use crate::types::{ColumnType, Error, MemoryLimit, Result, Value, VerifyReport};
+use crate::user_texts::{OpenOption, WhyUnused};
 use plan::Given;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -151,7 +152,7 @@ pub(crate) struct Work<'a> {
     pages: Option<((u64, u64), crate::store::Pages)>,
     rows: Cell<u64>,
     /// The index the statement's path left unused, with why, for the record of statements.
-    pub(crate) unused: Cell<Option<(String, &'static str)>>,
+    pub(crate) unused: Cell<Option<(String, WhyUnused)>>,
     pub(crate) statements: Option<&'a Statements>,
     bytes: Cell<u64>,
     limits: &'a ReadLimits,
@@ -226,24 +227,20 @@ impl<'a> Work<'a> {
             observer.progress(self.progress());
         }
         if self.stop.load(Ordering::Relaxed) != self.generation {
-            return Err(Error::QueryCanceled {
-                statement_timeout: false,
-            });
+            return Err(Error::QueryCanceled);
         }
         if self
             .limits
             .active
             .is_some_and(|limit| self.progress().active > limit)
         {
-            return Err(Error::QueryCanceled {
-                statement_timeout: true,
-            });
+            return Err(Error::StatementTimeout);
         }
         Ok(())
     }
     fn count(&self, before: u64) -> Result<()> {
         let total = self.examined.get().saturating_add(self.evaluations.get());
-        limit("work", total, self.limits.work)?;
+        limit(OpenOption::Work, total, self.limits.work)?;
         // A cancel is observed on the next row. Progress is reported every 1024.
         self.checkpoint(total / 1024 != before / 1024)?;
         Ok(())
@@ -259,8 +256,8 @@ impl<'a> Work<'a> {
     fn result_row(&self, bytes: u64) -> Result<()> {
         let rows = self.rows.get().saturating_add(1);
         let bytes = self.bytes.get().saturating_add(bytes);
-        limit("result_rows", rows, self.limits.result_rows)?;
-        limit("result_bytes", bytes, self.limits.result_bytes)?;
+        limit(OpenOption::ResultRows, rows, self.limits.result_rows)?;
+        limit(OpenOption::ResultBytes, bytes, self.limits.result_bytes)?;
         self.rows.set(rows);
         self.bytes.set(bytes);
         if rows.is_multiple_of(1024) {
@@ -284,11 +281,11 @@ impl<'a> Work<'a> {
         })
     }
 }
-pub(crate) fn limit(field: &'static str, actual: u64, limit: Option<u64>) -> Result<()> {
-    if let Some(limit) = limit.filter(|limit| actual > *limit) {
-        return Err(Error::ReadLimitExceeded { field, limit });
+pub(crate) fn limit(option: OpenOption, actual: u64, limit: Option<u64>) -> Result<()> {
+    match limit.filter(|limit| actual > *limit) {
+        Some(value) => Err(Error::ReadLimitExceeded { option, value }),
+        None => Ok(()),
     }
-    Ok(())
 }
 /// Adds to the same public counter for unlimited writers and bounded sessions.
 fn admit(counter: &Cell<u64>, amount: u64, work: Option<&Work<'_>>) -> Result<()> {
@@ -508,7 +505,7 @@ pub(crate) fn run(
         return Ok(result.measured(quota, reader));
     }
     let Plan::Select(select) = plan else {
-        return Err(not_supported("this statement"));
+        return Err(Error::StatementGivesNoRows);
     };
     let (rows_read, distances) = (Cell::default(), Cell::default());
     let examined = work.map_or(&rows_read, |work| &work.examined);

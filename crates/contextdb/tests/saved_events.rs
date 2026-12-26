@@ -62,7 +62,7 @@ fn a_damaged_saved_event_is_reported_as_damage_by_verify() {
             Err(Error::StoreCorrupted { path, reason }) => {
                 assert_eq!(path, folder);
                 assert!(
-                    reason.contains("event"),
+                    reason.to_string().contains("event"),
                     "the damage is named as the saved event's: {reason}"
                 );
             }
@@ -105,7 +105,7 @@ fn a_saved_ratio_that_is_no_fraction_from_0_to_1_is_damage_to_verify_and_show_ev
         let shown = db.execute("SHOW EVENTS", &Default::default()).map(drop);
         for (path, outcome) in [("verify", verified), ("SHOW EVENTS", shown)] {
             assert!(
-                matches!(&outcome, Err(Error::StoreCorrupted { reason, .. }) if reason.contains("event")),
+                matches!(&outcome, Err(Error::StoreCorrupted { reason, .. }) if reason.to_string().contains("event")),
                 "{path} with a saved ratio of {ratio}: {outcome:?}"
             );
         }
@@ -161,10 +161,7 @@ fn a_refused_sink_clause_is_neither_repeated_nor_saved() {
     let folder = support::folder("sink-clause-refused");
     let db = support::open(&folder);
     let saved = format!("{:?}", support::run(&db, SAVED).rows());
-    let sink = ": invalid CREATE SINK clause; after its name a sink may take TYPE callback or \
-                FUNCTION function, then MAX_WAITING_BYTES size, OVERFLOW_POLICY 'drop-oldest' \
-                or 'refuse-writes' (which needs MAX_WAITING_BYTES) and SUSPEND_AFTER_FAILURES n, each \
-                optional";
+    let sink = ": invalid CREATE SINK clause";
     // A URL or a quoted function in any CREATE SINK is refused at its place, and never shown.
     // One statement alone stops at the `;` after a first one, a definition reads on.
     for (sql, line, (column, read_on), tail) in [
@@ -204,30 +201,47 @@ fn a_refused_sink_clause_is_neither_repeated_nor_saved() {
             "SELECT ';'; BOGUS secret;",
             1,
             (13, 13),
-            ": unexpected 'BOGUS'",
+            ", at or near 'BOGUS'",
         ),
-        ("bad;CREATESINKx 'secret'", 1, (1, 1), ": unexpected 'bad;'"),
-        ("CREATE SINK ok; BOGUS", 1, (17, 17), ": unexpected 'BOGUS'"),
+        ("bad;CREATESINKx 'secret'", 1, (1, 1), ", at or near 'bad;'"),
+        ("CREATE SINK ok; BOGUS", 1, (17, 17), ", at or near 'BOGUS'"),
         ("/* secret", 1, (1, 1), ""),
     ] {
         let detail = |line, column| format!("syntax error at line {line}, column {column}{tail}");
-        let Error::ParseError(refused) = support::refusal(&db, sql) else {
-            panic!("`{sql}` is a syntax error")
-        };
-        assert!(
-            refused.ends_with(&detail(line, column)),
-            "`{sql}`: {refused}"
-        );
+        let refused = support::refusal(&db, sql);
+        assert_eq!(refused.message(), detail(line, column), "{sql}");
+        if tail == sink {
+            assert_eq!(refused.name(), "InvalidCreateSink");
+            assert_eq!(
+                refused.usage().as_deref(),
+                Some(
+                    contextdb::SqlStatement::CreateSink
+                        .help_entry()
+                        .usage
+                        .as_ref()
+                )
+            );
+        }
+        assert!(!refused.to_string().contains("secret"), "{refused}");
         // In a definition, after a line of its own, the file is named once.
         let mut options = contextdb::DatabaseOpenOptions::default();
         options.definition("base.sql", &format!("CREATE TABLE t (id INTEGER);\n{sql}"));
         let other = support::folder("sink-clause-definition");
-        let Err(Error::ParseError(refused)) = support::open_with(&other, options) else {
+        let Err(refused @ Error::DefinitionRefused { .. }) = support::open_with(&other, options)
+        else {
             panic!("the definition `{sql}` does not read")
         };
-        assert_eq!(refused.matches("base.sql").count(), 1, "{refused}");
-        assert!(refused.ends_with(&detail(line + 1, read_on)), "{refused}");
-        assert!(!refused.contains("secret"), "{refused}");
+        assert_eq!(
+            refused.to_string().matches("base.sql").count(),
+            1,
+            "{refused}"
+        );
+        assert_eq!(
+            refused.message(),
+            format!("base.sql: {}", detail(line + 1, read_on)),
+            "{sql}"
+        );
+        assert!(!refused.to_string().contains("secret"), "{refused}");
     }
     assert_eq!(format!("{:?}", support::run(&db, SAVED).rows()), saved);
     support::close(db);
@@ -291,8 +305,61 @@ fn a_schedule_callback_refuses_ddl() {
         refused
             .failure
             .as_ref()
-            .is_some_and(|e| e.contains(&Error::MixedSchemaAndRowWrite.to_string())),
+            .is_some_and(|e| e.to_string().contains("not in a callback")
+                && e.to_string()
+                    .contains(&Error::MixedSchemaAndRowWrite.to_string())),
         "schedule callback runs in a row-write transaction and refuses DDL: {refused:?}"
     );
     support::close(db);
+}
+
+#[test]
+fn an_unreadable_removal_mark_says_what_waits() {
+    let folder = store_with_saved_events("broken-removal-mark");
+    support::raw::insert_record(&folder, &[36, 0, 1], &[]);
+    let error = support::open_with(&folder, Default::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            error,
+            Error::StoreCorrupted {
+                reason: contextdb::Damage::RemovalMark,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains("no number in what waits to be removed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_removal_past_the_last_slice_says_what_waits() {
+    let folder = store_with_saved_events("broken-removal-end");
+    let mut key = [0; 10];
+    key[..2].copy_from_slice(&[36, 5]);
+    support::raw::insert_record(&folder, &key, &[255; 8]);
+    let db = support::open(&folder);
+    let error = db.verify().err().unwrap();
+    assert!(
+        matches!(
+            error,
+            Error::StoreCorrupted {
+                reason: contextdb::Damage::RemovalPastEnd,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(
+        error.message().contains(
+            "what waits to be removed of a large value ends past the last place given out"
+        ),
+        "{error}"
+    );
 }

@@ -68,7 +68,7 @@ id  (read 0, compared 0)
 INSERT INTO tasks (id, title) VALUES (1, 'again');
 UPDATE tasks SET title = 'first', title = 'second' WHERE id = 1;
 ----
-error: PlanError
+error: ColumnWrittenTwice
 
 # An UPDATE that swaps two keys: each key is taken while the statement runs and free when it
 # ends, so each row is left under the other's key and is found by it.

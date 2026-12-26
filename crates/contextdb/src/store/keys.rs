@@ -93,9 +93,7 @@ pub(super) fn encode(
             Value::Timestamp(millis) => put(&mut key, Timestamp, &signed(*millis)),
             Value::TxId(id) => put(&mut key, TxId, &id.0.to_be_bytes()),
             Value::Json(_) | Value::Vector(_) => {
-                return Err(Error::PlanError(
-                    "a JSON or vector value cannot be part of a key".to_owned(),
-                ));
+                return Err(Error::ValueNotKeyable);
             }
         }
         if directions.get(column) == Some(&SortDirection::Desc) {

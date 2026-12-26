@@ -24,7 +24,10 @@ use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{EdgeDirection, EdgeStep, GraphTable, NodePattern};
-use crate::types::{ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, heap_bytes};
+use crate::types::{
+    ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt, heap_bytes,
+};
+use crate::user_texts::PlanLine;
 
 /// The columns that hold the two ends of an edge: where it leaves, then where it arrives.
 const ENDS: [&str; 2] = ["source_id", "target_id"];
@@ -124,9 +127,7 @@ impl<'a> Graph<'a> {
     ) -> Result<(Graph<'a>, Scope<'a>)> {
         let (catalog, reader, quota) = (given.catalog, given.reader, given.quota);
         let name = &pattern.edge_table;
-        let edges = catalog
-            .table(name)
-            .ok_or_else(|| Error::TableNotFound(name.clone()))?;
+        let edges = catalog.require_table(name)?;
         let column = |table: &Table, name: &str, column_type: ColumnType| {
             let mut columns = table.meta.columns.iter();
             columns.position(|column| column.name == name && column.column_type == column_type)
@@ -136,18 +137,16 @@ impl<'a> Graph<'a> {
             column(edges, ENDS[1], ColumnType::Uuid),
             column(edges, "edge_type", ColumnType::Text),
         ) else {
-            return Err(Error::PlanError(format!(
-                "{name} holds no edges: a graph pattern needs a table with source_id UUID, \
-                 target_id UUID and edge_type TEXT"
-            )));
+            return Err(Error::NotAnEdgeTable {
+                table: excerpt(name),
+            });
         };
         for step in &pattern.steps {
             if step.min == 0 || step.min > step.max {
-                return Err(Error::PlanError(format!(
-                    "a step of a graph pattern is followed at least once, and its lower bound \
-                     is not above its upper bound: {{{},{}}} cannot be followed",
-                    step.min, step.max
-                )));
+                return Err(Error::GraphStepBounds {
+                    min: step.min,
+                    max: step.max,
+                });
             }
         }
         let bytes = catalog.table_count() * (size_of::<&Table>() + size_of::<Visible>());
@@ -178,14 +177,11 @@ impl<'a> Graph<'a> {
             }
             if !keyed {
                 if !listed(given.allowed, &table.name) {
-                    let message = "a graph pattern needs a node id key or index";
-                    return Err(Error::PlanError(message.to_owned()));
+                    return Err(Error::NodeIdNotIndexed);
                 }
-                return Err(Error::PlanError(format!(
-                    "a graph pattern asks {} which nodes this handle may see, and needs a key \
-                     or an index that begins with its id",
-                    table.name
-                )));
+                return Err(Error::NodeTableIdNotIndexed {
+                    table: excerpt(&table.name),
+                });
             }
             if needs_principal {
                 held.grow(table.heap)?;
@@ -217,14 +213,15 @@ impl<'a> Graph<'a> {
         given_as.reserve_exact(pattern.columns.len());
         for column in &pattern.columns {
             let Expr::Column(wanted) = &column.expr else {
-                return Err(Error::PlanError(
-                    "COLUMNS gives id, depth and the id of a node the pattern names, and works \
-                     nothing out of them"
-                        .to_owned(),
-                ));
+                return Err(Error::GraphColumnComputed);
             };
             let (alias, name) = (wanted.table.as_deref(), &wanted.column);
-            let shown = || alias.map_or_else(|| name.clone(), |node| format!("{node}.{name}"));
+            let shown = || {
+                excerpt(crate::user_texts::qualified(
+                    alias.unwrap_or_default(),
+                    name,
+                ))
+            };
             let node = named.iter().position(|(_, a)| Some(*a) == alias);
             let carry: Vec<Carried> = (searched.iter())
                 .filter_map(|&(table, id)| Some((table, id, table.column(name).ok()?)))
@@ -236,22 +233,18 @@ impl<'a> Graph<'a> {
                     let column_type = typed(first);
                     if carry.iter().any(|carries| typed(carries) != column_type) {
                         let them = carry.iter().map(|c| format!("{} {}", c.0.name, typed(c)));
-                        let shown = shown();
-                        return Err(Error::PlanError(format!(
-                            "COLUMNS {shown} is read from the node's row, and the tables that \
-                             carry it give different types: {}; a join gives it",
-                            them.collect::<Vec<_>>().join(", ")
-                        )));
+                        let them: Vec<_> = them.collect();
+                        return Err(Error::GraphColumnTypesDiffer {
+                            column: shown(),
+                            types: crate::types::listed(&them),
+                        });
                     }
                     let at = REACHED.len() + named.len() + props.len();
                     props.push((node, carry));
                     (at, column_type, true)
                 }
                 _ => {
-                    return Err(Error::PlanError(format!(
-                        "project column not found: {}",
-                        shown()
-                    )));
+                    return Err(Error::GraphColumnNotFound { column: shown() });
                 }
             };
             let name = column.alias.as_ref().unwrap_or(name);
@@ -294,7 +287,8 @@ impl<'a> Graph<'a> {
                 let filter = at.as_ref().map(|(filter, _)| filter);
                 Source::new(edges, filter, &ctx, given.read, visible).say(&[], &[], &[])?;
             }
-            let unpinned = format!("  {}: no pinned vertex", edges.name);
+            let table = edges.name.clone();
+            let unpinned = PlanLine::VertexNotPinned { table }.to_string();
             said.borrow_mut()
                 .extend(starts.is_none().then_some(unpinned));
         }

@@ -29,7 +29,7 @@ use crate::sql::ast::Show;
 use crate::sql::plan::EVENT_FIELDS;
 use crate::store::{EventScratch, Read as _, Saved, View};
 use crate::types::event::{AccessDenialRule, Change, EventId, EventType, SettingValue};
-use crate::types::{ColumnDef, ColumnType, JSON_MEMBER, JSON_OBJECT, Result, Value};
+use crate::types::{ColumnDef, ColumnType, Damage, JSON_MEMBER, JSON_OBJECT, Result, Value};
 
 /// The rows `SHOW EVENTS` gives without `LIMIT`.
 const DEFAULT_LIMIT: u64 = 100;
@@ -138,7 +138,7 @@ impl Scan {
             let mut row = head_row(&saved, &mut lease)?;
             let load_body = |row: &mut Vec<Value>, lease: &mut Lease| -> Result<()> {
                 with_body(row, (view, &saved), lease)?
-                    .ok_or_else(|| view.damaged("an invalid event record"))
+                    .ok_or_else(|| view.damaged(Damage::EventRecord))
             };
             if reads_body {
                 load_body(&mut row, &mut lease)?;

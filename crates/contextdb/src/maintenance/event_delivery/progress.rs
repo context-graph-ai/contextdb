@@ -1,5 +1,6 @@
 //! Move the saved place only for completed deliveries. A refusal leaves the event at the head.
 use super::*;
+use crate::types::{Damage, excerpt};
 
 impl Delivery {
     pub(super) fn in_flight(&self) -> bool {
@@ -52,7 +53,7 @@ impl Delivery {
         }
         position
             .done(by, id.event, next, self.bill, now)
-            .ok_or_else(|| changes.damaged("inconsistent sink position"))?;
+            .ok_or_else(|| changes.damaged(Damage::SinkPosition))?;
         if pinned {
             changes.released.record(id.event)?;
         }
@@ -90,7 +91,7 @@ pub(crate) fn skip_event(
     now: i64,
 ) -> Result<()> {
     let wrong = |at| Error::SinkNotAtEvent {
-        sink: sink.to_owned(),
+        sink: excerpt(sink),
         event_id: event,
         at,
     };
@@ -122,7 +123,7 @@ pub(crate) fn skip_event(
                 )?;
                 position
                     .settle_missed(first.bill)
-                    .ok_or_else(|| changes.damaged("inconsistent sink position"))?;
+                    .ok_or_else(|| changes.damaged(Damage::SinkPosition))?;
                 changes.put_sink_position(sink, &position)?;
                 skipped = true;
             }

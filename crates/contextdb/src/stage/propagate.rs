@@ -19,7 +19,7 @@ use crate::query::{Kept, Reader, Visible, equal};
 use crate::schema::Table;
 use crate::sql::ast::{EdgePropagation, Propagation};
 use crate::store::{Beside, ChangeSet, Key, Read, put_value, read_value};
-use crate::types::{Error, Result, Value, heap_bytes};
+use crate::types::{Error, Result, Value, excerpt, heap_bytes};
 use crate::vector::Tally;
 
 /// How many edges from a changed row a rule reaches when it names no `MAX DEPTH`.
@@ -258,12 +258,8 @@ impl Walk<'_> {
                     return Ok(());
                 }
                 return Err(Error::PropagationAborted {
-                    table: table.name.clone(),
-                    reason: format!(
-                        "a row that follows cannot be moved to {}: its table lists no such \
-                         move from the state the row is in",
-                        rule.set
-                    ),
+                    table: excerpt(&table.name),
+                    state: excerpt(&rule.set),
                 });
             };
             let bytes = old.iter().map(heap_bytes).sum::<u64>();

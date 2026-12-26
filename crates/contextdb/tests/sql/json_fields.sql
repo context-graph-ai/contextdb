@@ -117,12 +117,12 @@ id  (read 5, compared 0)
 # A word that is not JSON is refused by name, not matched against nothing.
 SELECT id FROM docs WHERE doc -> 'kind' = 'active';
 ----
-error: PlanError
+error: TextComparedWithJsonField
 
 # JSON values are not ordered, so BETWEEN is refused as < and > are.
 SELECT id FROM docs WHERE doc BETWEEN '1' AND '2';
 ----
-error: PlanError
+error: JsonOrderComparisonNotSupported
 
 # A field's index follows its rows: found by what a row holds now, not by what it held.
 CREATE INDEX docs_n ON docs ((doc -> 'n'));

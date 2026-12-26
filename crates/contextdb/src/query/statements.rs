@@ -13,6 +13,7 @@ use crate::memory::{Lease, Quota};
 use crate::sql::ast::Show;
 use crate::system::locked;
 use crate::types::{Result, Value};
+use crate::user_texts::WhyUnused;
 
 /// The most bytes of a form the record keeps.
 const KEPT_TEXT: usize = 2048;
@@ -27,7 +28,7 @@ pub(crate) struct Statements {
 /// One form: its text; its calls, then its rows, rows examined and distance evaluations in all
 /// and the most of each in one run; the index its latest run left unused, with why; and the
 /// line's charge.
-type Line = (Box<str>, [u64; 7], Option<(String, &'static str)>, Lease);
+type Line = (Box<str>, [u64; 7], Option<(String, WhyUnused)>, Lease);
 
 /// Drops the least called forms until no more than `room` are left.
 fn evict(lines: &mut HashMap<u64, Line>, room: usize) {
@@ -72,7 +73,7 @@ impl Statements {
         call: bool,
         run: [u64; 3],
         so_far: [u64; 3],
-        unused: Option<(String, &'static str)>,
+        unused: Option<(String, WhyUnused)>,
     ) {
         let (Some(form), limit) = (form, self.limit.load(Relaxed) as usize) else {
             return;

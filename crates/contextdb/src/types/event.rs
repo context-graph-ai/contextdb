@@ -102,7 +102,7 @@ impl FromStr for EventId {
             .split_once('.')
             .and_then(|(commit, index)| Some(Self::new(TxId(number(commit)?), number(index)?)));
         parsed.ok_or_else(|| Error::EventIdInvalid {
-            text: text.to_owned(),
+            text: super::excerpt(text),
         })
     }
 }
@@ -530,9 +530,8 @@ impl<'de> serde::Deserialize<'de> for CommitCause {
             depth: u32,
         }
         let fields = Fields::deserialize(deserializer)?;
-        Self::checked(fields.event_id, fields.depth).ok_or_else(|| {
-            serde::de::Error::custom("a commit cause needs a saved event id and a positive depth")
-        })
+        Self::checked(fields.event_id, fields.depth)
+            .ok_or_else(|| serde::de::Error::custom(Error::CommitCauseIncomplete))
     }
 }
 

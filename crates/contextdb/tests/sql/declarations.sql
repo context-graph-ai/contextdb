@@ -78,7 +78,7 @@ id | name  (read 1, compared 0)
 
 CREATE TABLE ITEMS (id INTEGER PRIMARY KEY);
 ----
-error: SchemaInvalid
+error: TableExists
 
 SELECT id FROM "Items";
 ----
@@ -228,7 +228,7 @@ CREATE TABLE p_two_way (id INTEGER PRIMARY KEY, t TEXT NOT NULL, v VECTOR(2) PAR
 # A STATE MACHINE over a table that is IMMUTABLE could never move.
 CREATE TABLE refused (id INTEGER PRIMARY KEY, status TEXT NOT NULL) STATE MACHINE (status: a -> [b]) IMMUTABLE;
 ----
-error: SchemaInvalid
+error: ImmutableState
 
 # Plain RETAIN takes any direction.
 CREATE TABLE retain_local (id INTEGER PRIMARY KEY) RETAIN 7 DAYS SYNC OFF;
@@ -237,11 +237,11 @@ CREATE TABLE retain_pull (id INTEGER PRIMARY KEY) RETAIN 7 DAYS SYNC PULL ONLY;
 # A key, a UNIQUE rule and an index name at most 32 columns.
 CREATE TABLE refused (c01 INTEGER, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 INTEGER, c15 INTEGER, c16 INTEGER, c17 INTEGER, c18 INTEGER, c19 INTEGER, c20 INTEGER, c21 INTEGER, c22 INTEGER, c23 INTEGER, c24 INTEGER, c25 INTEGER, c26 INTEGER, c27 INTEGER, c28 INTEGER, c29 INTEGER, c30 INTEGER, c31 INTEGER, c32 INTEGER, c33 INTEGER, PRIMARY KEY (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33));
 ----
-error: SchemaInvalid
+error: IndexTooWide
 
 CREATE TABLE refused (c01 INTEGER, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 INTEGER, c15 INTEGER, c16 INTEGER, c17 INTEGER, c18 INTEGER, c19 INTEGER, c20 INTEGER, c21 INTEGER, c22 INTEGER, c23 INTEGER, c24 INTEGER, c25 INTEGER, c26 INTEGER, c27 INTEGER, c28 INTEGER, c29 INTEGER, c30 INTEGER, c31 INTEGER, c32 INTEGER, c33 INTEGER, PRIMARY KEY (c01), UNIQUE (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33));
 ----
-error: SchemaInvalid
+error: IndexTooWide
 
 SELECT c01 FROM refused;
 ----
@@ -250,7 +250,7 @@ error: TableNotFound
 CREATE TABLE wide (c01 INTEGER, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 INTEGER, c15 INTEGER, c16 INTEGER, c17 INTEGER, c18 INTEGER, c19 INTEGER, c20 INTEGER, c21 INTEGER, c22 INTEGER, c23 INTEGER, c24 INTEGER, c25 INTEGER, c26 INTEGER, c27 INTEGER, c28 INTEGER, c29 INTEGER, c30 INTEGER, c31 INTEGER, c32 INTEGER, c33 INTEGER, PRIMARY KEY (c01), UNIQUE (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32));
 CREATE INDEX wide_33 ON wide (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33);
 ----
-error: SchemaInvalid
+error: IndexTooWide
 
 CREATE INDEX wide_32 ON wide (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32);
 CREATE TABLE wide_key (c01 INTEGER, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 INTEGER, c15 INTEGER, c16 INTEGER, c17 INTEGER, c18 INTEGER, c19 INTEGER, c20 INTEGER, c21 INTEGER, c22 INTEGER, c23 INTEGER, c24 INTEGER, c25 INTEGER, c26 INTEGER, c27 INTEGER, c28 INTEGER, c29 INTEGER, c30 INTEGER, c31 INTEGER, c32 INTEGER, c33 INTEGER, PRIMARY KEY (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32));
@@ -312,75 +312,75 @@ id  (read 1, compared 0)
 CREATE TABLE parents (id UUID PRIMARY KEY, name TEXT NOT NULL, context_id UUID, UNIQUE (context_id, id));
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) HISTORY CURRENT ONLY;
 ----
-error: SchemaInvalid
+error: CurrentOnlyKeepsFirst
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) HISTORY CURRENT ONLY SYNC PUSH ONLY;
 ----
-error: SchemaInvalid
+error: CurrentOnlyKeepsFirst
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) IMMUTABLE RETAIN 7 DAYS;
 ----
-error: SchemaInvalid
+error: ImmutableWithRetain
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) IMMUTABLE HISTORY CURRENT ONLY SYNC OFF;
 ----
-error: SchemaInvalid
+error: ImmutableWithHistory
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) RETAIN 7 DAYS SYNC SAFE SYNC OFF;
 ----
-error: SchemaInvalid
+error: SyncSafeWithoutDelivery
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) RETAIN 7 DAYS SYNC SAFE SYNC PULL ONLY;
 ----
-error: SchemaInvalid
+error: SyncSafeWithoutDelivery
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, plan TEXT REFERENCES parents(name));
 ----
-error: SchemaInvalid
+error: ReferenceNotToKey
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, context_id UUID, name TEXT, FOREIGN KEY (context_id, name) REFERENCES parents(context_id, name));
 ----
-error: SchemaInvalid
+error: ReferenceNotToKey
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, kind TEXT) MAINTAIN COUNT (kind);
 ----
-error: SchemaInvalid
+error: CountListNotIndexed
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, kind TEXT) MAINTAIN COUNT (id);
 ----
-error: SchemaInvalid
+error: CountListIsUnique
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, source_id UUID, target_id UUID) DAG('NEEDS');
 ----
-error: SchemaInvalid
+error: DagWithoutEdges
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, status TEXT, v VECTOR(4)) PROPAGATE ON STATE gone EXCLUDE VECTOR;
 ----
-error: SchemaInvalid
+error: ExcludedStateUnknown
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, status TEXT, v VECTOR(4)) STATE MACHINE (status: on -> [off]) PROPAGATE ON STATE gone EXCLUDE VECTOR;
 ----
-error: SchemaInvalid
+error: ExcludedStateUnknown
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, c INTEGER DEFAULT $p);
 ----
-error: SchemaInvalid
+error: DefaultNotConstant
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY, c INTEGER DEFAULT -'x');
 ----
-error: SchemaInvalid
+error: DefaultNotConstant
 
 CREATE TABLE gauges (c01 INTEGER, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 INTEGER, c15 INTEGER, c16 INTEGER, c17 INTEGER, c18 INTEGER, c19 INTEGER, c20 INTEGER, c21 INTEGER, c22 INTEGER, c23 INTEGER, c24 INTEGER, c25 INTEGER, c26 INTEGER, c27 INTEGER, c28 INTEGER, c29 INTEGER, c30 INTEGER, c31 INTEGER, c32 INTEGER, c33 INTEGER, PRIMARY KEY (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33));
 ----
-error: SchemaInvalid
+error: IndexTooWide
 
 CREATE TABLE gauges (c01 INTEGER, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 INTEGER, c15 INTEGER, c16 INTEGER, c17 INTEGER, c18 INTEGER, c19 INTEGER, c20 INTEGER, c21 INTEGER, c22 INTEGER, c23 INTEGER, c24 INTEGER, c25 INTEGER, c26 INTEGER, c27 INTEGER, c28 INTEGER, c29 INTEGER, c30 INTEGER, c31 INTEGER, c32 INTEGER, c33 INTEGER, UNIQUE (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33));
 ----
-error: SchemaInvalid
+error: IndexTooWide
 
 CREATE TABLE gauges (a INTEGER PRIMARY KEY, b TEXT, PRIMARY KEY (a, b));
 ----
-error: SchemaInvalid
+error: PrimaryKeyTwice
 
 SELECT id FROM gauges;
 ----
@@ -390,7 +390,7 @@ error: TableNotFound
 CREATE TABLE broad (c01 INTEGER PRIMARY KEY, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 INTEGER, c15 INTEGER, c16 INTEGER, c17 INTEGER, c18 INTEGER, c19 INTEGER, c20 INTEGER, c21 INTEGER, c22 INTEGER, c23 INTEGER, c24 INTEGER, c25 INTEGER, c26 INTEGER, c27 INTEGER, c28 INTEGER, c29 INTEGER, c30 INTEGER, c31 INTEGER, c32 INTEGER, c33 INTEGER);
 CREATE INDEX broad_by ON broad (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33);
 ----
-error: SchemaInvalid
+error: IndexTooWide
 
 CREATE INDEX broad_by ON broad (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32);
 
@@ -399,83 +399,83 @@ CREATE INDEX broad_by ON broad (c01, c02, c03, c04, c05, c06, c07, c08, c09, c10
 # reference of unequal sides, DEFAULT for a new table's counts, and words no version reads.
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) RETAIN 24 HOURS SYNC SAFE PUSH ONLY;
 ----
-error: ParseError
+error: RetainNamesDirection
 
 CREATE TABLE gauges (id INTEGER PRIMARY KEY) RETAIN 24 HOURS SYNC SAFE TWO WAY;
 ----
-error: ParseError
+error: RetainNamesDirection
 
 ALTER TABLE t SET RETAIN 24 HOURS SYNC SAFE PUSH ONLY;
 ----
-error: ParseError
+error: RetainNamesDirection
 
 CREATE TABLE gauges (a INTEGER, b TEXT, PRIMARY KEY (a, b), PRIMARY KEY (a));
 ----
-error: ParseError
+error: DuplicateClause
 
 CREATE TABLE t (id UUID PRIMARY KEY) SYNC OFF SYNC TWO WAY;
 ----
-error: ParseError
+error: DuplicateClause
 
 CREATE TABLE t (id UUID PRIMARY KEY) RETAIN 1 DAYS RETAIN 2 DAYS;
 ----
-error: ParseError
+error: DuplicateClause
 
 CREATE TABLE t (id UUID PRIMARY KEY) HISTORY ALL HISTORY CURRENT ONLY;
 ----
-error: ParseError
+error: DuplicateClause
 
 CREATE TABLE t (id UUID PRIMARY KEY) SYNC CONFLICT KEEP FIRST SYNC CONFLICT KEEP LATEST;
 ----
-error: ParseError
+error: DuplicateClause
 
 CREATE TABLE t (id UUID PRIMARY KEY) MAINTAIN COUNT NONE MAINTAIN COUNT ALL PREFIXES;
 ----
-error: ParseError
+error: DuplicateClause
 
 CREATE TABLE t (id UUID PRIMARY KEY, o UUID REFERENCES p(id) REFERENCES q(id));
 ----
-error: ParseError
+error: DuplicateClause
 
 ALTER TABLE t ADD COLUMN c TEXT NOT NULL NOT NULL;
 ----
-error: ParseError
+error: DuplicateClause
 
 CREATE TABLE t (a INTEGER, b TEXT, PRIMARY KEY (a, a));
 ----
-error: ParseError
+error: NamedTwice
 
 CREATE TABLE t (a INTEGER, b TEXT, PRIMARY KEY (a, nope));
 ----
-error: ParseError
+error: ConstraintColumnNotFound
 
 CREATE TABLE t (a INTEGER, b TEXT, FOREIGN KEY (a, nope) REFERENCES p(a, b));
 ----
-error: ParseError
+error: ConstraintColumnNotFound
 
 CREATE TABLE t (a INTEGER, b TEXT, FOREIGN KEY (a, b) REFERENCES p(a));
 ----
-error: ParseError
+error: ReferenceColumnCount
 
 CREATE TABLE t (id UUID PRIMARY KEY) MAINTAIN COUNT DEFAULT;
 ----
-error: ParseError
+error: NoCountListToDrop
 
 ALTER TABLE t DROP COLUMN c RESTRICT CASCADE;
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE t SET HISTORY NONE;
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE t ALTER COLUMN v SET PARTITION_KEY (a);
 ----
-error: ParseError
+error: UnexpectedWord
 
 ALTER TABLE t RENAME a TO b;
 ----
-error: ParseError
+error: UnexpectedWord
 
 DROP INDEX i;
 ----
@@ -483,37 +483,37 @@ error: IndexNotFound | index not found: i
 
 DROP TABLE;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 CREATE TABLE t (id UUID PRIMARY KEY) SYNC SIDEWAYS;
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE t (id UUID PRIMARY KEY) EDGE DISCARD SOMETIMES;
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE t (id UUID PRIMARY KEY) RETAIN 7 WEEKS;
 ----
-error: ParseError
+error: UnexpectedWord
 
 # What a later version reads, and the tuning clauses no version reads, are refused by name;
 # a procedure or function is refused as one, and either word may still name a table.
 ALTER TABLE t ALTER COLUMN v SET SEARCH DEFAULT;
 ----
-error: PlanError
+error: IndexOptionsNotSupported
 
 ALTER TABLE t ALTER COLUMN v SET SEARCH (TARGET_ACCURACY = 95);
 ----
-error: PlanError
+error: IndexOptionsNotSupported
 
 ALTER TABLE t ALTER COLUMN v SET IVF DEFAULT;
 ----
-error: PlanError
+error: IndexOptionsNotSupported
 
 ALTER TABLE t ALTER COLUMN v SET IVF (LISTS = 64, PROBES = 8, REFINE_FACTOR = 2);
 ----
-error: PlanError
+error: IndexOptionsNotSupported
 
 create procedure tidy;
 ----
@@ -521,11 +521,11 @@ error: StoredProcNotSupported
 
 CREATE FUNCTION one () RETURNS INTEGER AS 'SELECT 1';
 ----
-error: ParseError
+error: UnexpectedWord
 
 Create Function one;
 ----
-error: ParseError
+error: StatementEndsTooSoon
 
 CREATE TABLE procedure (id INTEGER PRIMARY KEY, function TEXT);
 
@@ -553,15 +553,15 @@ id  (read 2, compared 0)
 # CONTEXT_ID and ACL are declared on a UUID column, SCOPE_LABEL on a TEXT column.
 CREATE TABLE ctx_bad (id INTEGER PRIMARY KEY, ctx TEXT CONTEXT_ID);
 ----
-error: SchemaInvalid | schema invalid: table 'ctx_bad': declare CONTEXT_ID on a UUID column
+error: RuleOnWrongType | table 'ctx_bad': CONTEXT_ID stands on another type than UUID; declare CONTEXT_ID on a UUID column
 
 CREATE TABLE label_bad (id INTEGER PRIMARY KEY, scope INTEGER SCOPE_LABEL ('public'));
 ----
-error: SchemaInvalid
+error: RuleOnWrongType
 
 CREATE TABLE acl_bad (id INTEGER PRIMARY KEY, acl_id TEXT ACL REFERENCES acl_grants(acl_id));
 ----
-error: SchemaInvalid
+error: RuleOnWrongType
 
 # A vector DEFAULT written as quoted text is checked for length; a sync-safe table needs a multi-column key, not a UNIQUE.
 CREATE TABLE vdef_bad (id INTEGER PRIMARY KEY, v VECTOR(2) DEFAULT '[1.0, 2.0, 3.0]');
@@ -572,8 +572,8 @@ CREATE TABLE vdef_ok (id INTEGER PRIMARY KEY, v VECTOR(2) DEFAULT '[1.0, 2.0]');
 CREATE TABLE sy_multi (a INTEGER, b INTEGER, PRIMARY KEY (a, b)) RETAIN 1 DAYS SYNC SAFE;
 CREATE TABLE sy_uniq (a INTEGER, b INTEGER, UNIQUE (a, b)) RETAIN 1 DAYS SYNC SAFE;
 ----
-error: SchemaInvalid | schema invalid: table 'sy_uniq' declares RETAIN ... SYNC SAFE without a PRIMARY KEY: declare a PRIMARY KEY so delivered rows have an identity
+error: SyncSafeWithoutKey | table 'sy_uniq' declares RETAIN ... SYNC SAFE without a PRIMARY KEY; declare a PRIMARY KEY so delivered rows have an identity
 
 CREATE TABLE rp_missing (id INTEGER PRIMARY KEY, v VECTOR(2) RANK_POLICY (JOIN nowhere ON id, FORMULA '{vector_score}', SORT_KEY s));
 ----
-error: RankPolicyInvalid | invalid rank policy on rp_missing.v: it joins the unknown table 'nowhere'
+error: RankPolicyTableNotFound | invalid rank policy on rp_missing.v: it joins the unknown table 'nowhere'

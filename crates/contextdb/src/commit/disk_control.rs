@@ -51,6 +51,7 @@ use super::*;
 use crate::settings::{EventRetentionAge, EventRetentionSize};
 use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
 use crate::types::SinkDecl;
+use crate::user_texts::DiskHelp;
 use std::num::NonZeroU64;
 
 /// Latest assessment of the jobs that can make room for a write.
@@ -73,8 +74,6 @@ impl DiskJobs {
 /// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
 /// event, which take 5 pages typically and 8 at the most.
 const ROOM_PAGES: u64 = 8;
-const EVENTS_DELETED: &str =
-    "the oldest saved events were deleted to free the room it missed; run it again";
 
 pub(super) fn retention_size_ceiling(read: &impl Read) -> Result<Ceiling> {
     Ok(read
@@ -156,11 +155,10 @@ impl OpenStore {
     /// is still being found, and maintenance should be run, or else nothing more can be freed.
     pub(super) fn no_room_now(&self, usage: crate::store::DiskUsage) -> Result<Error> {
         if ordered(&self.disk_jobs).reopen {
-            return Ok(no_room(usage, "open the store again"));
+            return Ok(no_room(usage, DiskHelp::ReopenStore));
         }
         if self.store.recovery_state()?.finding.is_some() {
-            let hint = "free space is being found; try again when recovery finishes";
-            return Ok(no_room(usage, hint));
+            return Ok(no_room(usage, DiskHelp::AwaitRecovery));
         }
         self.nothing_to_free(usage)
     }
@@ -171,11 +169,11 @@ impl OpenStore {
         Ok(no_room(
             usage,
             if self.store.readers_hold()? {
-                crate::store::READERS
+                DiskHelp::EndReader
             } else if ordered(&self.disk_jobs).no_memory {
-                "maintenance was refused memory and could free no space; raise the memory limit"
+                DiskHelp::RaiseMemory
             } else {
-                "nothing is left to free; raise the disk limit or remove data"
+                DiskHelp::RemoveOrRaise
             },
         ))
     }
@@ -253,7 +251,7 @@ impl OpenStore {
         error: &mut Error,
     ) -> Result<()> {
         if let Some(pages) = missing_pages
-            && let Error::DiskLimitExceeded { hint, .. } = error
+            && let Error::DiskLimitExceeded { help, .. } = error
         {
             let target = ROOM_PAGES + pages.get();
             let mut scan = Retention::default();
@@ -261,7 +259,7 @@ impl OpenStore {
                 self.delete_oldest_events(held, crate::store::events_filling(target), &mut scan)?;
             self.extra_room_target.fetch_max(target, Relaxed);
             if self.delete_old_events_until_room(held, scan)?.deleted_any || deleted_bytes > 0 {
-                *hint = EVENTS_DELETED;
+                *help = DiskHelp::RunAgain;
             }
         }
         Ok(())
@@ -432,11 +430,11 @@ impl turn::Held<'_> {
 }
 
 /// Builds the error returned when a write does not fit under the disk limit.
-fn no_room(usage: crate::store::DiskUsage, hint: &'static str) -> Error {
+fn no_room(usage: crate::store::DiskUsage, help: DiskHelp) -> Error {
     Error::DiskLimitExceeded {
         operation: "write",
         current_bytes: usage.used_bytes,
         limit_bytes: usage.limit_bytes,
-        hint,
+        help,
     }
 }

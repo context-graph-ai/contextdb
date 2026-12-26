@@ -13,7 +13,7 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
-use crate::types::{ColumnDef, Error, Result, Value};
+use crate::types::{ColumnDef, Result, Value};
 
 /// A rank policy ready to rank rows.
 pub(super) struct Rank<'a> {
@@ -45,8 +45,7 @@ impl<'a> Rank<'a> {
     ) -> Result<Rank<'a>> {
         let (ranked, catalog) = (&table.rules.rank_policies[policy], given.catalog);
         let policy = &ranked.policy;
-        let joined = catalog.table(&policy.table);
-        let joined = joined.ok_or_else(|| Error::TableNotFound(policy.table.clone()))?;
+        let joined = catalog.require_table(&policy.table)?;
         let on = ColumnRef {
             table: None,
             column: policy.column.clone(),

@@ -1,7 +1,5 @@
 //! Creates the storage tables and writes change sets as storage transactions.
 
-use std::io;
-
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::disk::{
@@ -10,11 +8,11 @@ use super::disk::{
     places, store_id,
 };
 use super::export::Walked::*;
-use super::failure::{Stored, unsound};
+use super::failure::Stored;
 use super::keys::{self, stored};
 use super::{Beside, ChangeSet, NOTE, Row, TableId, counts, drop, locked, record};
 use crate::memory::PeakLease;
-use crate::types::{Error, Result};
+use crate::types::{Damage, Error, Result};
 
 const NEXT_TABLE: u64 = 6 << 32;
 
@@ -29,7 +27,7 @@ pub(super) fn save_slices(
     let first = *free;
     let end = first
         .checked_add(bytes.len().div_ceil(SLICE) as u64)
-        .ok_or_else(unsound)?;
+        .ok_or(Damage::Record)?;
     for (place, slice) in (first..end).zip(bytes.chunks(SLICE)) {
         beside.insert_discard(place, slice)?;
         *free = place + 1;
@@ -147,9 +145,7 @@ impl ChangeSet {
             Some(next) => *next,
             None => self.base.number(NEXT_TABLE)?,
         };
-        let id = u32::try_from(next).map_err(|_| Error::SchemaInvalid {
-            reason: "the store has exhausted its table numbers".into(),
-        })?;
+        let id = u32::try_from(next).map_err(|_| Error::SchemaNumbersUsedUp)?;
         self.put_number(NEXT_TABLE, next + 1)?;
         Ok(TableId(id))
     }
@@ -211,11 +207,11 @@ pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::
         let newest = number(&numbers, COMMIT)?;
         let base = changes.base.tables.commit.0;
         if base != newest {
-            return Err(io::Error::other("staged on an older commit; nothing was written").into());
+            return Err(Error::StagedOnOlderCommit.into());
         }
         let commit = changes.commit_number().0;
         if commit == u64::MAX {
-            return Err(unsound());
+            return Err(Damage::Record.into());
         }
         numbers.insert_discard(COMMIT, commit)?;
     }

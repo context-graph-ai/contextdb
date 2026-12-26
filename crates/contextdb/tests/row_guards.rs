@@ -104,7 +104,7 @@ fn a_row_guard_answers_true_only_for_a_row_that_is_there_and_holds_every_value()
     // A table or a column that is not there is refused by name, and the transaction goes on.
     assert!(matches!(
         tx.guard_row_conditions("nowhere", "id", &Value::Int64(1), &[]),
-        Err(Error::TableNotFound(table)) if table == "nowhere"
+        Err(Error::TableNotFound { name: table }) if table == "nowhere"
     ));
     assert!(matches!(
         tx.guard_row_conditions("leases", "id", &Value::Int64(1), &[("nope".to_owned(), Value::Null)]),
@@ -246,7 +246,7 @@ fn a_guard_taken_after_a_declaration_refuses_the_commit_when_its_value_was_chang
     assert_eq!(support::names(&db), before);
     assert!(matches!(
         support::refusal(&db, "SELECT COUNT(*) FROM audits"),
-        Error::TableNotFound(table) if table == "audits"
+        Error::TableNotFound { name: table } if table == "audits"
     ));
     assert_eq!(support::rows(&db, ALL_LEASES), leases_as_left());
 

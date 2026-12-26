@@ -9,7 +9,7 @@ use super::{
 use crate::memory::Lease;
 use crate::store::{Read as _, View};
 use crate::types::event::{Commit, CommitCause, EventId, Principal, PrincipalRef};
-use crate::types::{Result, TxId};
+use crate::types::{Damage, Result, TxId};
 use redb::ReadableTable as _;
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl View {
         let commit = TxId(self.number(OLDEST_EVENT_COMMIT)?);
         let index = self.number(OLDEST_EVENT_INDEX)?;
         if index >= u64::from(u32::MAX) {
-            return Err(self.damaged("an invalid oldest-event mark"));
+            return Err(self.damaged(Damage::OldestEvent));
         }
         Ok(EventId::new(commit, index as u32))
     }
@@ -43,14 +43,14 @@ impl View {
         let Some((newest, _)) = self.told(events.next_back().transpose())? else {
             return Ok(None);
         };
-        let id = event_id(newest.value()).ok_or_else(|| self.damaged("an invalid event key"))?;
+        let id = event_id(newest.value()).ok_or_else(|| self.damaged(Damage::EventKey))?;
         Ok(Some(id))
     }
 
     /// Counts the deliveries and billed bytes for every route to `sink` from `from` on,
     /// including those of `from`.
     pub(crate) fn deliveries_from(&self, sink: &str, from: EventId) -> Result<Owed> {
-        let damaged = || self.damaged("inconsistent sink position");
+        let damaged = || self.damaged(Damage::SinkPosition);
         let mut owed = Owed::default();
         self.events_oldest_first((Included(from), Unbounded), &mut |_, bytes| {
             let count = self.count_routes_to(bytes, sink, None)?;
@@ -64,7 +64,7 @@ impl View {
 
     /// Reads the stored record `bytes` of a saved event. A record that does not read is damage.
     pub(crate) fn read_event<'a>(&self, bytes: &'a [u8]) -> Result<StoredEvent<'a>> {
-        read_event(bytes).ok_or_else(|| self.damaged("an invalid event record"))
+        read_event(bytes).ok_or_else(|| self.damaged(Damage::EventRecord))
     }
 
     /// Lends `each` the stored record of event `id`, and answers whether the store keeps one.
@@ -78,7 +78,7 @@ impl View {
             return Ok(false);
         };
         if id.index() == u32::MAX {
-            return Err(self.damaged("an invalid event key"));
+            return Err(self.damaged(Damage::EventKey));
         }
         each(found.value())?;
         Ok(true)
@@ -115,7 +115,7 @@ impl View {
     ) -> Result<()> {
         let bounds = KeyBounds::new(from, to);
         self.runtime_records(bounds.range(), &mut |key, value| {
-            let id = event_id(key).ok_or_else(|| self.damaged("an invalid event key"))?;
+            let id = event_id(key).ok_or_else(|| self.damaged(Damage::EventKey))?;
             each(id, value)
         })
     }
@@ -148,7 +148,7 @@ impl View {
         for stored in self.told(self.tables.vectors.range(range))?.rev() {
             let (key, value) = self.told(stored)?;
             admit()?;
-            let id = event_id(key.value()).ok_or_else(|| self.damaged("an invalid event key"))?;
+            let id = event_id(key.value()).ok_or_else(|| self.damaged(Damage::EventKey))?;
             // An erased event is passed over: it keeps its id and nothing to show.
             let record = match self.read_event(value.value())? {
                 StoredEvent::Kept(record) => record,
@@ -185,7 +185,7 @@ impl View {
         let summary = self
             .told(self.tables.vectors.range(bounds.range()))?
             .next_back();
-        let missing = || self.damaged("a saved commit does not end in its summary");
+        let missing = || self.damaged(Damage::SummaryMissing);
         let (key, value) = self.told(summary.ok_or_else(missing)?)?;
         let summary = match (event_id(key.value()), read_event(value.value())) {
             (Some(_), Some(StoredEvent::Kept(record))) => record.commit_layer(),

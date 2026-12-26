@@ -7,6 +7,7 @@ use crate::schema::Table;
 use crate::sql::Expr;
 use crate::store::{Key, Read};
 use crate::types::{Result, SortDirection, Value};
+use crate::user_texts::{PlanLine, WhyUnused};
 
 /// The number of rows of `table` that pass `filter`, when it is known with no row read: the
 /// table's own count with no filter; one kept number when the filter gives one value for each
@@ -71,17 +72,17 @@ pub(crate) fn count_without_rows(
 pub(super) fn given_values<'r>(
     reader: &Reader,
     reading: &'r Reading,
-) -> std::result::Result<Vec<(usize, &'r Value)>, &'static str> {
+) -> std::result::Result<Vec<(usize, &'r Value)>, WhyUnused> {
     if !reader.is_admin() {
-        return Err("this reader is narrowed");
+        return Err(WhyUnused::NarrowedReader);
     }
-    pins(reading).ok_or("the filter does not give one value to each column")
+    pins(reading).ok_or(WhyUnused::ColumnWithoutValue)
 }
 
 /// Says why the counts that the table keeps do not answer.
-pub(super) fn say_unused(table: &Table, ctx: &EvalContext, why: &str) {
+pub(super) fn say_unused(table: &Table, ctx: &EvalContext, why: WhyUnused) {
     if !table.rules.counts.is_empty() {
-        ctx.say(|| format!("maintained count: not used \u{2014} {why}"));
+        ctx.say(|| PlanLine::CountUnused { why }.to_string());
     }
 }
 
@@ -96,7 +97,7 @@ pub(super) fn names(table: &Table, columns: impl Iterator<Item = usize>) -> Stri
 /// The line of an explanation for a count the kept count over `columns` answers.
 pub(super) fn used(table: &Table, columns: &[(usize, SortDirection)]) -> String {
     let columns = names(table, columns.iter().map(|column| column.0));
-    format!("maintained count: used ({columns})")
+    PlanLine::CountUsed { columns }.to_string()
 }
 
 /// The line of an explanation for a count that no kept count answers: the statement that would
@@ -109,8 +110,9 @@ pub(super) fn undeclared(table: &Table, wanted: &str) -> String {
         );
         format!("({columns}), ")
     });
-    let (name, kept) = (&table.name, kept.collect::<String>());
-    format!(
-        "maintained count: not declared \u{2014} ALTER TABLE {name} SET MAINTAIN COUNT {kept}({wanted}) makes this O(1)"
-    )
+    let line = PlanLine::CountNotDeclared {
+        table: table.name.clone(),
+        lists: format!("{}({wanted})", kept.collect::<String>()),
+    };
+    line.to_string()
 }

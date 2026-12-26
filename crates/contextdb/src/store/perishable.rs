@@ -23,6 +23,7 @@ use super::folder::{DataFile, Plain, Room};
 use super::record::spill_row as row;
 use super::*;
 use crate::system::{self, Opening};
+use crate::types::Damage;
 use redb::ReadableTable as _;
 use std::sync::{PoisonError, atomic::AtomicU32};
 
@@ -379,7 +380,9 @@ impl Perishable {
     fn row(&self, value: &[u8], lease: &mut Lease) -> Result<(Vec<Value>, u64)> {
         row(value, self.width, lease)?.ok_or_else(|| crate::types::Error::StoreCorrupted {
             path: self.store.view.folder().to_owned(),
-            reason: format!("a row the {} held is damaged", self.operation),
+            reason: Damage::WorkRow {
+                holder: self.operation,
+            },
         })
     }
 
@@ -471,9 +474,7 @@ pub(crate) fn form(value: &Value) -> u8 {
 
 /// The refusal of a key whose bytes do not find what SQL calls equal.
 fn unordered() -> crate::types::Error {
-    crate::types::not_supported(
-        "holding past memory a key of values of two types in one place, or a VECTOR with NaN",
-    )
+    crate::types::Error::MixedKeyNotSupported
 }
 
 impl Drop for Perishable {

@@ -16,7 +16,9 @@ use crate::store::{
 };
 use crate::types::RowOperation::{self, Delete, Insert, Update};
 use crate::types::event::{Commit, EventId};
-use crate::types::{Ceiling, ColumnType, ContextId, Error, Result, SinkOverflowPolicy, Value};
+use crate::types::{
+    Ceiling, ColumnType, ContextId, Damage, Error, Result, SinkOverflowPolicy, Value, excerpt,
+};
 
 /// Saves rows in table and key order and returns whether to wake delivery. Each route tests
 /// the row as the commit leaves it, or the removed row for a delete.
@@ -119,7 +121,7 @@ pub(crate) fn save_rows(
         if op == Update && values.iter().any(Option::is_some) && !kept {
             old = first
                 .row(id, &key, &mut read)?
-                .ok_or_else(|| first.damaged("an updated row was not present"))?;
+                .ok_or_else(|| first.damaged(Damage::ChangedRow))?;
             before = stored_access(&first, table, &old, &mut access_lease)?;
             let previous = access(&before);
             row.access_before = (previous != row.access).then_some(previous);
@@ -172,7 +174,11 @@ fn count_routes<'a>(
         }
         let (_, count, bytes) = waiting.entry(route.sink).or_insert((event, 0, 0));
         *count += 1;
-        *bytes = bytes.checked_add(bill).ok_or(Error::EventTooLarge)?;
+        *bytes = bytes
+            .checked_add(bill)
+            .ok_or_else(|| Error::SinkBytesUncountable {
+                sink: excerpt(route.sink),
+            })?;
     }
     Ok(())
 }
@@ -190,7 +196,7 @@ fn save_waiting(
     for (sink, (first, count, bytes)) in waiting {
         let (_, declared) = catalog
             .sink(sink)
-            .ok_or_else(|| changes.damaged("a selected route has no sink"))?;
+            .ok_or_else(|| changes.damaged(Damage::RouteWithoutSink))?;
         changes.add_waiting(sink, first, count, bytes)?;
         changes.routed.insert(sink.to_owned());
         if audit {
@@ -294,7 +300,7 @@ pub(super) fn note_purge(
     {
         let bytes = previous[table.len()..]
             .try_into()
-            .map_err(|_| changes.damaged("an invalid purged event id"))?;
+            .map_err(|_| changes.damaged(Damage::EventKey))?;
         if EventId::from_le_bytes(bytes) >= id {
             return Ok(());
         }
@@ -336,7 +342,7 @@ pub(crate) fn save_purges(
             if chosen.is_empty() {
                 continue;
             }
-            let damaged = || first.damaged("a purged row is not where it was");
+            let damaged = || first.damaged(Damage::PurgedRow);
             let mut scratch = held.split(0);
             let mut save = |key: &Key, access: Access<'_>| {
                 let row = (key, access);
@@ -388,7 +394,7 @@ pub(crate) fn primary_key<'a>(
     if width == 0 {
         return Ok(Vec::new());
     }
-    let damaged = || view.damaged("an invalid row event key");
+    let damaged = || view.damaged(Damage::RowEvent);
     if !key.has_arity(width) {
         return Err(damaged());
     }

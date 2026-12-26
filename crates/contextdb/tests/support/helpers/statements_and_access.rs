@@ -61,10 +61,10 @@ pub fn read_session(
     }
 }
 /// What the statement record holds for one form of a statement once it has run: a line of
-/// 144 bytes (the form's text at 16, seven counts at 8 each, the unused-index note at 40 and
+/// 136 bytes (the form's text at 16, seven counts at 8 each, the unused-index note at 32 and
 /// the line's own charge at 32) and the text of the form, constants as `?`.
 pub fn form_charge(form: &str) -> usize {
-    144 + form.len()
+    136 + form.len()
 }
 /// A statement's form: its text with each number and each quoted text written in it as `?`.
 pub fn form_of(sql: &str) -> String {
@@ -459,7 +459,10 @@ pub fn write_format_line(folder: &Path, at: u64, line: &[u8]) {
 pub fn assert_format_refusal(error: &Error, says: &[&str]) {
     let text = error.to_string();
     assert!(
-        matches!(error, Error::StoreFormat { .. }),
+        matches!(
+            error,
+            Error::StoreFormatNewer { .. } | Error::NotAStore { .. }
+        ),
         "a format refusal, not {error:?}"
     );
     for part in says {

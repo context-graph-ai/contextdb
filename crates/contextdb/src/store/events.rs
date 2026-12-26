@@ -53,7 +53,8 @@ use crate::types::event::{
 };
 use crate::types::event::{take_bytes, take_text};
 use crate::types::{
-    Ceiling, ColumnDef, ColumnType, ContextId, Error, Result, RowOperation, TxId, Uuid, Value,
+    Ceiling, ColumnDef, ColumnType, ContextId, Damage, Error, Result, RowOperation, TxId, Uuid,
+    Value,
 };
 
 mod log;
@@ -160,7 +161,6 @@ fn put_change<W: io::Write>(
     position: impl FnOnce(&W) -> usize,
 ) -> Result<usize> {
     put(out, &[PLAIN, event.event_type().code()]);
-    let refused = |reason: &str| Err(Error::PlanError(reason.to_owned()));
     let head;
     match *event.change() {
         Change::CommitSummary(summary) => {
@@ -207,14 +207,12 @@ fn put_change<W: io::Write>(
         Change::ScheduleDue { .. }
         | Change::SinkSuspended { .. }
         | Change::ScheduleSuspended { .. }
-        | Change::ScheduleMissed { .. } => {
-            return refused("a job event must be saved with its routes");
-        }
-        Change::RowInsert { .. }
+        | Change::ScheduleMissed { .. }
+        | Change::RowInsert { .. }
         | Change::RowUpdate { .. }
         | Change::RowDelete { .. }
         | Change::RowPurge { .. } => {
-            return refused("a row event is saved with its row, not as a change");
+            return Err(Error::EventNeedsItsRow);
         }
     }
     Ok(head)
@@ -264,7 +262,7 @@ fn put_text(out: &mut (impl io::Write + ?Sized), text: &str) -> Result<()> {
 
 /// A length as the four bytes a record keeps it in; refused when it does not fit in them.
 fn checked_len(len: usize) -> Result<[u8; 4]> {
-    let len = u32::try_from(len).map_err(|_| Error::EventTooLarge)?;
+    let len = u32::try_from(len).map_err(|_| Error::EventPartTooLong)?;
     Ok(len.to_le_bytes())
 }
 
@@ -320,7 +318,7 @@ impl ChangeSet {
         let index = self.next_event_index;
         (index < u32::MAX)
             .then_some(EventId::new(commit.id(), index))
-            .ok_or(Error::EventTooLarge)
+            .ok_or(Error::TooManyEvents)
     }
 
     /// Stages the event and returns its id and the bytes billed to each route. The compressor's
@@ -506,7 +504,7 @@ impl ChangeSet {
         let removed = row.operation == RowOperation::Delete;
         let view: &dyn Read = if removed { self.first() } else { self };
         let stored = view.row(row.table, row.key, cover)?;
-        let stored = stored.ok_or_else(|| self.damaged("a changed row is not where it was"))?;
+        let stored = stored.ok_or_else(|| self.damaged(Damage::ChangedRow))?;
         Ok(RowSource::Stored(stored, removed))
     }
 
@@ -766,9 +764,7 @@ pub(super) fn delete_old_events_and_update_log_metadata(
     }
     let mut retained = number(numbers, EVENT_BYTES)?
         .checked_sub(erased)
-        .ok_or_else(|| {
-            redb::Error::Corrupted("saved events erased past their count of bytes".to_owned())
-        })?;
+        .ok_or(Damage::EventCounts)?;
     // The oldest event moves when old events go, or when the log was empty before this part.
     let oldest_moves = retained == 0 || deleting.is_some();
     let mut past_deleted = None;
@@ -804,18 +800,14 @@ pub(super) fn delete_old_events_and_update_log_metadata(
             after = Excluded(key);
         }
         vectors.retain_in(from.0.as_slice()..=to.0.as_slice(), |key, _| stays(key))?;
-        retained = retained.checked_sub(bytes).ok_or_else(|| {
-            redb::Error::Corrupted("saved events deleted past their count of bytes".to_owned())
-        })?;
+        retained = retained.checked_sub(bytes).ok_or(Damage::EventCounts)?;
         past_deleted = Some(last.following());
     }
     if oldest_moves && let Some(oldest) = first_saved(vectors)?.or(past_deleted) {
         numbers.insert_discard(OLDEST_EVENT_COMMIT, oldest.commit().get())?;
         numbers.insert_discard(OLDEST_EVENT_INDEX, u64::from(oldest.index()))?;
     }
-    let counted = retained.checked_add(added).ok_or_else(|| {
-        redb::Error::Corrupted("saved events counted past the largest count of bytes".to_owned())
-    })?;
+    let counted = retained.checked_add(added).ok_or(Damage::EventCounts)?;
     numbers.insert_discard(EVENT_BYTES, counted)?;
     Ok(())
 }
@@ -825,7 +817,7 @@ fn first_saved(vectors: &redb::Table<&[u8], &[u8]>) -> Stored<Option<EventId>> {
     let Some((key, _)) = vectors.range(EVENT_RANGE)?.next().transpose()? else {
         return Ok(None);
     };
-    let damaged = || redb::Error::Corrupted("an invalid event key".to_owned());
+    let damaged = || Damage::EventKey;
     Ok(Some(event_id(key.value()).ok_or_else(damaged)?))
 }
 
@@ -1206,7 +1198,7 @@ impl<'a> EventRecord<'a> {
         lease: &mut Lease,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<(BTreeMap<String, Value>, Vec<String>)> {
-        let damaged = || view.damaged("an invalid row event");
+        let damaged = || view.damaged(Damage::RowEvent);
         // A separate lease covers the temporary body buffer, so its charge ends here. The
         // caller's lease still covers the returned map.
         let mut body_lease = lease.split(0);

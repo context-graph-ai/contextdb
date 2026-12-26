@@ -66,15 +66,15 @@ error: UnknownVectorIndex
 # list takes no FOR.
 SHOW VECTOR_PARTITIONS OFFSET 1;
 ----
-error: ParseError
+error: UnexpectedWord
 
 SHOW VECTOR_PARTITIONS FOR b_parts;
 ----
-error: ParseError
+error: UnexpectedWord
 
 SHOW VECTOR_INDEXES FOR b_parts.v;
 ----
-error: ParseError
+error: ReportTakesNoClause
 
 # A partition whose last vector is deleted is gone from the list, and a keyed column with no vector has none.
 CREATE TABLE d_keyed (id INTEGER PRIMARY KEY, a TEXT NOT NULL, v VECTOR(2) PARTITION_KEY (a));

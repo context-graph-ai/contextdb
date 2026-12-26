@@ -165,7 +165,7 @@ fn a_kill_inside_a_commit_keeps_references_counts_and_long_entries_with_their_ro
             assert_children_are(&db, &wanted, &format!("{when}, and one more child"));
             assert!(matches!(
                 insert_child(&db, (51, 404, body(51))),
-                Err(Error::ForeignKeyViolation { .. })
+                Err(Error::ParentRowMissing { .. })
             ));
         },
     );

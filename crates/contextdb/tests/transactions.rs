@@ -287,7 +287,7 @@ fn race(db: &Database, first: &str, second: &[&str]) -> contextdb::Result<()> {
 fn assert_overtaken(commit: contextdb::Result<()>, what: &str) {
     match commit {
         Err(error @ Error::ConditionalUpdateConflict { count: 1 }) => {
-            let words = "conditional update conflict: 1 staged update(s) no longer matched at commit; read the rows again and retry";
+            let words = "1 row(s) that this transaction had checked were changed by another one before it committed, so nothing was committed; read the rows again and retry";
             assert_eq!(error.to_string(), words, "{what}");
         }
         other => panic!("{what} got {other:?}"),
@@ -342,7 +342,7 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
             ),
             "{error:?}"
         );
-        let words = "PURGE must run as a standalone statement: commit or roll back the transaction and run it alone";
+        let words = "PURGE cannot run in a transaction with other statements; run it alone: not in a transaction, nor in a callback";
         assert_eq!(error.to_string(), words);
         support::assert_rows_are(&tx, 1..=2);
         support::assert_rows_are(&db, 1..=1);
@@ -384,7 +384,9 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
         let params = contextdb::params! { "v" => vec![part, 1.0] };
         let refusal = tx.execute("SELECT [0, 0] <=> $v", &params);
         let reason = "<=> needs finite vector components";
-        assert!(matches!(refusal, Err(Error::PlanError(msg)) if msg == reason));
+        assert!(
+            matches!(refusal, Err(error @ Error::VectorNotFinite) if error.message() == reason)
+        );
     }
     let parts =
         "WITH parts AS (SELECT 1 AS id, $a AS v UNION ALL SELECT 2, $b UNION ALL SELECT 3, $c)";
@@ -467,7 +469,7 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
     tx.commit().expect("commit the declaration");
     assert!(matches!(
         support::refusal(&db, "SELECT * FROM late"),
-        Error::TableNotFound(_)
+        Error::TableNotFound { .. }
     ));
 
     // The same for a change and a drop of the table: after a row, each is refused and the row
@@ -519,12 +521,12 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
     });
     first.commit().expect("the first declaration commits");
     second.commit().expect("a table of another name commits");
-    assert!(matches!(third.commit(), Err(Error::SchemaInvalid { .. })));
+    assert!(matches!(third.commit(), Err(Error::TableExists { .. })));
     assert_eq!(support::names(&db), ["a", "b", "t"]);
     let tx = db.transaction().expect("begin");
     support::insert(&tx, 2..=2);
     support::run(&db, "CREATE INDEX t_early ON t (name)");
-    assert!(matches!(tx.commit(), Err(Error::SchemaInvalid { .. })));
+    assert!(matches!(tx.commit(), Err(Error::SchemaChanged)));
     support::assert_rows_are(&db, 1..=1);
     let tx = db.transaction().expect("begin");
     support::run(&tx, "CREATE INDEX t_by_name ON t (name)");
@@ -606,7 +608,10 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
         ] {
             let refusal = support::refusal(&db, &sql);
             assert!(
-                matches!(refusal, Error::SchemaInvalid { .. }),
+                matches!(
+                    refusal,
+                    Error::TableExists { .. } | Error::DeclarationExists { .. }
+                ),
                 "after a reopen `{sql}` met no declaration of that name: {refusal:?}"
             );
         }

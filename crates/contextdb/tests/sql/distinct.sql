@@ -72,7 +72,7 @@ id  (read 6, compared 0)
 # DISTINCT keeps one row for each value shown, so a row it drops cannot be put in order.
 SELECT DISTINCT x FROM marks ORDER BY id DESC;
 ----
-error: PlanError
+error: DistinctOrderByNotSelected
 
 SELECT id FROM marks WHERE v = [1.0, 0.0, 0.0] ORDER BY id;
 ----

@@ -58,11 +58,11 @@ id | status  (read 4, compared 0)
 # refused drop leaves the column and its rows.
 ALTER TABLE tasks DROP COLUMN status;
 ----
-error: SchemaInvalid
+error: ColumnInRule
 
 ALTER TABLE tasks DROP COLUMN status CASCADE;
 ----
-error: SchemaInvalid
+error: ColumnInRule
 
 SELECT id, status FROM tasks ORDER BY id;
 ----

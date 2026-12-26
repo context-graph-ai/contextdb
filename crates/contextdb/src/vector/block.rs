@@ -21,9 +21,6 @@ const NUMBER: usize = 4;
 pub(super) const MIN_SLOT_BYTES: u64 = (super::slot::SLOT_HEADER + 1 + NUMBER) as u64;
 pub(super) const MAX_SLOTS: u64 = (BLOCK_BYTES - NUMBER) as u64 / MIN_SLOT_BYTES;
 
-/// What a store is told when a stored block is not [`BlockReader::is_whole`].
-pub(super) const BROKEN: &str = "a block of the vector part does not hold what it counts";
-
 /// The block after `last`. Its number must leave room for the partition's block count.
 pub(super) fn next(last: u32) -> Option<u32> {
     last.checked_add(1).filter(|n| *n < u32::MAX)

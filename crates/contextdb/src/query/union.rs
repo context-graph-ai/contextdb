@@ -44,10 +44,6 @@ pub(super) fn after<R>(
     pass: &mut Pass<'_>,
     then: &mut Then<'_, R>,
 ) -> Result<R> {
-    let mismatch = || {
-        let why = "the SELECTs of a UNION give the same number of columns, of types that match";
-        Error::PlanError(why.to_owned())
-    };
     // A column of NULL has no type of its own: the first SELECT that gives another types it.
     let null = |list: &[ProjectColumn], at: usize| {
         let expr = list.get(at).map(|column| &column.expr);
@@ -78,7 +74,7 @@ pub(super) fn after<R>(
             (columns, typed) = (theirs.clone(), vec![false; theirs.len()]);
         }
         if theirs.len() != columns.len() {
-            return Err(mismatch());
+            return Err(Error::UnionColumnsDiffer);
         }
         for (at, (column, next)) in columns.iter_mut().zip(&theirs).enumerate() {
             if null(&arm.select.columns, at) {
@@ -86,7 +82,7 @@ pub(super) fn after<R>(
                 (column.column_type, typed[at]) = (next.column_type, true);
             } else {
                 column.column_type =
-                    meet(column.column_type, next.column_type).ok_or_else(mismatch)?;
+                    meet(column.column_type, next.column_type).ok_or(Error::UnionColumnsDiffer)?;
             }
         }
         if distinct.is_some_and(|last| last + 1 == at) {
@@ -108,8 +104,7 @@ pub(super) fn after<R>(
     let read = &mut vec![false; columns.len()];
     for key in &select.order_by {
         let Expr::Column(_) = key.expr else {
-            let why = "the ORDER BY of a UNION names columns of its result, not expressions";
-            return Err(Error::PlanError(why.to_owned()));
+            return Err(Error::UnionOrderByExpression);
         };
         reads(&key.expr, &scope, &given.ctx, read)?;
     }

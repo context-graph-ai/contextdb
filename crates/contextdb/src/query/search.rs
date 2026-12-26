@@ -500,7 +500,7 @@ pub(super) fn refusal(
         return Some(Error::VectorIndexedRouteUnavailable { index });
     }
     let unserved = indexed && decided.iter().any(|decided| !decided.served);
-    unserved.then_some(Error::VectorIndexedFilterUnindexed { index })
+    unserved.then_some(Error::VectorIndexedFilterUnserved { index })
 }
 
 /// Keeps the best `most` pairs in distance or rank order, breaking ties by key. With `ties`,

@@ -11,14 +11,14 @@ use std::ops::Range;
 use redb::{ReadableTable, Table};
 
 use super::disk::{self, OWED};
-use super::failure::{self, Stored};
+use super::failure::Stored;
 use super::keys::{self, stored};
 use super::record;
 use super::write::{self, ByteTable};
 use super::{Beside, PeakLease};
 use super::{ChangeSet, CountId, IndexId, STAGED_BYTES, TableId, Undo, VectorId, VectorNumber};
 use crate::memory::Lease;
-use crate::types::Result;
+use crate::types::{Damage, Result};
 
 /// One thing a transaction has staged to drop.
 pub(crate) enum Dropped {
@@ -67,9 +67,9 @@ pub(super) struct Owed<'a> {
 /// Reads a mark before it can hide records or supply a range to delete.
 pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<Owed<'a>> {
     let [OWED, source, named @ ..] = key else {
-        return Err(failure::unsound());
+        return Err(Damage::Record.into());
     };
-    let (bound, after) = value.split_first_chunk().ok_or_else(failure::unsound)?;
+    let (bound, after) = value.split_first_chunk().ok_or(Damage::Record)?;
     let bound = u64::from_le_bytes(*bound);
     let source = *source;
     match (source, named, after) {
@@ -85,7 +85,7 @@ pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<Owed<'a>> 
             if keys::decode(&named[4..]).is_some()
                 && (after.is_empty()
                     || (after.starts_with(named) && after.len() == named.len() + 8)) => {}
-        _ => return Err(failure::unsound()),
+        _ => return Err(Damage::Record.into()),
     }
     Ok(Owed {
         source,
@@ -132,7 +132,7 @@ impl Batch<'_> {
             t[4].insert_discard(rest.as_slice(), &all.end.to_le_bytes()[..])?;
         }
         for place in all.start..end {
-            slices.remove(place)?.ok_or_else(failure::unsound)?;
+            slices.remove(place)?.ok_or(Damage::Record)?;
             write::checkpoint(write)?;
         }
         self.left -= count;
@@ -197,11 +197,11 @@ fn take(
         if b.left == 0 {
             return Ok(Some(value.to_vec()));
         }
-        let start = named.try_into().map_err(|_| failure::unsound())?;
+        let start = named.try_into().map_err(|_| Damage::Record)?;
         b.free(t, slices, u64::from_be_bytes(start)..bound, write)?;
         return Ok(None);
     }
-    let id = u32::from_be_bytes(*named.first_chunk().ok_or_else(failure::unsound)?);
+    let id = u32::from_be_bytes(*named.first_chunk().ok_or(Damage::Record)?);
     let besides = |bytes: &[u8], cover: &mut PeakLease| -> Stored<Vec<Beside>> {
         Ok(record::decode_record(bytes, cover)?.besides().collect())
     };
@@ -230,10 +230,10 @@ fn take(
                 let (key, version) = pair?;
                 let key = key.value().to_vec();
                 if named.len() > 4 && key.len() != named.len() + 8 {
-                    return Err(failure::unsound());
+                    return Err(Damage::Record.into());
                 }
                 let commit = key.last_chunk().map(|c| u64::from_be_bytes(*c));
-                if commit.ok_or_else(failure::unsound)? <= bound {
+                if commit.ok_or(Damage::Record)? <= bound {
                     b.held.grow(64 + key.len() as u64)?;
                     taken.push((key.clone(), besides(version.value(), cover)?));
                 }
@@ -372,7 +372,7 @@ pub(super) fn write(
                 let unindexed = disk::vector_number_at(VectorNumber::Pending);
                 let left = disk::number(numbers, unindexed)?
                     .checked_sub(pending)
-                    .ok_or_else(failure::unsound)?;
+                    .ok_or(Damage::Record)?;
                 numbers.insert_discard(unindexed, left)?;
                 numbers.remove(disk::vector_number_at(VectorNumber::Partitions(column)))?;
                 numbers.remove(disk::vector_number_at(VectorNumber::NextPartition(column)))?;

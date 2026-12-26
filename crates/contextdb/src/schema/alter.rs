@@ -12,7 +12,11 @@ use crate::sql::ast::{AlterAction, NamedDeclaration::*, Statement, VectorClauses
 use crate::sql::plan::CreateTablePlan;
 use crate::sql::{self, Plan};
 use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorId, VectorNumber};
-use crate::types::{ColumnDefault, Error, IndexDecl, KeptCounts, Result, Value};
+use crate::types::excerpt;
+use crate::types::{
+    ColumnDefault, Error, IndexDecl, KeptCounts, Result, Value, VectorIndexRef, listed,
+};
+use crate::user_texts::Takes;
 
 /// What a declaration leaves: the catalog as it will be once the change set commits, and what
 /// `database` still has to do and to answer.
@@ -62,7 +66,9 @@ pub(super) fn declare(
     let Some(old) = catalog.table(name) else {
         return match if_exists {
             true => Ok(declared),
-            false => Err(Error::TableNotFound(name.clone())),
+            false => Err(Error::TableNotFound {
+                name: excerpt(name),
+            }),
         };
     };
     let _working = quota.lease(64 * u64::from(old.stored), "altering a declaration")?;
@@ -83,7 +89,7 @@ pub(super) fn declare(
             let Some(index) = old.meta.indexes.iter().find(|i| made(i, &drop.name)) else {
                 return match drop.if_exists {
                     true => Ok(declared),
-                    false => Err(missing(name.clone(), &drop.name)),
+                    false => Err(missing(name, &drop.name)),
                 };
             };
             ranked(catalog, name, |_, policy| {
@@ -99,11 +105,10 @@ pub(super) fn declare(
         }
         _ => {
             if let Some(child) = catalog.children(old).find(|child| child.name != *name) {
-                return Err(check::invalid(format!(
-                    "table '{name}' is referenced by table '{}', so it was not dropped; drop \
-                     that table first",
-                    child.name
-                )));
+                return Err(Error::TableStillReferenced {
+                    table: excerpt(name),
+                    by: excerpt(&child.name),
+                });
             }
             ranked(catalog, name, |reader, policy| {
                 let joins = reader.name != *name && policy.policy.table == *name;
@@ -185,11 +190,9 @@ fn altered(
     // The VECTOR column an `ALTER COLUMN ... SET` names.
     let vector = |column: &str| -> Result<&VectorColumn> {
         position(column)?;
-        old.vector(column).ok_or_else(|| {
-            check::invalid(format!(
-                "column '{name}.{column}' is not a VECTOR column, and this clause is a VECTOR \
-                 column's"
-            ))
+        old.vector(column).ok_or_else(|| Error::NotAVectorColumn {
+            table: excerpt(name),
+            column: excerpt(column),
         })
     };
     // The table declared again with one of its options changed.
@@ -202,22 +205,26 @@ fn altered(
             let columns = create.columns.iter_mut().filter(|c| c.name == column);
             columns.for_each(|c| set(&mut c.vector));
         })
+        // ALTER COLUMN reads DEFAULT where CREATE TABLE leaves the clause out.
+        .map_err(|mut error| {
+            if let Error::InvalidVectorOption { takes, .. } = &mut error
+                && let Some(last) = takes.iter_mut().find(|t| **t == Takes::NoClause)
+            {
+                *last = Takes::Word { word: "DEFAULT" };
+            }
+            error
+        })
     };
     match action {
         AlterAction::AddColumn(column) => {
-            let refused = if column.primary_key {
-                "PRIMARY KEY: a table's key is declared with the table"
-            } else if !column.nullable && column.default.is_none() && changes.count(old.id)? > 0 {
-                "NOT NULL with no DEFAULT on a table that has rows, which would have nothing to \
-                 read in it: give it a DEFAULT"
-            } else {
-                ""
-            };
-            if !refused.is_empty() {
-                return Err(check::invalid(format!(
-                    "table '{name}': the added column '{}' declares {refused}",
-                    column.name
-                )));
+            let named = || (excerpt(name), excerpt(&column.name));
+            if column.primary_key {
+                let (table, column) = named();
+                return Err(Error::AddedPrimaryKey { table, column });
+            }
+            if !column.nullable && column.default.is_none() && changes.count(old.id)? > 0 {
+                let (table, column) = named();
+                return Err(Error::AddedNotNull { table, column });
             }
             let add = |create: &mut CreateTablePlan, _: &mut Vec<(IndexDecl, IndexId)>| {
                 create.columns.push((**column).clone());
@@ -239,10 +246,11 @@ fn altered(
             held(old, column, at, catalog, quota)?;
             let mut routes = catalog.on(old.id, Kind::Route).map(|(e, _)| e);
             if let Some(Route(r)) = routes.find(|e| matches!(e, Route(r) if uses(r, column))) {
-                return Err(check::invalid(format!(
-                    "column '{name}.{column}' is named by route '{}', so it was not dropped",
-                    r.name
-                )));
+                return Err(Error::ColumnInRoute {
+                    table: excerpt(name),
+                    column: excerpt(column),
+                    route: excerpt(&r.name),
+                });
             }
             // The column a rule of the table is declared by stays while the rule does.
             let lists = match &old.meta.kept_counts {
@@ -253,17 +261,19 @@ fn altered(
             let machine = machine.map(|m| (&m.column, "STATE MACHINE"));
             let counts = lists.iter().flatten().map(|(c, _)| (c, "MAINTAIN COUNT"));
             if let Some((_, rule)) = machine.chain(counts).find(|(c, _)| *c == column) {
-                return Err(check::invalid(format!(
-                    "column '{name}.{column}' is named by the table's {rule}, so it was not dropped"
-                )));
+                return Err(Error::ColumnInRule {
+                    table: excerpt(name),
+                    column: excerpt(column),
+                    rule,
+                });
             }
             let parents = catalog.children(old).flat_map(|t| &t.rules.references);
             let mut parents = parents.filter(|reference| reference.parent == *name);
             if parents.any(|reference| reference.parent_columns.contains(column)) {
-                return Err(check::invalid(format!(
-                    "column '{name}.{column}' is referenced by another table, so it was not \
-                     dropped; drop the column or the table that references it first"
-                )));
+                return Err(Error::ColumnStillReferenced {
+                    table: excerpt(name),
+                    column: excerpt(column),
+                });
             }
             // An index over the column stops the drop, unless the engine made it for this
             // column alone or for the three columns of a table of edges: those go with it.
@@ -277,9 +287,9 @@ fn altered(
                 && let Some(index) = stopping.next()
             {
                 return Err(Error::ColumnInIndex {
-                    table: name.clone(),
-                    column: column.clone(),
-                    index: index.name.clone(),
+                    table: excerpt(name),
+                    column: excerpt(column),
+                    index: excerpt(&index.name),
                 });
             }
             declared.dropped = stopping.map(|index| index.name.clone()).collect();
@@ -297,9 +307,10 @@ fn altered(
             let at = position(from)?;
             held(old, from, at, catalog, quota)?;
             if old.meta.columns.iter().any(|column| column.name == *to) {
-                return Err(check::invalid(format!(
-                    "table '{name}' already has a column '{to}'; choose another name"
-                )));
+                return Err(Error::ColumnExists {
+                    table: excerpt(name),
+                    column: excerpt(to),
+                });
             }
             let others = catalog.children(old).filter(|t| t.name != *name);
             let routes = catalog.on(old.id, Kind::Route);
@@ -420,13 +431,14 @@ pub(crate) fn named(plan: &mut Plan, catalog: &Catalog) -> Result<()> {
         tables.retain(|t| t.meta.indexes.iter().any(|i| made(i, &drop.name)));
         drop.table = match tables[..] {
             [] if drop.if_exists => None,
-            [] => return Err(missing(String::new(), &drop.name)),
+            [] => return Err(missing("", &drop.name)),
             [table] => Some(table.name.clone()),
             _ => {
                 let names: Vec<_> = tables.iter().map(|t| t.name.as_str()).collect();
-                let (index, names) = (&drop.name, names.join(", "));
-                let why = format!("index name \"{index}\" is ambiguous: tables {names}");
-                return Err(Error::PlanError(format!("{why}; write ON <table>")));
+                return Err(Error::AmbiguousIndex {
+                    index: excerpt(&drop.name),
+                    tables: listed(&names),
+                });
             }
         };
     }
@@ -438,8 +450,8 @@ fn made(index: &IndexDecl, name: &str) -> bool {
     index.name == name && !engine(index)
 }
 
-fn missing(table: String, index: &str) -> Error {
-    let index = index.to_owned();
+fn missing(table: &str, index: &str) -> Error {
+    let (table, index) = (excerpt(table), excerpt(index));
     Error::IndexNotFound { table, index }
 }
 
@@ -562,10 +574,11 @@ pub(super) fn number(
 /// column's PARTITION_KEY, IMMUTABLE, the primary key, the shape of a DAG table, a rank
 /// policy or an event type's INCLUDE list.
 fn held(old: &Table, column: &str, at: usize, catalog: &Catalog, quota: &Quota) -> Result<()> {
-    let (table, column) = (old.name.clone(), column.to_owned());
-    let in_key = |vector: &&VectorColumn| vector.partition_key.contains(&column);
+    let named = || (excerpt(&old.name), excerpt(column));
+    let lists = |names: &[String]| names.iter().any(|name| name == column);
+    let in_key = |vector: &&VectorColumn| lists(&vector.partition_key);
     if let Some(vector) = old.vectors.iter().find(in_key) {
-        let index = vector.column.clone();
+        let ((table, column), index) = (named(), excerpt(&vector.column));
         return Err(Error::VectorPartitionKeyInUse {
             table,
             column,
@@ -573,39 +586,37 @@ fn held(old: &Table, column: &str, at: usize, catalog: &Catalog, quota: &Quota) 
         });
     }
     if old.rules.immutable_columns.contains(&at) {
+        let (table, column) = named();
         return Err(Error::ImmutableColumn { table, column });
     }
-    let edge = ["source_id", "target_id", "edge_type"].contains(&&*column);
-    let refused = if old.key.contains(&at) {
-        "is in the PRIMARY KEY, which stays as the table declared it"
-    } else if edge && !old.meta.dag.is_empty() {
-        "is one of the three columns that make this DAG table a table of edges"
-    } else {
-        ""
-    };
-    if !refused.is_empty() {
-        return Err(check::invalid(format!(
-            "column '{table}.{column}' {refused}, so it is neither dropped nor renamed"
-        )));
+    let edge = ["source_id", "target_id", "edge_type"].contains(&column);
+    if old.key.contains(&at) {
+        let (table, column) = named();
+        return Err(Error::ColumnInKey { table, column });
+    }
+    if edge && !old.meta.dag.is_empty() {
+        let (table, column) = named();
+        return Err(Error::ColumnOfEdges { table, column });
     }
     for (declaration, _) in catalog.on(old.id, Kind::EventType) {
         if let EventType(event) = declaration
-            && event.include_columns.contains(&column)
+            && lists(&event.include_columns)
         {
-            return Err(check::invalid(format!(
-                "column '{table}.{column}' is named by event type '{}', so it is neither dropped nor renamed",
-                event.name
-            )));
+            let (table, column) = named();
+            return Err(Error::ColumnInEventType {
+                table,
+                column,
+                event_type: excerpt(&event.name),
+            });
         }
     }
-    ranked(catalog, &table, |reader, policy| {
-        let read = rules::formula_reads(&policy.policy.formula, quota)?;
-        let read = read.contains(&column);
+    ranked(catalog, &old.name, |reader, policy| {
+        let read = lists(&rules::formula_reads(&policy.policy.formula, quota)?);
         let own = reader.id == old.id
             && (read || reader.meta.columns[policy.anchor].name == column)
             && policy.column != at;
-        let joined = policy.policy.table == table && (read || policy.policy.column == column);
-        Ok((own || joined).then(|| column.clone()))
+        let joined = policy.policy.table == old.name && (read || policy.policy.column == column);
+        Ok((own || joined).then(|| column.to_owned()))
     })
 }
 
@@ -619,11 +630,14 @@ fn ranked(
     for r in catalog.tables() {
         for p in &r.rules.rank_policies {
             let Some(column) = reads(r, p)? else { continue };
-            let col = &r.meta.columns[p.column].name;
             return Err(Error::DropBlockedByRankPolicy {
-                table: table.to_owned(),
-                column,
-                policy: format!("{} on {}.{col}", p.policy.sort_key, r.name),
+                table: excerpt(table),
+                column: excerpt(column),
+                policy: excerpt(&p.policy.sort_key),
+                index: Box::new(VectorIndexRef {
+                    table: excerpt(&r.name),
+                    column: r.meta.columns[p.column].name.clone(),
+                }),
             });
         }
     }

@@ -16,7 +16,7 @@ use super::disk::SINK_POS;
 use super::{ChangeSet, Key, Read as _, View, staged_bytes};
 use crate::memory::Lease;
 use crate::types::event::EventId;
-use crate::types::{Result, TxId};
+use crate::types::{Damage, Result, TxId};
 
 const POSITION: u8 = b'P';
 const POSITION_PREFIX: [u8; 2] = [SINK_POS, POSITION];
@@ -420,8 +420,7 @@ impl View {
         let found = self.told(self.tables.vectors.get(key))?;
         found
             .map(|record| {
-                decode_position(record.value())
-                    .ok_or_else(|| self.damaged("an invalid sink record"))
+                decode_position(record.value()).ok_or_else(|| self.damaged(Damage::SinkRecord))
             })
             .transpose()
     }
@@ -438,7 +437,7 @@ impl View {
             end.as_ref().map(Key::as_bytes),
         );
         self.runtime_records(range, &mut |key, value| {
-            let bad = || self.damaged("an invalid pending delivery");
+            let bad = || self.damaged(Damage::PendingDelivery);
             let id = pending_id(sink, key).ok_or_else(bad)?;
             each(id, decode_pending(value).ok_or_else(bad)?)
         })
@@ -454,7 +453,7 @@ impl ChangeSet {
         let mut lease = self.reserved.peak_lease().lease();
         lease.grow(2 + sink.len() as u64)?;
         self.staged_or_stored(&position_key(sink), None, |bytes| {
-            decode_position(bytes).ok_or_else(|| self.damaged("an invalid sink record"))
+            decode_position(bytes).ok_or_else(|| self.damaged(Damage::SinkRecord))
         })
     }
 
@@ -463,7 +462,7 @@ impl ChangeSet {
         let mut held = self.reserved.peak_lease().lease();
         held.grow(pending_key_bytes(id) as u64)?;
         self.staged_or_stored(&pending_key(id), None, |bytes| {
-            decode_pending(bytes).ok_or_else(|| self.damaged("an invalid pending delivery"))
+            decode_pending(bytes).ok_or_else(|| self.damaged(Damage::PendingDelivery))
         })
     }
 
@@ -486,7 +485,7 @@ impl ChangeSet {
         let add = |count: u64, extra| {
             count
                 .checked_add(extra)
-                .ok_or_else(|| self.damaged("inconsistent sink position"))
+                .ok_or_else(|| self.damaged(Damage::SinkPosition))
         };
         position.waiting = add(position.waiting, deliveries)?;
         position.waiting_bytes = add(position.waiting_bytes, bytes)?;
@@ -521,8 +520,7 @@ impl ChangeSet {
         let stored = std::iter::from_fn(move || {
             let entry = self.base.told(stored.next_lent()).transpose()?;
             Some(entry.and_then(|(key, value)| {
-                read_record(key, value)
-                    .ok_or_else(|| self.damaged("an invalid pending delivery"))?;
+                read_record(key, value).ok_or_else(|| self.damaged(Damage::PendingDelivery))?;
                 let mut held = read.lease();
                 held.grow(key.len() as u64)?;
                 Ok((Key::from_bytes(key), held))

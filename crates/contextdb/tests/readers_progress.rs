@@ -34,9 +34,16 @@ fn progress_reports_the_read_and_time_or_cancel_ends_only_its_statement() {
         let result = session.execute(sql, &q);
         if cancel || advance > 7 {
             let error = result.unwrap_err();
-            assert!(matches!(error, Error::QueryCanceled { .. }));
+            assert_eq!(
+                error,
+                if cancel {
+                    Error::QueryCanceled
+                } else {
+                    Error::StatementTimeout
+                }
+            );
             let text = error.to_string();
-            assert!(text.contains("57014"), "{text}");
+            assert!(!text.contains("57014"), "{text}");
             let reason = if cancel {
                 "due to user request"
             } else {
@@ -44,7 +51,7 @@ fn progress_reports_the_read_and_time_or_cancel_ends_only_its_statement() {
             };
             assert!(text.contains(reason), "{text}");
             if !cancel {
-                assert!(text.contains("statement_timeout"), "{text}");
+                assert!(text.contains("ReadLimits::active"), "{text}");
             }
         } else {
             assert_eq!(result.unwrap().rows().len(), rows);
@@ -247,13 +254,5 @@ fn a_read_times_out_even_when_the_time_of_day_stands_still() {
     let error = session
         .execute("SELECT COUNT(*) FROM t", &params! {})
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::QueryCanceled {
-                statement_timeout: true
-            }
-        ),
-        "{error:?}"
-    );
+    assert!(matches!(error, Error::StatementTimeout), "{error:?}");
 }

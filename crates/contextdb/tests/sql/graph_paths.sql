@@ -202,7 +202,7 @@ SELECT id, depth FROM GRAPH_TABLE(
   edges MATCH (a)-[:E]->(b) WHERE a.id = '00000000-0000-0000-0000-000000000001'
 );
 ----
-error: PlanError
+error: GraphWithoutColumns
 
 # A walk needs an upper bound, and the bound is at most 10.
 SELECT b_id FROM GRAPH_TABLE(edges MATCH (a)-[:E]->{1,10}(b)
@@ -213,7 +213,7 @@ b_id  (read 1, compared 0)
 
 SELECT b_id FROM GRAPH_TABLE(edges MATCH (a)-[:E]->{1,11}(b) COLUMNS (b.id AS b_id));
 ----
-error: BfsDepthExceeded | graph traversal depth 11 is above the limit of 10; ask for at most 10 hops
+error: BfsDepthExceeded | graph traversal depth 11 is above the limit of 10 hops; ask for fewer hops
 
 SELECT b_id FROM GRAPH_TABLE(edges MATCH (a)-[:E]->{1,}(b) COLUMNS (b.id AS b_id));
 ----

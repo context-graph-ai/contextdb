@@ -8,7 +8,7 @@ use super::directory;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, Key, Read, Row, StagedValues, VectorId, VectorNumber};
-use crate::types::{Error, Result, Value};
+use crate::types::{Damage, Error, Result, Value};
 
 /// What the rows a transaction has staged mean for the partition count of each VECTOR column
 /// that has a PARTITION_KEY: for every key tuple a staged row has put a vector under or taken
@@ -129,10 +129,10 @@ impl Tally {
         };
         // A vector leaves a tuple that has one, in a column that has a partition.
         if !arrived && (*live == 0 || *partitions == 0) {
-            return Err(read.damaged(directory::SHORT));
+            return Err(read.damaged(Damage::VectorCountShort));
         }
-        let began = shift(live, partitions, arrived)
-            .ok_or_else(|| read.damaged("a vector partition count is out of range"))?;
+        let began =
+            shift(live, partitions, arrived).ok_or_else(|| read.damaged(Damage::VectorCount))?;
         self.noted.push(Note {
             place,
             arrived,
@@ -183,7 +183,7 @@ impl Tally {
 pub(super) fn position(table: &Table, name: &str, read: &dyn Read) -> Result<usize> {
     table
         .column(name)
-        .map_err(|_| read.damaged("a VECTOR column or its PARTITION_KEY names no column"))
+        .map_err(|_| read.damaged(Damage::VectorColumn))
 }
 
 /// The key tuple a row's vector was under in a VECTOR column, and the one it is under now.

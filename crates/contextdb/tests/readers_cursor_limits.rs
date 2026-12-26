@@ -86,13 +86,11 @@ fn a_cursor_holds_one_reader_file_until_it_ends() {
                 if over == 1 {
                     let canceled = field == "active" || field == "cancel";
                     match page.unwrap_err() {
-                        Error::ReadLimitExceeded { field: actual, .. } if !canceled => {
-                            // A time limit's error names it in milliseconds.
-                            assert_eq!(actual.trim_end_matches("_ms"), field)
+                        Error::ReadLimitExceeded { option, .. } if !canceled => {
+                            assert_eq!(option.rust_name(), format!("ReadLimits::{field}"))
                         }
-                        Error::QueryCanceled { statement_timeout } if canceled => {
-                            assert_eq!(statement_timeout, field == "active")
-                        }
+                        Error::StatementTimeout if canceled && field == "active" => {}
+                        Error::QueryCanceled if canceled && field == "cancel" => {}
                         other => panic!("{field}: {other}"),
                     }
                     assert!(support::listing(&folder.join("readers")).is_empty());
@@ -161,7 +159,7 @@ fn a_cursor_nobody_fetches_again_lets_go_of_its_commit_at_its_limit_or_a_purge()
         );
         let refused = cursor.fetch(None).unwrap_err();
         assert!(
-            matches!(&refused, Error::ReadLimitExceeded { field: f, .. } if *f == field),
+            matches!(&refused, Error::ReadLimitExceeded { option, .. } if option.rust_name() == format!("ReadLimits::{}", field.trim_end_matches("_ms"))),
             "{field}: {refused:?}"
         );
         finished(&mut cursor, field);
@@ -225,7 +223,7 @@ fn a_cursor_nobody_fetches_again_lets_go_of_its_commit_at_its_limit_or_a_purge()
     assert!(matches!(
         lapsed,
         Error::ReadLimitExceeded {
-            field: "cursor_idle_ms",
+            option: contextdb::OpenOption::CursorIdle,
             ..
         }
     ));
@@ -281,6 +279,35 @@ fn finished(cursor: &mut contextdb::Cursor, what: &str) {
 }
 
 #[test]
+fn an_implicit_page_stops_at_the_result_byte_limit() {
+    let folder = support::folder("implicit-page-bytes");
+    let (db, _) = readmem::clocked(&folder, 3);
+    let bytes = Arc::new(Bytes::default());
+    let measured = db
+        .read_session_with_progress(ReadLimits::default(), bytes.clone())
+        .unwrap();
+    let expected = support::rows(&measured, "SELECT id FROM t ORDER BY id");
+    assert_eq!(expected.len(), 3);
+    support::rows(&measured, "SELECT id FROM t WHERE id = 1");
+    let one = *bytes.0.lock().unwrap();
+    let session = db
+        .read_session(ReadLimits {
+            result_bytes: Some(one),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut cursor = session
+        .open_cursor("SELECT id FROM t ORDER BY id", &params! {})
+        .unwrap();
+    for row in &expected {
+        assert_eq!(
+            cursor.fetch(None).unwrap().rows(),
+            std::slice::from_ref(row)
+        );
+    }
+}
+
+#[test]
 fn a_cursor_does_not_age_by_the_time_of_day() {
     let folder = support::folder("cursor-time-of-day");
     let (_db, clock, mut cursor) = support::first_page(&folder);
@@ -293,7 +320,7 @@ fn a_cursor_does_not_age_by_the_time_of_day() {
         matches!(
             error,
             Error::ReadLimitExceeded {
-                field: "cursor_idle_ms",
+                option: contextdb::OpenOption::CursorIdle,
                 ..
             }
         ),

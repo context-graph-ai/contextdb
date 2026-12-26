@@ -4,10 +4,10 @@
 
 use redb::{ReadableTable, Table};
 
-use super::failure::{Stored, unsound};
+use super::failure::Stored;
 use super::keys::{Span, stored};
 use super::{ChangeSet, CountId, KeptIter, Key, Staged, Undo, overlay, staged_in};
-use crate::types::Result;
+use crate::types::{Damage, Result};
 
 impl ChangeSet {
     /// Stages a change to one record of a kept count.
@@ -50,7 +50,7 @@ pub(super) fn write(
         for (key, change) in staged {
             let key = stored(*count, &key.0);
             let before = match counts.get(key.as_slice())? {
-                Some(record) => read(record.value()).ok_or_else(unsound)?,
+                Some(record) => read(record.value()).ok_or(Damage::Record)?,
                 None => 0,
             };
             match before.saturating_add_signed(*change) {

@@ -181,7 +181,9 @@ fn schedule_failures_leave_the_rest_of_maintenance_runnable_and_reported() {
         let attempts = calls.clone();
         options.schedule("fail", move |_| {
             attempts.fetch_add(1, SeqCst);
-            Err(Error::PlanError("schedule refused".into()))
+            Err(Error::Raised {
+                message: "schedule refused".into(),
+            })
         });
         let db = support::workev::open_with(
             &support::folder(&format!("isolated-schedule-{policy}")),
@@ -289,7 +291,7 @@ fn a_schedule_failure_keeps_progress_in_the_cycle_report() {
                     operation: "plug-in",
                     current_bytes: 1,
                     limit_bytes: 1,
-                    hint: "test commit budget exhausted",
+                    help: contextdb::DiskHelp::RaiseOnly,
                 })?;
             }
             Ok(())
@@ -300,7 +302,11 @@ fn a_schedule_failure_keeps_progress_in_the_cycle_report() {
     let budget = Arc::new(CommitBudget::default());
     let mut options = support::clock_options(Arc::new(support::At(now.clone())));
     options.plugin = Some(budget.clone());
-    options.schedule("fail", |_| Err(Error::PlanError("schedule refused".into())));
+    options.schedule("fail", |_| {
+        Err(Error::Raised {
+            message: "schedule refused".into(),
+        })
+    });
     let db = support::workev::open_with(&support::folder("schedule-progress-on-failure"), options)
         .unwrap();
     db.run_all(&[
@@ -419,12 +425,12 @@ fn verify_checks_the_summaries_and_counts_of_the_saved_events() {
         support::raw::insert_saved_event(at, reserved, &record);
         let db = support::open(at);
         assert!(
-            matches!(db.execute("SHOW EVENTS", &params! {}), Err(Error::StoreCorrupted { reason, .. }) if reason == "an invalid event key")
+            matches!(db.execute("SHOW EVENTS", &params! {}), Err(Error::StoreCorrupted { reason, .. }) if reason == contextdb::Damage::EventKey)
         );
         support::close(db);
     });
     assert!(
-        matches!(damage, Err(Error::StoreCorrupted { reason, .. }) if reason == "an invalid event key")
+        matches!(damage, Err(Error::StoreCorrupted { reason, .. }) if reason == contextdb::Damage::EventKey)
     );
 }
 
@@ -543,7 +549,7 @@ fn a_write_at_its_disk_limit_meets_a_count_of_event_bytes_below_the_events_as_da
     let db = support::open(&folder);
     let refused = support::fill_until_refused(&db, "fill", 3000, 1024);
     assert!(
-        matches!(&refused, Error::StoreCorrupted { reason, .. } if reason.contains("event")),
+        matches!(&refused, Error::StoreCorrupted { reason, .. } if reason.to_string().contains("event")),
         "{refused:?}"
     );
     support::close(db);
@@ -567,7 +573,7 @@ fn a_disk_limit_raise_over_a_count_of_event_bytes_past_any_sum_is_refused_as_dam
     let before = state();
     let raised = db.set_disk_limit(2 * limit);
     assert!(
-        matches!(&raised, Err(Error::StoreCorrupted { reason, .. }) if reason.contains("event")),
+        matches!(&raised, Err(Error::StoreCorrupted { reason, .. }) if reason.to_string().contains("event")),
         "{raised:?}"
     );
     assert_eq!(state(), before, "the limit and saved events stay");
@@ -1253,15 +1259,21 @@ fn excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refuse
         "CREATE SINK out FUNCTION copy_secret",
         "CREATE ROUTE r EVENT made TO out",
     ]);
-    for sql in [
-        "CREATE TABLE bad (id INTEGER PRIMARY KEY NOT IN EVENTS)",
-        "CREATE EVENT TYPE bad_purge WHEN PURGE ON t INCLUDE (secret)",
-        "CREATE ROUTE bad_delete EVENT removed TO out",
+    for (sql, kind) in [
+        (
+            "CREATE TABLE bad (id INTEGER PRIMARY KEY NOT IN EVENTS)",
+            "KeyColumnNotInEvents",
+        ),
+        (
+            "CREATE EVENT TYPE bad_purge WHEN PURGE ON t INCLUDE (secret)",
+            "IncludeWithoutRow",
+        ),
+        (
+            "CREATE ROUTE bad_delete EVENT removed TO out",
+            "RouteColumnOmitted",
+        ),
     ] {
-        assert!(
-            matches!(refusal(&db, sql), Error::SchemaInvalid { .. }),
-            "{sql}"
-        );
+        assert_eq!(refusal(&db, sql).name(), kind, "{sql}");
     }
     run(&db, "INSERT INTO t VALUES (1, 'private')");
     db.finish_background_work().unwrap();

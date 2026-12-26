@@ -41,6 +41,15 @@ reason, are skipped. The lint job runs it. It is meant for a developer machine.
 ./scripts/fork-entry-points.sh
 ```
 
+## `user-texts.py`
+
+Lists each sentence for a user that stands in the shipped code outside `user_texts.rs`, and fails
+when there is one. The lint job runs it. It needs Python 3 and nothing else.
+
+```sh
+python3 scripts/user-texts.py
+```
+
 ## `numbers.sh`
 
 Prints the numbers the workspace is held to, for the commit it is run at. It measures and never

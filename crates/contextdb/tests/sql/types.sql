@@ -134,11 +134,11 @@ error: ColumnTypeMismatch
 # A TEXT column is not compared with a UUID or a TIMESTAMP column.
 SELECT id FROM samples WHERE words = ref;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM samples WHERE words = at;
 ----
-error: PlanError
+error: NotComparable
 
 # A number is read as Postgres reads a decimal constant, and a vector's component is the same rule.
 SELECT 1e5 = 100000.0 AS a, 2.5e-3 = 0.0025 AS b, 1E+2 = 100.0 AS c, .5 = 0.5 AS d, 5. = 5.0 AS e;

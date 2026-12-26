@@ -48,8 +48,11 @@ jobs:
         run: find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)'
       - name: Every public item the storage library adds has a caller in the store module
         run: ./scripts/fork-entry-points.sh
+      # user_texts.rs is one list of texts, read by the name of an entry, and is as long as the list.
       - name: No shipped file is longer than 1,500 lines
-        run: test -z "$(find crates/contextdb/src crates/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec wc -l {} + | awk '$2 != "total" && $1 > 1500')"
+        run: test -z "$(find crates/contextdb/src crates/contextdb-cli/src -name '*.rs' ! -name tests.rs ! -name user_texts.rs -exec wc -l {} + | awk '$2 != "total" && $1 > 1500')"
+      - name: No sentence for a user stands outside user_texts.rs
+        run: python3 scripts/user-texts.py
       - name: Only the maintenance test controls use the test-util feature
         run: |
           find crates/contextdb/src crates/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec awk '

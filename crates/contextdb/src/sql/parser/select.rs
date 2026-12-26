@@ -4,7 +4,6 @@ use super::expr::{expr, exprs, sort_keys, star};
 use super::graph::graph_table;
 use super::{Pair, Rule, child, first_ident, has, idents, number, search_mode, where_clause};
 use crate::sql::ast::{ColumnRef, Expr, FromItem, Join, Select, SelectColumn};
-use crate::sql::not_supported;
 use crate::types::{Error, Result, Value};
 
 pub(super) fn select(pair: Pair<'_>) -> Result<Select> {
@@ -26,7 +25,7 @@ pub(super) fn select(pair: Pair<'_>) -> Result<Select> {
             Rule::set_op => {
                 let word = part.as_str().to_ascii_uppercase();
                 if word != "UNION" {
-                    return Err(not_supported(&word));
+                    return Err(Error::NotSupported { what: word });
                 }
                 all = false;
             }
@@ -49,7 +48,7 @@ pub(super) fn select(pair: Pair<'_>) -> Result<Select> {
     let arms = std::iter::once(&whole).chain(whole.union.iter().map(|(_, arm)| arm));
     let mut keys = keys.chain(arms.flat_map(|arm| &arm.group_by));
     if keys.any(|key| matches!(key, Expr::Literal(Value::Int64(_)))) {
-        return Err(not_supported("a column's number in ORDER BY or GROUP BY"));
+        return Err(Error::ColumnNumberNotSupported);
     }
     // Equal keys cannot refine the order. Keep the first direction before expanding aliases.
     for at in (1..whole.order_by.len()).rev() {
@@ -82,8 +81,9 @@ fn resolve_output_alias(expr: &mut Expr, columns: &[SelectColumn]) -> Result<()>
         return Ok(());
     };
     if items.any(|other| other.expr != item.expr) {
-        let why = format!("ORDER BY \"{}\" is ambiguous", name.column);
-        return Err(Error::PlanError(why));
+        return Err(Error::AmbiguousOrderBy {
+            column: crate::types::excerpt(&name.column),
+        });
     }
     *expr = item.expr.clone();
     Ok(())
@@ -101,13 +101,13 @@ fn clause(part: Pair<'_>, select: &mut Select) -> Result<()> {
         Rule::use_rank_clause => select.use_rank = Some(first_ident(part)),
         Rule::limit_clause | Rule::offset_clause => {
             let count = part.into_inner().next().expect("a count");
-            let (what, number_of, name) = match rule {
-                Rule::limit_clause => ("LIMIT", &mut select.limit, &mut select.limit_name),
-                _ => ("OFFSET", &mut select.offset, &mut select.offset_name),
+            let (number_of, name) = match rule {
+                Rule::limit_clause => (&mut select.limit, &mut select.limit_name),
+                _ => (&mut select.offset, &mut select.offset_name),
             };
             match count.as_rule() {
                 Rule::parameter => *name = Some(count.as_str()[1..].to_owned()),
-                _ => *number_of = Some(number(&count, what)?),
+                _ => *number_of = Some(number(&count)?),
             }
         }
         // What a later version reads, refused by name before this is called.
@@ -138,14 +138,16 @@ fn core(pair: Pair<'_>) -> Result<Select> {
             }
             Rule::table_ref => select.from.push(table(part, &mut select.with)?),
             Rule::graph_table => select.from.push(FromItem::Graph(graph_table(part)?)),
-            Rule::more_tables => return Err(not_supported("FROM a, b")),
+            Rule::more_tables => return Err(Error::TableListNotSupported),
             Rule::join => {
                 let mut parts = part.into_inner();
                 let kind = parts.next().expect("the kind of join");
                 let kind = kind.as_str().to_ascii_uppercase();
                 for other in ["RIGHT", "FULL"] {
                     if kind.starts_with(other) {
-                        return Err(not_supported(&format!("{other} JOIN")));
+                        return Err(Error::NotSupported {
+                            what: format!("{other} JOIN"),
+                        });
                     }
                 }
                 select.joins.push(Join {
@@ -181,7 +183,9 @@ fn table(pair: Pair<'_>, with: &mut Vec<(String, Select)>) -> Result<FromItem> {
         });
     };
     if has(&derived, Rule::lateral) {
-        return Err(not_supported("LATERAL derived table"));
+        return Err(Error::NotSupported {
+            what: "LATERAL".to_owned(),
+        });
     }
     let name = format!("\0derived{}", derived.as_span().start());
     let alias = child(derived.clone(), Rule::alias).map_or_else(String::new, first_ident);

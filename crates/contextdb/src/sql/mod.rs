@@ -11,9 +11,8 @@ mod parser;
 pub(crate) mod plan;
 mod planner;
 
-pub(crate) use crate::types::{not_carried, not_supported};
 pub(crate) use ast::{Expr, Statement, Statement as Plan};
-pub(crate) use parser::{MAX_EXPR_NESTING, depth_error};
+pub(crate) use parser::{MAX_EXPR_NESTING, depth_error, recognize};
 pub use parser::{read_identifier, read_session_answers};
 pub(crate) use plan::Effect;
 pub(crate) use planner::{
@@ -22,10 +21,11 @@ pub(crate) use planner::{
 };
 
 use crate::memory::{Lease, Quota};
+use crate::types::excerpt;
 use crate::types::{Definition, Error, Result};
 
-/// Reads one SQL statement. Refuses with `ParseError`, or with `PlanError` when the text begins
-/// a statement or a clause that a later version of the library reads. Costs time in proportion
+/// Reads one SQL statement. Refuses text that does not read, and a statement or a
+/// clause that a later version of the library reads. Costs time in proportion
 /// to the text. Gives the statement's form too: its text with each constant as `?`.
 pub(crate) fn parse(text: &str, quota: &Quota) -> Result<(Statement, Lease, String)> {
     let held = charge(text, quota)?;
@@ -44,14 +44,13 @@ pub(crate) fn planning(text: &str) -> u64 {
 }
 
 /// Reads the formula of a rank policy: numbers and `{column}`s joined by `+` and `*`, in
-/// parentheses or in `coalesce(<formula>, <number>)`, as the tree any expression is. Refuses
-/// with `ParseError`.
+/// parentheses or in `coalesce(<formula>, <number>)`, as the tree any expression is.
 pub(crate) fn formula(text: &str, quota: &Quota) -> Result<(Expr, Lease)> {
     let held = charge(text, quota)?;
     Ok((parser::formula(text)?, held))
 }
 
-/// Plans a parsed statement, which is its own plan once it passes. Refuses with `PlanError`.
+/// Plans a parsed statement, which is its own plan once it passes.
 /// Looks at no table and no data.
 pub(crate) fn plan(statement: Statement) -> Result<Plan> {
     planner::stands(&statement)?;
@@ -68,23 +67,19 @@ pub(crate) struct FunctionBody {
 }
 
 /// Reads and plans a function's text. Text that holds no statement or more than one, and a
-/// statement other than SELECT, INSERT, UPDATE or DELETE, are refused with `PlanError`, which
-/// names the four. Text that does not read is refused with `ParseError`. Charged to `quota`
+/// statement other than SELECT, INSERT, UPDATE or DELETE, are refused with
+/// `FunctionNotOneStatement`. Charged to `quota`
 /// before it is read.
 pub(crate) fn function_body(text: &str, quota: &Quota) -> Result<FunctionBody> {
     let held = charge(text, quota)?;
-    let one = || {
-        Error::PlanError(
-            "a function's text is one SELECT, INSERT, UPDATE or DELETE statement".to_owned(),
-        )
-    };
-    let [listed] = <[_; 1]>::try_from(parser::statements(text)?).map_err(|_| one())?;
+    let [listed] = <[_; 1]>::try_from(parser::statements(text)?)
+        .map_err(|_| Error::FunctionNotOneStatement)?;
     let statement = listed.statement?;
     if !matches!(
         statement,
         Plan::Select(_) | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_)
     ) {
-        return Err(one());
+        return Err(Error::FunctionNotOneStatement);
     }
     Ok(FunctionBody {
         plan: plan(statement)?,
@@ -104,10 +99,9 @@ pub(crate) struct DefinitionStatement<'t> {
 
 /// Reads a definition: statements with `;` between them, comments allowed. Each statement
 /// passes `sql::plan`, as a statement a handle runs does, so a reserved event type name is
-/// refused here. Text that does not read is refused with `ParseError`, the definition's name
-/// written before the line and column. A statement `sql::plan` refuses is refused with
-/// `SchemaInvalid`, whose reason is `<name>, line <n>: ` and then that refusal's words. The
-/// whole text is charged to `quota` before it is read, as one statement's text is.
+/// refused here. Text that does not read is refused with `DefinitionRefused`. A statement `sql::plan` refuses is refused with
+/// `DefinitionLineRefused`. The whole text is charged to `quota` before it is read, as one
+/// statement's text is.
 pub(crate) fn definition<'t>(
     definition: &'t Definition,
     quota: &Quota,
@@ -115,8 +109,11 @@ pub(crate) fn definition<'t>(
     let held = charge(&definition.text, quota)?;
     let name = &*definition.name;
     let listed = parser::statements(&definition.text).map_err(|error| match error {
-        Error::ParseError(words) => Error::ParseError(format!("{name}: {words}")),
-        other => other,
+        error if error.is_engine_error() => error,
+        error => Error::DefinitionRefused {
+            definition: excerpt(name),
+            error: Box::new(error),
+        },
     })?;
     let mut statements = Vec::with_capacity(listed.len());
     for listed in listed {
@@ -130,23 +127,16 @@ pub(crate) fn definition<'t>(
     Ok((statements, held))
 }
 
-/// A statement's refusal as a definition's: `SchemaInvalid`, whose reason begins with the
-/// definition's name and the statement's line. A refusal for memory, the disk or a cancel is
-/// handed on as it is.
+/// A statement's refusal with the definition's name and the statement's line. A refusal for
+/// memory, the disk or a cancel is handed on as it is.
 pub(crate) fn at_line(name: &str, line: u32, error: Error) -> Error {
     if error.is_engine_error() {
         return error;
     }
-    Error::SchemaInvalid {
-        reason: format!("{name}, line {line}: {}", refusal_words(&error)),
-    }
-}
-
-/// The words of a refusal, without the reason's own wrapper when it is already `SchemaInvalid`.
-fn refusal_words(error: &Error) -> String {
-    match error {
-        Error::SchemaInvalid { reason } => reason.clone(),
-        other => other.to_string(),
+    Error::DefinitionLineRefused {
+        definition: excerpt(name),
+        line,
+        error: Box::new(error),
     }
 }
 

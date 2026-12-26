@@ -808,7 +808,7 @@ fn oldest_event_mark_rejects_reserved_and_out_of_range_indexes() {
             assert_eq!(result.unwrap(), EventId::new(TxId(1), u32::MAX - 1));
         } else {
             assert!(matches!(result, Err(Error::StoreCorrupted { reason, .. })
-                if reason == "an invalid oldest-event mark"));
+                if reason == crate::Damage::OldestEvent));
         }
     }
 }
@@ -1289,12 +1289,9 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
             .expect("the walk");
         assert_eq!((lease.bytes(), quota.used()), (17, used));
         if !seen.is_empty() {
-            let canceled = view.events_newest_first(below, &mut lease, &mut |_| {
-                Err(Error::QueryCanceled {
-                    statement_timeout: false,
-                })
-            });
-            assert!(matches!(canceled, Err(Error::QueryCanceled { .. })));
+            let canceled =
+                view.events_newest_first(below, &mut lease, &mut |_| Err(Error::QueryCanceled));
+            assert!(matches!(canceled, Err(Error::QueryCanceled)));
             assert_eq!((lease.bytes(), quota.used()), (17, used));
         }
         seen

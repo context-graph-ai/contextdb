@@ -245,8 +245,12 @@ fn a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_
         Error::HeldByReaders { path: p() },
     );
     let c = Error::OpenCancelled { path: p() };
-    let writer = format!("{w:?}: a writer holds the store at {at}; open a read session to read");
-    let readers = format!("{r:?}: readers hold the store at {at}; retry in a moment");
+    let writer = format!(
+        "{w:?}: a writer holds the store at {at}; wait for it to close, or open a read session beside it as a user who may write in the store's folder"
+    );
+    let readers = format!(
+        "{r:?}: readers hold the store at {at}; retry in a moment, or once the readers have closed"
+    );
     let stopped = format!(
         "{c:?}: the open was cancelled while the store at {at} was held, by a writer or by readers"
     );
@@ -679,7 +683,9 @@ fn a_second_open_in_the_same_process_past_its_deadline_names_a_writer_and_the_st
     };
     let (path, at) = (folder.clone(), folder.display());
     let w = Error::DatabaseLocked { path };
-    let said = format!("{w:?}: a writer holds the store at {at}; open a read session to read");
+    let said = format!(
+        "{w:?}: a writer holds the store at {at}; wait for it to close, or open a read session beside it as a user who may write in the store's folder"
+    );
     assert_eq!(format!("{refusal:?}: {refusal}"), said, "no process");
     support::close(db);
     support::close(support::open(&folder));
@@ -915,7 +921,7 @@ fn a_read_session_opening_while_a_writer_makes_a_fresh_store_reads_it_or_is_told
         {
             // The fresh store has no table; the old one has `t` with rows 1 to 3.
             Ok(session) => match session.execute("SELECT id FROM t", &contextdb::params! {}) {
-                Err(Error::TableNotFound(_)) => "served the fresh store".to_owned(),
+                Err(Error::TableNotFound { .. }) => "served the fresh store".to_owned(),
                 Ok(rows) => format!("served rows {:?} of t", rows.rows()),
                 Err(e) => format!("served, and its read refused: {e:?}"),
             },

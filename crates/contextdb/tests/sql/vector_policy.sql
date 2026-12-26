@@ -29,33 +29,33 @@ f_whole | v | 3 | SQ8 | 0 | 0 | ["tenant"] | 4 | 0 | EXACT | 5000 | 5000 | NULL 
 # SQ4 is read by a later version: refused by name, not as a syntax error.
 CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3) WITH (quantization = 'SQ4'));
 ----
-error: PlanError
+error: Sq4NotSupported
 
 # A syntax error: a clause out of its order, and a COMPACTION list that is empty, names a
 # member twice or names another member.
 CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3) INDEXING_THRESHOLD 5000 SEARCH_MODE EXACT);
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3) COMPACTION NONE INDEXING_THRESHOLD 5000);
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3) INDEXING_THRESHOLD 5000 WITH (quantization = 'SQ8'));
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3) COMPACTION ());
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3) COMPACTION (CHANGE_PERCENT = 25, CHANGE_PERCENT = 30));
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3) COMPACTION (LISTS = 4));
 ----
-error: ParseError
+error: UnexpectedWord
 
 # A refused declaration declares nothing.
 SELECT id FROM docs;

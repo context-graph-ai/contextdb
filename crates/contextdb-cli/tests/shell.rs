@@ -78,6 +78,31 @@ fn shell_to(dir: &Path, args: &[&str], input: impl AsRef<[u8]>, closed: bool) ->
     if closed {
         drop(child.stdout.take());
     }
+    finish_shell(child, input)
+}
+
+/// Each concurrent job charges its stack to the writer. Let opening work finish before
+/// measuring memory, then run the statements on that same writer.
+fn after_maintenance(dir: &Path, store: &Path, input: impl AsRef<[u8]>) -> Run {
+    let mut child = piped(dir, &[arg(store), "--write", "--json"]);
+    let mut output = BufReader::new(child.stdout.as_mut().unwrap());
+    loop {
+        writeln!(child.stdin.as_mut().unwrap(), "SHOW MAINTENANCE_JOBS;").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let report: Json = serde_json::from_str(&line).unwrap();
+        let jobs = report["result"]["rows"]
+            .as_array()
+            .expect("maintenance jobs");
+        if jobs.iter().all(|job| job["state"] != "more_to_do") {
+            break;
+        }
+    }
+    finish_shell(child, input)
+}
+
+/// Sends the remaining input, closes the pipe and collects the answers.
+fn finish_shell(mut child: std::process::Child, input: impl AsRef<[u8]>) -> Run {
     // A program that refuses its command line exits without reading its input.
     match child.stdin.take().unwrap().write_all(input.as_ref()) {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => panic!("{error}"),
@@ -304,8 +329,7 @@ fn definition_files_run_the_camera_walkthrough_with_no_rust() {
     assert_eq!(run.code, Some(2), "{}", run.stderr);
     assert!(
         run.stderr.contains(
-            "two definition files are named 'base.sql': --definition knows a file by its name \
-             alone, not its folder, so rename one of them, or give the file once"
+            "two definition files are named 'base.sql'\nhelp:  rename one, or give the file once: the folder does not count"
         ),
         "{}",
         run.stderr
@@ -325,3 +349,4 @@ fn definition_files_run_the_camera_walkthrough_with_no_rust() {
         run.stderr
     );
 }
+include!("shell/diagnostics.rs");

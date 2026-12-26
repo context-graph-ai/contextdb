@@ -63,7 +63,7 @@ id  (read 5, compared 0)
 # A column named twice as a target is refused, as Postgres refuses it, and nothing is written.
 INSERT INTO items (id, name, name) VALUES (7, 'seven', 'again');
 ----
-error: PlanError
+error: ColumnWrittenTwice
 
 SELECT COUNT(*) FROM items WHERE id = 7;
 ----
@@ -88,11 +88,11 @@ INSERT INTO words (id, label) VALUES (1, 'seven');
 CREATE TABLE flags (id INTEGER PRIMARY KEY, ok BOOLEAN);
 INSERT INTO flags (id, ok) VALUES (1, 10 = (SELECT label FROM words WHERE id = 1));
 ----
-error: PlanError
+error: NotComparable
 
 INSERT INTO flags (id, ok) VALUES (2, 10 NOT IN (SELECT label FROM words WHERE id = 99));
 ----
-error: PlanError
+error: NotComparable
 
 SELECT COUNT(*) FROM flags;
 ----

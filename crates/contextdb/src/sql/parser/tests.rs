@@ -13,7 +13,9 @@ fn parse(sql: &str) -> Result<(Statement, Lease)> {
 
 fn refusal(sql: &str) -> String {
     match parse(sql).map(|(statement, held)| Owned::charged(statement, held)) {
-        Err(Error::ParseError(text)) => text,
+        Err(error @ (Error::UnexpectedWord { .. } | Error::StatementEndsTooSoon { .. })) => {
+            error.message()
+        }
         other => panic!("{sql}\nwas not refused as a parse error: {other:?}"),
     }
 }
@@ -30,7 +32,7 @@ fn planned(sql: &str) -> Owned<Statement> {
 fn a_refusal_names_the_word_the_grammar_stopped_at() {
     assert_eq!(
         refusal("SELECT id FRUM t"),
-        "syntax error at line 1, column 11: unexpected 'FRUM'"
+        "syntax error at line 1, column 11, at or near 'FRUM'"
     );
     assert!(refusal("SELEKT id FROM t").contains("'SELEKT'"));
     assert!(refusal("SELECT id\nFROM").contains("line 2, column 5: the statement ends too soon"));
@@ -40,8 +42,8 @@ fn a_refusal_names_the_word_the_grammar_stopped_at() {
 fn what_a_later_version_reads_is_refused_by_its_name() {
     for (sql, name) in [("BEGIN", "BEGIN")] {
         match parse(sql).map(|(statement, held)| Owned::charged(statement, held)) {
-            Err(Error::PlanError(text)) => assert_eq!(
-                text,
+            Err(error @ Error::NotSupported { .. }) => assert_eq!(
+                error.message(),
                 format!("{name} is not supported in this version of the library"),
                 "{sql}"
             ),
@@ -52,14 +54,14 @@ fn what_a_later_version_reads_is_refused_by_its_name() {
     planned("CREATE TABLE t (id INT PRIMARY KEY, state TEXT, immutable BOOL, history TEXT)");
     planned("SELECT state, history FROM t WHERE immutable ORDER BY state");
     // What is neither read nor named is a syntax error.
-    assert!(refusal("SELECT a FROM t x y").contains("unexpected 'y'"));
+    assert!(refusal("SELECT a FROM t x y").contains("at or near 'y'"));
     // A row value is read wherever an expression is. In a select list it is refused by name
     // when the statement is planned.
     let (read, held) = parse("SELECT (a, b) FROM t")
         .unwrap_or_else(|error| panic!("a row value in a select list was not read: {error:?}"));
     match plan(read).map(|statement| Owned::charged(statement, held)) {
-        Err(Error::PlanError(text)) => {
-            assert!(text.to_lowercase().contains("row value"), "{text}");
+        Err(error @ Error::RowValueMisplaced) => {
+            assert!(error.message().contains("row value"), "{error}");
         }
         other => panic!("a row value in a select list was planned as {other:?}"),
     }
@@ -222,5 +224,199 @@ fn a_statement_is_charged_at_least_what_parsing_it_allocates_and_at_most_twice()
             charged <= 2 * peak,
             "{what}: charged {charged} for {peak} bytes"
         );
+    }
+}
+
+// Pest exposes its rules but not the alternatives of the silent stmt rule.
+const GRAMMAR: &str = include_str!("../grammar.pest");
+
+fn rule_body<'a>(grammar: &'a str, name: &str) -> &'a str {
+    let prefix = format!("\n{name} = ");
+    let mut starts = grammar.match_indices(&prefix).map(|(at, _)| at);
+    let start = starts.next().unwrap_or_else(|| panic!("no rule {name}"));
+    assert!(starts.next().is_none(), "duplicate rule {name}");
+    grammar[start..]
+        .split_once('{')
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0
+}
+
+#[test]
+fn every_statement_has_an_entry_and_every_entry_a_statement() {
+    use crate::{SqlStatement, settings, sql::ast::Report};
+    use std::collections::BTreeSet;
+    let grammar = GRAMMAR
+        .lines()
+        .map(|line| line.split("//").next().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut rules: BTreeSet<_> = rule_body(&grammar, "stmt")
+        .split('|')
+        .map(str::trim)
+        .collect();
+    for special in [
+        "stored_procedure",
+        "!with_word ~ later",
+        "set_setting",
+        "show_setting",
+    ] {
+        assert!(rules.remove(special), "{special}");
+    }
+    let mut expected = BTreeSet::new();
+    for rule in rules {
+        let body = rule_body(&grammar, rule);
+        let body = if rule == "select_stmt" {
+            assert!(body.trim_start().starts_with("with_clause? ~ select_core"));
+            rule_body(&grammar, "select_core")
+        } else {
+            body
+        };
+        let name = body
+            .split('~')
+            .map(str::trim)
+            .filter(|part| *part != "or_replace?")
+            .map_while(|part| part.strip_prefix("^\"")?.strip_suffix('"'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!name.is_empty(), "unrecognized prefix of {rule}");
+        if rule == "skip_event_stmt" {
+            assert_eq!(name, "ALTER SINK");
+        } else {
+            assert!(expected.insert(name), "{rule} duplicates a statement");
+        }
+    }
+    for (slot, (name, _, _)) in settings::SETTINGS.iter().enumerate() {
+        let suffix = name.strip_prefix("SET ").unwrap();
+        for verb in ["SET", "SHOW"] {
+            assert_eq!(settings::named(verb, suffix).unwrap() as usize, slot);
+        }
+        assert!(expected.insert(name.to_string()));
+        let entry = SqlStatement::help_entries()
+            .find(|entry| entry.name == *name)
+            .unwrap_or_else(|| panic!("no entry for {name}"));
+        assert!(
+            entry
+                .usage
+                .replace(['[', ']'], "")
+                .contains(&format!("SHOW {suffix}")),
+            "{name}"
+        );
+    }
+    for report in Report::ALL {
+        let name = report.entry().statement;
+        assert!(expected.insert(name.to_string()), "{name}");
+        assert!(
+            matches!(parse(name), Ok((Statement::ShowReport(show),_)) if show.report == report),
+            "{name}"
+        );
+    }
+    let mut listed = BTreeSet::new();
+    for entry in SqlStatement::help_entries() {
+        assert!(
+            listed.insert(entry.name.to_owned()),
+            "duplicate {}",
+            entry.name
+        );
+        assert!(
+            !entry.usage.is_empty() && !entry.does.trim().is_empty(),
+            "{}",
+            entry.name
+        );
+    }
+    assert_eq!(expected, listed);
+}
+
+#[test]
+fn every_word_of_a_statement_stands_in_an_entry() {
+    use std::collections::BTreeSet;
+    let mut read = BTreeSet::new();
+    for line in GRAMMAR.lines() {
+        for literal in line.split("//").next().unwrap().split("^\"").skip(1) {
+            let word = literal.split('"').next().unwrap();
+            if word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                read.insert(word.to_uppercase());
+            }
+        }
+    }
+    // Expression words, types and alternative spellings, units and forms read only to refuse them.
+    for word in [
+        "AND BETWEEN COALESCE FALSE IS LIKE TRUE",
+        "BOOL BOOLEAN FLOAT INT INTEGER JSON REAL STATE_MACHINE TEXT TXID UUID",
+        "E G K M DAY HOUR MINUTE SECOND",
+        "BEGIN COMMIT DECLARE EXCEPT FULL ILIKE INTERSECT IVF LATERAL PARTITION PROCEDURE RECURSIVE RIGHT ROLLBACK SEARCH TENANT",
+    ].into_iter().flat_map(str::split_whitespace) {
+        read.remove(word);
+    }
+    // Names and values read after the grammar has accepted an identifier or a string.
+    for name in crate::settings::SETTINGS
+        .iter()
+        .map(|row| row.0)
+        .chain(crate::sql::ast::Report::ALL.map(|r| r.entry().statement))
+    {
+        read.extend(name.split_whitespace().map(str::to_owned));
+    }
+    read.extend(["F32", "SQ8", "UNLIMITED"].map(String::from));
+    let mut shown = BTreeSet::new();
+    for entry in crate::SqlStatement::help_entries() {
+        for word in entry
+            .usage
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        {
+            if word == "quantization"
+                || (word.len() > 1 && !word.contains(|c: char| c.is_ascii_lowercase()))
+                    && word.starts_with(|c: char| c.is_ascii_uppercase())
+            {
+                shown.insert(word.to_uppercase());
+            }
+        }
+    }
+    let missing: Vec<_> = read.difference(&shown).collect();
+    let extra: Vec<_> = shown.difference(&read).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "no entry in user_texts.rs says how to write {missing:?}; it shows {extra:?}, which no statement reads"
+    );
+}
+
+#[test]
+fn a_statement_is_recognized_past_comments_and_explain() {
+    use crate::SqlStatement::*;
+    for (text, want) in [
+        ("create /*hi*/table(", Some(CreateTable)),
+        ("-- a\n EXPLAIN select", Some(Select)),
+        ("WITH x AS (", Some(Select)),
+        ("create schedul", None),
+        ("CREATE", None),
+        ("SELEC", None),
+    ] {
+        assert_eq!(super::recognize(text), want, "{text}");
+    }
+    let deep = "EXPLAIN ".repeat(200_000) + "SELECT";
+    assert_eq!(super::recognize(&deep), Some(Select));
+}
+
+#[test]
+fn a_wrong_word_in_any_statement_shows_how_it_is_written() {
+    for &statement in crate::SqlStatement::ALL {
+        let entry = statement.help_entry();
+        let sql = format!("{} @", entry.name);
+        if let Some(setting) = entry.name.strip_prefix("SET ") {
+            // The grammar leaves the setting's value to its own reader.
+            assert_eq!(super::recognize(&sql), Some(statement), "{sql}");
+            let show = format!("SHOW {setting} @");
+            assert_eq!(super::recognize(&show), Some(statement), "{show}");
+        } else {
+            let Err(error) = parse(&sql) else {
+                panic!("accepted {sql}")
+            };
+            assert_eq!(
+                error.usage().as_deref(),
+                Some(entry.usage.as_ref()),
+                "{sql}: {error}"
+            );
+        }
     }
 }

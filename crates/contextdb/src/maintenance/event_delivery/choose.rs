@@ -1,5 +1,6 @@
 //! Read the first route due and just the values its code can see.
 use super::*;
+use crate::types::Damage;
 
 pub(super) fn head(
     changes: &ChangeSet,
@@ -52,7 +53,7 @@ pub(super) fn head(
     )?;
     found
         .map(Some)
-        .ok_or_else(|| view.damaged("a sink is owed a missing event"))
+        .ok_or_else(|| view.damaged(Damage::EventMissing))
 }
 
 pub(super) fn prepare(
@@ -97,7 +98,7 @@ fn payload(
     kind: EventType,
     held: &mut Lease,
 ) -> Result<SinkPayload> {
-    let invalid = || view.damaged("an invalid routed event");
+    let invalid = || view.damaged(Damage::RoutedEvent);
     let name = record.subject().ok_or_else(invalid)?;
     held.grow(name.len() as u64)?;
     let table = name.to_owned();
@@ -215,5 +216,5 @@ pub(super) fn commit_header(
         }
         Ok(false)
     })?;
-    header.ok_or_else(|| view.damaged("a delivery's commit summary is missing"))
+    header.ok_or_else(|| view.damaged(Damage::SummaryMissing))
 }

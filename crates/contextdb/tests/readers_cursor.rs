@@ -79,7 +79,8 @@ fn a_cursor_page_reads_its_own_rows() {
             matches!(explained, Error::CursorInvalidStatement),
             "{explained:?}"
         );
-        let words = "only a SELECT reads through a cursor; run this statement with execute";
+        let words =
+            "only a SELECT or a SHOW reads through a cursor; run this statement without a cursor";
         assert_eq!(explained.to_string(), words);
         drop(session.open_cursor(sql, &q).unwrap());
         support::run(&db, "CREATE TABLE s (i INT PRIMARY KEY,c UUID CONTEXT_ID)");
@@ -496,4 +497,26 @@ fn a_cursor_over_an_index_that_gives_part_of_its_order_pages_a_group_past_memory
         "a page by the table's key reads its rows: {}",
         by_key[0].1
     );
+}
+
+#[test]
+fn a_fetch_without_a_count_takes_at_most_the_result_row_limit() {
+    let folder = support::folder("default-fetch");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert_together(&db, 1..=3);
+    let session = db
+        .read_session(contextdb::ReadLimits {
+            result_rows: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut cursor = session
+        .open_cursor("SELECT id FROM t ORDER BY id", &params! {})
+        .unwrap();
+    assert_eq!(
+        cursor.fetch(None).unwrap().rows(),
+        [vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    assert_eq!(cursor.fetch(None).unwrap().rows(), [vec![Value::Int64(3)]]);
 }

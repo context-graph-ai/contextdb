@@ -264,7 +264,7 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
 
     // The two refusals.
     match support::refusal(&db, "SHOW VECTOR_PARTITIONS FOR nowhere.v") {
-        Error::TableNotFound(table) => assert_eq!(table, "nowhere"),
+        Error::TableNotFound { name: table } => assert_eq!(table, "nowhere"),
         other => panic!("a table that is not there gave {other:?}"),
     }
     match support::refusal(&db, "SHOW VECTOR_PARTITIONS FOR docs.tag") {
@@ -410,8 +410,13 @@ fn explain_names_how_each_partition_is_searched() {
 
     // Both under INDEXED: the partition that is behind refuses the search, in its sentence.
     let explained = explain(&searched(None, "INDEXED"));
-    let refusal = format!("refusal: docs.v{}", support::INDEXED_REFUSED);
-    assert_eq!(lines_of(&explained).last(), Some(&refusal.as_str()));
+    let (message, advice) = support::INDEXED_REFUSED.split_once("; ").unwrap();
+    let refusal = format!("refusal: docs.v{message}");
+    let help = format!("help: {advice}");
+    assert!(
+        lines_of(&explained).ends_with(&[refusal.as_str(), help.as_str()]),
+        "{explained}"
+    );
     assert!(explained.contains("unindexed_rows: 2000"), "{explained}");
     let column = &support::shown(&db, "SHOW VECTOR_INDEXES")[0];
     assert_eq!(support::whole(column, "unavailable_partitions"), 1);
@@ -473,8 +478,8 @@ fn explain_names_how_each_partition_is_searched() {
     // A statement that reads no stored table is not explained.
     match db.explain("SELECT 1") {
         Err(error) => assert!(
-            error.to_string().ends_with(
-                "explaining this statement is not supported in this version of the library"
+            error.message().ends_with(
+                "EXPLAIN of this statement is not supported in this version of the library"
             ),
             "{error}"
         ),

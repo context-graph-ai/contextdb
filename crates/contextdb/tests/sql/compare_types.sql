@@ -16,63 +16,63 @@ CREATE TABLE things (
 # The table is empty, and each of these is refused all the same.
 SELECT id FROM things WHERE n = 'seven';
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE label = 7;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE label < 7;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE flag = 1;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE n = TRUE;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE ref = 7;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE at = 7;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE id = 'one';
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE n IN (1, 'two');
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE n = label;
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE label = 'a' AND n > 'b';
 ----
-error: PlanError
+error: NotComparable
 
 UPDATE things SET n = 1 WHERE label = 7;
 ----
-error: PlanError
+error: NotComparable
 
 UPDATE things SET label = 'x' WHERE n >= 'seven';
 ----
-error: PlanError
+error: NotComparable
 
 DELETE FROM things WHERE n = 'seven';
 ----
-error: PlanError
+error: NotComparable
 
 DELETE FROM things WHERE flag = 'yes';
 ----
-error: PlanError
+error: NotComparable
 
 # A table that is not there is said first.
 SELECT id FROM nowhere WHERE id = 'one';
@@ -96,19 +96,19 @@ VALUES (1, 7, 1.5, 'seven', TRUE, '550e8400-e29b-41d4-a716-446655440001', '2026-
 # With rows in the table the refusals are the same, and no row is changed or removed.
 SELECT id FROM things WHERE n = 'seven';
 ----
-error: PlanError
+error: NotComparable
 
 SELECT id FROM things WHERE label = 7;
 ----
-error: PlanError
+error: NotComparable
 
 UPDATE things SET n = 0 WHERE label = 7;
 ----
-error: PlanError
+error: NotComparable
 
 DELETE FROM things WHERE n = 'seven';
 ----
-error: PlanError
+error: NotComparable
 
 # Quoted text is read as a UUID, in either case, and as a TIMESTAMP.
 SELECT id FROM things WHERE ref = '550E8400-E29B-41D4-A716-446655440002';
@@ -160,7 +160,7 @@ id | n | label  (read 2, compared 0)
 # The value a SELECT gives has its column's type: a number is not compared with text there.
 SELECT id FROM things WHERE n IN (SELECT label FROM things);
 ----
-error: PlanError
+error: NotComparable
 
 # A whole number and a REAL are equal only when they are the same number, through an index too.
 CREATE TABLE wide (id INTEGER PRIMARY KEY, x REAL);

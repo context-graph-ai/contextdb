@@ -37,11 +37,11 @@ limit | used | available  (read 0, compared 0)
 # A ceiling no number holds is an invalid value.
 SET MEMORY_LIMIT 99999999999999999999G;
 ----
-error: PlanError | plan error: SET MEMORY_LIMIT has an invalid value
+error: InvalidValue | invalid value for MEMORY_LIMIT: '99999999999999999999G'; give a size such as 64M or UNLIMITED or DEFAULT
 
 SET MEMORY_LIMIT 64MiB;
 ----
-error: PlanError | plan error: SET MEMORY_LIMIT has an invalid value
+error: InvalidValue | invalid value for MEMORY_LIMIT: '64MiB'; give a size such as 64M or UNLIMITED or DEFAULT
 
 SET MEMORY_LIMIT UNLIMITED;
 SHOW MEMORY_LIMIT;

@@ -20,9 +20,9 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::BinOp;
 use crate::sql::plan::{FromItem, SelectPlan, SortKey};
-use crate::sql::{Expr, holds, not_supported};
+use crate::sql::{Expr, holds};
 use crate::types::heap_bytes;
-use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
+use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt};
 
 /// What FROM gives a SELECT: the joined rows, their columns, and what of WHERE is still to be
 /// applied to them.
@@ -70,7 +70,7 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
         let FromItem::Table { name, alias } = item else {
             return match select.joins.is_empty() {
                 true => Ok(None),
-                false => Err(not_supported("GRAPH_TABLE beside a JOIN")),
+                false => Err(Error::GraphBesideJoinNotSupported),
             };
         };
         let qualifier = alias.as_ref().unwrap_or(name);
@@ -78,15 +78,13 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
             .iter()
             .map(|relation: &Relation| relation.qualifier);
         if !qualifier.is_empty() && before.any(|before| before == *qualifier) {
-            let refused = format!("table name \"{qualifier}\" specified more than once");
-            return Err(Error::PlanError(refused));
+            return Err(Error::TableNamedTwice {
+                name: excerpt(qualifier),
+            });
         }
         let of = match Named::find(given, name) {
             Some(named) => Of::Named(named),
-            None => {
-                let table = given.catalog.table(name);
-                Of::Table(table.ok_or_else(|| Error::TableNotFound(name.clone()))?)
-            }
+            None => Of::Table(given.catalog.require_table(name)?),
         };
         // A relation's columns are listed, and their names copied, as the statement is planned.
         let (columns, heap) = match of {
@@ -346,7 +344,7 @@ pub(super) fn from<'a, 'c: 'a>(
         scope,
         filter,
     });
-    from.ok_or_else(|| not_supported("a FROM that names no table"))
+    from.ok_or(Error::FromWithoutTable)
 }
 
 /// One relation as a join reads it: a stored table through its source, or a WITH name.

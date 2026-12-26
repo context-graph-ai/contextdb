@@ -52,9 +52,10 @@ use crate::store::{
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
-    ColumnType, Error, IndexDecl, Kind, Result, ScheduleKind, SortDirection, TableMeta, Value,
-    VectorIndexRef, VectorSearchMode,
+    ColumnType, Damage, Error, IndexDecl, Kind, Result, ScheduleKind, SortDirection, TableMeta,
+    Value, VectorIndexRef, VectorSearchMode,
 };
+use crate::types::{excerpt, listed};
 
 pub(crate) const SCHEMA: u64 = 64;
 const _: () = assert!(
@@ -207,9 +208,10 @@ impl Table {
         for name in of {
             let at = self.column(name)?;
             if targets.contains(&at) {
-                let table = &self.name;
-                let refusal = format!("{name} is named twice as a column {table} is written in");
-                return Err(Error::PlanError(refusal));
+                return Err(Error::ColumnWrittenTwice {
+                    table: excerpt(&self.name),
+                    column: excerpt(name),
+                });
             }
             targets.push(at);
         }
@@ -246,10 +248,13 @@ impl Table {
             }),
             None => None,
         };
-        let (table, columns) = (&self.name, named.len());
-        if let Some(given) = plan.values.iter().map(Vec::len).find(|&n| n != columns) {
-            let refusal = format!("INSERT INTO {table} gives {given} values for {columns} columns");
-            return Err(Error::PlanError(refusal));
+        let columns = named.len();
+        if let Some(values) = plan.values.iter().map(Vec::len).find(|&n| n != columns) {
+            return Err(Error::InsertValueCount {
+                table: excerpt(&self.name),
+                values,
+                columns,
+            });
         }
         Ok((named, conflict))
     }
@@ -275,11 +280,10 @@ impl Table {
                 return Ok(declared);
             }
         }
-        Err(Error::PlanError(format!(
-            "ON CONFLICT ({}) names neither the primary key nor a UNIQUE rule of {}",
-            columns.join(", "),
-            self.name
-        )))
+        Err(Error::ConflictTargetNotUnique {
+            table: excerpt(&self.name),
+            columns: listed(columns),
+        })
     }
 
     /// The cell a stored row holds for a column. A row written before the column was added has
@@ -458,11 +462,8 @@ impl NextDue {
             .every_ms
             .checked_mul(ticks)
             .and_then(|n| self.at_ms.checked_add(n))
-            .ok_or_else(|| {
-                Error::PlanError(format!(
-                    "schedule '{}' has no representable next due time",
-                    schedule.name
-                ))
+            .ok_or_else(|| Error::ScheduleDueOutOfRange {
+                schedule: excerpt(&schedule.name),
             })?;
         Ok(Self { at_ms, ..self })
     }
@@ -572,7 +573,14 @@ impl Catalog {
     pub(crate) fn require_sink(&self, name: &str) -> Result<&crate::types::SinkDecl> {
         let sink = self.sink(name).map(|(_, sink)| sink);
         sink.ok_or_else(|| Error::SinkNotDeclared {
-            sink_name: name.into(),
+            sink_name: excerpt(name),
+        })
+    }
+
+    /// The table a statement or a call names. An unknown name gives `TableNotFound`.
+    pub(crate) fn require_table(&self, name: &str) -> Result<&Table> {
+        self.table(name).ok_or_else(|| Error::TableNotFound {
+            name: excerpt(name),
         })
     }
 
@@ -630,12 +638,12 @@ impl Catalog {
                     && (d.every_ms == 0
                         || (d.kind == ScheduleKind::SaveTick && d.every_ms % 1000 != 0))
                 {
-                    return Err(view.damaged("inconsistent schedule runtime state"));
+                    return Err(view.damaged(Damage::ScheduleState));
                 }
                 let put = catalog.put_named((decl, heap), charge, quota);
                 put.map_err(|error| match error.is_engine_error() {
                     true => error,
-                    false => view.damaged("a stored function's text does not read"),
+                    false => view.damaged(Damage::FunctionRecord),
                 })
             } else {
                 let (mut table, _) = record::decode(bytes, view, &mut charge, &mut cover)?;
@@ -653,8 +661,7 @@ impl Catalog {
                 let Record::Schedule(name, due) = view.runtime_record(key, value)? else {
                     unreachable!()
                 };
-                let due =
-                    NextDue::read(due).ok_or_else(|| view.damaged("an invalid schedule cursor"))?;
+                let due = NextDue::read(due).ok_or_else(|| view.damaged(Damage::ScheduleCursor))?;
                 catalog.schedules.insert(name.to_owned(), due);
                 Ok(true)
             },
@@ -668,7 +675,7 @@ impl Catalog {
                     let next = key
                         .get(2..6)
                         .and_then(|id| u32::from_be_bytes(id.try_into().ok()?).checked_add(1))
-                        .ok_or_else(|| view.damaged("invalid schema number in an owed range"))?;
+                        .ok_or_else(|| view.damaged(Damage::RemovalMark))?;
                     *n = (*n).max(next);
                     Ok(true)
                 },
@@ -679,14 +686,14 @@ impl Catalog {
         let schedules = catalog.named.keys().filter(|key| key.0 == Kind::Schedule);
         let cursors = |key: &(Kind, String)| catalog.schedules.contains_key(&key.1);
         if !catalog.schedules.keys().all(declared) || !schedules.clone().all(cursors) {
-            return Err(view.damaged("inconsistent schedule runtime state"));
+            return Err(view.damaged(Damage::ScheduleState));
         }
         // Stored records load in the order of their kinds, so a trigger loads before the
         // function it runs. Whether every stored link holds is checked only here, once every
         // record is loaded.
         dependencies::check_stored(&catalog).map_err(|error| match error.is_engine_error() {
             true => error,
-            false => view.damaged("invalid stored event dependency"),
+            false => view.damaged(Damage::StoredLink),
         })?;
         // A reference may name a table loaded after its own.
         let _copy = quota.lease(catalog.pointers(), "loading declarations")?;
@@ -867,9 +874,7 @@ impl Catalog {
     /// The text, run again, declares the same table.
     pub(crate) fn declaration(&self, name: &str, quota: &Quota) -> Result<Owned<String>> {
         let name = crate::sql::identifier(name);
-        let table = self
-            .table(name)
-            .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
+        let table = self.require_table(name)?;
         let mut held = quota.lease(SCHEMA * u64::from(table.stored), "rendering a declaration")?;
         let text = render::declaration(table);
         held.shrink(held.bytes().saturating_sub(text.capacity() as u64));
@@ -895,9 +900,7 @@ impl Catalog {
 
     /// The public typed projection of a stored table declaration.
     pub(crate) fn table_meta(&self, name: &str) -> Result<TableMeta> {
-        let table = self
-            .table(name)
-            .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
+        let table = self.require_table(name)?;
         let mut meta = table.meta.clone();
         meta.delivery_manifest = table.rules.delivery_manifest.clone();
         meta.delivery_manifest.sort();

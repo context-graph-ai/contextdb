@@ -12,11 +12,10 @@ use crate::schema::{Table, field_key};
 use crate::sql::ast::BinOp;
 use crate::sql::{Expr, holds};
 use crate::types::{ColumnType, Result, Value, heap_bytes};
+use crate::user_texts::WhyUnused;
 
 /// The most alternatives a filter is read into; a part that would pass it is left unread.
 pub(super) const MOST_CASES: usize = 4096;
-const MANY: &str = "more than 4096 alternatives";
-const OPEN: &str = "no equality, range or list of values";
 
 /// What a filter fixes, read once for a statement.
 pub(super) struct Reading<'f> {
@@ -36,7 +35,7 @@ pub(super) struct Part<'f> {
     /// The columns its facts are on; none when it gave none.
     pub(super) columns: Vec<usize>,
     /// Why every row is still asked it, in EXPLAIN's words; `None` when its facts say all it says.
-    pub(super) kept: Option<&'static str>,
+    pub(super) kept: Option<WhyUnused>,
 }
 
 /// What one alternative fixes: a column once, in column order.
@@ -58,7 +57,7 @@ pub(super) struct Columns<'c> {
 }
 
 /// A comparison read: its column and fact, or why it gives none.
-type Compared = std::result::Result<(usize, Fact), &'static str>;
+type Compared = std::result::Result<(usize, Fact), WhyUnused>;
 
 pub(super) fn read<'f>(
     filter: Option<&'f Expr>,
@@ -69,7 +68,7 @@ pub(super) fn read<'f>(
     // part of it may be read early or skipped by an index.
     if let Some(expr) = filter.filter(|expr| contains_raise(expr)) {
         ctx.kept.keep(24)?;
-        let kept = Some("function call in predicate");
+        let kept = Some(WhyUnused::FunctionCall);
         let parts = vec![Part {
             expr,
             columns: Vec::new(),
@@ -122,7 +121,7 @@ pub(super) fn read<'f>(
         on.dedup();
         match and(&cases, &said) {
             Some(both) => cases = both,
-            None => (kept, on) = (Some(MANY), Vec::new()),
+            None => (kept, on) = (Some(WhyUnused::TooManyAlternatives), Vec::new()),
         }
         read.push(Part {
             expr,
@@ -153,7 +152,7 @@ fn said(
     columns: &Columns,
     ctx: &EvalContext,
     unbound: &mut Vec<(usize, String)>,
-    kept: &mut Option<&'static str>,
+    kept: &mut Option<WhyUnused>,
 ) -> Result<Vec<Case>> {
     let compare = |unbound: &mut _, of, value, op| compared(of, value, op, columns, ctx, unbound);
     // A NULL in a list of single values equals nothing and is dropped from it.
@@ -192,7 +191,7 @@ fn said(
                     (of @ Expr::Field { .. }, value, _) | (value, of @ Expr::Field { .. }, _)
                         if *op == BinOp::Eq =>
                     {
-                        *kept = kept.or(Some("a JSON field's key is not the field"));
+                        *kept = kept.or(Some(WhyUnused::JsonKey));
                         field(of, value, columns, ctx)
                     }
                     (.., Some(_)) => compare(unbound, left, right, *op),
@@ -216,7 +215,9 @@ fn said(
                 null
             };
             vec![vec![
-                typed(of, columns).map(|(at, _)| (at, fact)).ok_or(OPEN),
+                typed(of, columns)
+                    .map(|(at, _)| (at, fact))
+                    .ok_or(WhyUnused::NoValue),
             ]]
         }
         Expr::InList {
@@ -231,7 +232,7 @@ fn said(
                     pairs
                         .map(|(of, value)| match of {
                             Expr::Field { .. } => {
-                                *kept = kept.or(Some("a JSON field's key is not the field"));
+                                *kept = kept.or(Some(WhyUnused::JsonKey));
                                 field(of, value, columns, ctx)
                             }
                             _ => compare(unbound, of, value, BinOp::Eq),
@@ -256,7 +257,7 @@ fn said(
                 .iter()
                 .map(|value| vec![fact(at, kind, value.clone(), BinOp::Eq)])
                 .collect(),
-            _ => vec![vec![Err(OPEN)]],
+            _ => vec![vec![Err(WhyUnused::NoValue)]],
         },
         Expr::Between {
             expr: of,
@@ -267,9 +268,9 @@ fn said(
             compare(unbound, of, low, BinOp::Gte),
             compare(unbound, of, high, BinOp::Lte),
         ]],
-        Expr::Like { .. } => vec![vec![Err("LIKE is residual-only")]],
+        Expr::Like { .. } => vec![vec![Err(WhyUnused::Like)]],
         Expr::BinaryOp { left, right, .. } => vec![vec![Err(why(left, right))]],
-        _ => vec![vec![Err(OPEN)]],
+        _ => vec![vec![Err(WhyUnused::NoValue)]],
     };
     let mut cases = Vec::new();
     for item in items {
@@ -278,7 +279,7 @@ fn said(
             match fact {
                 // NULL beside `=` or a comparison leaves its part to the row check, as today.
                 Ok((_, Fact::Among { values, .. })) if values.is_empty() && !list => {
-                    *kept = kept.or(Some("compared with NULL"));
+                    *kept = kept.or(Some(WhyUnused::Null));
                 }
                 Ok((at, Fact::Among { values, .. })) if list => {
                     facts.push((at, Fact::Among { values, one: false }));
@@ -297,11 +298,11 @@ fn said(
 }
 
 /// The cases, or one empty case and why when there are too many to keep.
-fn capped(cases: Option<Vec<Case>>, kept: &mut Option<&'static str>) -> Vec<Case> {
+fn capped(cases: Option<Vec<Case>>, kept: &mut Option<WhyUnused>) -> Vec<Case> {
     match cases.filter(|cases| cases.len() <= MOST_CASES) {
         Some(cases) => cases,
         None => {
-            *kept = kept.or(Some(MANY));
+            *kept = kept.or(Some(WhyUnused::TooManyAlternatives));
             vec![Vec::new()]
         }
     }
@@ -327,9 +328,7 @@ fn compared(
     fact(
         at,
         kind,
-        found
-            .map_err(|_| "value not worked out before the rows")?
-            .into_owned(),
+        found.map_err(|_| WhyUnused::ValueNotReady)?.into_owned(),
         op,
     )
 }
@@ -347,7 +346,7 @@ fn fact(at: usize, kind: ColumnType, value: Value, op: BinOp) -> Compared {
                 },
             ))
         } else {
-            Err("value not of the column's type")
+            Err(WhyUnused::ValueType)
         };
     };
     Ok((
@@ -388,7 +387,7 @@ fn field(mut json: &Expr, value: &Expr, columns: &Columns, ctx: &EvalContext) ->
     let place = table.meta.indexes.iter().position(|index| {
         index.json_path.iter().eq(path.iter().copied()) && index.columns[0].0 == *name
     });
-    let none = "no index over that JSON path";
+    let none = WhyUnused::NoJsonIndex;
     let (place, found) = (place.ok_or(none)?, eval(value, &Scope::default(), &[], ctx));
     let key = match found.ok().as_deref() {
         Some(Value::Text(text)) => ctx.kept.with_json(Some(value), text, field_key).ok(),
@@ -434,17 +433,17 @@ fn turned(op: BinOp) -> Option<BinOp> {
 }
 
 /// Why two sides compared give no fact, in EXPLAIN's words.
-fn why(left: &Expr, right: &Expr) -> &'static str {
+fn why(left: &Expr, right: &Expr) -> WhyUnused {
     let known = |expr: &Expr| matches!(expr, Expr::Literal(_) | Expr::Parameter(_));
     match (left, right) {
         (Expr::FunctionCall { name, .. }, _) | (_, Expr::FunctionCall { name, .. }) => {
             match name.starts_with("__") {
-                true => "arithmetic in predicate",
-                false => "function call in predicate",
+                true => WhyUnused::Arithmetic,
+                false => WhyUnused::FunctionCall,
             }
         }
-        _ if known(left) || known(right) => OPEN,
-        _ => "non-literal rhs",
+        _ if known(left) || known(right) => WhyUnused::NoValue,
+        _ => WhyUnused::NotLiteral,
     }
 }
 

@@ -48,7 +48,7 @@ impl std::str::FromStr for StoreId {
         Uuid::parse_str(text)
             .map(Self)
             .map_err(|_| Error::StoreIdInvalid {
-                text: text.to_owned(),
+                text: excerpt(text),
             })
     }
 }
@@ -156,11 +156,11 @@ impl From<Vec<f32>> for Value {
     }
 }
 
-struct Brief(String, usize);
-
+/// Text cut after so many bytes: what is kept, how long all of it was, and the most that is kept.
+struct Brief(String, usize, usize);
 impl fmt::Write for Brief {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let mut end = text.len().min(64usize.saturating_sub(self.1));
+        let mut end = text.len().min(self.2.saturating_sub(self.1));
         self.1 = self.1.saturating_add(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -171,6 +171,10 @@ impl fmt::Write for Brief {
 }
 
 impl Brief {
+    fn new(most: usize) -> Brief {
+        Brief(String::new(), 0, most)
+    }
+
     fn finish(mut self) -> String {
         if self.1 > self.0.len() {
             let _ = fmt::write(&mut self.0, format_args!("... ({} bytes)", self.1));
@@ -179,16 +183,31 @@ impl Brief {
     }
 }
 
-/// Error input: its first 64 bytes on a whole character, then its original byte length.
-pub(crate) fn excerpt(value: impl fmt::Display) -> String {
-    let mut brief = Brief(String::with_capacity(96), 0);
+/// Error input: its first `most` bytes on a whole character, then its original byte length.
+pub(crate) fn truncate(most: usize, value: impl fmt::Display) -> String {
+    let mut brief = Brief::new(most);
     let _ = fmt::write(&mut brief, format_args!("{value}"));
+    brief.finish()
+}
+
+/// A name or a value in an error.
+pub(crate) fn excerpt(value: impl fmt::Display) -> String {
+    truncate(64, value)
+}
+
+/// The names of a list in an error.
+pub(crate) fn listed(names: &[impl std::borrow::Borrow<str>]) -> String {
+    let mut brief = Brief::new(1024);
+    for (at, name) in names.iter().enumerate() {
+        let comma = if at > 0 { ", " } else { "" };
+        let _ = fmt::write(&mut brief, format_args!("{comma}{}", name.borrow()));
+    }
     brief.finish()
 }
 
 /// Values as one bounded error excerpt, without building their complete rendering.
 pub(crate) fn shown(values: &[Value]) -> String {
-    let mut brief = Brief(String::with_capacity(96), 0);
+    let mut brief = Brief::new(64);
     for (at, value) in values.iter().enumerate() {
         if at > 0 {
             let _ = fmt::Write::write_str(&mut brief, ", ");
@@ -275,7 +294,7 @@ pub(crate) fn json_bytes(text: &[u8]) -> u64 {
 }
 
 mod error;
-pub use error::Error;
+pub use error::{Damage, Error};
 pub(crate) mod event;
 mod principal;
 pub use principal::{IssuedSubject, Principal, Subject};
@@ -290,8 +309,9 @@ pub enum CommitSource {
 }
 
 mod format;
+pub(crate) mod quantity;
 pub(crate) use format::RELEASE;
-pub use format::{FormatRefusal, StoreFormat};
+pub use format::StoreFormat;
 mod limit;
 pub(crate) use limit::{Ceiling, GIB, KIB, MIB};
 pub use limit::{DiskLimit, MemoryLimit};
@@ -419,8 +439,8 @@ pub(crate) fn typed(table: &str, column: &ColumnDef, value: Value) -> Result<Val
         _ => None,
     };
     let converted = converted.ok_or_else(|| Error::ColumnTypeMismatch {
-        table: table.to_owned(),
-        column: column.name.clone(),
+        table: excerpt(table),
+        column: excerpt(&column.name),
         expected: column.column_type.to_string(),
         actual: kind(&value),
     })?;
@@ -511,126 +531,6 @@ pub struct VectorIndexRef {
 impl fmt::Display for VectorIndexRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.table, self.column)
-    }
-}
-
-/// Why a `PARTITION_KEY` or `MAX_PARTITIONS` clause was refused. None of these carries a value
-/// a statement bound, so printing one never echoes data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum VectorPartitionDeclarationIssue {
-    /// A column of the key is not a column of the table.
-    UnknownPartitionKeyColumn,
-    /// A column of the key may hold NULL.
-    NullablePartitionKeyColumn,
-    /// A column of the key is REAL, JSON or VECTOR.
-    UnsupportedPartitionKeyColumnType,
-    /// The key names a column twice.
-    DuplicatePartitionKeyColumn,
-    /// The key names the VECTOR column it belongs to.
-    VectorColumnInPartitionKey,
-    /// `MAX_PARTITIONS` was written on a column with no `PARTITION_KEY`.
-    MaxPartitionsWithoutPartitionKey,
-    /// `MAX_PARTITIONS` is zero or negative.
-    MaxPartitionsNotPositive,
-    /// `MAX_PARTITIONS` is larger than the engine keeps.
-    MaxPartitionsOutOfRange,
-}
-
-impl fmt::Display for VectorPartitionDeclarationIssue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::UnknownPartitionKeyColumn => {
-                "PARTITION_KEY references a column that does not exist in the same table"
-            }
-            Self::NullablePartitionKeyColumn => "every PARTITION_KEY column must be NOT NULL",
-            Self::UnsupportedPartitionKeyColumnType => {
-                "PARTITION_KEY columns must use UUID, TEXT, INTEGER, BOOLEAN or TIMESTAMP"
-            }
-            Self::DuplicatePartitionKeyColumn => "a PARTITION_KEY column may appear only once",
-            Self::VectorColumnInPartitionKey => {
-                "PARTITION_KEY may not contain the vector column itself"
-            }
-            Self::MaxPartitionsWithoutPartitionKey => "MAX_PARTITIONS requires PARTITION_KEY",
-            Self::MaxPartitionsNotPositive => "MAX_PARTITIONS must be a positive integer",
-            Self::MaxPartitionsOutOfRange => {
-                "MAX_PARTITIONS is outside the persisted numeric range"
-            }
-        })
-    }
-}
-
-/// What in a SELECT keeps it from being a search for the nearest rows. Of several, the first in
-/// this order is told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum NotASearch {
-    Join,
-    Union,
-    GroupBy,
-    Distinct,
-    RowNumber,
-    /// The first sort key is not `column <=> vector` nearest first, or the vector reads a column.
-    OrderBy,
-    Limit,
-    /// `FROM` names no table of the store: a graph pattern, a name a `WITH` gave, a `SELECT` in
-    /// parentheses, or nothing.
-    From,
-}
-
-impl fmt::Display for NotASearch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Join => "has a JOIN",
-            Self::Union => "has a UNION",
-            Self::GroupBy => "has GROUP BY",
-            Self::Distinct => "has DISTINCT",
-            Self::RowNumber => "has ROW_NUMBER()",
-            Self::OrderBy => "does not begin its ORDER BY with column <=> vector, nearest first",
-            Self::Limit => "has no LIMIT",
-            Self::From => "names no table of the store in FROM",
-        })
-    }
-}
-
-/// Why a VECTOR column's declaration was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum VectorPolicyDeclarationIssue {
-    /// `VECTOR(0)`.
-    DimensionsNotPositive,
-    /// `WITH (...)` gives this member a value it does not take.
-    InvalidMember { member: &'static str },
-    /// `INDEXING_THRESHOLD` is zero or negative.
-    IndexingThresholdNotPositive,
-    /// `INDEXING_THRESHOLD` is larger than the engine keeps.
-    IndexingThresholdOutOfRange,
-    /// `PROBES` is not a whole number of 1 or more.
-    ProbesNotPositive,
-    /// A percentage of `COMPACTION` is not a whole number from 1 to 100.
-    CompactionPercentOutOfRange,
-}
-
-impl fmt::Display for VectorPolicyDeclarationIssue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DimensionsNotPositive => f.write_str("vector dimensions must be at least 1"),
-            Self::InvalidMember { member } => {
-                write!(f, "{member} has an invalid vector policy value")
-            }
-            Self::IndexingThresholdNotPositive => {
-                f.write_str("INDEXING_THRESHOLD must be a positive integer")
-            }
-            Self::IndexingThresholdOutOfRange => {
-                f.write_str("INDEXING_THRESHOLD is outside the persisted numeric range")
-            }
-            Self::ProbesNotPositive => {
-                f.write_str("PROBES takes a whole number of 1 or more, or DEFAULT")
-            }
-            Self::CompactionPercentOutOfRange => {
-                f.write_str("vector compaction percentages must be integers from 1 through 100")
-            }
-        }
     }
 }
 
@@ -943,7 +843,8 @@ pub enum SinkOverflowPolicy {
     /// End the oldest deliveries until the sink is within its limit.
     #[default]
     DropOldest,
-    /// Refuse writes that would add to the backlog over its limit, except for purge events.
+    /// Refuse writes that would add to the backlog over its limit. A `PURGE` is never refused, nor
+    /// are the events that the engine saves of its own jobs, except `schedule.due`.
     RefuseWrites,
 }
 
@@ -1137,8 +1038,9 @@ pub struct IndexDecl {
 }
 
 /// A table's columns, indexes and declared options. `Database::declaration` also returns
-/// references without propagation, a VECTOR column's INDEXING_THRESHOLD and COMPACTION, rank
-/// policies, Context and ACL rules.
+/// references without propagation, rank policies, Context and ACL rules, and what a VECTOR column
+/// declares: its quantization, PARTITION_KEY, MAX_PARTITIONS, SEARCH_MODE, INDEXING_THRESHOLD,
+/// PROBES and COMPACTION.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct TableMeta {
@@ -1352,20 +1254,6 @@ pub enum EdgeDiscard {
 pub struct ScopeLabels {
     pub read: Vec<String>,
     pub write: Option<Vec<String>>,
-}
-
-/// The refusal of a statement, a clause or a form that a later version of the library reads,
-/// by its name.
-pub(crate) fn not_supported(what: &str) -> Error {
-    Error::PlanError(format!(
-        "{what} is not supported in this version of the library"
-    ))
-}
-
-/// The refusal of a form of the earlier engine that no version of the library reads, by its
-/// name, with what to write in its place.
-pub(crate) fn not_carried(what: &str, instead: &str) -> Error {
-    Error::PlanError(format!("{what} is not part of this library: {instead}"))
 }
 
 /// Content key/value bytes of one table, excluding physical page overhead.

@@ -116,7 +116,7 @@ CREATE TABLE capped (id INTEGER PRIMARY KEY, a TEXT NOT NULL, v VECTOR(2) PARTIT
 INSERT INTO capped (id, a, v) VALUES (1, 'p', [1.0, 0.0]), (2, 'q', [0.0, 1.0]);
 INSERT INTO capped (id, a, v) VALUES (3, 'r', [1.0, 0.0]);
 ----
-error: VectorPartitionLimitExceeded
+error: VectorPartitionLimitExceeded | vector partition limit reached on capped.v: MAX_PARTITIONS is 2; raise it with ALTER TABLE ... ALTER COLUMN ... SET MAX_PARTITIONS, or use fewer values of the partition key
 
 SELECT id, a FROM capped ORDER BY id;
 ----

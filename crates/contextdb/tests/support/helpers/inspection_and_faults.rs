@@ -292,7 +292,9 @@ pub fn refusing_plugin(
             _: contextdb::CommitSource,
         ) -> contextdb::Result<()> {
             match self.0() {
-                Some(message) => Err(Error::PlanError(message.into())),
+                Some(message) => Err(Error::Raised {
+                    message: message.into(),
+                }),
                 None => Ok(()),
             }
         }
@@ -376,7 +378,7 @@ pub fn overtaken_drop(db: &Database, intervening: impl FnOnce()) {
     let saved = saved_events(db);
     let refused = dropping.commit().map(drop);
     assert!(
-        matches!(&refused, Err(Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
+        matches!(&refused, Err(error @ Error::DeclarationStillUsed { .. }) if error.message().contains("route 'b'")),
         "{refused:?}"
     );
     assert_eq!(saved_events(db), saved, "the refusal deleted nothing");

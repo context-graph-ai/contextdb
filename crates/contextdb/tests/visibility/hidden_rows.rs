@@ -203,7 +203,7 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
     }
     let sql = "SELECT payload FROM ledger WHERE id = 1 AND 1 / (b - 1) = 0";
     let found = handle.execute(sql, &params! {});
-    let by_zero = matches!(&found, Err(Error::PlanError(said)) if said == "division by zero");
+    let by_zero = matches!(&found, Err(Error::DivisionByZero));
     assert!(by_zero, "{gate:?}: {sql}: {found:?}");
     // The visible row at id 1 must still reach RAISE before the later key can exclude it.
     for sql in [

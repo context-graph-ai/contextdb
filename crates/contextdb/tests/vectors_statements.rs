@@ -6,10 +6,7 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use contextdb::{
-    Database, Error, ReadSession, Value, VectorIndexRef, VectorPartitionDeclarationIssue,
-    VectorPolicyDeclarationIssue, params,
-};
+use contextdb::{Database, Error, ReadSession, Value, VectorIndexRef, params};
 
 use support::{Call, Near, Run};
 
@@ -554,7 +551,8 @@ fn vector_query_errors_are_typed() {
         from_writer
     };
     let plan_error = |sql: &str, names: &[&str]| match refusal(sql, &good, &good) {
-        Error::PlanError(text) => {
+        error @ Error::DistanceInWriteNotSupported => {
+            let text = error.message();
             for name in names {
                 assert!(
                     text.contains(name),
@@ -662,9 +660,9 @@ fn vector_query_errors_are_typed() {
     // the `<=>` it stands beside.
     let sql = "SELECT id FROM docs ORDER BY v <=> ROW_VECTOR('docs', 'v', 1) LIMIT 3";
     match refusal(sql, &good, &good) {
-        Error::PlanError(text) => assert!(
-            names_row_vector_beside_a_distance(&text),
-            "{sql}\nwas refused without naming both ROW_VECTOR and <=>: {text}"
+        error @ Error::RowVectorNotSupported => assert!(
+            names_row_vector_beside_a_distance(&error.to_string()),
+            "{sql}\nwas refused without naming both ROW_VECTOR and <=>: {error}"
         ),
         other => panic!("{sql}\ngot {other:?}"),
     }
@@ -713,7 +711,9 @@ fn what_the_parser_reads_and_this_version_does_not_run_is_refused_when_planned()
     );
     let reader = support::open_reader(&folder, None);
     let refused_when_planned = |sql: &str| match refused_at_every_door(&db, &reader, sql, &[]) {
-        Error::PlanError(text) => text,
+        error @ (Error::NotSupported { .. }
+        | Error::RowValueMisplaced
+        | Error::RowVectorNotSupported) => error.to_string(),
         other => panic!("{sql}\nwas refused as {other:?}, not as a plan error"),
     };
     for (sql, form) in [
@@ -747,8 +747,8 @@ fn what_the_parser_reads_and_this_version_does_not_run_is_refused_when_planned()
         ),
     ] {
         match support::refusal(&db, sql) {
-            Error::WindowFunctionNotSupported { form: found } => assert!(
-                found.contains(form),
+            found @ Error::WindowFunctionNotSupported { .. } => assert!(
+                found.to_string().contains(form),
                 "{sql}\nwas refused without naming {form}: {found}"
             ),
             other => panic!("{sql}\nwas refused as {other:?}"),
@@ -799,54 +799,32 @@ fn vector_column_declarations_are_checked_stored_and_printed_back() {
 
     // Each clause that cannot stand after `v VECTOR(4)`, by its kind, naming the column; and no
     // table declared.
-    use VectorPartitionDeclarationIssue as Issue;
-    let refused: [(&str, Issue); 14] = [
-        ("PARTITION_KEY (nowhere)", Issue::UnknownPartitionKeyColumn),
-        (
-            "PARTITION_KEY (ctx, nowhere)",
-            Issue::UnknownPartitionKeyColumn,
-        ),
-        ("PARTITION_KEY (loose)", Issue::NullablePartitionKeyColumn),
-        (
-            "PARTITION_KEY (ctx, loose)",
-            Issue::NullablePartitionKeyColumn,
-        ),
-        (
-            "PARTITION_KEY (r)",
-            Issue::UnsupportedPartitionKeyColumnType,
-        ),
-        (
-            "PARTITION_KEY (doc)",
-            Issue::UnsupportedPartitionKeyColumnType,
-        ),
-        (
-            "PARTITION_KEY (other)",
-            Issue::UnsupportedPartitionKeyColumnType,
-        ),
-        (
-            "PARTITION_KEY (ctx, ctx)",
-            Issue::DuplicatePartitionKeyColumn,
-        ),
-        (
-            "PARTITION_KEY (v) NOT NULL",
-            Issue::VectorColumnInPartitionKey,
-        ),
-        ("MAX_PARTITIONS 4", Issue::MaxPartitionsWithoutPartitionKey),
+    let refused: [(&str, &str); 14] = [
+        ("PARTITION_KEY (nowhere)", "PartitionColumnNotFound"),
+        ("PARTITION_KEY (ctx, nowhere)", "PartitionColumnNotFound"),
+        ("PARTITION_KEY (loose)", "PartitionColumnNullable"),
+        ("PARTITION_KEY (ctx, loose)", "PartitionColumnNullable"),
+        ("PARTITION_KEY (r)", "PartitionColumnType"),
+        ("PARTITION_KEY (doc)", "PartitionColumnType"),
+        ("PARTITION_KEY (other)", "PartitionColumnType"),
+        ("PARTITION_KEY (ctx, ctx)", "PartitionColumnTwice"),
+        ("PARTITION_KEY (v) NOT NULL", "PartitionByItself"),
+        ("MAX_PARTITIONS 4", "MaxPartitionsWithoutKey"),
         (
             "PARTITION_KEY (ctx) MAX_PARTITIONS 0",
-            Issue::MaxPartitionsNotPositive,
+            "InvalidVectorOption",
         ),
         (
             "PARTITION_KEY (ctx) MAX_PARTITIONS -1",
-            Issue::MaxPartitionsNotPositive,
+            "InvalidVectorOption",
         ),
         (
             "PARTITION_KEY (ctx) MAX_PARTITIONS 4294967296",
-            Issue::MaxPartitionsOutOfRange,
+            "InvalidVectorOption",
         ),
         (
             "PARTITION_KEY (ctx) MAX_PARTITIONS 99999999999999999999999999999999",
-            Issue::MaxPartitionsOutOfRange,
+            "InvalidVectorOption",
         ),
     ];
     let table = |vector_column: &str| {
@@ -858,12 +836,26 @@ fn vector_column_declarations_are_checked_stored_and_printed_back() {
     };
     for (clauses, wanted) in refused {
         let sql = table(&format!("v VECTOR(4) {clauses}"));
-        match support::refusal(&db, &sql) {
-            Error::InvalidVectorPartitionDeclaration { index, issue } => {
-                assert_eq!(index, column("t", "v"), "{sql}");
-                assert_eq!(issue, wanted, "{sql}");
+        let error = support::refusal(&db, &sql);
+        assert_eq!(error.name(), wanted, "{sql}");
+        match error {
+            Error::InvalidVectorOption {
+                index,
+                option,
+                value,
+                ..
+            } => {
+                assert_eq!(*index, column("t", "v"));
+                assert_eq!(option, "MAX_PARTITIONS");
+                assert_eq!(value, clauses.split_whitespace().last().unwrap());
             }
-            other => panic!("{sql}\nwas refused as {other:?}"),
+            Error::PartitionColumnNotFound { index }
+            | Error::PartitionColumnNullable { index }
+            | Error::PartitionColumnType { index }
+            | Error::PartitionColumnTwice { index }
+            | Error::PartitionByItself { index }
+            | Error::MaxPartitionsWithoutKey { index } => assert_eq!(index, column("t", "v")),
+            other => panic!("{sql}: {other:?}"),
         }
         assert!(support::names(&db).is_empty(), "{sql}\ndeclared a table");
     }
@@ -873,13 +865,15 @@ fn vector_column_declarations_are_checked_stored_and_printed_back() {
     ] {
         let sql = table(vector_column);
         match support::refusal(&db, &sql) {
-            Error::InvalidVectorPolicyDeclaration { index, issue } => {
-                assert_eq!(index, column("t", "v"), "{sql}");
-                assert_eq!(
-                    issue,
-                    VectorPolicyDeclarationIssue::DimensionsNotPositive,
-                    "{sql}"
-                );
+            Error::InvalidVectorOption {
+                index,
+                option,
+                value,
+                ..
+            } => {
+                assert_eq!(*index, column("t", "v"));
+                assert_eq!(option, "VECTOR dimensions");
+                assert_eq!(value, "0");
             }
             other => panic!("{sql}\nwas refused as {other:?}"),
         }
@@ -925,10 +919,7 @@ fn vector_column_declarations_are_checked_stored_and_printed_back() {
         out_of_order.0
     );
     assert!(
-        matches!(
-            support::refusal(&db, &wrong),
-            Error::ParseError(_) | Error::PlanError(_)
-        ),
+        matches!(support::refusal(&db, &wrong), Error::UnexpectedWord { .. }),
         "{wrong}"
     );
     assert!(support::names(&db).is_empty());
@@ -1107,7 +1098,7 @@ fn a_distance_on_a_table_that_does_not_exist_is_a_table_that_is_not_found() {
     // What any statement on a table that is not there is told.
     let plain = "SELECT other.v FROM missing LIMIT 3";
     match refused_at_every_door(&db, &reader, plain, &query) {
-        Error::TableNotFound(table) => assert_eq!(table, "missing", "{plain}"),
+        Error::TableNotFound { name: table } => assert_eq!(table, "missing", "{plain}"),
         other => panic!("{plain}\nwas refused as {other:?}"),
     }
     // A distance on a column of a table that is there changes nothing about that: the table
@@ -1118,7 +1109,7 @@ fn a_distance_on_a_table_that_does_not_exist_is_a_table_that_is_not_found() {
         "SELECT other.v <=> $q AS d FROM missing ORDER BY d LIMIT 3",
     ] {
         match refused_at_every_door(&db, &reader, sql, &query) {
-            Error::TableNotFound(table) if table == "missing" => {}
+            Error::TableNotFound { name: table } if table == "missing" => {}
             other => wrong.push(format!(
                 "{sql}\nwas refused as {other:?}, not as the table missing not found"
             )),
@@ -1160,7 +1151,8 @@ fn a_distance_in_the_where_of_a_write_is_refused_on_a_table_with_no_row() {
             ];
             for (door, outcome) in doors {
                 match outcome {
-                    Err(Error::PlanError(text)) if text.contains("<=>") => {}
+                    Err(error @ Error::DistanceInWriteNotSupported)
+                        if error.message().contains("<=>") => {}
                     Err(other) => wrong.push(format!(
                         "{sql}\nwith {rows} rows, through {door}, was refused as {other:?}, not \
                          as a plan error that names <=>"
@@ -1413,75 +1405,91 @@ fn the_index_clauses_are_refused_by_kind() {
     let folder = support::folder("index-clauses-refused");
     let db = support::open(&folder);
     let fresh = support::watermark(&db);
-    use VectorPolicyDeclarationIssue as Issue;
-    let quantization = Issue::InvalidMember {
-        member: "quantization",
-    };
-    let refused: [(&str, Issue); 9] = [
-        ("WITH (quantization = 'SQ16')", quantization),
-        ("WITH (quantization = '')", quantization),
-        ("INDEXING_THRESHOLD 0", Issue::IndexingThresholdNotPositive),
-        ("INDEXING_THRESHOLD -1", Issue::IndexingThresholdNotPositive),
+    for (declared, key, bad, advice) in [
+        (
+            "WITH (quantization = 'SQ16')",
+            "quantization",
+            "SQ16",
+            "'F32' or 'SQ8'",
+        ),
+        (
+            "WITH (quantization = '')",
+            "quantization",
+            "",
+            "'F32' or 'SQ8'",
+        ),
+        (
+            "INDEXING_THRESHOLD 0",
+            "INDEXING_THRESHOLD",
+            "0",
+            "1 to 18446744073709551615",
+        ),
+        (
+            "INDEXING_THRESHOLD -1",
+            "INDEXING_THRESHOLD",
+            "-1",
+            "1 to 18446744073709551615",
+        ),
         (
             "INDEXING_THRESHOLD 18446744073709551616",
-            Issue::IndexingThresholdOutOfRange,
+            "INDEXING_THRESHOLD",
+            "18446744073709551616",
+            "1 to 18446744073709551615",
         ),
         (
             "COMPACTION (CHANGE_PERCENT = 0)",
-            Issue::CompactionPercentOutOfRange,
+            "CHANGE_PERCENT",
+            "0",
+            "1 to 100",
         ),
         (
             "COMPACTION (CHANGE_PERCENT = 101)",
-            Issue::CompactionPercentOutOfRange,
+            "CHANGE_PERCENT",
+            "101",
+            "1 to 100",
         ),
         (
             "COMPACTION (TOMBSTONE_PERCENT = -5)",
-            Issue::CompactionPercentOutOfRange,
+            "TOMBSTONE_PERCENT",
+            "-5",
+            "1 to 100",
         ),
         (
             "COMPACTION (CHANGE_PERCENT = 20, TOMBSTONE_PERCENT = 0)",
-            Issue::CompactionPercentOutOfRange,
+            "TOMBSTONE_PERCENT",
+            "0",
+            "1 to 100",
         ),
-    ];
-    let sentence = |issue: Issue| match issue {
-        Issue::InvalidMember { .. } => "quantization has an invalid vector policy value",
-        Issue::IndexingThresholdNotPositive => "INDEXING_THRESHOLD must be a positive integer",
-        Issue::IndexingThresholdOutOfRange => {
-            "INDEXING_THRESHOLD is outside the persisted numeric range"
-        }
-        Issue::CompactionPercentOutOfRange => {
-            "vector compaction percentages must be integers from 1 through 100"
-        }
-        other => panic!("no case here is refused as {other:?}"),
-    };
-    for (declared, wanted) in refused {
+    ] {
         let sql = with_vector(declared);
         let error = support::refusal(&db, &sql);
-        assert!(
-            error.to_string().ends_with(sentence(wanted)),
-            "{sql}: {error}"
-        );
+        assert!(error.help()[0].contains(advice), "{sql}: {error}");
         match error {
-            Error::InvalidVectorPolicyDeclaration { index, issue } => {
-                assert_eq!(index, column("t", "v"), "{sql}");
-                assert_eq!(issue, wanted, "{sql}");
+            Error::InvalidVectorOption {
+                index,
+                option,
+                value,
+                ..
+            } => {
+                assert_eq!(*index, column("t", "v"), "{sql}");
+                assert_eq!((option, value.as_str()), (key, bad), "{sql}");
             }
-            other => panic!("{sql}\nwas refused as {other:?}"),
+            other => panic!("{sql}: {other:?}"),
         }
     }
     // What no version reads is refused by its name, and the sentence says what to write instead.
     let tuning = |name: &str| {
         format!(
             "{name} (...) is not part of this library: the index sizes its own groups and measures \
-             how far a search scans; for the true nearest rows write USE VECTOR EXACT or \
-             SEARCH_MODE EXACT, to move the size from which AUTO uses the index write \
-             INDEXING_THRESHOLD, and to bound how far a search scans write PROBES n"
+             how far a search scans; leave it out; for the true nearest rows write USE VECTOR EXACT or \
+             SEARCH_MODE EXACT; to move the size from which AUTO uses the index write \
+             INDEXING_THRESHOLD; to bound how far a search scans write PROBES n"
         )
     };
     for (declared, sentence) in [
         (
             "WITH (quantization = 'SQ4')",
-            "WITH (quantization = 'SQ4') is not part of this library: write 'SQ8' to store one \
+            "WITH (quantization = 'SQ4') is not part of this library; write 'SQ8' to store one \
              byte a component, or leave the clause out to store each vector as given"
                 .to_owned(),
         ),
@@ -1496,7 +1504,10 @@ fn the_index_clauses_are_refused_by_kind() {
     ] {
         let sql = with_vector(declared);
         match support::refusal(&db, &sql) {
-            Error::PlanError(text) => assert_eq!(text, sentence, "{sql}"),
+            error @ Error::Sq4NotSupported => assert_eq!(error.to_string(), sentence, "{sql}"),
+            error @ Error::IndexOptionsNotSupported { .. } => {
+                assert_eq!(error.to_string(), sentence, "{sql}")
+            }
             other => panic!("{sql}\nwas not refused by name: {other:?}"),
         }
     }

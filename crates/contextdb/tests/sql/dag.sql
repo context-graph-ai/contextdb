@@ -136,11 +136,11 @@ id  (read 7, compared 0)
 # DAG is a rule about edges: a table without the three edge columns cannot declare it.
 CREATE TABLE plain (id INTEGER PRIMARY KEY, note TEXT) DAG('DEPENDS_ON');
 ----
-error: SchemaInvalid
+error: DagWithoutEdges
 
 CREATE TABLE almost (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL) DAG('DEPENDS_ON');
 ----
-error: SchemaInvalid
+error: DagWithoutEdges
 
 SELECT id FROM plain;
 ----

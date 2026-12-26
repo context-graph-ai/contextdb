@@ -13,9 +13,9 @@ use super::bind::bind;
 use crate::memory::{Lease, PeakLease, node};
 use crate::schema::Table;
 use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
-use crate::sql::{Expr, Plan, holds, not_supported};
+use crate::sql::{Expr, Plan, holds};
 use crate::types::{
-    ColumnDef, ColumnType, Error, Result, Value, heap_bytes, json_bytes, timestamp_millis,
+    ColumnDef, ColumnType, Error, Result, Value, excerpt, heap_bytes, json_bytes, timestamp_millis,
     vector_numbers,
 };
 
@@ -94,8 +94,9 @@ impl<'a> Scope<'a> {
         let reached = reached.filter(|(at, _)| table.is_none_or(|table| table == *at));
         let named = reached.flat_map(|(_, columns)| columns.iter());
         if self.checked && named.filter(|declared| declared.name == *name).count() > 1 {
-            let refused = format!("column reference \"{name}\" is ambiguous");
-            return Err(Error::PlanError(refused));
+            return Err(Error::AmbiguousColumn {
+                column: excerpt(name),
+            });
         }
         self.find(column)
     }
@@ -105,13 +106,8 @@ impl<'a> Scope<'a> {
     fn missing(&self, column: &ColumnRef) -> Error {
         let first = self.relations.first().map(|(qualifier, _)| *qualifier);
         Error::ColumnNotFound {
-            table: column
-                .table
-                .as_deref()
-                .or(first)
-                .unwrap_or_default()
-                .to_owned(),
-            column: column.column.clone(),
+            table: excerpt(column.table.as_deref().or(first).unwrap_or_default()),
+            column: excerpt(&column.column),
         }
     }
 }
@@ -153,9 +149,7 @@ impl Kept {
         read: impl FnOnce(&Json) -> T,
     ) -> Result<T> {
         let Some(Expr::Literal(_) | Expr::Parameter(_)) = expr else {
-            return Err(Error::PlanError(
-                "cannot compare TEXT with JSON; cast the TEXT to JSON explicitly".to_owned(),
-            ));
+            return Err(Error::TextComparedWithJson);
         };
         let mut entries = self.values.borrow_mut();
         let at = match entries.iter().position(|entry| entry.0 == text) {
@@ -164,11 +158,7 @@ impl Kept {
                 let bytes =
                     json_bytes(text.as_bytes()) + text.len() as u64 + node::<(String, Json)>();
                 self.keep(bytes)?;
-                let value = crate::types::parse_json(text).ok_or_else(|| {
-                    Error::PlanError(
-                        "TEXT beside JSON must contain valid JSON; use an explicit cast".to_owned(),
-                    )
-                })?;
+                let value = crate::types::parse_json(text).ok_or(Error::TextIsNotJson)?;
                 let at = entries.len();
                 entries.push((text.to_owned(), value));
                 at
@@ -263,9 +253,7 @@ impl<'a> EvalContext<'a> {
             Some(SubqueryResult::Raised { message }) => Err(Error::Raised {
                 message: message.clone(),
             }),
-            None => Err(Error::PlanError(
-                "a subquery has values only where its statement runs it".to_owned(),
-            )),
+            None => Err(Error::SubqueryNotRun),
         }
     }
 
@@ -396,13 +384,11 @@ fn worked<'a>(
             (UnaryOp::Not, value) => truth(value).map_or(Value::Null, |truth| Value::Bool(!truth)),
             (UnaryOp::Neg, Value::Null) => Value::Null,
             (UnaryOp::Neg, Value::Int64(value)) => {
-                Value::Int64(value.checked_neg().ok_or_else(out_of_range)?)
+                Value::Int64(value.checked_neg().ok_or(Error::IntegerOutOfRange)?)
             }
             (UnaryOp::Neg, Value::Float64(value)) => Value::Float64(-value),
             (UnaryOp::Neg, _) => {
-                return Err(Error::PlanError(
-                    "cannot negate a value that is not a number".to_owned(),
-                ));
+                return Err(Error::NegateNeedsNumber);
             }
         },
         Expr::IsNull { expr, negated } => Value::Bool((*value(expr)? == Value::Null) != *negated),
@@ -457,30 +443,23 @@ fn worked<'a>(
         // A subquery that found no row is NULL.
         Expr::Subquery(query) => {
             return Ok(Cow::Borrowed(
-                ctx.subquery(query)?
-                    .small()?
-                    .first()
-                    .unwrap_or(&Value::Null),
+                ctx.subquery(query)?.small().first().unwrap_or(&Value::Null),
             ));
         }
         Expr::Row(_) => {
-            return Err(Error::PlanError(
-                "a row value, (a, b), stands only on either side of =, <> or IN".to_owned(),
-            ));
+            return Err(Error::RowValueMisplaced);
         }
         Expr::Distance { left, right } => {
             match (numbers(&*value(left)?)?, numbers(&*value(right)?)?) {
                 (Some(left), Some(right)) if left.clone().count() == right.clone().count() => {
                     let distance = crate::vector::distance(left, right);
                     if !distance.is_finite() {
-                        return Err(Error::PlanError(NONFINITE_VECTOR.to_owned()));
+                        return Err(Error::VectorNotFinite);
                     }
                     Value::Float64(distance)
                 }
                 (Some(_), Some(_)) => {
-                    return Err(Error::PlanError(
-                        "<=> needs two vectors of one length".to_owned(),
-                    ));
+                    return Err(Error::VectorLengthsDiffer);
                 }
                 _ => Value::Null,
             }
@@ -538,9 +517,9 @@ fn worked<'a>(
             }
         }
         Expr::RowNumber { .. } => {
-            return Err(Error::PlanError(
-                "ROW_NUMBER() has a value only for the rows its window numbered".to_owned(),
-            ));
+            return Err(Error::AggregateMisplaced {
+                function: "ROW_NUMBER() OVER",
+            });
         }
     }))
 }
@@ -558,9 +537,7 @@ pub(super) fn among<'a, 'e, T: AsRef<[Cow<'a, Value>]>>(
     for item in items {
         let (other, item) = item?;
         if item.as_ref().len() != left.len() {
-            return Err(Error::PlanError(
-                "a row value beside IN needs as many values as its partner".to_owned(),
-            ));
+            return Err(Error::RowValueLengthsDiffer);
         }
         match rows_equal(left, item.as_ref(), (Some(expr), other), ctx)? {
             Some(true) => return Ok(Value::Bool(!negated)),
@@ -608,8 +585,6 @@ fn like(text: &str, pattern: &str) -> bool {
     }
 }
 
-const NONFINITE_VECTOR: &str = "<=> needs finite vector components";
-
 /// A vector or its finite text spelling, with `None` for NULL.
 pub(super) fn numbers(value: &Value) -> Result<Option<impl Iterator<Item = f32> + Clone + '_>> {
     let (vector, text) = match value {
@@ -622,10 +597,10 @@ pub(super) fn numbers(value: &Value) -> Result<Option<impl Iterator<Item = f32> 
         .as_ref()
         .and_then(|it| it.clone().find(|n| n.is_none_or(|n| !n.is_finite())));
     if vector.is_none() && (text.is_none() || invalid.is_some()) {
-        return Err(Error::PlanError(match invalid {
-            Some(Some(_)) => NONFINITE_VECTOR.to_owned(),
-            _ => "<=> needs a vector on both sides: write [1.0, 0.0], its text '[1, 0]', or a $name bound to a vector".to_owned(),
-        }));
+        return Err(match invalid {
+            Some(Some(_)) => Error::VectorNotFinite,
+            _ => Error::DistanceNeedsVectors,
+        });
     }
     let vector = vector.unwrap_or_default().iter().copied();
     Ok(Some(vector.chain(text.into_iter().flatten().flatten())))
@@ -698,7 +673,7 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
         }
         Expr::Subquery(query) => {
             let first = match ctx.peek_subquery(query) {
-                Some(SubqueryResult::Values(found)) => found.small().ok().and_then(|v| v.first()),
+                Some(SubqueryResult::Values(found)) => found.small().first(),
                 _ => None,
             };
             first.map_or(0, heap_bytes)
@@ -739,19 +714,41 @@ pub(super) fn column_index(table: &Table, column: &ColumnRef) -> Result<usize> {
 }
 
 pub(super) fn unbound(name: &str) -> Error {
-    Error::PlanError(format!(
-        "no value is bound to ${}",
-        crate::types::excerpt(name)
-    ))
+    Error::ParameterNotBound {
+        name: excerpt(name),
+    }
 }
 
-fn out_of_range() -> Error {
-    Error::PlanError("integer out of range".to_owned())
+/// Whether the values of a row alone brought [`eval`] to refuse: a memory limit, a cancel or
+/// damage is no such refusal.
+pub(super) fn of_values(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Raised { .. }
+            | Error::AggregateMisplaced { .. }
+            | Error::ArithmeticNeedsNumbers
+            | Error::DistanceNeedsVectors
+            | Error::DivisionByZero
+            | Error::FunctionNotSupported { .. }
+            | Error::IntegerOutOfRange
+            | Error::NegateNeedsNumber
+            | Error::ParameterNotBound { .. }
+            | Error::RemainderOfReal
+            | Error::RowValueLengthsDiffer
+            | Error::RowValueMisplaced
+            | Error::SubqueryNotRun
+            | Error::TextComparedWithJson
+            | Error::TextIsNotJson
+            | Error::VectorLengthsDiffer
+            | Error::VectorNotFinite
+    )
 }
 
 /// The refusal of a call [`eval`] does not work out.
 pub(super) fn refused(name: &str) -> Error {
-    not_supported(&format!("the function {name}"))
+    Error::FunctionNotSupported {
+        name: excerpt(name),
+    }
 }
 
 /// A function that gives one value for one row.
@@ -795,7 +792,6 @@ pub(super) fn scalar(name: &str) -> Option<Scalar> {
 /// Dividing by zero is refused. `%` takes whole numbers only, as Postgres has no `%` of a
 /// double precision; `MIN % -1` is 0, as there.
 pub(super) fn arithmetic(op: Arithmetic, left: &Value, right: &Value) -> Result<Value> {
-    let by_zero = || Error::PlanError("division by zero".to_owned());
     Ok(match (left, right) {
         (Value::Null, _) | (_, Value::Null) => Value::Null,
         (Value::Int64(left), Value::Int64(right)) => Value::Int64(
@@ -803,11 +799,13 @@ pub(super) fn arithmetic(op: Arithmetic, left: &Value, right: &Value) -> Result<
                 Arithmetic::Add => left.checked_add(*right),
                 Arithmetic::Sub => left.checked_sub(*right),
                 Arithmetic::Mul => left.checked_mul(*right),
-                Arithmetic::Div | Arithmetic::Rem if *right == 0 => return Err(by_zero()),
+                Arithmetic::Div | Arithmetic::Rem if *right == 0 => {
+                    return Err(Error::DivisionByZero);
+                }
                 Arithmetic::Div => left.checked_div(*right),
                 Arithmetic::Rem => Some(left.wrapping_rem(*right)),
             }
-            .ok_or_else(out_of_range)?,
+            .ok_or(Error::IntegerOutOfRange)?,
         ),
         _ => {
             let (left, right) = (real(left)?, real(right)?);
@@ -815,13 +813,9 @@ pub(super) fn arithmetic(op: Arithmetic, left: &Value, right: &Value) -> Result<
                 Arithmetic::Add => left + right,
                 Arithmetic::Sub => left - right,
                 Arithmetic::Mul => left * right,
-                Arithmetic::Div if right == 0.0 => return Err(by_zero()),
+                Arithmetic::Div if right == 0.0 => return Err(Error::DivisionByZero),
                 Arithmetic::Div => left / right,
-                Arithmetic::Rem => {
-                    return Err(Error::PlanError(
-                        "the remainder % takes two whole numbers".to_owned(),
-                    ));
-                }
+                Arithmetic::Rem => return Err(Error::RemainderOfReal),
             })
         }
     })
@@ -831,9 +825,7 @@ pub(super) fn real(value: &Value) -> Result<f64> {
     match value {
         Value::Int64(value) => Ok(*value as f64),
         Value::Float64(value) => Ok(*value),
-        _ => Err(Error::PlanError(
-            "arithmetic needs numbers on both sides".to_owned(),
-        )),
+        _ => Err(Error::ArithmeticNeedsNumbers),
     }
 }
 

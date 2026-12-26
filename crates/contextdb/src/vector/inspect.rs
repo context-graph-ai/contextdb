@@ -10,7 +10,7 @@ use super::ivf::{Ivf, LEVELS};
 use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, reading};
-use crate::types::{Error, Result, Value};
+use crate::types::{Damage, Error, Result, Value};
 
 /// What a partition is doing about its IVF, in the order a column's state is taken: the
 /// last of these that any of its partitions is in.
@@ -93,7 +93,7 @@ pub(crate) fn partitions(
     if entries.is_empty() && column.partition_key.is_empty() {
         entries.push((Key::from_values(&[], &[])?, Partition::default()));
     }
-    let vectors = vectors.ok_or_else(|| read.damaged("a count of the vector part is too large"))?;
+    let vectors = vectors.ok_or_else(|| read.damaged(Damage::VectorCount))?;
     let count = |number: u64| usize::try_from(number).unwrap_or(usize::MAX);
     let asked = entries.into_iter().skip(count(skip));
     let asked = asked.take(most.map_or(usize::MAX, count));
@@ -125,7 +125,7 @@ fn inspected(
     let slots = grouped + p.slots;
     let blocks = u64::from(p.blocks - p.first) + p.ivf.map_or(0, |g| u64::from(g.blocks));
     if slots * (n + 12) > blocks * super::block::BLOCK_BYTES as u64 {
-        return Err(read.damaged("vector slots exceed block capacity"));
+        return Err(read.damaged(Damage::BlockSlots));
     }
     let mut index_bytes = 0;
     let (mut groups, mut probes, mut damage) = (0, 0, false);
@@ -252,7 +252,7 @@ pub(crate) fn owners(
         let b = Build::read(read, id, p.number, n, held)?;
         let building = b.as_ref().map(|b| b.number);
         if p.building.map(|(n, _)| n) != building {
-            return Err(read.damaged("a vector record disagrees with its owner"));
+            return Err(read.damaged(Damage::VectorOwner));
         }
         let from = b.as_ref().and_then(|b| b.from);
         for grouped in p.ivf.into_iter().chain(from.filter(|g| Some(*g) != p.ivf)) {
@@ -308,7 +308,7 @@ pub(crate) fn verify_record(
 ) -> Result<()> {
     use super::{directory, directory::kept, pack};
     use VectorRecord::*;
-    let damage = || read.damaged("a vector record disagrees with its owner");
+    let damage = || read.damaged(Damage::VectorOwner);
     let owner = |n| {
         let found = owners.0.get(&n).map(Arc::as_ref).ok_or_else(damage);
         found.inspect(|(p, _)| reading(p.ivf.map(|g| (column.id, g.number))))

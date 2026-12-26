@@ -8,7 +8,10 @@ use crate::memory::{Lease, Owned, Quota};
 use crate::sql::Plan;
 use crate::sql::ast::{IfDeclared, NamedDeclaration};
 use crate::store::{ChangeSet, VectorId};
-use crate::types::{Error, EventSource, EventTypeDecl, IndexDecl, Kind, Result, TableMeta};
+use crate::types::excerpt;
+use crate::types::{
+    Error, EventSource, EventTypeDecl, IndexDecl, Kind, Result, TableMeta, truncate,
+};
 
 impl Table {
     /// Whether this table and `other` declare the same: columns, key, rules, options and
@@ -124,8 +127,10 @@ fn named_declaration(
     let key = (kind, name.to_owned());
     let replaced = catalog.named.contains_key(&key);
     if replaced && kind != Kind::Schedule && if_declared == IfDeclared::Refuse {
-        let noun = kind.words().0;
-        return Err(check::invalid(format!("{noun} '{name}' already exists")));
+        return Err(Error::DeclarationExists {
+            kind: kind.words().0,
+            name: excerpt(name),
+        });
     }
     // A route is ON the table of its event type: a moved event type takes its routes along.
     // Their copies are charged what the catalog charges them before they are made.
@@ -180,7 +185,7 @@ pub(crate) enum DeclaredObject<'p> {
 
 /// What `plan` declares. Any statement but CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE
 /// TRIGGER, CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE is refused with
-/// `SchemaInvalid`, which lists these.
+/// `NotADeclaration`, whose message lists these.
 pub(crate) fn declared_object(plan: &Plan) -> Result<DeclaredObject<'_>> {
     Ok(match plan {
         Plan::CreateTable(create) => DeclaredObject::Table(&create.name),
@@ -193,11 +198,7 @@ pub(crate) fn declared_object(plan: &Plan) -> Result<DeclaredObject<'_>> {
             DeclaredObject::Named(kind, name)
         }
         _ => {
-            return Err(check::invalid(
-                "a definition holds only CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE \
-                 TRIGGER, CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE"
-                    .to_owned(),
-            ));
+            return Err(Error::NotADeclaration);
         }
     })
 }
@@ -244,9 +245,8 @@ pub(crate) enum Standing {
 /// holds an equal `IndexDecl`: name, columns with their directions, and JSON path. Anything
 /// else is the same when the two declarations are equal.
 ///
-/// A table or an index that differs is refused with `SchemaInvalid`, quoting the first line of
-/// the two printed declarations that differs, or naming the table alone when they print alike.
-/// An index is named with its table, and one with a name of the engine's is refused.
+/// A table or an index that differs is refused with `DefinitionDiffers`, quoting the first line
+/// of the two printed declarations that differs. An index with a name of the engine's is refused.
 pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<Standing> {
     let (stored, mut file) = match plan {
         Plan::CreateTable(create) => {
@@ -261,8 +261,7 @@ pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<
         }
         Plan::CreateIndex(create) => {
             check::check_index_name(create)?;
-            let stored = catalog.table(&create.table);
-            let stored = stored.ok_or_else(|| Error::TableNotFound(create.table.clone()))?;
+            let stored = catalog.require_table(&create.table)?;
             let index = IndexDecl {
                 name: create.name.clone(),
                 columns: create.columns.clone(),
@@ -300,19 +299,23 @@ pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<
     }
     let (ours, theirs) = (render::declaration(&bare), render::declaration(&file));
     held.grow((ours.len() + theirs.len()) as u64)?;
-    let differs = ours.lines().zip(theirs.lines()).find(|(a, b)| a != b);
-    let what = match plan {
-        Plan::CreateIndex(create) => format!("index '{}' on table '{}'", create.name, create.table),
-        _ => format!("table '{}'", stored.name),
+    // The first line that differs, where the shorter of the two goes on with empty lines.
+    let lines = |text| str::lines(text).map(str::trim).chain(std::iter::repeat(""));
+    let mut both = lines(&ours)
+        .zip(lines(&theirs))
+        .take(ours.len() + theirs.len());
+    let (store, file) = both
+        .find(|(ours, theirs)| ours != theirs)
+        .unwrap_or_default();
+    let name = match plan {
+        Plan::CreateIndex(create) => &create.name,
+        _ => &stored.name,
     };
-    Err(check::invalid(match differs {
-        Some((store, file)) => format!(
-            "{what} differs from the store: the store has \"{}\", the file has \"{}\"",
-            store.trim(),
-            file.trim()
-        ),
-        None => format!("{what} differs from the store"),
-    }))
+    Err(Error::DefinitionDiffers {
+        name: excerpt(name),
+        store: truncate(1024, store),
+        file: truncate(1024, file),
+    })
 }
 
 /// What the open does with one statement of the definitions.
@@ -425,14 +428,11 @@ pub(crate) fn declare(
                 if *if_exists {
                     return Ok(next.into());
                 }
-                let noun = kind.words().0;
-                let on = table
-                    .as_ref()
-                    .map(|t| format!(" for table '{t}'"))
-                    .unwrap_or_default();
-                return Err(check::invalid(format!(
-                    "{noun} '{name}'{on} does not exist"
-                )));
+                let (kind, name) = (kind.words().0, excerpt(name));
+                return Err(match table.as_ref().map(excerpt) {
+                    Some(table) => Error::DeclarationNotFoundOnTable { kind, name, table },
+                    None => Error::DeclarationNotFound { kind, name },
+                });
             }
             next.take_named(&key, quota)?;
             if *kind == Kind::Schedule {
@@ -456,12 +456,8 @@ pub(crate) fn declare(
             return Ok(next.into());
         }
         Plan::CreateTable(create) => {
-            return Err(Error::SchemaInvalid {
-                reason: format!(
-                    "table '{}' already exists: CREATE TABLE never redefines a table, so nothing \
-                     was changed; CREATE TABLE IF NOT EXISTS leaves an existing table as it is",
-                    create.name
-                ),
+            return Err(Error::TableExists {
+                table: excerpt(&create.name),
             });
         }
         Plan::CreateIndex(create) => check::with_index(create, catalog)?,

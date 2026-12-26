@@ -73,7 +73,7 @@ error: WindowFunctionNotSupported
 
 SELECT id, DENSE_RANK() OVER (ORDER BY at) AS r FROM sessions;
 ----
-error: WindowFunctionNotSupported | window function not supported: DENSE_RANK OVER; the supported form is ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)
+error: WindowFunctionNotSupported | this form of DENSE_RANK OVER is not supported in this version of the library; write one ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...) of plain columns in a SELECT
 
 SELECT id, SUM(at) OVER (PARTITION BY ctx ORDER BY at) AS total FROM sessions;
 ----
@@ -112,15 +112,15 @@ error: WindowFunctionNotSupported
 
 SELECT ROW_NUMBER() OVER (PARTITION BY ctx + 1 ORDER BY at) FROM sessions;
 ----
-error: WindowFunctionNotSupported | window function not supported: a computed partition or order expression; the supported form is ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)
+error: WindowFunctionNotSupported | this form of ROW_NUMBER OVER is not supported in this version of the library; write one ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...) of plain columns in a SELECT
 
 SELECT ROW_NUMBER() OVER (ORDER BY at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM sessions;
 ----
-error: ParseError
+error: UnexpectedWord
 
 SELECT ROW_NUMBER() OVER w FROM sessions WINDOW w AS (ORDER BY at);
 ----
-error: ParseError
+error: UnexpectedWord
 
 # Two OR branches that name one partition in two spellings are one partition.
 CREATE TABLE spots (id INTEGER PRIMARY KEY, grp REAL, who UUID);

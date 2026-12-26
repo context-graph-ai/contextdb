@@ -19,7 +19,7 @@ use crate::{
     },
     system::{self, ordered},
     types::{
-        Error, Result, RowOperation, SinkEvent, SinkPayload, Value,
+        Damage, Error, Result, RowOperation, SinkEvent, SinkPayload, Value,
         event::{CommitCause, EventId, EventType},
     },
 };
@@ -237,7 +237,7 @@ impl ProgramSink {
                         delivery.bill,
                         0,
                     )
-                    .ok_or_else(|| snapshot.damaged("inconsistent sink position"))?;
+                    .ok_or_else(|| snapshot.damaged(Damage::SinkPosition))?;
             }
             Some(Reply {
                 delivery,

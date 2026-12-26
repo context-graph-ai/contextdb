@@ -285,7 +285,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
         if action == "drop" {
             assert!(matches!(
                 db.table_meta("edges"),
-                Err(Error::TableNotFound(_))
+                Err(Error::TableNotFound { .. })
             ));
         } else {
             graph_answers(&db, action == "extend");

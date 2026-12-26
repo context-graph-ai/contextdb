@@ -1,4 +1,5 @@
 use crate::output::Output;
+use crate::user_texts::Notice;
 use contextdb::{ReadProgress, ReadProgressObserver};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Progress {
@@ -12,13 +13,12 @@ impl ReadProgressObserver for Progress {
         if active_ms >= self.next.load(Ordering::Relaxed) {
             self.next
                 .store(active_ms.saturating_add(self.threshold), Ordering::Relaxed);
-            self.output.notice(
-                "statement_progress",
-                &format!(
-                    "statement_progress: {} ms, {} rows, {} bytes, {} work",
-                    active_ms, p.rows, p.bytes, p.work
-                ),
-            );
+            self.output.notice(&Notice::StillReading {
+                ms: active_ms,
+                rows: p.rows,
+                bytes: p.bytes,
+                work: p.work,
+            });
         }
     }
     fn completed(&self, _: ReadProgress) {

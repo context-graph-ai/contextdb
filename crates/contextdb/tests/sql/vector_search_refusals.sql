@@ -36,15 +36,15 @@ error: ColumnTypeMismatch
 # other use of <=> is an answer in vector_search.sql.)
 SELECT vector_search(v, [1.0, 0.0, 0.0], 2) FROM docs;
 ----
-error: PlanError
+error: FunctionNotSupported
 
 UPDATE docs SET closeness = v <=> [1.0, 0.0, 0.0];
 ----
-error: PlanError
+error: DistanceInWriteNotSupported
 
 DELETE FROM docs WHERE v <=> [1.0, 0.0, 0.0] < 0.5;
 ----
-error: PlanError
+error: DistanceInWriteNotSupported
 
 # A search adds no score column. On a table without one the name is a column that is not there;
 # on a table with one it is that column's own values.
@@ -79,7 +79,7 @@ error: ColumnTypeMismatch
 SELECT d.id FROM docs d JOIN docs a ON a.id = d.id WHERE RAISE('read a row')
 ORDER BY d.v <=> [0,1,0] USE VECTOR INDEXED LIMIT 1;
 ----
-error: NotAVectorSearch | USE VECTOR INDEXED needs a search for the nearest rows of one table, and this SELECT has a JOIN; write the search as a SELECT of its own, with FROM one table, ORDER BY column <=> vector, USE VECTOR INDEXED and LIMIT n, and put it into a WITH to do more with its rows; or leave USE VECTOR INDEXED out: then every row is compared
+error: NotAVectorSearch | USE VECTOR INDEXED needs a search for the nearest rows of one table, and this SELECT has a JOIN; write the search as a SELECT of its own, with FROM one table, ORDER BY column <=> vector, USE VECTOR INDEXED and LIMIT n, and put it into a WITH to do more with its rows; leave USE VECTOR INDEXED out: then every row is compared
 
 SELECT id FROM docs UNION SELECT id FROM graded ORDER BY id USE VECTOR INDEXED LIMIT 1;
 ----
@@ -159,12 +159,12 @@ id | dist  (read 2, compared 0)
 # Even without INDEXED, a UNION orders by result columns.
 SELECT id FROM docs UNION SELECT id FROM graded ORDER BY v <=> [0,1,0] LIMIT 1;
 ----
-error: PlanError | plan error: the ORDER BY of a UNION names columns of its result, not expressions
+error: UnionOrderByExpression | the ORDER BY of a UNION names columns of its result, not expressions
 
 SELECT id FROM docs UNION SELECT id FROM graded ORDER BY v <=> [0,1,0] USE VECTOR AUTO LIMIT 1;
 ----
-error: PlanError | plan error: the ORDER BY of a UNION names columns of its result, not expressions
+error: UnionOrderByExpression | the ORDER BY of a UNION names columns of its result, not expressions
 
 SELECT id FROM docs UNION SELECT id FROM graded ORDER BY v <=> [0,1,0] USE VECTOR EXACT LIMIT 1;
 ----
-error: PlanError | plan error: the ORDER BY of a UNION names columns of its result, not expressions
+error: UnionOrderByExpression | the ORDER BY of a UNION names columns of its result, not expressions

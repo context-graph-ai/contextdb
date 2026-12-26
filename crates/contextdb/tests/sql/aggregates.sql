@@ -52,14 +52,14 @@ NULL
 # A column that is not a number cannot be added.
 SELECT SUM(region) FROM sales;
 ----
-error: PlanError
+error: AggregateNeedsNumbers
 
 # A total past the largest whole number is refused, never wrapped.
 CREATE TABLE huge (id INTEGER PRIMARY KEY, n INTEGER);
 INSERT INTO huge (id, n) VALUES (1, 9223372036854775807), (2, 1);
 SELECT SUM(n) FROM huge;
 ----
-error: PlanError
+error: IntegerOutOfRange
 
 # MIN and MAX skip NULL, and over no rows each is NULL.
 SELECT MIN(qty) FROM sales;
@@ -92,8 +92,8 @@ CREATE TABLE vecs (id INTEGER PRIMARY KEY, v VECTOR(2));
 INSERT INTO vecs (id, v) VALUES (1, [1.0, 0.0]), (2, [0.0, 1.0]);
 SELECT MIN(v) FROM vecs;
 ----
-error: PlanError
+error: AggregateOfVectors
 
 SELECT MAX(v) FROM vecs;
 ----
-error: PlanError
+error: AggregateOfVectors

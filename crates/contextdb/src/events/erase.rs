@@ -11,7 +11,7 @@ use crate::store::{
     ChangeSet, EventRecord, EventScratch, Key, Read as _, RowHeader, StoredEvent, View,
 };
 use crate::types::event::{Change, EventId, EventType, SchemaObject};
-use crate::types::{Result, Value};
+use crate::types::{Damage, Result, Value};
 
 /// A single walk covers every table dropped by this transaction. Both walks remember the
 /// tables of every row header, including old purge notices, only after a complete walk.
@@ -60,7 +60,7 @@ fn before_alter(
     quota: &Quota,
 ) -> Result<()> {
     let mut scratch = EventScratch::new(held.split(0));
-    let damaged = || first.damaged("an invalid ALTER TABLE event");
+    let damaged = || first.damaged(Damage::AlterEvent);
     let Change::Schema {
         object: SchemaObject::Table,
         name,

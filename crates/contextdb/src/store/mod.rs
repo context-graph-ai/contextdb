@@ -80,7 +80,10 @@ use crate::memory::{Lease, PeakLease, Quota};
 pub(crate) use crate::memory::{reader_page_cache_bytes, writer_page_cache_bytes};
 use crate::settings::{Declared, Setting};
 use crate::system::{Opening::Folder, locked};
-use crate::types::{Error, Result, RowOperation, SortDirection, StoreId, TxId, Value, heap_bytes};
+use crate::types::{
+    Damage, Error, Result, RowOperation, SortDirection, StoreId, TxId, Value, heap_bytes,
+};
+use crate::user_texts::MemoryHelp;
 pub use changes::ChangeSet;
 pub(crate) use changes::ChangedTable;
 pub(crate) use changes::RowGuard;
@@ -88,7 +91,7 @@ pub(crate) use changes::RowGuard;
 pub(crate) use changes::TriggerRow;
 use changes::*;
 use disk::{CommittedTables, Tables};
-pub(crate) use disk::{OWED, READERS, Record, SCHEDULE, reading};
+pub(crate) use disk::{OWED, Record, SCHEDULE, reading};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
     Access, ChangedRow, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader, Saved,
@@ -173,7 +176,7 @@ pub(crate) const SETTING_COMMIT_BYTES: u64 = DRAIN_BYTES as u64
     + old_events::delete_bill(DELETE_BATCH_KEYS);
 
 /// What a refusal names when the memory limit cannot hold the page cache.
-const CACHE_NEEDED: &str = "page cache needed to open the store";
+const CACHE_NEEDED: &str = "page cache";
 
 /// A function that wraps a store's data file, so that a host sees or changes every read, write
 /// and sync of it.
@@ -418,7 +421,9 @@ pub(crate) trait Read {
     }
     fn settings(&self) -> Result<crate::settings::Values> {
         crate::settings::load(|at| self.setting(at)).map_err(|error| match error {
-            Error::PlanError(reason) => self.damaged(&reason),
+            Error::CompactionRatios { .. } => self.damaged(Damage::Setting {
+                said: error.message(),
+            }),
             other => other,
         })
     }
@@ -519,7 +524,7 @@ pub(crate) trait Read {
     /// The refusal of a record that its own bytes, or the records it goes with, do not
     /// support: `StoreCorrupted`, naming the store's folder, with this reason. A part that
     /// keeps records of its own tells the damage it finds in them with this.
-    fn damaged(&self, reason: &str) -> Error;
+    fn damaged(&self, reason: Damage) -> Error;
 }
 
 /// One committed moment of a store.
@@ -602,7 +607,8 @@ type MapCover = Arc<(Mutex<PeakLease>, AtomicBool, Failures)>;
 struct Failures {
     io: std::sync::OnceLock<io::Error>,
     broken: AtomicBool,
-    closed: AtomicBool,
+    /// The store's path, once its writer has let go of it.
+    closed: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 /// What a store holds of its folder however it is held: the page maps' memory, the folder's
@@ -669,9 +675,9 @@ pub(crate) struct Store {
 type Pins = Arc<Mutex<BTreeMap<u64, Weak<AtomicBool>>>>;
 /// A writer's moment holds its pin, its failures, the data file, and the damaged IVFs it met.
 type Pin = (Arc<AtomicBool>, MapCover, Arc<redb::Database>, Marks);
-type Marks = Arc<Damage>;
+type Marks = Arc<Marked>;
 #[derive(Default)]
-struct Damage {
+struct Marked {
     jobs: std::sync::OnceLock<Arc<jobs_file::Live>>,
     indexes: Mutex<BTreeSet<(VectorId, u32)>>,
     signal: std::sync::OnceLock<Weak<crate::system::Signal>>,
@@ -753,9 +759,8 @@ impl Health {
 
 fn sound(maps: &MapCover, at: &Path) -> Result<()> {
     if maps.2.broken.load(AtomicOrdering::Acquire) {
-        return Err(Error::StoreCorrupted {
+        return Err(Error::CommitNotFinished {
             path: at.to_path_buf(),
-            reason: "a commit did not finish; reopen the store to recover".into(),
         });
     }
     if maps.2.io.get().is_some() {
@@ -781,7 +786,7 @@ impl Store {
         match Arc::try_unwrap(self.data.take()?) {
             Ok(file) => Some(file),
             Err(_held) => {
-                self.held.maps.2.closed.store(true, AtomicOrdering::Release);
+                let _ = self.held.maps.2.closed.set(self.held.folder.to_path_buf());
                 None
             }
         }
@@ -859,16 +864,11 @@ impl Store {
         let smallest = self.held.quota.used() + SETTING_COMMIT_BYTES;
         match limit {
             Some(limit) if limit < smallest => Err(Error::MemoryLimitExceeded {
-                subsystem: "store",
                 operation: "set_limit",
                 requested_bytes: smallest,
                 available_bytes: limit,
                 limit_bytes: limit,
-                hint: "the bytes needed are the smallest limit this session can take: what it \
-                       holds and room to commit one setting, as its page cache keeps the size it \
-                       was opened with; for a lower limit, open the store with the limit as an \
-                       open option, which sizes the page cache from the limit, and declare the \
-                       limit in that session for the store to remember it",
+                help: MemoryHelp::OpenWithLimit,
             }),
             _ => Ok(()),
         }

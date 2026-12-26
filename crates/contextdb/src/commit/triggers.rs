@@ -20,8 +20,8 @@ use crate::sql::ast::NamedDeclaration;
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
 use crate::system::{locked, ordered};
 use crate::types::{
-    Error, Result, RowOperation, ScheduleDecl, ScheduleKind, TriggerContext, TriggerType, Value,
-    heap_bytes,
+    Damage, Error, Result, RowOperation, ScheduleDecl, ScheduleKind, TriggerContext, TriggerType,
+    Value, excerpt, heap_bytes,
 };
 
 pub(crate) type TriggerCode = dyn Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync;
@@ -90,8 +90,8 @@ impl Triggers {
                 kind: ScheduleKind::Callback { name: code, .. },
                 ..
             }) if !self.code.schedules.contains_key(code) => Err(Error::CallbackMissing {
-                declaration: name.clone(),
-                code: code.clone(),
+                declaration: excerpt(name),
+                code: excerpt(code),
             }),
             _ => Ok(()),
         }
@@ -125,8 +125,8 @@ impl Triggers {
             .get(name)
             .map(Arc::as_ref)
             .ok_or_else(|| Error::CallbackMissing {
-                declaration: name.into(),
-                code: name.into(),
+                declaration: excerpt(name),
+                code: excerpt(name),
             })
     }
 
@@ -139,8 +139,8 @@ impl Triggers {
     ) -> Result<Arc<ScheduleCode>> {
         let code = self.code.schedules.get(callback).cloned();
         code.ok_or_else(|| Error::CallbackMissing {
-            declaration: schedule.into(),
-            code: callback.into(),
+            declaration: excerpt(schedule),
+            code: excerpt(callback),
         })
     }
 }
@@ -227,10 +227,7 @@ impl OpenStore {
             },
             store::Cell,
         };
-        let found = staged
-            .catalog
-            .table(table)
-            .ok_or_else(|| Error::TableNotFound(table.to_owned()))?;
+        let found = staged.catalog.require_table(table)?;
         let columns = &found.meta.columns;
         let mut needed = vec![false; columns.len()];
         let mut held = Vec::new();
@@ -469,7 +466,7 @@ pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
             let depth = parent_depth.saturating_add(1);
             if parent_depth == u32::MAX || Setting::cascade_limit_exceeded(limit, depth) {
                 return Err(Error::TriggerCascadeDepthExceeded {
-                    trigger_name,
+                    trigger_name: excerpt(trigger_name),
                     depth,
                 });
             }
@@ -502,9 +499,7 @@ pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
             }
             (open.trigger_cancels.load(Relaxed) == begun)
                 .then_some(())
-                .ok_or(Error::QueryCanceled {
-                    statement_timeout: false,
-                })?;
+                .ok_or(Error::QueryCanceled)?;
             let staged = &*save.staged.borrow();
             let rows = staged.changes.rows_changed_since(mark);
             dispatch.enqueue(staged, rows, depth)?;
@@ -521,8 +516,8 @@ fn run_code(open: &OpenStore, save: &InSave<'_>, context: TriggerContext) -> Res
     catch_unwind(AssertUnwindSafe(|| callback(save, &context))).map_err(|payload| {
         let text = crate::system::panic_text(&*payload);
         Error::TriggerCallbackFailed {
-            trigger_name: context.trigger_name,
-            reason: crate::types::excerpt(format_args!("panic: {text}")),
+            trigger_name: excerpt(context.trigger_name),
+            panic: excerpt(text),
         }
     })?
 }
@@ -543,8 +538,8 @@ fn run_function(
         .map_err(|error| match error.is_engine_error() {
             true => error,
             false => Error::TriggerFunctionFailed {
-                trigger_name,
-                function_name: name.to_owned(),
+                trigger_name: excerpt(trigger_name),
+                function_name: excerpt(name),
                 error: Box::new(error),
             },
         })
@@ -700,8 +695,7 @@ impl<'c> Dispatch<'c> {
                 TriggerRow::DeletedFromBase => {
                     cover = staged.quota.peak_lease("trigger row")?;
                     let stored = changes.committed().row(table_id, key, &mut cover)?;
-                    let stored = stored
-                        .ok_or_else(|| changes.damaged("a changed row is not where it was"))?;
+                    let stored = stored.ok_or_else(|| changes.damaged(Damage::ChangedRow))?;
                     read = crate::store::split_cells(stored.cells);
                     ((&read.0[..], &read.1[..]), changes.committed())
                 }

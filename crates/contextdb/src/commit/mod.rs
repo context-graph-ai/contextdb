@@ -28,6 +28,8 @@ pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
 pub(crate) use turn::{CommitKind, Draft, Stage};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
+use crate::types::excerpt;
+use crate::user_texts::OpenOption;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -192,9 +194,9 @@ impl DatabaseOpenOptions {
     /// names stays in the store.
     ///
     /// Everything new or replaced is saved in one commit. When nothing is, no commit is made.
-    /// A refused statement refuses the open with [`crate::Error::SchemaInvalid`], whose reason
-    /// begins `<name>, line <n>: `, or with [`crate::Error::ParseError`] for text that does not
-    /// read. A refusal for memory, for the disk or by a cancel is its own kind. None of the
+    /// A refused statement refuses the open with [`crate::Error::DefinitionLineRefused`], which
+    /// holds the name, the line and the statement's own error, and text that does not read with
+    /// [`crate::Error::DefinitionRefused`]. A refusal for memory, for the disk or by a cancel is its own kind. None of the
     /// declarations and none of their events is then saved, and a store this open would have
     /// created is not left behind.
     ///
@@ -614,13 +616,12 @@ impl OpenStore {
     ) -> Result<(Arc<OpenStore>, Unnamed)> {
         // The opening option is the session's ceiling, and the only one. A disk limit given is
         // refused, as `SET DISK_LIMIT` refuses it, before a file is touched or replaced.
-        crate::settings::sized(options.memory_limit)?;
+        crate::settings::sized(options.memory_limit, OpenOption::MemoryLimit)?;
         let given = &options.definitions;
         let named_before = |at: usize| given[..at].iter().any(|d| d.name == given[at].name);
         if let Some(at) = (0..given.len()).find(|at| named_before(*at)) {
-            let twice = &given[at].name;
-            return Err(Error::SchemaInvalid {
-                reason: format!("two definitions are named '{twice}'"),
+            return Err(Error::DefinitionNamedTwice {
+                name: excerpt(&given[at].name),
             });
         }
         if let Some(limit) = options.disk_limit {

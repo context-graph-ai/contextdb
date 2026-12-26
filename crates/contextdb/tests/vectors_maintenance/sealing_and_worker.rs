@@ -725,7 +725,7 @@ fn a_failed_second_batch_of_expiry_is_reported_keeps_the_first_and_a_later_run_f
     let report = db.finish_background_work().unwrap();
     let failure = report.failure.as_deref().unwrap_or_default();
     assert!(
-        failure.contains("panic: a maintenance commit fails"),
+        failure.contains("maintenance panicked: a maintenance commit fails"),
         "the failed batch is reported: {report:?}"
     );
     let first = count(report.expired_rows);
@@ -778,7 +778,7 @@ fn a_writer_at_the_disk_limit_behind_a_reader_is_refused_while_the_jobs_fail() {
     let reader = "a reader on an older commit holds the freed space; end that reader or raise the \
                   disk limit";
     assert!(
-        matches!(&refused, Err(contextdb::Error::DiskLimitExceeded { operation: "write", hint, .. }) if *hint == reader),
+        matches!(&refused, Err(contextdb::Error::DiskLimitExceeded { operation: "write", help, .. }) if help.to_string() == reader),
         "a failed job frees nothing, so the writer is told what holds the room: {refused:?}"
     );
     assert_told(&job(&db, &JobName::Compaction), "the clock fails");
@@ -885,7 +885,7 @@ fn a_batch_that_panics_is_published_and_its_rows_expire_when_it_runs_again() {
     now.fetch_add(10, Ordering::SeqCst);
     db.finish_background_work().unwrap();
     let expiry = job(&db, &expiry_of_kept());
-    assert_failed(&expiry, "panic: a maintenance commit fails");
+    assert_failed(&expiry, "maintenance panicked: a maintenance commit fails");
     assert_eq!(
         support::int(&db, "SELECT COUNT(*) FROM kept"),
         10,

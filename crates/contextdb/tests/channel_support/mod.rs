@@ -30,10 +30,14 @@ impl OwnerRequestHandler for Handler {
             .unwrap()
             .insert(format!("{:?}", std::thread::current().id()));
         match bytes {
-            b"refuse" => Err(Error::PlanError("the host refused this request".into())),
+            b"refuse" => Err(Error::Raised {
+                message: "the host refused this request".into(),
+            }),
             b"answer" => Ok(vec![255; 64]),
             b"huge" => Ok(vec![0; 512]),
-            b"unicode" => Err(Error::PlanError("é".repeat(u16::MAX as usize))),
+            b"unicode" => Err(Error::Raised {
+                message: "é".repeat(u16::MAX as usize).into(),
+            }),
             b"hold" | b"closing" | b"commit_hold" => {
                 if bytes == b"commit_hold" {
                     let db = self.db.upgrade().unwrap();
@@ -117,12 +121,12 @@ pub fn writer(folder: &Path, custom: bool) {
         let weak = Arc::downgrade(&handler);
         assert!(matches!(
             db.serve_requests(&"x".repeat(65536), handler.clone()),
-            Err(Error::OwnerLimitExceeded)
+            Err(Error::OwnerLimitExceeded { .. })
         ));
         let _connected = db.serve_requests(NAMESPACE, handler.clone()).unwrap();
         assert!(matches!(
             db.serve_requests(NAMESPACE, handler.clone()),
-            Err(Error::PlanError(..))
+            Err(Error::HandlerConnected)
         ));
         drop(handler);
         (db, weak)
@@ -262,14 +266,34 @@ pub fn request(folder: &Path, bytes: &[u8]) -> contextdb::Result<Vec<u8>> {
 }
 pub fn assert_kind(error: Error, kind: &str) {
     let expected = match (&error, kind) {
-        (Error::OwnerNotRunning, "absent") => "owner_not_running",
-        (Error::OwnerNotServing, "closing") => "owner_not_serving",
-        (Error::OwnerLimitExceeded, "large") => "owner_limit_exceeded",
-        (Error::OwnerDisconnected, "cut") => "owner_disconnected",
+        (Error::OwnerNotRunning, "absent") => "no writer is listening",
+        (Error::OwnerNotServing, "closing") => "the writer is closing",
+        (
+            Error::OwnerLimitExceeded {
+                part: "request with namespace",
+                bytes,
+                most: 1,
+            },
+            "large",
+        ) if *bytes == 64 + NAMESPACE.len() as u64 => "the request with namespace has",
+        (
+            Error::OwnerLimitExceeded {
+                part: "request with namespace",
+                bytes,
+                most,
+            },
+            "over default",
+        ) if *most == 16 << 20 && *bytes == most + 1 + NAMESPACE.len() as u64 => {
+            "the request with namespace has"
+        }
+        (Error::ReadLimitExceeded { .. }, "result") => {
+            "read limit ReadLimits::result_bytes exceeded (8)"
+        }
+        (Error::OwnerDisconnected, "cut") => "the connection to the writer ended",
         (Error::OwnerRefused { reason }, "refused")
-            if reason.contains("the host refused this request") =>
+            if reason.message.contains("the host refused this request") =>
         {
-            "owner_refused"
+            "the writer refused: the host refused this request"
         }
         _ => panic!("{kind}: {error:?}"),
     };

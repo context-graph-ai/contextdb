@@ -23,7 +23,7 @@ use redb::{
     TableDefinition,
 };
 
-use super::failure::{Failed, Stored, failed, unsound};
+use super::failure::{Failed, Stored, failed};
 use super::keys::{self, Span, stored};
 use super::{
     Beside, CountId, EntryIter, IndexId, Joined, KeptIter, Key, Keys, Read, Row, RowIter, TableId,
@@ -33,7 +33,7 @@ use super::{VectorId, VectorNumber, VectorRecord};
 use super::{counts, drop, locked, record, split};
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::event::EventId;
-use crate::types::{Error, MemoryLimit, Result, StoreId, TxId, Value};
+use crate::types::{Damage, Error, MemoryLimit, Result, StoreId, TxId, Value};
 
 /// Rows: table number and key, to the row as `record` writes it.
 pub(super) const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows");
@@ -120,13 +120,9 @@ pub(super) fn places(kept: &Beside) -> Stored<Range<u64>> {
     let end = kept
         .place
         .checked_add(kept.bytes.div_ceil(SLICE as u64))
-        .ok_or_else(unsound)?;
+        .ok_or(Damage::Record)?;
     Ok(kept.place..end)
 }
-
-/// The hint of a disk refusal when a live reader holds back freed pages.
-pub(crate) const READERS: &str =
-    "a reader on an older commit holds the freed space; end that reader or raise the disk limit";
 
 pub(super) fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored<u64> {
     Ok(numbers.get(key)?.map_or(0, |number| number.value()))
@@ -136,7 +132,7 @@ pub(super) fn store_id(numbers: &impl ReadableTable<u64, u64>) -> Stored<StoreId
     let high = number(numbers, STORE_ID_HIGH)?;
     let low = number(numbers, STORE_ID_LOW)?;
     if high == 0 && low == 0 {
-        return Err(redb::Error::Corrupted("the store identity is nil".to_owned()).into());
+        return Err(Damage::StoreIdentity.into());
     }
     Ok(StoreId(crate::Uuid::from_u64_pair(high, low)))
 }
@@ -161,7 +157,7 @@ pub(super) fn declared(stored: Option<u64>) -> Declared {
 /// The stored setting: absent or `DEFAULT`, explicit `UNLIMITED`, or a number.
 fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Declared> {
     let value = declared(numbers.get(setting_key(at))?.map(|n| n.value()));
-    crate::settings::stored(at, value).ok_or_else(unsound)
+    crate::settings::stored(at, value).ok_or(Damage::Record.into())
 }
 
 /// The memory limit explicitly remembered by the newest commit.
@@ -236,7 +232,7 @@ impl CommittedTables {
             Tables::Write(_, first) => (first.physical, first.commit),
         };
         if commit.0 == u64::MAX {
-            return Err(unsound());
+            return Err(Damage::Record.into());
         }
         Ok(CommittedTables {
             physical,
@@ -305,7 +301,7 @@ impl CommittedTables {
             let mut take = |key: &[u8], record: &[u8]| {
                 let key = key
                     .get(4..)
-                    .ok_or_else(|| failed(&folder, "read", unsound()))?;
+                    .ok_or_else(|| failed(&folder, "read", Damage::Record))?;
                 read(key, record).map_err(|e| failed(&folder, "read", e))
             };
             let failed = |error| failed(&folder, "read", error);
@@ -376,7 +372,7 @@ impl CommittedTables {
         span: &Span,
     ) -> Result<impl Iterator<Item = Result<(Key, u64)>> + use<>> {
         self.scan(&self.counts, count, span, false, move |key, record| {
-            let count = counts::read(record).ok_or_else(unsound)?;
+            let count = counts::read(record).ok_or(Damage::Record)?;
             Ok((Key(key.to_vec()), count))
         })
     }
@@ -387,10 +383,8 @@ impl CommittedTables {
         row.transpose()
     }
 
-    /// Tells of a record that is not what was stored: damage, told as a failed check of the
-    /// storage library is.
-    pub(super) fn damaged(&self, reason: &str) -> Error {
-        let reason = redb::Error::Corrupted(reason.to_owned());
+    /// Tells of a record that is not what was stored.
+    pub(super) fn damaged(&self, reason: Damage) -> Error {
         failed(&self.folder, "read", reason)
     }
 }
@@ -398,7 +392,7 @@ impl CommittedTables {
 pub(super) fn check_key(key: &[u8]) -> Stored<()> {
     (key.len() <= super::KEY_LIMIT)
         .then_some(())
-        .ok_or_else(unsound)
+        .ok_or(Damage::Record.into())
 }
 
 /// What an index record holds beside its entry: see [`CommittedTables::joined`].
@@ -414,7 +408,7 @@ pub(super) fn entry_of(joined: &[u8], record: &[u8]) -> Option<Joined> {
 }
 
 pub(super) fn checked_entry(joined: &[u8], record: &[u8]) -> Stored<Joined> {
-    let entry = entry_of(joined, record).ok_or_else(unsound)?;
+    let entry = entry_of(joined, record).ok_or(Damage::Record)?;
     let (key, row) = joined.split_at(entry.0);
     check_key(key)?;
     check_key(row)?;
@@ -506,7 +500,7 @@ impl Read for View {
         let found = || -> Stored<u64> {
             let record = self.tables.counts.get(stored(count.0, &key.0).as_slice())?;
             record.map_or(Ok(0), |record| {
-                counts::read(record.value()).ok_or_else(unsound)
+                counts::read(record.value()).ok_or(Damage::Record.into())
             })
         };
         found().map_err(|error| failed(self.folder(), "read", error))
@@ -550,7 +544,7 @@ impl Read for View {
         let mut key = Key(Vec::new());
         // The key and the value are lent by the storage library until the walk moves on.
         while let Some((stored, value)) = records.next_lent().map_err(read)? {
-            let record = keys::vector_of(stored, &mut key).ok_or_else(unsound);
+            let record = keys::vector_of(stored, &mut key).ok_or(Damage::Record);
             if !each(self.told(record).map_err(|e| self.mark(e))?, value)? {
                 break;
             }
@@ -562,7 +556,7 @@ impl Read for View {
         self.number(vector_number_at(number))
     }
 
-    fn damaged(&self, reason: &str) -> Error {
+    fn damaged(&self, reason: Damage) -> Error {
         self.mark(self.tables.damaged(reason))
     }
 }
@@ -591,7 +585,7 @@ impl View {
         let m = &*self.tables;
         let places = self.told(places(kept))?;
         if places.end > self.number(NEXT_PLACE)? || kept.bytes > isize::MAX as u64 {
-            return Err(m.damaged("a large value's address or length is outside the store"));
+            return Err(m.damaged(Damage::LargeValuePlace));
         }
         lease.grow(kept.bytes)?;
         let mut stored = Vec::with_capacity(kept.bytes as usize);
@@ -601,7 +595,7 @@ impl View {
             stored.extend_from_slice(slice.value());
         }
         if stored.len() as u64 != kept.bytes {
-            return Err(m.damaged("a large value's slices are not the bytes its row records"));
+            return Err(m.damaged(Damage::LargeValueSlices));
         }
         Ok(stored)
     }
@@ -656,7 +650,7 @@ impl View {
             let commit = key
                 .get(key.len().saturating_sub(8)..)
                 .and_then(|c| c.try_into().ok());
-            let commit = TxId(u64::from_be_bytes(commit.ok_or_else(unsound)?));
+            let commit = TxId(u64::from_be_bytes(commit.ok_or(Damage::Record)?));
             Ok((commit, record::decode_record(row, cover)?))
         })?;
         Ok(read.filter(move |v| v.as_ref().map_or(true, |(commit, _)| commit.0 > gone)))
@@ -669,7 +663,7 @@ impl View {
         let m = &*self.tables;
         let all = keys::span(Bound::Unbounded, Bound::Unbounded);
         m.scan(&m.versions, table.0, &all, false, |key, _| {
-            let length = key.len().checked_sub(8).ok_or_else(unsound)?;
+            let length = key.len().checked_sub(8).ok_or(Damage::Record)?;
             Ok(Key(key[..length].to_vec()))
         })
     }
@@ -799,10 +793,10 @@ impl View {
         }
         if key.first() == Some(&EVENT) {
             let id = super::events::event_id(key);
-            let id = id.ok_or_else(|| self.damaged("an invalid event key"))?;
+            let id = id.ok_or_else(|| self.damaged(Damage::EventKey))?;
             return Ok(Record::Event(id, value));
         }
-        let bad = || self.damaged("an invalid schedule cursor");
+        let bad = || self.damaged(Damage::ScheduleCursor);
         let name = key
             .strip_prefix(&[SCHEDULE])
             .and_then(|b| std::str::from_utf8(b).ok())

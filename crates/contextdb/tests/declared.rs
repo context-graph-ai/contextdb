@@ -117,7 +117,7 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
 
     assert!(matches!(
         support::refusal(&db, "DROP TABLE notes"),
-        contextdb::Error::SchemaInvalid { .. }
+        contextdb::Error::FunctionCannotRun { .. }
     ));
     support::run(
         &db,

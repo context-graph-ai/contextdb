@@ -1,5 +1,6 @@
 //! Run one SQL sink function. Its rows and the sink's place commit together.
 use super::*;
+use crate::types::{Damage, excerpt};
 use std::time::Duration;
 impl EngineJob for SqlSink {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
@@ -118,18 +119,18 @@ fn bind(
     };
     let table = catalog
         .table(table)
-        .ok_or_else(|| view.damaged("a SQL sink function reads a missing table"))?;
+        .ok_or_else(|| view.damaged(Damage::StoredLink))?;
     let mut params = None;
     let found = view.with_event(event, |bytes| {
         let StoredEvent::Kept(record) = view.read_event(bytes)? else {
-            return Err(view.damaged("a SQL sink's owed event is erased"));
+            return Err(view.damaged(Damage::WaitingEventErased));
         };
         let source = &table.name;
         let header = record
             .row_header()
             .filter(|header| header.table == table.id)
-            .ok_or_else(|| {
-                Error::PlanError(format!("saved event does not supply table '{source}'"))
+            .ok_or_else(|| Error::EventWithoutTable {
+                table: excerpt(source),
             })?;
         let wanted = |name: &str| columns.iter().any(|column| column == name);
         let (mut values, mut omitted_columns) = record.row_values(view, held, wanted)?;
@@ -147,9 +148,10 @@ fn bind(
         if !complete {
             for name in columns.iter().filter(|name| !values.contains_key(*name)) {
                 if kind == EventType::RowPurge {
-                    return Err(Error::PlanError(format!(
-                        "saved event does not supply column '{source}.{name}'"
-                    )));
+                    return Err(Error::EventWithoutColumn {
+                        table: excerpt(source),
+                        column: excerpt(name),
+                    });
                 }
                 need_row |= needs_live_value(name);
             }
@@ -190,7 +192,7 @@ fn bind(
         Ok(())
     })?;
     if !found {
-        return Err(view.damaged("a SQL sink's owed event is missing"));
+        return Err(view.damaged(Damage::EventMissing));
     }
     Ok(params)
 }

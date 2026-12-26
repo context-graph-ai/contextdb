@@ -141,9 +141,9 @@ id | slot  (read 6, compared 0)
 # from Postgres says (row 55), never taken for a constant.
 SELECT id FROM shelf ORDER BY 1 DESC LIMIT 2;
 ----
-error: PlanError
+error: ColumnNumberNotSupported
 
 # Two output columns of one name that ORDER BY names are ambiguous, never read as a table column.
 SELECT slot AS id, id AS id FROM shelf ORDER BY id;
 ----
-error: PlanError
+error: AmbiguousOrderBy

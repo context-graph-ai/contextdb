@@ -10,7 +10,8 @@ use crate::sql::ast::NamedDeclaration;
 use crate::store::{PendingState, Read as _, ReportedJobs, View};
 use crate::system::{Ordered, locked, ordered};
 use crate::types::event::{CommitCause, EventId};
-use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TxId, run_state};
+use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TxId, excerpt, run_state};
+use crate::user_texts::RESPONSE_DROPPED;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -116,7 +117,7 @@ impl Calls<SinkAnswer> {
         *state = match std::mem::replace(state, Call::Taken) {
             Call::Unanswered => Call::Kept,
             Call::Panicking(call) => {
-                let dropped = || SinkError::OutcomeUncertain("the response was dropped".into());
+                let dropped = || SinkError::OutcomeUncertain(RESPONSE_DROPPED.into());
                 let answer = panic.map(SinkAnswer::Panicked);
                 self.signal.changed();
                 Call::Answered(
@@ -174,7 +175,7 @@ impl Drop for SinkResponse {
             return;
         }
         self.say(SinkAnswer::Failure(SinkError::OutcomeUncertain(
-            "the response was dropped".into(),
+            RESPONSE_DROPPED.into(),
         )))
     }
 }
@@ -247,7 +248,9 @@ impl Deliveries {
         let catalog = newest()?;
         let sink = catalog.require_sink(name)?;
         if sink.sink_type.function().is_some() {
-            return Err(Error::SinkIsSqlFunction { sink: name.into() });
+            return Err(Error::SinkIsSqlFunction {
+                sink: excerpt(name),
+            });
         }
         // A handle that declared a principal delivers as it, and may not ask for anyone else.
         // Any principal the sink retains (supplied here or inherited from a scoped handle) is

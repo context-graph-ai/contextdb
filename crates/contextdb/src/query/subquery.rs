@@ -175,9 +175,7 @@ fn frame<R>(
         }
         .bound(None)?;
         if plan.column_aliases.len() > columns.len() {
-            return Err(Error::PlanError(
-                "derived table has more column aliases than columns".to_owned(),
-            ));
+            return Err(Error::TooManyColumnAliases);
         }
         for (column, alias) in columns.iter_mut().zip(&plan.column_aliases) {
             column.name = alias.clone();
@@ -287,9 +285,7 @@ pub(super) fn values(
         let mut column_type = None;
         let single = &mut |columns: &[ColumnDef], source: &dyn Source, pass: &mut Pass<'_>| {
             let [column] = columns else {
-                return Err(Error::PlanError(
-                    "a SELECT inside an expression gives one column".to_owned(),
-                ));
+                return Err(Error::SubqueryColumnCount);
             };
             // A scalar RAISE never returns a value. Do not adopt the TEXT default
             // required by a relation's ColumnDef, even through another scalar SELECT.
@@ -303,10 +299,8 @@ pub(super) fn values(
             if pass.run {
                 // What the row holds stays held for its value.
                 let rows = &mut |mut row: Vec<Value>, bytes, lease: &mut Lease| {
-                    if purpose == Purpose::Scalar && !found.small()?.is_empty() {
-                        return Err(Error::PlanError(
-                            "a SELECT that stands for one value gives one row".to_owned(),
-                        ));
+                    if purpose == Purpose::Scalar && !found.small().is_empty() {
+                        return Err(Error::SubqueryRowCount);
                     }
                     let value = row.swap_remove(0);
                     lease.shrink(bytes - heap_bytes(&value));
@@ -363,8 +357,7 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
         return Ok(Vec::new());
     };
     // A reader the written table refuses is refused before any SELECT of the statement.
-    let table = given.catalog.table(name);
-    let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
+    let table = given.catalog.require_table(name)?;
     let mut filter_lease = given
         .quota
         .lease(table.heap + 32 * table.meta.columns.len() as u64, "query")?;
@@ -428,9 +421,7 @@ pub(crate) fn tables_read(
             .iter()
             .filter(|name| allowed.is_none_or(|names| names.contains(*name)))
         {
-            catalog
-                .table(name)
-                .ok_or_else(|| Error::TableNotFound(name.clone()))?;
+            catalog.require_table(name)?;
         }
     }
     Ok(found)
@@ -650,7 +641,7 @@ fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
         Error::ColumnNotFound { table, .. }
             if outer.contains(&table) && !relations(inner).any(|name| name == table) =>
         {
-            Error::SubqueryNotSupported
+            Error::CorrelatedSubqueryNotSupported
         }
         _ => refused,
     }

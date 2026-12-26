@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 use std::slice;
 
-use super::expression::{EvalContext, Scope, eval, sort_order};
+use super::expression::{EvalContext, Scope, eval, of_values, sort_order};
 use super::filter::{self, Case, Columns, Fact, MOST_CASES, Part, Reading};
 use super::held::{Rows as Rest, Sorted};
 use super::row_overhead;
@@ -18,7 +18,8 @@ use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef, SortDirection as Asked};
 use crate::sql::plan::SortKey;
 use crate::store::{Cell, Entry, Key, Keys, Read, Row, Span, cells_end, span};
-use crate::types::{ColumnType, Error, Result, SortDirection, Value, timestamp_millis};
+use crate::types::{ColumnType, Damage, Result, SortDirection, Value, timestamp_millis};
+use crate::user_texts::WhyUnused;
 
 /// The keys or entries between two bounds.
 type Range = (Bound<Key>, Bound<Key>);
@@ -467,39 +468,39 @@ impl<'a> Source<'a> {
         other: &Tried,
         path: &Path,
         chosen: Option<&Tried>,
-    ) -> &'static str {
+    ) -> WhyUnused {
         if let Some(why) = self.lost(reading, other) {
             return why;
         }
         let (_, pinned, ranged, tied, rank) = *other;
         if tied > 0 && !path.in_order {
-            return "gives the order asked";
+            return WhyUnused::OnlyOrder;
         }
         let (best, narrowed, ordered, first) = chosen
             .map_or((0, false, 0, 0), |(_, pinned, ranged, tied, rank)| {
                 (*pinned, *ranged, *tied, *rank)
             });
         match pinned {
-            0 if !ranged => "first column not in WHERE",
-            _ if rank == 2 => "tied with chosen index; lost by creation order",
-            pinned if pinned < best => "fewer predicate columns matched than chosen index",
-            _ if first > rank || narrowed && !ranged => "lower selectivity than chosen index",
-            _ if ordered > tied => "does not supply requested order",
-            _ => "tied with chosen index; lost by creation order",
+            0 if !ranged => WhyUnused::FirstColumn,
+            _ if rank == 2 => WhyUnused::CreatedLater,
+            pinned if pinned < best => WhyUnused::FewerColumns,
+            _ if first > rank || narrowed && !ranged => WhyUnused::LowerSelectivity,
+            _ if ordered > tied => WhyUnused::OtherOrder,
+            _ => WhyUnused::CreatedLater,
         }
     }
 
     /// Why an index none of whose leading columns is given a value lost: the cases fix its first
     /// column in some and not in others, or a part reads it in a way no index serves. `None`
     /// when no part reads it.
-    fn lost(&self, reading: &Reading, (by, pinned, ..): &Tried) -> Option<&'static str> {
+    fn lost(&self, reading: &Reading, (by, pinned, ..): &Tried) -> Option<WhyUnused> {
         if *pinned > 0 {
             return None;
         }
         let at = by.columns[0].0;
         let fixes = |case: &Case| case.iter().any(|(column, _)| *column == at);
         if reading.cases.iter().any(fixes) && !reading.cases.iter().all(fixes) {
-            return Some("OR arms reach the table by different paths");
+            return Some(WhyUnused::OrArms);
         }
         let name = self.column_name(at);
         reading.parts.iter().find_map(|part| {
@@ -1087,7 +1088,7 @@ impl<'a> Source<'a> {
                                     let end = cells_end(&whole, turned, path.pinned + path.tied);
                                     let end = end.or(cut.map(|cut| cut + 2));
                                     let Some(begins) = end.and_then(|end| whole.get(..end)) else {
-                                        let damaged = "an index entry ends inside its cut";
+                                        let damaged = Damage::IndexCut;
                                         return Err(self.read.damaged(damaged));
                                     };
                                     Some(begins.to_vec())
@@ -1101,7 +1102,7 @@ impl<'a> Source<'a> {
                                 break 'walk false;
                             }
                             let Some(row) = self.read.row(table, &key, &mut cover)? else {
-                                return Err(self.read.damaged("an index entry names no row"));
+                                return Err(self.read.damaged(Damage::IndexRow));
                             };
                             let Some((values, cells, bytes)) =
                                 self.pass(row, check(&key), path.checks.as_deref(), lease)?
@@ -1196,9 +1197,7 @@ impl<'a> Source<'a> {
             {
                 // A hidden row whose conditions cannot be worked out is not selected.
                 let value = eval(part.expr, &self.scope, &values, self.ctx);
-                if hidden.is_some()
-                    && matches!(value, Err(Error::PlanError(_) | Error::Raised { .. }))
-                {
+                if hidden.is_some() && value.as_ref().is_err_and(of_values) {
                     passes = false;
                     break;
                 }

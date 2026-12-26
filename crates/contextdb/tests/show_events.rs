@@ -83,7 +83,7 @@ fn without_limit_the_newest_hundred_and_limit_one_stops_before_an_older_failing_
         &params! {},
     );
     assert!(
-        matches!(whole, Err(Error::PlanError(_))),
+        matches!(whole, Err(Error::DivisionByZero)),
         "an older row's condition raises once it is evaluated: {whole:?}"
     );
 }
@@ -100,7 +100,7 @@ fn where_is_the_condition_a_select_takes() {
     assert!(support::rows(&db, "SHOW EVENTS WHERE principal IS NULL").is_empty());
     // A condition that raises returns its error.
     let raised = support::refusal(&db, "SHOW EVENTS WHERE 1 / index = 1");
-    assert!(matches!(raised, Error::PlanError(_)), "{raised:?}");
+    assert!(matches!(raised, Error::DivisionByZero), "{raised:?}");
     // A parameter binds; `type` and `index` are column names; a field inside body is reached
     // with ->>.
     let bound = events(
@@ -141,7 +141,7 @@ fn where_is_the_condition_a_select_takes() {
     {
         let missing = db.execute(&format!("SHOW EVENTS WHERE {filter}{limit}"), &params! {});
         assert!(
-            matches!(&missing, Err(Error::PlanError(why)) if why.contains("$nothing")),
+            matches!(&missing, Err(Error::ParameterNotBound {name}) if name == "nothing"),
             "`{filter}{limit}`: {missing:?}"
         );
     }
@@ -161,7 +161,10 @@ fn where_is_the_condition_a_select_takes() {
     ] {
         let error = support::refusal(&db, refused);
         assert!(
-            matches!(error, Error::ParseError(_)),
+            matches!(
+                error,
+                Error::ReportTakesNoClause { .. } | Error::SettingTakesNoClause { .. }
+            ),
             "{refused}: {error:?}"
         );
     }
@@ -203,8 +206,8 @@ fn traversing_erased_events_counts_as_read_work_and_checks_cancellation() {
     assert!(matches!(
         session.execute(sql, &params! {}),
         Err(Error::ReadLimitExceeded {
-            field: "work",
-            limit: 3
+            option: contextdb::OpenOption::Work,
+            value: 3
         })
     ));
     // The DROP summary, schema event and INSERT summary precede the erased records.
@@ -226,9 +229,7 @@ fn traversing_erased_events_counts_as_read_work_and_checks_cancellation() {
     observer.cancel.store(true, SeqCst);
     assert!(matches!(
         session.execute(sql, &params! {}),
-        Err(Error::QueryCanceled {
-            statement_timeout: false
-        })
+        Err(Error::QueryCanceled)
     ));
     assert_eq!(observer.samples.lock().unwrap()[0][2], 1024);
     let whole = session.execute(sql, &params! {}).unwrap();
@@ -259,12 +260,7 @@ fn a_cancel_stops_a_show_events_that_matches_nothing() {
     let sql = "SHOW EVENTS WHERE type = 'none'";
     let canceled = session.execute(sql, &params! {});
     assert!(
-        matches!(
-            canceled,
-            Err(Error::QueryCanceled {
-                statement_timeout: false
-            })
-        ),
+        matches!(canceled, Err(Error::QueryCanceled)),
         "{canceled:?}"
     );
     let first = observer.samples.lock().unwrap()[0];
@@ -480,7 +476,7 @@ fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_an
         limited.open_cursor(sql, &params! {}).map(drop),
     ] {
         assert!(
-            matches!(&refused, Err(Error::ReadLimitExceeded { field, .. }) if *field == "tables"),
+            matches!(&refused, Err(Error::TableNotAllowed { table }) if table == "secret"),
             "a reader limited to t is refused secret as a SELECT's subquery is: {refused:?}"
         );
     }
@@ -781,7 +777,11 @@ fn show_events_counts_the_longest_type_name() {
     let path = support::folder("event-name");
     let now = Arc::new(AtomicU64::new(100));
     let mut options = support::clock_options(Arc::new(support::At(now.clone())));
-    options.schedule("advance", |_| Err(Error::PlanError("cannot run".into())));
+    options.schedule("advance", |_| {
+        Err(Error::Raised {
+            message: "cannot run".into(),
+        })
+    });
     let db = support::open_with(&path, options).unwrap();
     support::run(
         &db,

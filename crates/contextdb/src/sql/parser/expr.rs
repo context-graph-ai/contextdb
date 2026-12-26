@@ -234,9 +234,9 @@ pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
                 let mut signs = std::mem::take(&mut minuses);
                 let mut operand = if signs > 0 && part.as_rule() == Rule::integer {
                     signs -= 1;
-                    let magnitude: u64 = number(&part, "the whole number")?;
+                    let magnitude: u64 = number(&part)?;
                     let whole = i64::try_from(-i128::from(magnitude))
-                        .map_err(|_| super::out_of_range(&part, "the whole number"))?;
+                        .map_err(|_| super::out_of_range(part.as_str()))?;
                     Expr::Literal(Value::Int64(whole))
                 } else {
                     primary_expr(part)?
@@ -253,10 +253,12 @@ pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
 
 /// Folds a minus into a numeric literal, including for DEFAULT.
 fn negated(operand: Expr) -> Result<Expr> {
-    let overflow = || super::refuse("the whole number is out of range");
     Ok(match operand {
         Expr::Literal(Value::Int64(whole)) => {
-            Expr::Literal(Value::Int64(whole.checked_neg().ok_or_else(overflow)?))
+            let negated = whole.checked_neg();
+            Expr::Literal(Value::Int64(
+                negated.ok_or_else(|| super::out_of_range(whole))?,
+            ))
         }
         Expr::Literal(Value::Float64(real)) => Expr::Literal(Value::Float64(-real)),
         operand => Expr::UnaryOp {
@@ -284,7 +286,7 @@ fn primary_expr(primary: Pair<'_>) -> Result<Expr> {
                 _ => Expr::Row(items),
             })
         }
-        Rule::exists => Err(Error::SubqueryNotSupported),
+        Rule::exists => Err(Error::ExistsNotSupported),
         Rule::scalar_select => {
             subquery(primary.into_inner().next().expect("a SELECT")).map(Expr::Subquery)
         }
@@ -306,16 +308,21 @@ fn literal(pair: &Pair<'_>) -> Result<Expr> {
         Rule::parameter => return Ok(Expr::Parameter(pair.as_str()[1..].to_owned())),
         Rule::null_lit => Value::Null,
         Rule::bool_lit => Value::Bool(pair.as_str().eq_ignore_ascii_case("true")),
-        Rule::float => match number::<f64>(pair, "the number")? {
+        Rule::float => match number::<f64>(pair)? {
             real if real.is_finite() => Value::Float64(real),
-            _ => return Err(super::out_of_range(pair, "the number")),
+            _ => return Err(super::out_of_range(pair.as_str())),
         },
-        Rule::integer => Value::Int64(number(pair, "the whole number")?),
+        Rule::integer => Value::Int64(number(pair)?),
         Rule::string => Value::Text(string(pair)),
         _ => Value::Vector(
             crate::types::vector_from_text(pair.as_str())
                 .filter(|numbers| numbers.iter().all(|n| n.is_finite()))
-                .ok_or_else(|| super::refuse("a vector component is out of range"))?,
+                .ok_or_else(|| {
+                    let inside = pair.as_str().trim_matches(['[', ']']);
+                    let mut numbers = inside.split(',').map(str::trim);
+                    let beyond = |number: &&str| !number.parse().is_ok_and(f32::is_finite);
+                    super::out_of_range(numbers.find(beyond).unwrap_or(inside))
+                })?,
         ),
     };
     Ok(Expr::Literal(value))
@@ -344,13 +351,11 @@ fn function_call(pair: Pair<'_>) -> Result<Expr> {
     if !name.eq_ignore_ascii_case("raise") {
         return Ok(Expr::FunctionCall { name, args });
     }
-    let refused = |detail: &str| Err(Error::PlanError(detail.into()));
     match <[Expr; 1]>::try_from(args) {
         Ok([Expr::Literal(crate::types::Value::Text(message))]) => Ok(Expr::Raise {
             message: message.into(),
         }),
-        Ok(_) => refused("RAISE requires a text literal"),
-        Err(_) => refused("RAISE requires exactly one argument"),
+        _ => Err(Error::RaiseNeedsText),
     }
 }
 
@@ -379,17 +384,13 @@ fn row_number(name: &str, args: &[Expr], over: Pair<'_>) -> Result<Expr> {
         }
         order_by = sort_keys(part)?;
     }
-    let form = if !name.eq_ignore_ascii_case("ROW_NUMBER") {
-        format!("{name} OVER")
-    } else if !args.is_empty() {
-        "ROW_NUMBER with arguments".to_owned()
-    } else if order_by.is_empty() {
-        "ROW_NUMBER without ORDER BY".to_owned()
-    } else {
+    if name.eq_ignore_ascii_case("ROW_NUMBER") && args.is_empty() && !order_by.is_empty() {
         return Ok(Expr::RowNumber {
             partition_by,
             order_by,
         });
-    };
-    Err(Error::WindowFunctionNotSupported { form })
+    }
+    Err(Error::WindowFunctionNotSupported {
+        function: crate::types::excerpt(name.to_ascii_uppercase()),
+    })
 }

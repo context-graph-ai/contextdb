@@ -9,7 +9,7 @@ use crate::query::{self, Reader, equal};
 use crate::sql::ast::OnConflict;
 use crate::sql::{Expr, Plan};
 use crate::store::{Cell, Key, Read};
-use crate::types::{Error, Result, Uuid, Value};
+use crate::types::{Error, Result, Uuid, Value, excerpt};
 
 /// What a node reached by a walk along edges is counted as: its id among the nodes reached and
 /// in the list of those still to leave from.
@@ -38,14 +38,14 @@ impl Rules<'_> {
                     .any(|(name, _)| table.vector(name).is_none()))
         {
             return Err(Error::ImmutableTable {
-                table: table.name.clone(),
+                table: excerpt(&table.name),
             });
         }
         for (name, _) in assignments {
             if table.rules.immutable_columns.contains(&table.column(name)?) {
                 return Err(Error::ImmutableColumn {
-                    table: table.name.clone(),
-                    column: name.clone(),
+                    table: excerpt(&table.name),
+                    column: excerpt(name),
                 });
             }
         }
@@ -85,10 +85,10 @@ impl Rules<'_> {
             return Ok(());
         }
         Err(Error::InvalidStateTransition {
-            table: self.table.name.clone(),
-            column: machine.column.clone(),
-            from: from.clone(),
-            to: to.clone(),
+            table: excerpt(&self.table.name),
+            column: excerpt(&machine.column),
+            from: excerpt(from),
+            to: excerpt(to),
         })
     }
 
@@ -150,8 +150,8 @@ impl Rules<'_> {
         while let Some(node) = leave.pop() {
             if node == from {
                 return Err(Error::CycleDetected {
-                    table: table.name.clone(),
-                    edge_type,
+                    table: excerpt(&table.name),
+                    edge_type: excerpt(edge_type),
                 });
             }
             bound.insert(source.clone(), Value::Uuid(node));

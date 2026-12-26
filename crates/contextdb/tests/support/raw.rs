@@ -216,14 +216,19 @@ fn saved_event_key(id: EventId) -> Vec<u8> {
 
 /// Inserts an event in a closed store without changing its retention metadata.
 pub fn insert_saved_event(folder: &Path, id: EventId, record: &[u8]) {
+    insert_record(folder, &saved_event_key(id), record);
+}
+
+/// Writes one record that no SQL statement can put in a closed store.
+pub fn insert_record(folder: &Path, key: &[u8], record: &[u8]) {
     let file = redb::Database::open(folder.join("data")).unwrap();
     let write = file.begin_write().unwrap();
     let vectors = TableDefinition::<&[u8], &[u8]>::new("vectors");
-    let mut records = write.open_table(vectors).unwrap();
-    records
-        .insert(saved_event_key(id).as_slice(), record)
+    write
+        .open_table(vectors)
+        .unwrap()
+        .insert(key, record)
         .unwrap();
-    drop(records);
     write.commit().unwrap();
 }
 

@@ -53,7 +53,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                 })
                 .unwrap_err();
                 assert!(
-                    matches!(&refused, Error::CallbackActive { operation } if operation.contains("derive")),
+                    matches!(&refused, Error::CallbackActive { callback, waited_ms } if callback == "derive" && *waited_ms >= 10),
                     "a write behind a callback is refused by the limit, naming the trigger"
                 );
                 if outcome == "self" {
@@ -236,7 +236,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             };
             if outcome == "reentry" {
                 let error = refusal(&handle, sql);
-                assert!(matches!(error, Error::CallbackReentry { .. }));
+                assert!(matches!(error, Error::ControlInCallback));
                 assert_eq!(rows(&handle, "SELECT * FROM notes ORDER BY id"), before);
                 assert_eq!(int(&handle, "SELECT COUNT(*) FROM parents"), 1);
                 run(&handle, "INSERT INTO parents VALUES (99)");
@@ -275,21 +275,24 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                     if outcome == "panic" {
                         let Error::TriggerCallbackFailed {
                             trigger_name,
-                            reason,
+                            panic,
                         } = error
                         else {
                             panic!("{outcome}: {shown}");
                         };
                         assert_eq!(trigger_name, "derive");
-                        assert_eq!(reason, format!("panic: {}... (4103 bytes)", "x".repeat(57)));
-                        assert!(shown.contains(&format!("derive: {reason}")), "{shown}");
+                        assert_eq!(panic, format!("{}... (4096 bytes)", "x".repeat(64)));
+                        assert!(
+                            shown.contains(&format!("derive: panic: {panic}")),
+                            "{shown}"
+                        );
                     } else {
                         assert!(matches!(error, Error::CallbackReentry { .. }), "{shown}");
                         assert!(shown.contains("refused in a callback"), "{shown}");
                     }
                 } else if outcome == "refused" {
                     let result = tx.commit();
-                    assert!(matches!(result, Err(Error::ForeignKeyViolation { .. })));
+                    assert!(matches!(result, Err(Error::ParentRowMissing { .. })));
                 } else if outcome == "narrowed" {
                     assert!(
                         matches!(tx.commit(), Err(Error::ScopeLabelViolation { table }) if table == "parents")
@@ -1012,9 +1015,9 @@ fn a_purge_is_refused_inside_a_sink() {
     assert!(
         matches!(
             refusal.lock().unwrap().take(),
-            Some(Some(Error::CallbackReentry { .. }))
+            Some(Some(Error::StatementInSink { statement })) if statement == "PURGE"
         ),
-        "a PURGE from inside a sink must be refused as CallbackReentry"
+        "a PURGE from inside a sink must be refused as StatementInSink"
     );
     db.execute("PURGE FROM queued", &params! {})
         .expect("a PURGE outside the sink completes");
@@ -1049,8 +1052,12 @@ fn the_event_bus_status_is_charged_by_entry_and_given_back() {
         ..Default::default()
     };
     let reader = db.read_session(limits).unwrap();
-    assert!(matches!(reader.event_bus_status(),
-        Err(Error::ReadLimitExceeded { field, limit }) if (field, limit) == ("result_bytes", 1024)
+    assert!(matches!(
+        reader.event_bus_status(),
+        Err(Error::ReadLimitExceeded {
+            option: contextdb::OpenOption::ResultBytes,
+            value: 1024
+        })
     ));
     drop(db.event_bus_status().unwrap());
     let base = used(&db);
@@ -1114,7 +1121,7 @@ fn a_cancel_during_a_writers_statement_refuses_it() {
     *handle.lock().unwrap() = Some(db.scoped_with_constraints(None, None, None));
     let e = refusal(&db, "INSERT INTO t VALUES (1)");
     handle.lock().unwrap().take();
-    assert!(matches!(e, Error::QueryCanceled { .. }), "{e}");
+    assert!(matches!(e, Error::QueryCanceled), "{e}");
     assert_eq!(int(&db, "SELECT COUNT(*) FROM t"), 0, "left nothing");
 }
 
@@ -1178,7 +1185,7 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
         let insert = db.execute(sql, &params! {});
         if outcome == "plug-in" {
             assert!(
-                matches!(insert, Err(Error::PlanError(ref m)) if m == "veto"),
+                matches!(insert, Err(Error::Raised { message: ref m }) if m.as_ref() == "veto"),
                 "its own error"
             );
             assert_eq!(memory_used(&db), used, "the plug-in's memory is given back");
@@ -1229,8 +1236,8 @@ fn sliced_event_that_cannot_fit_preserves_the_saved_log() {
         .unwrap_err();
 
     assert!(
-        matches!(&error, Error::DiskLimitExceeded { operation: "commit", hint, .. }
-            if *hint == "the write needs more room than deleting every saved event makes; raise the disk limit"),
+        matches!(&error, Error::DiskLimitExceeded { operation: "commit", help, .. }
+            if help.to_string() == "the write needs more room than deleting every saved event makes; raise the disk limit"),
         "{error:?}"
     );
     assert_eq!(saved_events(&db), saved);

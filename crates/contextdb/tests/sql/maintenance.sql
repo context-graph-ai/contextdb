@@ -10,7 +10,7 @@ SET STORAGE_COMPACTION START_RATIO 0.2;
 SET STORAGE_COMPACTION STOP_RATIO 0.1;
 SET STORAGE_COMPACTION START_RATIO 1.5;
 ----
-error: PlanError
+error: InvalidValue
 
 SHOW STORAGE_COMPACTION START_RATIO;
 ----
@@ -77,15 +77,15 @@ milliseconds  (read 0, compared 0)
 
 SET MAINTENANCE_POLL_INTERVAL 0 SECONDS;
 ----
-error: PlanError
+error: InvalidValue
 
 SET MAINTENANCE_POLL_INTERVAL '0 seconds';
 ----
-error: PlanError
+error: InvalidValue
 
 SET MAINTENANCE_POLL_INTERVAL 0 SECONDS;
 ----
-error: PlanError
+error: InvalidValue
 
 SET DISK_LIMIT '1G';
 SHOW DISK_LIMIT;
@@ -104,3 +104,7 @@ SHOW DISK_LIMIT;
 ----
 limit | used | available  (read 0, compared 0)
 unlimited | * | *
+
+SET STORAGE_COMPACTION STOP_RATIO -0.0;
+----
+error: InvalidValue

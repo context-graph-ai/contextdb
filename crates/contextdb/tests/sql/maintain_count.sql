@@ -189,34 +189,34 @@ n  (read 0, compared 0)
 
 ALTER TABLE marks SET MAINTAIN COUNT (day ASC);
 ----
-error: SchemaInvalid
+error: CountListNotIndexed
 
 # What is refused when it is declared. A list no index begins with: nothing could read it.
 CREATE TABLE no_index (id INTEGER PRIMARY KEY, a INTEGER) MAINTAIN COUNT (a);
 ----
-error: SchemaInvalid
+error: CountListNotIndexed
 
 ALTER TABLE events SET MAINTAIN COUNT (conn);
 ----
-error: SchemaInvalid
+error: CountListNotIndexed
 
 # A list a key or a UNIQUE rule already holds to one row at most.
 CREATE TABLE by_key (id INTEGER PRIMARY KEY, a INTEGER) MAINTAIN COUNT (id);
 ----
-error: SchemaInvalid
+error: CountListIsUnique
 
 ALTER TABLE events SET MAINTAIN COUNT (ctx, id);
 ----
-error: SchemaInvalid
+error: CountListIsUnique
 
 # The same list twice, a column twice in one list, and a column the table does not have.
 CREATE TABLE twice (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE (a, id)) MAINTAIN COUNT (a), (a);
 ----
-error: SchemaInvalid
+error: CountListTwice
 
 CREATE TABLE repeated (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE (a, id)) MAINTAIN COUNT (a, a);
 ----
-error: SchemaInvalid
+error: CountColumnTwice
 
 CREATE TABLE unknown (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE (a, id)) MAINTAIN COUNT (nope);
 ----
@@ -246,7 +246,7 @@ n  (read 0, compared 0)
 # indexes that name it but not the rule that counts by it.
 ALTER TABLE events DROP COLUMN conn CASCADE;
 ----
-error: SchemaInvalid
+error: ColumnInRule
 
 SELECT COUNT(*) AS n FROM events WHERE ctx = 2 AND conn = 'a';
 ----

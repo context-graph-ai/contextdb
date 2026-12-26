@@ -90,7 +90,7 @@ fn a_streamed_row_refusal_counts_the_tail_after_the_failed_chunk() {
         .unwrap();
     assert!(matches!(
         write::put(&txn, &mut changes),
-        Err(Failed::Storage(redb::Error::Corrupted(_)))
+        Err(Failed::Damaged(crate::types::Damage::Record))
     ));
     assert_eq!(changes.unwritten, bytes - 16 * SLICE);
     txn.abort().unwrap();

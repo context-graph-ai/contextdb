@@ -1,6 +1,7 @@
 //! Parts of one storage transaction and reads of its complete private view.
 use super::changes::Kinds;
 use super::*;
+use crate::types::Damage;
 use redb::ReadableTable as _;
 
 pub(super) const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
@@ -442,7 +443,7 @@ impl Read for ChangeSet {
         let mut key = Key(Vec::new());
         let mut show = |stored: Key, bytes: &[u8]| {
             let record = keys::vector_of(&stored.0, &mut key)
-                .ok_or_else(|| self.damaged("a staged vector key is not a vector record"))?;
+                .ok_or_else(|| self.damaged(Damage::StagedVector))?;
             each(record, bytes)
         };
         self.base.vectors(from, &mut |record, value| {
@@ -486,7 +487,7 @@ impl Read for ChangeSet {
             .map_or_else(|| self.base.vector_number(number), Ok)
     }
 
-    fn damaged(&self, reason: &str) -> Error {
+    fn damaged(&self, reason: Damage) -> Error {
         self.base.damaged(reason)
     }
 }

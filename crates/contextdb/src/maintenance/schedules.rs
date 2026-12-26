@@ -16,7 +16,7 @@ use crate::{
     system,
     types::{
         CatchUpRange::*, Error, Kind, MissedTickPolicy::*, Result, ScheduleDecl, ScheduleKind,
-        event::EventType,
+        event::EventType, excerpt,
     },
 };
 use std::{num::NonZeroU32, sync::Arc};
@@ -132,7 +132,7 @@ impl CallbackJob for ScheduleCallback {
                 next.last_failure = Some("runs missed");
                 step.counts.failure = Some(
                     Error::ScheduleMissedRuns {
-                        schedule: name.clone(),
+                        schedule: excerpt(name),
                         missed_runs: ticks,
                     }
                     .to_string(),
@@ -204,9 +204,17 @@ impl CallbackJob for ScheduleCallback {
                     }
                     Err(
                         ref e @ (Error::UniqueViolation { .. }
-                        | Error::SchemaInvalid { .. }
+                        | Error::SchemaChanged
+                        | Error::TableExists { .. }
+                        | Error::ColumnExists { .. }
+                        | Error::DeclarationExists { .. }
+                        | Error::DeclarationNotFound { .. }
+                        | Error::DeclarationNotFoundOnTable { .. }
+                        | Error::DeclarationStillUsed { .. }
+                        | Error::TableStillReferenced { .. }
                         | Error::CycleDetected { .. }
-                        | Error::ForeignKeyViolation { .. }),
+                        | Error::ParentRowMissing { .. }
+                        | Error::RowStillReferenced { .. }),
                     ) if later && own.as_ref() != Some(&e.to_string()) => {
                         return Ok(step.go_on(Saved::Overtaken, 0));
                     }

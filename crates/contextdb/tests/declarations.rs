@@ -364,7 +364,7 @@ fn a_name_without_quotes_is_stored_in_lower_case_and_a_quoted_name_as_written() 
     let sql = "CREATE TABLE keyless (body TEXT) RETAIN 7 DAYS SYNC SAFE";
     assert!(matches!(
         support::refusal(&db, sql),
-        Error::SchemaInvalid { .. }
+        Error::SyncSafeWithoutKey { .. }
     ));
     assert!(db.table_meta("keyless").is_err());
     declare(&db, EVERY_CLAUSE.iter().rev().take(3).rev());
@@ -383,13 +383,13 @@ fn a_name_without_quotes_is_stored_in_lower_case_and_a_quoted_name_as_written() 
     // The table is found by its stored name alone.
     for missing in ["Folded", "FOLDED", "mixed case"] {
         assert!(
-            matches!(db.declaration(missing), Err(Error::TableNotFound(name)) if name == missing),
+            matches!(db.declaration(missing), Err(Error::TableNotFound { name }) if name == missing),
             "{missing}"
         );
     }
     // Every spelling without quotes is the one table, and a refusal names it as it is stored.
     match support::refusal(&db, "CREATE TABLE FOLDED (id INTEGER PRIMARY KEY)") {
-        Error::SchemaInvalid { reason } => assert!(reason.contains("'folded'"), "{reason}"),
+        Error::TableExists { table } => assert_eq!(table, "folded"),
         other => panic!("a second declaration of folded was refused as {other:?}"),
     }
     match support::refusal(&db, "SELECT Nope FROM Folded") {
@@ -399,7 +399,7 @@ fn a_name_without_quotes_is_stored_in_lower_case_and_a_quoted_name_as_written() 
         other => panic!("a column folded does not have was refused as {other:?}"),
     }
     let error = support::refusal(&db, "CREATE INDEX FOLDED_BY_NAME ON folded (id)");
-    let words = "duplicate index: folded.folded_by_name; drop it first or choose another name";
+    let words = "duplicate index: folded.folded_by_name; drop it first, or choose another name";
     assert_eq!(error.to_string(), words);
     match error {
         Error::DuplicateIndex { table, index } => {
@@ -518,12 +518,14 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
                 table: of,
                 column,
                 policy,
+                index,
             } => {
                 // The policy is named by its sort key and the vector column that declares it,
                 // so the user can find where it goes away: with that column or table.
                 assert_eq!(of, table);
                 assert_eq!(column, anchor);
-                assert_eq!(policy, format!("by_score on {table}.embedding"));
+                assert_eq!(policy, "by_score");
+                assert_eq!(index.to_string(), format!("{table}.embedding"));
             }
             other => panic!("dropping {table}.{anchor} was refused as {other:?}"),
         }
@@ -538,7 +540,10 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
         policy("counted ON id", "{id} * 2.0")
     );
     assert!(
-        matches!(support::refusal(&db, &sql), Error::RankPolicyInvalid { .. }),
+        matches!(
+            support::refusal(&db, &sql),
+            Error::RankPolicyColumnUnclear { .. }
+        ),
         "{sql}\nnames an `id` that both tables have"
     );
 
@@ -588,8 +593,16 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
     );
     for columns in refused {
         let sql = format!("CREATE TABLE ranked ({columns})");
-        match support::refusal(&db, &sql) {
-            Error::RankPolicyInvalid { index, reason } => {
+        let error = support::refusal(&db, &sql);
+        let reason = error.message();
+        match error {
+            Error::RankPolicyTableNotFound { index, .. }
+            | Error::RankPolicyColumnNotFound { index, .. }
+            | Error::RankPolicyNotIndexed { index, .. }
+            | Error::RankPolicyJoinUnclear { index, .. }
+            | Error::RankPolicyFormula { index, .. }
+            | Error::RankPolicyColumnUnclear { index, .. }
+            | Error::RankPolicyColumnNotNumeric { index, .. } => {
                 assert_eq!(
                     (index.table.as_str(), index.column.as_str()),
                     ("ranked", "embedding")

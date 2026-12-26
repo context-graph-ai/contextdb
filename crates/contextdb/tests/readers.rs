@@ -159,10 +159,12 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
         let after = support::memory_used(&r);
         assert!(after <= idle, "a cut-off cursor's charge is released");
+        let stopped = r2.execute("SELECT id FROM t", &params! {}).unwrap_err();
         assert_eq!(
-            erased(r2.execute("SELECT id FROM t", &params! {}).map(drop)),
-            "AuthoritativeErasure"
+            stopped.help(),
+            ["run it again; reopen a cursor or a one-moment session"]
         );
+        assert_eq!(erased(Err(stopped)), "AuthoritativeErasure");
         let versions = r2.row_versions("t", &[Value::Int64(1)], 4).map(drop);
         assert_eq!(erased(versions), "AuthoritativeErasure");
         assert_eq!(erased(r2.store_id().map(drop)), "AuthoritativeErasure");
@@ -1100,7 +1102,7 @@ fn a_store_raised_under_a_running_reader_is_refused_at_its_next_read_never_as_da
         let says = [
             "with store format 2",
             "not damaged",
-            "Install contextdb 9.9.9",
+            "install that release of contextdb",
         ];
         support::assert_format_refusal(&refused(reader), &says);
     }

@@ -215,32 +215,46 @@ fn doctor_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
 #[test]
 fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_prints() {
     let dir = folder("help-matches-usage");
-    let (path, force) = ("<PATH>", "--force");
-    for (command, listed) in [
-        (vec!["purge"], vec![path, "--table", force]),
-        (vec!["reset"], vec![path, force]),
-        (vec!["doctor"], vec![path]),
-        (vec!["snapshot", "export"], vec![path, "<ARTIFACT>"]),
+    for (command, usage) in [
+        ("purge", "store --table table --force"),
+        ("reset", "store --force"),
+        ("doctor", "store"),
+        ("snapshot export", "store copy"),
         (
-            vec!["inspect", "key"],
-            vec![path, "--table", "--key-json", "--column"],
+            "inspect key",
+            "store --table table --key-json json [--column column ...]",
         ),
-        (vec!["inspect", "blob"], vec![path, "--hash"]),
-        (vec!["inspect", "sync-apply-state"], vec![path]),
+        ("inspect blob", "store --hash hash"),
+        ("inspect sync-apply-state", "store"),
     ] {
-        let help = shell(&dir, &[&command[..], &["--help"]].concat(), "").stdout;
+        let args: Vec<_> = command.split_whitespace().collect();
+        let help = shell(&dir, &[&args[..], &["--help"]].concat(), "")
+            .ok()
+            .stdout;
+        let syntax = format!("contextdb {command} {usage}");
+        assert!(help.lines().any(|line| line == syntax), "{help}");
+        for flag in usage
+            .split_whitespace()
+            .map(|w| w.trim_start_matches('['))
+            .filter(|w| w.starts_with("--"))
+        {
+            let mut lines = help.lines();
+            assert!(lines.any(|l| l.trim_start().starts_with(flag)), "{help}");
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|l| l.starts_with(' ') && !l.trim().is_empty()),
+                "{help}"
+            );
+        }
+        let wrong = shell(&dir, &args, "");
+        assert_eq!(wrong.code, Some(2));
         assert!(
-            listed
-                .iter()
-                .all(|w| help.lines().any(|l| l.trim().starts_with(w))),
-            "{command:?} describes {listed:?} (a usage line is not that):\n{help}"
-        );
-        let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap();
-        let usage = usage.replace(" [OPTIONS]", "");
-        let wrong = shell(&dir, &command, "");
-        assert!(
-            wrong.code == Some(2) && wrong.stderr.contains(&usage),
-            "{usage}:\n{}",
+            wrong
+                .stderr
+                .lines()
+                .any(|l| l.strip_prefix("usage:").is_some_and(|s| s.trim() == syntax)),
+            "{}",
             wrong.stderr
         );
     }
@@ -459,12 +473,12 @@ fn a_cursor_session_prints_and_refuses_by_its_documented_contract() {
         "a DECLARE beside a cursor with rows left is refused, so it keeps its place: {}",
         run.stdout
     );
-    let kinds = "cursor_already_open cursor_not_found write_requires_flag cursor_invalid_statement";
+    let kinds = "cursor_already_open cursor_not_found read_only_session cursor_invalid_statement";
     for kind in kinds.split_whitespace() {
         let said = run.stderr.contains(&format!("\"kind\":\"{kind}\""));
         assert!(said, "{kind} is the kind of a refusal: {}", run.stderr);
     }
-    let usage = "\"class\":\"usage\",\"detail\":{\"kind\":\"cursor_invalid_statement\"";
+    let usage = "\"class\":\"command\",\"detail\":{\"kind\":\"cursor_invalid_statement\"";
     assert!(
         run.stderr.contains(usage),
         "a statement no cursor reads is misuse: {}",
@@ -497,12 +511,12 @@ fn a_cursor_session_prints_and_refuses_by_its_documented_contract() {
         (
             &write[..],
             format!("BEGIN;\n{declare}"),
-            &["a cursor reads committed data only; COMMIT or ROLLBACK first"][..],
+            &["a cursor reads committed data only\nhelp:  COMMIT or ROLLBACK first"][..],
         ),
         (
             &write,
             format!("{declare}BEGIN;\n"),
-            &["a cursor is open and reads committed data only; CLOSE it first"],
+            &["a cursor is open and reads committed data only\nhelp:  CLOSE it first"],
         ),
         (
             &write[..1],
@@ -512,7 +526,7 @@ fn a_cursor_session_prints_and_refuses_by_its_documented_contract() {
         (
             &write[..1],
             "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM notes;\n".into(),
-            &["WITH HOLD is not supported: a cursor cannot be open while a transaction is"],
+            &["WITH HOLD is not supported: no transaction runs while a cursor is open"],
         ),
         (&write[..1], "FETCH nope;\n".into(), &[missing]),
         (
@@ -599,9 +613,10 @@ fn an_interrupt_while_a_piped_writing_shell_waits_closes_the_store() {
 #[test]
 fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
     let (dir, store) = folder_with_store("which-session");
+    run_write(&dir, &store, format!("{CREATE_NOTES}SET MEMORY_LIMIT 64M;\n")).ok();
     let rows: Vec<String> = (1000..=1500).map(|n| format!("({n}, 'n')")).collect();
     let input = format!(
-        "{CREATE_NOTES}SET MEMORY_LIMIT 64M;\nVACUUM;\nSHOW MEMORY_LIMIT;\n\
+        "SHOW MEMORY_LIMIT;\n\
          WITH n AS (SELECT id FROM notes) SELECT id FROM n;\nSHOW MEMORY_LIMIT;\n\
          INSERT INTO notes (id, body) VALUES (1, '{}');\n\
          INSERT INTO notes (id, body) VALUES {};\n\
@@ -609,27 +624,27 @@ fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
         "x".repeat(6 << 20),
         rows.join(", ")
     );
-    let run = shell(&dir, &[arg(&store), "--write", "--json"], input);
+    let run = after_maintenance(&dir, &store, input);
     assert!(run.code == Some(0), "6 MiB is the writer's: {}", run.stderr);
     let results: Vec<Json> = documents(&run.stdout)
         .iter()
         .filter_map(|document| Some(document.get("result")?["rows"].clone()))
         .collect();
     assert_eq!(
-        results[1][0]["limit"],
+        results[0][0]["limit"],
         json!(64 << 20),
         "SHOW reads what SET set"
     );
     // The read session shares the writer's statement record, whose lines the writer pays for.
-    let line = 144 + "WITH n AS (SELECT id FROM notes) SELECT id FROM n".len() as u64;
+    let line = 136 + "WITH n AS (SELECT id FROM notes) SELECT id FROM n".len() as u64;
     let used = |at: usize| {
         results[at][0]["used"]
             .as_u64()
             .expect("SHOW gives used bytes")
     };
     assert_eq!(
-        used(3),
-        used(1) + line,
+        used(2),
+        used(0) + line,
         "a WITH leaves only its statement line charged to the writer"
     );
     // The WITH is the read session's: under a one-row read limit its two rows are refused,
@@ -653,7 +668,7 @@ fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
         run.stderr
     );
     assert_eq!(
-        results[4].as_array().map(Vec::len),
+        results[3].as_array().map(Vec::len),
         Some(501),
         "all 501 rows print"
     );
@@ -737,7 +752,12 @@ fn the_limits_are_set_by_a_writer_shown_by_a_reader_and_recover_a_refused_sessio
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     let errors = run.errors();
     assert!(
-        errors.len() == 2 && errors.iter().all(|e| e.contains("--write")),
+        errors.len() == 2
+            && run
+                .stderr
+                .matches("help:  open the store for writing, with --write")
+                .count()
+                == 2,
         "both SETs need --write: {}",
         run.stderr
     );
@@ -768,7 +788,8 @@ fn the_limits_are_set_by_a_writer_shown_by_a_reader_and_recover_a_refused_sessio
     ] {
         let run = run_write(&dir, &store, set).ok();
         assert!(
-            run.stderr.contains("the file is already over this limit"),
+            run.stderr
+                .contains("the store already holds more than this limit"),
             "{set}: {}",
             run.stderr
         );
@@ -861,9 +882,9 @@ fn a_wrong_transaction_command_leaves_the_transaction_as_it_was() {
         let errors = run.refusals();
         assert_eq!(errors.len(), 1, "{}", run.stderr);
         let error = &errors[0]["error"];
-        assert_eq!(error["detail"]["kind"], "usage", "{error}");
+        assert_eq!(error["detail"]["kind"], "wrong_command", "{error}");
         let usage = format!("{command} [TRANSACTION | WORK]");
-        assert!(error.to_string().contains(&usage), "{error}");
+        assert!(error["usage"] == usage, "{error}");
     }
     let saved = run_json(&dir, &store, "SELECT id FROM notes ORDER BY id;\n").ok();
     assert_eq!(
@@ -886,7 +907,7 @@ fn the_shell_and_sql_end_a_nested_comment_at_the_same_place() {
     assert!(open.stdout.is_empty());
     let errors = open.refusals();
     assert_eq!(errors.len(), 1, "{}", open.stderr);
-    assert_eq!(errors[0]["error"]["detail"]["kind"], "parse_error");
+    assert_eq!(errors[0]["error"]["detail"]["kind"], "syntax_error");
 }
 
 #[test]
@@ -916,7 +937,7 @@ fn a_table_argument_must_be_one_name_before_it_is_cut_to_63_bytes() {
             let errors = run.refusals();
             assert_eq!(errors.len(), 1, "{typed}: {}", run.stderr);
             assert_eq!(
-                errors[0]["error"]["class"], "usage",
+                errors[0]["error"]["class"], "command",
                 "{typed}: {}",
                 run.stderr
             );
@@ -962,7 +983,7 @@ fn refused_by_comment_depth(run: &Run, count: usize) {
     assert_eq!(errors.len(), count, "{}{}", run.stdout, run.stderr);
     for document in errors {
         let error = &document["error"];
-        assert_eq!(error["detail"]["kind"], "parse_error", "{error}");
+        assert_eq!(error["detail"]["kind"], "nesting_too_deep", "{error}");
         assert!(
             error["message"]
                 .as_str()
@@ -1067,7 +1088,7 @@ fn a_key_column_must_be_one_name_before_it_is_cut_to_63_bytes() {
     let errors = run.refusals();
     assert_eq!(errors.len(), 1, "{}", run.stderr);
     assert_eq!(
-        errors[0]["error"]["detail"]["kind"], "parse_error",
+        errors[0]["error"]["detail"]["kind"], "not_a_column_name",
         "{}",
         run.stderr
     );

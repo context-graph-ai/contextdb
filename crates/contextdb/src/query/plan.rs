@@ -20,13 +20,12 @@ use super::{counts, join, row_overhead, subquery, union};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
-use crate::sql::{
-    Expr, Plan, find_asked_vector, find_vector_search, holds, not_supported, only_in_a_search,
-};
+use crate::sql::{Expr, Plan, find_asked_vector, find_vector_search, holds, only_in_a_search};
 use crate::store::Read;
 use crate::types::{
-    ColumnDef, ColumnType, Error, NotASearch, Result, Value, VectorIndexRef, heap_bytes,
+    ColumnDef, ColumnType, Error, Result, Value, VectorIndexRef, excerpt, heap_bytes,
 };
+use crate::user_texts::NotASearch;
 
 /// What takes the rows of a source: one row, and the bytes of the statement's lease the
 /// row holds, which are the taker's from then on to pass on or give back. Answers false when
@@ -122,13 +121,12 @@ pub(super) fn one<'a>(
     let table = match (select.from.as_slice(), &from) {
         ([], _) | (_, Some(_)) => None,
         ([FromItem::Table { name, alias }], None) => {
-            let table = given.catalog.table(name);
-            let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
+            let table = given.catalog.require_table(name)?;
             filter_lease.grow(table.heap + 32 * table.meta.columns.len() as u64)?;
             Some((table, alias.as_ref().unwrap_or(name).as_str()))
         }
         ([FromItem::Graph(_)], None) => None,
-        _ => return Err(not_supported("more than one FROM item")),
+        _ => return Err(Error::TableListNotSupported),
     };
     // A graph pattern is a source of its own, whose columns are what its COLUMNS gives.
     let (graph, mut scope) = match (select.from.as_slice(), &from, table) {
@@ -183,8 +181,10 @@ pub(super) fn one<'a>(
             let rank = select.use_rank.as_ref().map(|sort_key| {
                 let at = declared
                     .position(|ranked| ranked.column == at && ranked.policy.sort_key == *sort_key);
-                let sort_key = sort_key.clone();
-                at.ok_or(Error::RankPolicyNotFound { index, sort_key })
+                at.ok_or_else(|| Error::RankPolicyNotFound {
+                    index,
+                    sort_key: excerpt(sort_key),
+                })
             });
             // A reader the table its rank joins or this one refuses is refused, whatever follows.
             let rank = rank.transpose()?;
@@ -280,8 +280,7 @@ pub(super) fn one<'a>(
         None => !matches!(key.expr, Expr::Column(_)),
     };
     if select.distinct && select.order_by.iter().any(unlisted) {
-        let why = "for SELECT DISTINCT, ORDER BY expressions must appear in the select list";
-        return Err(Error::PlanError(why.to_owned()));
+        return Err(Error::DistinctOrderByNotSelected);
     }
     let columns = subquery::columns(&scope, list, ctx)?;
     if let Some(keys) = keys {
@@ -310,10 +309,9 @@ pub(super) fn one<'a>(
         && !rules.exclude_vector_states.is_empty()
         && written.any(|expr| holds(expr, |expr| matches!(expr, Expr::Distance { .. })))
     {
-        return Err(Error::PlanError(format!(
-            "{name} leaves rows in some states out of vector search (EXCLUDE VECTOR), so <=> is \
-             answered there only as ORDER BY <column> <=> <vector> LIMIT <n>"
-        )));
+        return Err(Error::StatesExcludedFromSearch {
+            table: excerpt(name),
+        });
     }
 
     // A query may be answered by one kept count or by one count per group.
@@ -514,15 +512,16 @@ pub(super) fn limits(
     select: &SelectPlan,
     params: &HashMap<String, Value>,
 ) -> Result<(usize, usize)> {
-    let count = |written: Option<u64>, name: &Option<String>, word: &str| {
+    let count = |written: Option<u64>, name: &Option<String>, clause| {
         let count = match name {
             None => written,
             Some(name) => match params.get(name).ok_or_else(|| unbound(name))? {
                 Value::Int64(count) if *count >= 0 => Some(*count as u64),
                 _ => {
-                    return Err(Error::PlanError(format!(
-                        "{word} ${name} needs a whole number that is not negative"
-                    )));
+                    return Err(Error::CountParameterInvalid {
+                        clause,
+                        name: excerpt(name),
+                    });
                 }
             },
         };

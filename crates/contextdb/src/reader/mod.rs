@@ -3,6 +3,7 @@
 
 use crate::settings::StatementStatisticsLimit;
 use crate::types::StatusMode;
+use crate::user_texts::{OpenOption, Quantity};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +32,7 @@ use crate::sql::{Effect, Plan};
 use crate::store::{Cell, Health, Key, Read, ReadStore, View, Viewing, WrapStorage};
 use crate::system::{self, Clock};
 use crate::types::{
-    ContextId, Error, Principal, Result, ScopeLabel, TableMeta, TxId, Value, typed,
+    ContextId, Error, Principal, Result, ScopeLabel, TableMeta, TxId, Value, excerpt, typed,
 };
 
 /// The one way a session's answer reaches its caller. Once the call acquired `view`, an
@@ -100,13 +101,12 @@ pub(crate) fn row_versions(
     quota: &Quota,
     (name, key, limit): (&str, &[Value], usize),
 ) -> Result<RowVersions> {
-    let table = catalog
-        .table(name)
-        .ok_or_else(|| Error::TableNotFound(name.into()))?;
+    let table = catalog.require_table(name)?;
     if key.len() != table.key.len() || key.is_empty() {
-        let n = table.key.len();
-        let refusal = format!("{name}'s key takes {n} value(s), in key order");
-        return Err(Error::PlanError(refusal));
+        return Err(Error::KeyValueCount {
+            table: excerpt(name),
+            values: table.key.len(),
+        });
     }
     let columns = table.key.iter().map(|&at| &table.meta.columns[at]);
     let key = columns
@@ -241,12 +241,13 @@ impl ReadSession {
         path: impl AsRef<Path>,
         mut options: ReadSessionOptions,
     ) -> Result<Self> {
-        query::limit(
-            "cache_share",
-            options.limits.cache_share.unwrap_or(0),
-            Some(100),
-        )?;
-        crate::settings::sized(options.limits.memory)?;
+        let share = options.limits.cache_share.unwrap_or(0);
+        Quantity::Count {
+            least: 0,
+            most: 100,
+        }
+        .check(OpenOption::CacheShare.rust_name(), share, &[])?;
+        crate::settings::sized(options.limits.memory, OpenOption::Memory)?;
         let ceiling = crate::memory::reader_ceiling(options.limits.memory);
         options.limits.memory = ceiling.into();
         let cache = crate::memory::reader_page_cache_bytes(ceiling, options.limits.cache_share);
@@ -320,7 +321,7 @@ impl ReadSession {
     /// SQL parse/plan, name, visibility and vector refusals as for `Database::execute`;
     /// `ReadOnlySession` for a statement that is not read-only (execute only);
     /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`;
-    /// `MemoryLimitExceeded`; `QueryCanceled` for active time or cancellation;
+    /// `MemoryLimitExceeded`; `StatementTimeout` past the active time; `QueryCanceled` on cancellation;
     /// `StoreIo` or `StoreCorrupted` when the current view cannot be read.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let mut work = query::Work::new(
@@ -430,7 +431,7 @@ impl ReadSession {
     /// SQL parse/plan, name, visibility and vector refusals as for `Database::execute`;
     /// `ReadOnlySession` for a statement that is not read-only (execute only);
     /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`;
-    /// `MemoryLimitExceeded`; `QueryCanceled` for active time or cancellation;
+    /// `MemoryLimitExceeded`; `StatementTimeout` past the active time; `QueryCanceled` on cancellation;
     /// `StoreIo` or `StoreCorrupted` when the current view cannot be read.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
         let result = self.execute(&format!("EXPLAIN {sql}"), &HashMap::new())?;
@@ -473,7 +474,7 @@ impl ReadSession {
         } else {
             bytes as u64
         };
-        query::limit("result_bytes", bytes, self.limits.result_bytes)
+        query::limit(OpenOption::ResultBytes, bytes, self.limits.result_bytes)
     }
     /// The newest stored table metadata, including typed scope rules, within table admission.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
@@ -527,24 +528,21 @@ impl ReadSession {
     }
     /// Reports that include declarations or events from across the store require access to it all.
     fn check_store_wide(&self) -> Result<()> {
-        if let Some(allowed) = &self.limits.tables {
-            return Err(Error::ReadLimitExceeded {
-                field: "tables",
-                limit: allowed.len() as u64,
-            });
+        match &self.limits.tables {
+            Some(_) => Err(Error::ReportNotAllowed),
+            None => Ok(()),
         }
-        Ok(())
     }
     fn check_tables<'a>(&self, tables: impl IntoIterator<Item = &'a str>) -> Result<()> {
-        if let Some(allowed) = &self.limits.tables
-            && tables.into_iter().any(|table| !allowed.contains(table))
-        {
-            return Err(Error::ReadLimitExceeded {
-                field: "tables",
-                limit: allowed.len() as u64,
-            });
+        let Some(allowed) = &self.limits.tables else {
+            return Ok(());
+        };
+        match tables.into_iter().find(|table| !allowed.contains(*table)) {
+            Some(table) => Err(Error::TableNotAllowed {
+                table: excerpt(table),
+            }),
+            None => Ok(()),
         }
-        Ok(())
     }
     fn newest(&self) -> Result<Core> {
         self.writer.as_ref().map_or(Ok(()), Health::valid)?;

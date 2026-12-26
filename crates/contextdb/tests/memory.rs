@@ -674,7 +674,7 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
     db.set_memory_limit((512 * MIB) as u64).unwrap();
     assert!(matches!(
         db.set_memory_limit(u64::MAX - 1),
-        Err(Error::PlanError(_))
+        Err(Error::InvalidValue { .. })
     ));
     assert_eq!(support::limit_bytes(&db), 512 * MIB);
     support::close(db);
@@ -683,7 +683,7 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
     max_open.memory_limit = MemoryLimit::Bytes(u64::MAX);
     assert!(matches!(
         contextdb::Database::open_with_options(&folder, max_open),
-        Err(Error::PlanError(_))
+        Err(Error::InvalidValue { .. })
     ));
     let mut unlimited_open = contextdb::DatabaseOpenOptions::default();
     unlimited_open.memory_limit = MemoryLimit::Unlimited;
@@ -701,7 +701,7 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
     for past in ["SET MEMORY_LIMIT 65M", "SET MEMORY_LIMIT UNLIMITED"] {
         let refused = support::refusal(&opened, past).to_string();
         assert!(
-            refused.contains("67108864"),
+            refused.contains("67108864") && refused.contains("DatabaseOpenOptions::memory_limit"),
             "{past} names the option: {refused}"
         );
     }

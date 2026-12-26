@@ -116,7 +116,7 @@ id  (read 5, compared 0)
 # SELECT.
 SELECT id FROM stock WHERE (kind, bin) IN (('bolt', 1, 2));
 ----
-error: PlanError
+error: RowValueLengthsDiffer
 
 # UPDATE and DELETE find their rows the same way.
 UPDATE stock SET qty = 0 WHERE id IN (1, 2);

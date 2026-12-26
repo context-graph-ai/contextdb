@@ -107,13 +107,17 @@ impl Cursor {
             touched,
         })
     }
-    fn deadline(limits: &ReadLimits, opened: u64, touched: u64) -> (u64, (&'static str, u64)) {
-        let at = |from: u64, field, limit: Option<Duration>| {
+    fn deadline(limits: &ReadLimits, opened: u64, touched: u64) -> (u64, (OpenOption, u64)) {
+        let at = |from: u64, option, limit: Option<Duration>| {
             let limit = limit.map_or(u64::MAX, millis);
-            (from.saturating_add(limit), (field, limit))
+            (from.saturating_add(limit), (option, limit))
         };
-        let idle = at(touched, "cursor_idle_ms", limits.cursor_idle);
-        idle.min(at(opened, "cursor_lifetime_ms", limits.cursor_lifetime))
+        let idle = at(touched, OpenOption::CursorIdle, limits.cursor_idle);
+        idle.min(at(
+            opened,
+            OpenOption::CursorLifetime,
+            limits.cursor_lifetime,
+        ))
     }
     /// Whether scanning may continue; a full page can be followed by an empty page.
     pub fn has_more(&self) -> bool {
@@ -127,8 +131,11 @@ impl Cursor {
         let State::Reading { rows: at, store } = &mut self.state else {
             return Ok(QueryResult::affected(0, 0).measured(&self.quota, &self.reader));
         };
-        let rows = rows.map_or(self.limits.cursor_page_rows, |rows| rows.get() as u64);
-        query::limit("result_rows", rows, self.limits.result_rows)?;
+        // A page asked for without a count is never longer than an answer may be.
+        let most = self.limits.result_rows.map_or(u64::MAX, |most| most.max(1));
+        let page = self.limits.cursor_page_rows.min(most);
+        let rows = rows.map_or(page, |rows| rows.get() as u64);
+        query::limit(OpenOption::ResultRows, rows, self.limits.result_rows)?;
         let now = system::monotonic_millis(&*self.clock);
         let mut work = query::Work::new(
             &self.limits,
@@ -144,18 +151,18 @@ impl Cursor {
         let result = (|| {
             published((store, writer), &at.view)?;
             query::limit(
-                "cursor_idle_ms",
+                OpenOption::CursorIdle,
                 now.saturating_sub(self.touched),
                 self.limits.cursor_idle.map(millis),
             )?;
             query::limit(
-                "cursor_lifetime_ms",
+                OpenOption::CursorLifetime,
                 now.saturating_sub(self.opened),
                 self.limits.cursor_lifetime.map(millis),
             )?;
             if !at.view.stamp(Stamp::WriteNoDeadline)? {
-                let (_, (field, limit)) = Self::deadline(&self.limits, self.opened, self.touched);
-                return Err(Error::ReadLimitExceeded { field, limit });
+                let (_, (option, value)) = Self::deadline(&self.limits, self.opened, self.touched);
+                return Err(Error::ReadLimitExceeded { option, value });
             }
             work.checkpoint(false)?;
             at.page(rows, self.limits.cursor_page_bytes, &work)

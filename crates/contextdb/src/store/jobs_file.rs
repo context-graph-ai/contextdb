@@ -68,7 +68,7 @@ impl ReportedJobs {
         }
         match view.jobs(held) {
             Ok(rows) => Ok(Self(rows)),
-            Err(Error::JobsUnknown { .. }) => Ok(Self::default()),
+            Err(Error::JobsUnknown { .. } | Error::JobsNotWritten { .. }) => Ok(Self::default()),
             Err(refused) => Err(refused),
         }
     }
@@ -90,31 +90,30 @@ impl View {
             return report(held);
         }
         let dir = &self.tables.dir;
-        let unknown = |program_running| Error::JobsUnknown {
-            path: self.folder().to_owned(),
-            program_running,
-        };
+        let path = || self.folder().to_owned();
+        let not_running = || Error::JobsUnknown { path: path() };
+        let not_written = || Error::JobsNotWritten { path: path() };
         let running = || folder::writer_running(dir).unwrap_or(false);
         for attempt in 0..=50 {
             if !running() {
-                return Err(unknown(false));
+                return Err(not_running());
             }
             if let Ok(file) = system::open_in(dir, "jobs".as_ref(), Opening::Read, true)
                 && let Ok(info) = file.metadata()
             {
                 held.grow(info.len().saturating_mul(4))?;
                 let rows =
-                    serde_json::from_reader(file.take(info.len())).map_err(|_| unknown(true))?;
+                    serde_json::from_reader(file.take(info.len())).map_err(|_| not_written())?;
                 return if running() {
                     Ok(rows)
                 } else {
-                    Err(unknown(false))
+                    Err(not_running())
                 };
             }
             if attempt < 50 {
                 system::pause(Duration::from_millis(20));
             }
         }
-        Err(unknown(true))
+        Err(not_written())
     }
 }

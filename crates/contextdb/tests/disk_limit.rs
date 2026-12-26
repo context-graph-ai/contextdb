@@ -170,15 +170,15 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         if held {
             let error = recovered.execute(sql, &params! {}).unwrap_err();
             assert!(matches!(error, Error::DiskLimitExceeded {
-                operation: "write", current_bytes, limit_bytes, hint,
+                operation: "write", current_bytes, limit_bytes, help,
             } if current_bytes == bytes && limit_bytes == bytes
-                && hint.contains("free space is being found") && hint.contains("when recovery finishes")));
+                && help.to_string().contains("free space is being found") && help.to_string().contains("when recovery finishes")));
             let refused = recovered
                 .execute("SET EVENT_INLINE_LIMIT 4K", &params! {})
                 .unwrap_err();
             assert!(
-                matches!(refused, Error::DiskLimitExceeded { operation: "write", hint, .. }
-                if hint.contains("when recovery finishes"))
+                matches!(refused, Error::DiskLimitExceeded { operation: "write", help, .. }
+                if help.to_string().contains("when recovery finishes"))
             );
             // A recovery step may leave the same number of pages to classify.
             while {
@@ -244,11 +244,12 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     });
     let reader = "a reader on an older commit holds the freed space; end that reader or raise the \
                   disk limit";
-    let Some((n, Error::DiskLimitExceeded { hint, .. })) = &refused else {
+    let Some((n, Error::DiskLimitExceeded { help, .. })) = &refused else {
         panic!("a held reader refuses a write in the end: {refused:?}")
     };
     assert_eq!(
-        *hint, reader,
+        help.to_string(),
+        reader,
         "the refusal names the reader that holds the room"
     );
     assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 2"), n - 1);
@@ -551,7 +552,7 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
 #[derive(Default)]
 struct OwnBudget(AtomicBool, std::sync::atomic::AtomicU64);
 /// What `OwnBudget` says when it refuses.
-const OWN_BUDGET: &str = "the plug-in's own disk budget is spent";
+const OWN_BUDGET: contextdb::DiskHelp = contextdb::DiskHelp::ReopenStore;
 impl contextdb::DatabasePlugin for OwnBudget {
     fn on_ddl(&self, _: &str) -> contextdb::Result<()> {
         self.1.fetch_add(1, Ordering::SeqCst);
@@ -560,7 +561,7 @@ impl contextdb::DatabasePlugin for OwnBudget {
                 operation: "plug-in",
                 current_bytes: 1,
                 limit_bytes: 0,
-                hint: OWN_BUDGET,
+                help: OWN_BUDGET,
             }),
             false => Ok(()),
         }
@@ -588,7 +589,7 @@ fn a_plugins_own_disk_refusal_is_returned_once_and_retires_no_event() {
     let asked = budget.1.load(Ordering::SeqCst);
     let refused = db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", &params! {});
     assert!(
-        matches!(&refused, Err(Error::DiskLimitExceeded { hint, .. }) if *hint == OWN_BUDGET),
+        matches!(&refused, Err(Error::DiskLimitExceeded { help, .. }) if *help == OWN_BUDGET),
         "the plug-in's refusal comes back as it gave it: {refused:?}"
     );
     assert_eq!(
@@ -691,7 +692,7 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     let reader = "a reader on an older commit holds the freed space; end that reader or raise the \
                   disk limit";
     assert!(
-        matches!(&error, Error::DiskLimitExceeded { operation: "write", hint, .. } if *hint == reader),
+        matches!(&error, Error::DiskLimitExceeded { operation: "write", help, .. } if help.to_string() == reader),
         "the writer is refused with the cause, not kept waiting: {error:?}"
     );
     // A host that runs maintenance itself is told the same cause.
@@ -700,7 +701,7 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     let _pinned = support::pinned_at_the_limit(&at_once, &caller);
     let refused = at_once.execute(insert, &body).map(|_| ());
     assert!(
-        matches!(&refused, Err(Error::DiskLimitExceeded { hint, .. }) if *hint == reader),
+        matches!(&refused, Err(Error::DiskLimitExceeded { help, .. }) if help.to_string() == reader),
         "{refused:?}"
     );
     drop(held);

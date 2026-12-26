@@ -24,7 +24,7 @@ fill_camera_note | UPDATE camera_checks SET notes = 'Check camera connection' WH
 # A name already declared is refused; OR REPLACE takes its place, and the next row runs the new text.
 CREATE FUNCTION fill_camera_note AS 'SELECT 1';
 ----
-error: SchemaInvalid | schema invalid: function 'fill_camera_note' already exists
+error: DeclarationExists | function 'fill_camera_note' already exists
 
 CREATE OR REPLACE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Inspect camera cable'' WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
 
@@ -38,27 +38,27 @@ Inspect camera cable
 # A function's text is one SELECT, INSERT, UPDATE or DELETE, read and checked when it is declared.
 CREATE FUNCTION two AS 'SELECT 1; SELECT 2';
 ----
-error: PlanError | plan error: a function's text is one SELECT, INSERT, UPDATE or DELETE statement
+error: FunctionNotOneStatement | a function's text is one SELECT, INSERT, UPDATE or DELETE statement; usage: CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete'
 
 CREATE FUNCTION made AS 'CREATE TABLE x (id INTEGER PRIMARY KEY)';
 ----
-error: PlanError | plan error: a function's text is one SELECT, INSERT, UPDATE or DELETE statement
+error: FunctionNotOneStatement | a function's text is one SELECT, INSERT, UPDATE or DELETE statement; usage: CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete'
 
 CREATE FUNCTION unread AS 'SELEC 1';
 ----
-error: ParseError
+error: UnexpectedWord
 
 CREATE FUNCTION args(a INTEGER) AS 'SELECT 1';
 ----
-error: PlanError | plan error: a function with arguments is not supported in this version of the library
+error: FunctionArgumentsNotSupported | a function with arguments is not supported in this version of the library; usage: CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete'
 
 CREATE FUNCTION bare AS 'SELECT id FROM camera_checks WHERE id = $id';
 ----
-error: PlanError | plan error: $id in function 'bare' names no column of the firing row: write $table.column
+error: FunctionParameter | $id in function 'bare' names no column of the firing row; write $table.column
 
 CREATE FUNCTION both AS 'SELECT id FROM camera_checks WHERE id = $camera_checks.id OR id = $sites.id';
 ----
-error: PlanError | plan error: function 'both' reads the rows of two tables, 'camera_checks' and 'sites': a function reads the one row that fired it
+error: FunctionReadsTwoTables | function 'both' reads the rows of two tables, 'camera_checks' and 'sites': a function reads the one row that fired it
 
 CREATE FUNCTION nowhere AS 'SELECT 1 FROM sites WHERE id = $cameras.id';
 ----
@@ -74,11 +74,11 @@ error: TableNotFound
 
 CREATE FUNCTION count AS 'SELECT 1';
 ----
-error: SchemaInvalid | schema invalid: 'count' is a function built into the engine
+error: FunctionBuiltIn | 'count' is a function built into the engine
 
 CREATE FUNCTION NOW AS 'SELECT 1';
 ----
-error: SchemaInvalid | schema invalid: 'now' is a function built into the engine
+error: FunctionBuiltIn | 'now' is a function built into the engine
 
 # A count written as a value of the row is any count until the row is known.
 CREATE FUNCTION recent AS 'SELECT id FROM camera_checks ORDER BY id LIMIT $camera_checks.missed_checks';
@@ -91,15 +91,15 @@ CREATE FUNCTION copy_check AS 'INSERT INTO copies (id, missed) VALUES ($camera_c
 # A trigger runs a function that exists, on the table whose row it reads, for one change.
 CREATE TRIGGER lost AFTER INSERT ON camera_checks FOR EACH ROW EXECUTE FUNCTION nope();
 ----
-error: SchemaInvalid | schema invalid: function 'nope' does not exist
+error: DeclarationNotFound | function 'nope' does not exist
 
 CREATE TRIGGER elsewhere AFTER INSERT ON sites FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
 ----
-error: SchemaInvalid | schema invalid: trigger 'elsewhere' on table 'sites' runs function 'fill_camera_note', which reads a row of table 'camera_checks'
+error: TriggerFunctionTable | trigger 'elsewhere' on table 'sites' runs function 'fill_camera_note', which reads a row of table 'camera_checks'
 
 CREATE TRIGGER both_changes AFTER INSERT OR UPDATE ON camera_checks FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
 ----
-error: PlanError | plan error: AFTER takes one change per trigger
+error: TriggerOnTwoChanges | AFTER takes one change per trigger; usage: CREATE TRIGGER name AFTER INSERT | UPDATE | DELETE ON table FOR EACH ROW EXECUTE FUNCTION function() or CREATE TRIGGER name ON table WHEN INSERT | UPDATE | DELETE [INCLUDING SYNC]                                               -- kept; nothing acts on it in this version
 
 # AFTER DELETE runs the function on the row as the delete found it.
 CREATE TABLE removed (id INTEGER PRIMARY KEY, missed INTEGER, notes TEXT);
@@ -129,7 +129,7 @@ NULL
 # A function is dropped once no trigger runs it.
 DROP FUNCTION bad_note;
 ----
-error: SchemaInvalid | schema invalid: function 'bad_note' is run by trigger 'bad_on_update'; drop the trigger first
+error: DeclarationStillUsed | function 'bad_note' is used by trigger 'bad_on_update', so it was not dropped; drop trigger 'bad_on_update' first
 
 DROP TRIGGER bad_on_update;
 DROP FUNCTION bad_note;
@@ -137,7 +137,7 @@ DROP FUNCTION IF EXISTS bad_note;
 
 DROP FUNCTION bad_note;
 ----
-error: SchemaInvalid | schema invalid: function 'bad_note' does not exist
+error: DeclarationNotFound | function 'bad_note' does not exist
 
 CREATE PROCEDURE tidy;
 ----
@@ -188,23 +188,23 @@ error: Raised | no site
 
 SELECT RAISE();
 ----
-error: PlanError | plan error: RAISE requires exactly one argument
+error: RaiseNeedsText | RAISE takes one text literal
 
 SELECT RAISE('a', 'b');
 ----
-error: PlanError | plan error: RAISE requires exactly one argument
+error: RaiseNeedsText | RAISE takes one text literal
 
 SELECT RAISE(name) FROM sites;
 ----
-error: PlanError | plan error: RAISE requires a text literal
+error: RaiseNeedsText | RAISE takes one text literal
 
 SELECT RAISE(EXISTS (SELECT 1));
 ----
-error: SubqueryNotSupported
+error: ExistsNotSupported
 
 CREATE FUNCTION RaIsE AS 'SELECT 1';
 ----
-error: SchemaInvalid | schema invalid: 'raise' is a function built into the engine
+error: FunctionBuiltIn | 'raise' is a function built into the engine
 
 # A guard: a delete is refused while a visible row names it, and nothing of it is kept.
 CREATE TABLE open_items (id INTEGER PRIMARY KEY, check_id INTEGER);
@@ -241,7 +241,7 @@ true
 
 DROP TABLE lookup_values;
 ----
-error: SchemaInvalid
+error: FunctionCannotRun
 
 DROP TRIGGER mark_on_insert ON sites;
 DROP TABLE lookup_values;
@@ -257,11 +257,11 @@ true
 # Window names are built in regardless of case.
 CREATE FUNCTION row_number AS 'SELECT 1';
 ----
-error: SchemaInvalid | schema invalid: 'row_number' is a function built into the engine
+error: FunctionBuiltIn | 'row_number' is a function built into the engine
 
 CREATE FUNCTION RoW_NuMbEr AS 'SELECT 1';
 ----
-error: SchemaInvalid | schema invalid: 'row_number' is a function built into the engine
+error: FunctionBuiltIn | 'row_number' is a function built into the engine
 
 # The firing row's declared column types are available through nested SELECTs too.
 CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, b BOOLEAN, u UUID, v VECTOR(2), other TEXT);
@@ -269,45 +269,45 @@ CREATE FUNCTION f AS 'SELECT 1 WHERE (SELECT $t.id) = 7';
 CREATE FUNCTION nested_id AS 'SELECT 1 WHERE (SELECT (SELECT $t.id)) = 7';
 CREATE FUNCTION wrong_text AS 'SELECT 1 WHERE $t.s = 7';
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 CREATE FUNCTION wrong_bool AS 'SELECT 1 WHERE (SELECT $t.b) = 7';
 ----
-error: PlanError | plan error: cannot compare BOOLEAN with INTEGER
+error: NotComparable | cannot compare BOOLEAN with INTEGER
 
 CREATE FUNCTION wrong_limit AS 'SELECT 1 LIMIT $t.s';
 ----
-error: PlanError | plan error: LIMIT $t.s needs a whole number that is not negative
+error: CountParameterInvalid | LIMIT $t.s needs a whole number that is not negative
 
 # Each firing column stays distinct throughout the declaration check.
 CREATE FUNCTION distinct_text AS 'SELECT DISTINCT $t.s ORDER BY $t.other';
 ----
-error: PlanError | plan error: for SELECT DISTINCT, ORDER BY expressions must appear in the select list
+error: DistinctOrderByNotSelected | for SELECT DISTINCT, ORDER BY expressions must appear in the select list
 
 CREATE FUNCTION wrong_cte AS 'WITH w AS (SELECT 1 AS x UNION ALL SELECT 1 WHERE $t.s = 7) SELECT x FROM w';
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 CREATE FUNCTION wrong_join AS 'SELECT 1 FROM t JOIN sites ON $t.s = sites.id';
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 CREATE FUNCTION wrong_graph AS 'SELECT 1 FROM GRAPH_TABLE(
   edges MATCH (a)-[]->(n) WHERE $t.s = depth COLUMNS (n.id AS node))';
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 CREATE FUNCTION wrong_delete AS 'DELETE FROM sites WHERE id IN (SELECT 1 WHERE $t.s = 7)';
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 CREATE FUNCTION wrong_update AS 'UPDATE t SET b = ($t.s = 7)';
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 CREATE FUNCTION wrong_conflict AS 'INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET b = ($t.s = 7)';
 ----
-error: PlanError | plan error: cannot compare TEXT with INTEGER
+error: NotComparable | cannot compare TEXT with INTEGER
 
 # The vector's length is known, while text to be read as a UUID is checked on firing.
 CREATE FUNCTION nearest AS 'SELECT id FROM t ORDER BY v <=> $t.v LIMIT 1';

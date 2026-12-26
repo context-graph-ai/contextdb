@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use super::expression::{Bindings, Scalar, Scope, refused, scalar, unbound};
+use crate::sql::Expr;
 use crate::sql::ast::{BinOp, UnaryOp};
-use crate::sql::{Expr, not_supported};
 use crate::types::ColumnType::{Integer, Json, Real, Timestamp, Uuid, Vector};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 
@@ -94,7 +94,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
         );
         comparable(left, right)?;
         match ordered && [left, right].contains(&Some(Json)) {
-            true => Err(not_supported("< and > between JSON values")),
+            true => Err(Error::JsonOrderComparisonNotSupported),
             false => Ok(()),
         }
     };
@@ -121,12 +121,10 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
         Expr::BinaryOp { left, op, right } => {
             let (width, equality) = (side(left)?.len(), matches!(op, BinOp::Eq | BinOp::Neq));
             if width != side(right)?.len() {
-                return Err(Error::PlanError(
-                    "a row value needs as many values as the one it is compared with".to_owned(),
-                ));
+                return Err(Error::RowValueLengthsDiffer);
             }
             if !equality && width > 1 {
-                return Err(not_supported("< and > between row values"));
+                return Err(Error::RowValueOrderComparisonNotSupported);
             }
             if !matches!(op, BinOp::And | BinOp::Or) {
                 for (left, right) in left.sides().iter().zip(right.sides()) {
@@ -198,10 +196,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
             let of_json = matches!(kind(json)?, None | Some(ColumnType::Json));
             let key = kind(key)?;
             if !of_json || !matches!(key, None | Some(ColumnType::Text | ColumnType::Integer)) {
-                return Err(Error::PlanError(
-                    "-> and ->> take a JSON value, then a field's name or a place in an array"
-                        .to_owned(),
-                ));
+                return Err(Error::JsonFieldOperandsInvalid);
             }
             Some(if *as_text {
                 ColumnType::Text
@@ -235,9 +230,9 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
 /// or bound text converts, which `read` takes first. A type that is not known compares with any.
 pub(super) fn comparable(left: Option<ColumnType>, right: Option<ColumnType>) -> Result<()> {
     match (left, right) {
-        (Some(left), Some(right)) if super::union::meet(left, right).is_none() => Err(
-            Error::PlanError(format!("cannot compare {left} with {right}")),
-        ),
+        (Some(left), Some(right)) if super::union::meet(left, right).is_none() => {
+            Err(Error::NotComparable { left, right })
+        }
         _ => Ok(()),
     }
 }
