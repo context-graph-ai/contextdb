@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use redb::ReadableTable;
 
 use super::disk::{
-    COMMIT, EVENT, NEXT_PLACE, OWED, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
+    COMMIT, DROPPED_RANGE, EVENT, NEXT_PLACE, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
     STORE_ID_LOW, check_key, checked_entry, entry_of,
 };
 use super::file_lock::Locked;
@@ -23,8 +23,8 @@ use crate::system::{self, Folder, Opening};
 use crate::types::{Damage, Result, StoreId};
 
 /// Where a record walk found a pair, in the walk's order: a table of the store, the vectors table
-/// told apart by a key's first byte into its records, event records and owed marks, then what
-/// an export copies after the walk.
+/// told apart by a key's first byte into its records, event records and the marks of dropped
+/// ranges, then what an export copies after the walk.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Walked {
     Rows,
@@ -33,7 +33,7 @@ pub(super) enum Walked {
     Blocks,
     Vectors,
     Events,
-    Owed,
+    DroppedRanges,
     Versions,
     Schema,
     Numbers,
@@ -54,7 +54,7 @@ impl View {
         self.pairs(|kind, key, value| {
             let bytes = (key.len() + value.len()) as u64;
             match kind {
-                Owed => {
+                DroppedRanges => {
                     let mark = self.told(drop::read_mark(key, value))?;
                     if mark.source == drop::SLICES && mark.bound > self.number(NEXT_PLACE)? {
                         return Err(self.damaged(Damage::RemovalPastEnd));
@@ -64,7 +64,7 @@ impl View {
                 Events => return f(self.runtime_record(key, value)?, bytes),
                 _ => {}
             }
-            // A record under an owed range is no table's and is passed by.
+            // A record under a dropped range is no table's and is passed by.
             let vector = matches!(kind, Blocks | Vectors);
             let at = usize::from(vector);
             let id = key
@@ -86,7 +86,7 @@ impl View {
             } else {
                 (key, None)
             };
-            if self.owed(source, id)?.is_some() {
+            if self.dropped_to(source, id)?.is_some() {
                 return Ok(());
             }
             if let Some(commit) = replaced
@@ -157,7 +157,7 @@ impl View {
             let mut records = self.told(table.range(..))?;
             while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
-                    (Vectors, Some(&OWED)) => Owed,
+                    (Vectors, Some(&DROPPED_RANGE)) => DroppedRanges,
                     (Vectors, Some(&(SCHEDULE | EVENT | SINK_POS))) => Events,
                     _ => kind,
                 };

@@ -1,33 +1,40 @@
-//! commit: one store held for writing, what a transaction stages on it, and the one commit
-//! function every write goes through, with the triggers it fires on the way.
+//! commit: one store held for writing, what a transaction stages on it, and the one commit path
+//! every write takes, with the triggers it fires on the way. `transaction.rs` shows the path.
 
-mod define;
+mod conflicts;
+mod declarations;
+mod definitions;
 mod disk_control;
-/// Work a committed change may have left.
-pub(crate) const FREED: u32 = 1;
-pub(crate) const OWED: u32 = 64;
-pub(crate) const EXPIRY: u32 = 128;
-pub(crate) const MAKE_ROOM: u32 = 256;
-pub(crate) const SPACE: u32 = 512;
-pub(crate) const VECTORS: u32 = 2;
-pub(crate) const ROUTED: u32 = 4;
-pub(crate) const ROOM: u32 = 8;
-pub(crate) const RETIRE: u32 = 16;
-pub(crate) const REFUSED: u32 = 32;
-
+mod lock;
 mod observers;
-mod open;
 mod plugin;
+mod purge;
+mod save;
+mod saved_events;
+pub(crate) mod settings;
+mod staged;
+mod state;
+mod statement;
+mod transaction;
 mod triggers;
-mod turn;
+mod write_parts;
 pub use crate::events::CommitEvent;
+use lock::Guard;
 pub use observers::SubscriptionMetrics;
-pub(crate) use observers::{Sent, active};
+pub(crate) use observers::{Sent, is_in_plug_in_call};
+use save::ToStore;
+pub(crate) use staged::{
+    CatalogEffect, Declaration, Erasure, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
+};
+pub(crate) use state::{CommittedState, KeptCommittedState};
+pub(crate) use statement::{Text, execute_in_own_transaction, execute_in_transaction};
+pub(crate) use transaction::{CommitKind, begin_statement, begin_transaction};
 pub use triggers::InSave;
-pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
-pub(crate) use turn::{CommitKind, Draft, Stage};
+use triggers::fire;
+pub(crate) use triggers::{ScheduleAnswer, Triggers, is_in_callback};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
+use crate::types::excerpt;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,28 +55,17 @@ use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Val
 use crate::vector::{self, Tally};
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
-/// The ceiling a declared memory limit puts in force for a writer; the file's bytes are read
-/// for the default alone, which they size.
-fn memory_ceiling(declared: Declared, file_bytes: impl FnOnce() -> Result<u64>) -> Result<Ceiling> {
-    let limit = declared.into();
-    let least = match limit {
-        crate::types::MemoryLimit::Default => minimum_writer_memory_bytes(file_bytes()?),
-        _ => 0,
-    };
-    Ok(crate::memory::writer_ceiling(limit, || {
-        crate::system::default_memory_limit(least)
-    }))
-}
-
-/// The least memory a writer on a file of `file_bytes` can open with, and commit one setting.
-fn minimum_writer_memory_bytes(file_bytes: u64) -> u64 {
-    let least = crate::memory::StartupBaseline::new(
-        crate::memory::statement_plan_cache_bytes(Some(0)),
-        crate::memory::writer_page_cache_bytes(crate::types::MemoryLimit::Bytes(0)),
-        crate::store::writer_file_index_bytes(file_bytes),
-    );
-    least.total_bytes() + crate::store::SETTING_COMMIT_BYTES
-}
+/// Work a committed change may have left.
+pub(crate) const FREED: u32 = 1;
+pub(crate) const DROPPED: u32 = 64;
+pub(crate) const EXPIRY: u32 = 128;
+pub(crate) const MAKE_ROOM: u32 = 256;
+pub(crate) const SPACE: u32 = 512;
+pub(crate) const VECTORS: u32 = 2;
+pub(crate) const ROUTED: u32 = 4;
+pub(crate) const ROOM: u32 = 8;
+pub(crate) const RETIRE: u32 = 16;
+pub(crate) const REFUSED: u32 = 32;
 
 /// What a host may say when it opens a store for writing.
 ///
@@ -191,12 +187,12 @@ impl DatabaseOpenOptions {
     /// definitions declare it, the one added last counts. A declaration that no definition
     /// names stays in the store.
     ///
-    /// Everything new or replaced is saved in one commit. When nothing is, no commit is made.
-    /// A refused statement refuses the open with [`crate::Error::DefinitionLineRefused`], which
+    /// Everything new or replaced is saved in one commit. When nothing is, no commit is made. A
+    /// refused statement refuses the open with [`crate::Error::DefinitionLineRefused`], which
     /// holds the name, the line and the statement's own error, and text that does not read with
-    /// [`crate::Error::DefinitionRefused`]. A refusal for memory, for the disk or by a cancel is its own kind. None of the
-    /// declarations and none of their events is then saved, and a store this open would have
-    /// created is not left behind.
+    /// [`crate::Error::DefinitionRefused`]. A refusal for memory, for the disk or by a cancel is
+    /// its own kind. None of the declarations and none of their events is then saved, and a store
+    /// this open would have created is not left behind.
     ///
     /// ```
     /// let folder = std::env::temp_dir().join(format!("definition-doc-{}", std::process::id()));
@@ -279,208 +275,39 @@ pub(crate) struct OpenStore {
     path: PathBuf,
     storage: Option<WrapStorage>,
     pub(crate) quota: Quota,
-    pub(crate) live: Ordered<vector::Totals, 4>,
-    pub(crate) work: Ordered<WorkDone, 4>,
-    pub(crate) signal: Arc<system::Signal>,
+    pub(crate) vector_totals: Ordered<vector::Totals, 4>,
+    pub(crate) work_done: Ordered<WorkDone, 4>,
+    pub(crate) maintenance_signal: Arc<system::Signal>,
     pub(crate) held: bool,
     pub(crate) clock: Arc<dyn Clock>,
     /// The limit this open started under, which a later `SET MEMORY_LIMIT` may not go above.
-    started_under: Option<u64>,
+    memory_limit_at_open: Option<u64>,
     /// The commit this open stood on after dropping a damaged newest commit.
     pub(crate) past_damage: Option<TxId>,
-    disk: Mutex<Ceiling>,
-    /// The commit lock: held from before a commit looks at the newest moment until it has
-    /// replaced it.
-    pub(crate) committing: turn::Turn,
+    disk_limit: Mutex<Ceiling>,
+    /// The commit lock: held from before a commit looks at the last committed state until it
+    /// has replaced it.
+    pub(crate) commit_lock: lock::Lock,
     callback_wait: Duration,
     /// What every statement and every transaction begins from. Held to copy it, to replace it
     /// and to read it again after a read that failed, never while a commit goes to the disk.
-    pub(crate) newest: Ordered<Core, 3>,
+    pub(crate) last_committed_state: Ordered<KeptCommittedState, 3>,
     /// The highest number a transaction was given or a commit carries.
     numbered: Ordered<u64, 4>,
     /// The free pages to make before the next write, `ROOM_PAGES` included, after a write ran
     /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
     /// holds enough pages freed by deleting events, or no saved events remain.
-    extra_room_target: std::sync::atomic::AtomicU64,
-    /// Committed retention scan progress. Only the turn's holder exchanges it under this mutex.
-    retention: Mutex<crate::store::Retention>,
-    pub(crate) cancelled: std::sync::atomic::AtomicU64,
+    free_pages_target: std::sync::atomic::AtomicU64,
+    /// Committed retention scan progress. Only the holder of the commit lock exchanges it under
+    /// this mutex.
+    old_event_scan: Mutex<crate::store::Retention>,
+    pub(crate) cancels_so_far: std::sync::atomic::AtomicU64,
     /// A trigger in a save observes explicit cancellation, never shutdown.
     trigger_cancels: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
     transactions: Arc<()>,
     /// The last field, so that the view above is dropped before the folder is let go.
     pub(crate) store: Store,
-}
-
-/// The removal a transaction stages: none, a DELETE, or a PURGE, which takes what is owed even
-/// when it matches no row.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Erasure {
-    Normal,
-    Delete,
-    Purge,
-}
-
-/// What a transaction's statements have staged so far: nothing yet, declarations (even ones
-/// that changed no record), or rows. A row statement that changed nothing leaves it as it was.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Staging {
-    Empty,
-    Schema,
-    Rows,
-}
-
-/// The parts of staged work that a statement, an erasure or a maintenance step changes, lent
-/// by a [`turn::Stage`] or a [`Draft`] that keeps the work itself, so no work is put in another's place.
-pub(crate) struct Work<'a> {
-    pub(crate) changes: &'a mut ChangeSet,
-    pub(crate) catalog: &'a mut Arc<Catalog>,
-    pub(crate) passes: &'a mut Option<vector::Committed>,
-    pub(crate) partitions: &'a mut Tally,
-    pub(crate) erasing: &'a mut Erasure,
-    pub(crate) counted: &'a mut u64,
-    pub(crate) quota: &'a Quota,
-    pub(crate) number: TxId,
-}
-impl Work<'_> {
-    pub(crate) fn save_due(&mut self, name: &str, next: schema::NextDue) -> Result<()> {
-        let mut catalog = self.catalog.next(self.quota)?;
-        catalog.advance_schedule(name, next, self.changes)?;
-        *self.catalog = Arc::new(catalog);
-        Ok(())
-    }
-}
-impl Staged {
-    fn work(&mut self) -> Work<'_> {
-        Work {
-            changes: &mut self.changes,
-            catalog: &mut self.catalog,
-            passes: &mut self.passes,
-            partitions: &mut self.partitions,
-            erasing: &mut self.erasing,
-            counted: &mut self.counted,
-            quota: &self.quota,
-            number: self.number,
-        }
-    }
-
-    /// Lets the refused write's storage transaction and memory go, returning the pages it missed.
-    fn release(self) -> Option<std::num::NonZeroU64> {
-        self.changes.missing_pages
-    }
-}
-
-/// What one transaction has staged.
-pub(crate) struct Staged {
-    pub(crate) kind: Staging,
-    pub(crate) erasing: Erasure,
-    pub(crate) passes: Option<vector::Committed>,
-    pub(crate) quota: Quota,
-    pub(crate) reader: query::Reader,
-    pub(crate) changes: ChangeSet,
-    /// The tables as the transaction sees them: those of the moment it began at and those it
-    /// has declared since.
-    pub(crate) catalog: Arc<Catalog>,
-    /// The declarations it ran, in order, for a commit that has to run them again.
-    pub(crate) declared: Vec<Declaration>,
-    /// The vector partitions its statements have made and emptied, for the limit a statement
-    /// is refused by. The commit function does not read it: it counts again.
-    pub(crate) partitions: Tally,
-    /// The transaction's number; zero for one that runs no statement of a host.
-    pub(crate) number: TxId,
-    pub(crate) source: CommitSource,
-    /// The plug-in already approved these definitions before any saved event was deleted.
-    definitions_approved: bool,
-    /// How much of `changes.rows_read` the handle's total work already has.
-    pub(crate) counted: u64,
-    /// The memory limit a `SET MEMORY_LIMIT` resolved and checked, put in force once committed.
-    pub(crate) memory_limit: Option<Ceiling>,
-    /// The higher disk limit a `SET DISK_LIMIT` raises to, in force for its own commit.
-    pub(crate) raise: Option<Ceiling>,
-    /// Set only for a statement run alone with delivery held, the one place a statement that
-    /// [`crate::sql::Plan::runs_alone`] names may run.
-    pub(crate) alone: bool,
-}
-
-/// Code disconnected by a drop or a change of sink kind. Release it outside the locks,
-/// since a destructor of something it holds may run another statement.
-pub(crate) type Detached = Option<Arc<crate::events::ConnectedSink>>;
-
-/// One declaration a transaction ran. It is kept so that a commit another commit overtook can
-/// run it again over the newest catalog, and so that the commit can save its event.
-pub(crate) struct Declaration {
-    pub(crate) plan: Plan,
-    /// The statement's text, which its saved event keeps.
-    pub(crate) text: Box<str>,
-    /// The memory parsing the statement took, held while the declaration is kept.
-    pub(crate) _parsing: Lease,
-    /// The time the declaration read, read again when it runs again.
-    pub(crate) now: i64,
-    /// What its last run did to the catalog. One that changed nothing, such as `CREATE TABLE
-    /// IF NOT EXISTS` on a table that exists, saves no event.
-    pub(crate) effect: CatalogEffect,
-    /// A replaced callback, kept here until the writer's turn has been released.
-    pub(crate) detached: Detached,
-}
-
-/// What one run of a declaration did to the catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CatalogEffect {
-    /// Nothing: it stages no schema record and saves no event.
-    Unchanged,
-    /// It changed the catalog without taking the place of a declaration of its kind and name.
-    Changed,
-    /// It took the place of a declaration of its kind and name.
-    Replaced,
-}
-
-/// A matching committed view and catalog. Writers publish it under their commit lock;
-/// file readers acquire their view independently and reuse catalogs by schema commit.
-#[derive(Clone)]
-pub(crate) struct Core {
-    pub(crate) commit: TxId,
-    pub(crate) catalog: Arc<Catalog>,
-    pub(crate) view: Option<View>,
-}
-impl Core {
-    pub(crate) fn load(
-        view: View,
-        kept: &mut Option<(TxId, Arc<Catalog>)>,
-        quota: &Quota,
-    ) -> Result<Self> {
-        let declared = view.schema_commit()?;
-        let catalog = match kept {
-            Some((at, catalog)) if *at == declared => catalog.clone(),
-            _ => Arc::new(Catalog::load(&view, quota)?),
-        };
-        *kept = Some((declared, catalog.clone()));
-        Ok(Self {
-            commit: view.commit(),
-            catalog,
-            view: Some(view),
-        })
-    }
-    pub(crate) fn newest(
-        &mut self,
-        store: &impl crate::store::Viewing,
-        quota: &Quota,
-    ) -> Result<(View, Arc<Catalog>)> {
-        if self.view.is_none() {
-            self.view = Some(store.view_on(quota.standing(), false)?);
-        }
-        Ok((
-            self.view.as_ref().expect("loaded view").clone(),
-            self.catalog.clone(),
-        ))
-    }
-    pub(crate) fn declaration(
-        &self,
-        table: &str,
-        quota: &Quota,
-    ) -> Result<crate::memory::Owned<String>> {
-        self.catalog.declaration(table, quota)
-    }
 }
 
 /// The close hook, run once by whichever close takes it first: `OpenStore::close`, or the drop of a
@@ -549,13 +376,13 @@ impl OpenStore {
     /// Has the sink's job look again after its code, its place or its suspension changed.
     pub(crate) fn sink_changed(&self, sink: &str) {
         locked(&self.routed).changed.insert(sink.to_owned());
-        self.signal.name(ROUTED);
+        self.maintenance_signal.name(ROUTED);
     }
 
     pub(crate) fn finish(&self) {
         let mut active = locked(&self.gate.active);
-        self.cancelled.fetch_add(1, Relaxed);
-        self.signal.stop();
+        self.cancels_so_far.fetch_add(1, Relaxed);
+        self.maintenance_signal.stop();
         // A statement dropping the last owner lets the writer go when it ends.
         if !active.contains(&std::thread::current().id()) {
             while !active.is_empty() {
@@ -575,7 +402,7 @@ impl OpenStore {
     /// outranks the hook's.
     pub(crate) fn close(mut self) -> Result<()> {
         let taken = self.closes.take();
-        let hook = taken.map_or(Ok(()), |_| self.host(|plugin| plugin.on_close()));
+        let hook = taken.map_or(Ok(()), |_| self.call_plug_in(|plugin| plugin.on_close()));
         let store = { self }.store;
         store.close().and(hook)
     }
@@ -594,8 +421,8 @@ impl OpenStore {
         self.storage.as_ref()
     }
 
-    pub(crate) fn disk(&self) -> &Mutex<Ceiling> {
-        &self.disk
+    pub(crate) fn disk_limit(&self) -> &Mutex<Ceiling> {
+        &self.disk_limit
     }
 
     /// The transactions open on this store, `mem::forget`-ed ones included.
@@ -610,7 +437,7 @@ impl OpenStore {
         quota: Quota,
         mut options: DatabaseOpenOptions,
         path: &Path,
-        definitions: &Option<define::ReadDefinitions<'_>>,
+        definitions: &Option<definitions::ReadDefinitions<'_>>,
         verify: query::Verify,
     ) -> Result<(Arc<OpenStore>, Unnamed)> {
         let ceiling = quota.ceiling().bytes();
@@ -621,7 +448,9 @@ impl OpenStore {
         if options.memory_limit.is_default() {
             let remembered = settings[MemoryLimit as usize];
             cache_limit = remembered.number();
-            quota.set_ceiling(memory_ceiling(remembered, || view.file_bytes())?)?;
+            quota.set_ceiling(settings::resolve_memory_limit(remembered, || {
+                view.file_bytes()
+            })?)?;
         }
         let disk_started_under = crate::settings::disk_ceiling(settings[DiskLimit as usize]);
         store.put_disk_limit_in_force(disk_started_under);
@@ -634,7 +463,7 @@ impl OpenStore {
         }
         let live = vector::Totals::load(&view, &catalog)?;
         let past_damage = store.past_damage().then_some(view.commit());
-        let newest = Core {
+        let last_committed = KeptCommittedState {
             commit: view.commit(),
             catalog,
             view: Some(view),
@@ -679,26 +508,26 @@ impl OpenStore {
                 deliveries.access_denials_dropped.clone(),
             ),
             deliveries,
-            retention: Mutex::default(),
+            old_event_scan: Mutex::default(),
             path: path.into(),
             storage: options.storage.clone(),
-            live: Ordered::new(live),
-            work: Ordered::new(WorkDone::default()),
-            signal,
+            vector_totals: Ordered::new(live),
+            work_done: Ordered::new(WorkDone::default()),
+            maintenance_signal: signal,
             held: options.held,
-            numbered: Ordered::new(newest.commit.0),
-            extra_room_target: Default::default(),
-            cancelled: Default::default(),
+            numbered: Ordered::new(last_committed.commit.0),
+            free_pages_target: Default::default(),
+            cancels_so_far: Default::default(),
             trigger_cancels: Default::default(),
             transactions: Arc::default(),
-            started_under: ceiling,
+            memory_limit_at_open: ceiling,
             past_damage,
-            disk: Mutex::new(disk_started_under),
+            disk_limit: Mutex::new(disk_started_under),
             quota,
             clock: options.clock.unwrap_or_else(system::machine_clock),
-            committing: turn::Turn::default(),
+            commit_lock: lock::Lock::default(),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),
-            newest: Ordered::new(newest),
+            last_committed_state: Ordered::new(last_committed),
             store,
         });
         Ok((open, unnamed))

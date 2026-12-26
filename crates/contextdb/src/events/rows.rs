@@ -22,7 +22,7 @@ use crate::types::{
 
 /// Saves rows in table and key order and returns whether to wake delivery. Each route tests
 /// the row as the commit leaves it, or the removed row for a delete.
-pub(crate) fn save_rows(
+pub(crate) fn stage_row_events(
     changes: &mut ChangeSet,
     commit: Commit<'_>,
     catalog: &Catalog,
@@ -183,7 +183,7 @@ fn count_routes<'a>(
     Ok(())
 }
 
-/// Adds the deliveries owed to each sink and enforces its byte limit. A sink can drop its
+/// Adds the new deliveries of each sink and enforces its byte limit. A sink can drop its
 /// oldest deliveries on any commit. It cannot refuse a PURGE after readers have been cut off.
 /// Returns whether any route selected an event.
 fn save_waiting(

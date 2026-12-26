@@ -3,7 +3,7 @@
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::disk::{
-    BESIDE, BLOCKS, COMMIT, COUNTS, EVENT, INDEX, NEXT_PLACE, NUMBERS, PUBLICATION_OWED, ROWS,
+    BESIDE, BLOCKS, COMMIT, COUNTS, EVENT, INDEX, NEXT_PLACE, NUMBERS, PURGE_UNFINISHED, ROWS,
     SCHEMA, SCHEMA_COMMIT, SLICE, STORE_ID_HIGH, STORE_ID_LOW, VECTORS, VERSIONS, number, places,
     row_count_key, store_id,
 };
@@ -54,10 +54,11 @@ pub(super) fn remove_slices(
     Ok(())
 }
 
-/// Frees the large values `before` held that `after` and the newest version of its stored
-/// `key` do not, and owes the key's versions as of `commit`: from it they are gone to every
+/// Frees the large values `before` held that `after` and the newest version of its stored `key`
+/// do not, and marks the key's versions as dropped as of `commit`: from it they are gone to every
 /// reader, and the removal loop frees what they hold. When `erasing`, the key's versions and
-/// every value they hold go in this commit instead, so an erase leaves no copy to give back later.
+/// every value they hold go in this commit instead, so an erase leaves no copy to give back
+/// later.
 fn release(
     (versions, beside, marks): (
         &mut ByteTable<'_>,
@@ -70,7 +71,7 @@ fn release(
     cover: &mut PeakLease,
     write: &redb::WriteTransaction,
 ) -> Stored<bool> {
-    let mut owed = false;
+    let mut dropped = false;
     use redb::ReadableTableMetadata as _;
     let (mut held, mut gone) = (after.to_vec(), before.besides().collect::<Vec<_>>());
     if !versions.is_empty()? {
@@ -87,7 +88,7 @@ fn release(
             }
         } else if let Some((_, newest)) = versions.range(range)?.next_back().transpose()? {
             held.extend(record::decode_record(newest.value(), cover)?.besides());
-            owed = true;
+            dropped = true;
             let mark = drop::mark(drop::VERSIONS, key);
             marks.insert_discard(mark.as_slice(), &commit.to_le_bytes()[..])?;
         }
@@ -95,7 +96,7 @@ fn release(
     for kept in unheld(&gone, &held) {
         remove_slices(beside, kept, write)?;
     }
-    Ok(owed)
+    Ok(dropped)
 }
 
 /// The large values `held` holds that `next`, its next holder, does not: they go with it.
@@ -135,8 +136,8 @@ pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
 }
 
 impl ChangeSet {
-    pub(crate) fn mark_publication(&mut self, owed: bool) -> Result<()> {
-        self.put_number(PUBLICATION_OWED, u64::from(owed))
+    pub(crate) fn set_purge_unfinished(&mut self, unfinished: bool) -> Result<()> {
+        self.put_number(PURGE_UNFINISHED, u64::from(unfinished))
     }
 
     /// Takes a table identity, advancing its durable counter in the declaration's commit.
@@ -185,13 +186,13 @@ pub(super) fn write(
             if flag.value() == [super::through::ERASED] {
                 let tables = (&mut versions, &mut beside, &mut marks);
                 let gone = (Row::default(), &[][..]);
-                changes.versions_owed |=
+                changes.versions_dropped |=
                     release(tables, &key.value()[2..], gone, erasing, &mut cover, &write)?;
             }
         }
     }
     write.delete_table(super::through::NOTES)?;
-    if number(&write.open_table(NUMBERS)?, PUBLICATION_OWED)? != 0 {
+    if number(&write.open_table(NUMBERS)?, PURGE_UNFINISHED)? != 0 {
         write.reserve(128)?;
     }
     write.commit()?;
@@ -303,7 +304,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                         };
                         let tables = (&mut versions, &mut beside, &mut vectors);
                         let erasing = (commit, changes.erasing);
-                        changes.versions_owed |=
+                        changes.versions_dropped |=
                             release(tables, &key, (before, &after), erasing, &mut cover, write)?;
                     }
                     _ => {}
@@ -395,7 +396,9 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             match kind {
                 Rows => rows.insert_discard(key.as_slice(), value.as_slice())?,
                 Counts => counts.insert_discard(key.as_slice(), value.as_slice())?,
-                Events | Owed => vectors.insert_discard(key.as_slice(), value.as_slice())?,
+                Events | DroppedRanges => {
+                    vectors.insert_discard(key.as_slice(), value.as_slice())?
+                }
                 Versions => versions.insert_discard(key.as_slice(), value.as_slice())?,
                 Slices => drop(beside.insert(
                     u64::from_le_bytes(key.as_slice().try_into().expect("a slice place")),

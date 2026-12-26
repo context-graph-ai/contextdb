@@ -8,10 +8,10 @@ pub(crate) struct DroppedRecords;
 impl EngineJob for DroppedRecords {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
-        if !open.newest()?.0.any_owed()? {
+        if !open.last_committed_state()?.view.has_dropped_records()? {
             return Ok(JobState::Done);
         }
-        let mut staged = open.turn_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
         let asked = Arc::new(Mutex::new(Reclaim::default()));
         staged.work().changes.reclaim = Some(asked.clone());
         staged.commit(CommitKind::Bookkeeping)?;

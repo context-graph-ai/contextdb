@@ -41,7 +41,7 @@ pub struct ChangeSet {
     pub(super) keeps: BTreeMap<u32, bool>,
     /// A PURGE or an expiry: a removed row's versions go with it.
     pub(crate) erasing: bool,
-    /// A PURGE: every owed range goes in its commit too.
+    /// A PURGE: every dropped range goes in its commit too.
     pub(crate) purging: bool,
     /// The row guards, in the order they were staged.
     pub(super) guards: Vec<RowGuard>,
@@ -67,7 +67,7 @@ pub struct ChangeSet {
     /// More old events may have to go. The count is this write's remaining share, zero for a
     /// change of limits. The job deals with the rest.
     pub(crate) more_retention: Option<u64>,
-    pub(crate) versions_owed: bool,
+    pub(crate) versions_dropped: bool,
     pub(crate) expiry: BTreeMap<TableId, i64>,
     pub(crate) void_sinks: std::collections::BTreeSet<String>,
     pub(crate) routed: std::collections::BTreeSet<String>,
@@ -261,7 +261,7 @@ impl ChangeSet {
             retention_changed: false,
             released: old_events::Released::new(quota.lease(0, "released pins")?),
             more_retention: None,
-            versions_owed: false,
+            versions_dropped: false,
             expiry: BTreeMap::new(),
             void_sinks: Default::default(),
             routed: Default::default(),

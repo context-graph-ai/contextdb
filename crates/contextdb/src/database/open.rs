@@ -28,8 +28,8 @@ pub enum CloseError<A = Full> {
 }
 
 impl<A> CloseError<A> {
-    /// The refusal as an [`Error`]: `StillHeld` is a [`crate::Error::StoreStillHeld`] that names the
-    /// store, `Failed` its failure.
+    /// The refusal as an [`Error`]: `StillHeld` is a [`crate::Error::StoreStillHeld`] that names
+    /// the store, `Failed` its failure.
     pub fn into_error(self) -> Error {
         match self {
             CloseError::StillHeld(db) => Error::StoreStillHeld {
@@ -80,8 +80,8 @@ impl Writer {
     /// request channel's drain.
     fn held_here(&self) -> bool {
         let retirements = &self.requests.retirements;
-        self.open.signal.notice.here()
-            || crate::commit::running_here(&self.open)
+        self.open.maintenance_signal.notice.here()
+            || crate::commit::is_in_callback(&self.open)
             || listening_here(retirements)
             || retiring_here(retirements)
     }
@@ -144,10 +144,10 @@ impl Database {
 
     /// [`Database::open`] with options.
     ///
-    /// The default waits without a deadline and starts the background jobs. For one
-    /// attempt on contention, pass the current clock time as `deadline`. An open of a store this process already writes
-    /// is refused at once unless you give a deadline or cancel; use `clone()` for a second
-    /// handle.
+    /// The default waits without a deadline and starts the background jobs. For one attempt on
+    /// contention, pass the current clock time as `deadline`. An open of a store this process
+    /// already writes is refused at once unless you give a deadline or cancel; use `clone()` for
+    /// a second handle.
     ///
     /// # Errors
     ///
@@ -209,15 +209,15 @@ impl Database {
             let (open, unnamed) =
                 OpenStore::load(opened, quota, options, path, &read, maintenance::verify)?;
             // Taking the commit lock finishes a PURGE that a crash cut short.
-            drop(open.turn()?);
+            drop(open.acquire_commit_lock()?);
 
             // What the SQL files say is saved, in one commit.
             if let Some(read) = read {
-                open.apply_definitions_at_open(read, limit_given)?;
+                open.apply_definitions_at_open(&read, limit_given)?;
             }
             // A crash left free pages to find: the worker does not wait to look for them.
             if open.store.recovery_state()?.finding.is_some() {
-                open.signal.wake();
+                open.maintenance_signal.wake();
             }
             Ok((open, unnamed))
         };
@@ -264,10 +264,10 @@ impl Database {
 
 impl<A> Database<A> {
     /// Lets go of the store, so that the next writer can open it. Every commit that returned is
-    /// already on disk. Closing stops the background worker and the request listeners
-    /// and waits for them. It lets a save finish, including its triggers. A program sink or schedule
-    /// can still be running. If a view still holds the file, the next writer recovers the
-    /// free pages. Dropping the last handle also closes the store and ignores the result.
+    /// already on disk. Closing stops the background worker and the request listeners and waits
+    /// for them. It lets a save finish, including its triggers. A program sink or schedule can
+    /// still be running. If a view still holds the file, the next writer recovers the free pages.
+    /// Dropping the last handle also closes the store and ignores the result.
     ///
     /// # Errors
     ///

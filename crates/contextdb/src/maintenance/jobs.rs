@@ -5,7 +5,7 @@ use super::{
     user_code::ReportedFailure, vector_builds::*,
 };
 use crate::{
-    commit::{self, CommitKind, OpenStore, ScheduleAnswer},
+    commit::{self, CommitKind, CommittedState, OpenStore, ScheduleAnswer},
     events::{CallOut, Calls, SinkAnswer},
     memory::Lease,
     schema::Catalog,
@@ -127,7 +127,7 @@ impl StepContext<'_> {
             let [half, whole] = [false, true].map(|whole| self.store.quota.share(whole));
             self.counts.beside = limit_bytes == half && half < whole;
             // It may have given back what it did not take itself.
-            let refused = self.store.signal.notice.refused.load(SeqCst);
+            let refused = self.store.maintenance_signal.notice.refused.load(SeqCst);
             self.counts.needed = (refused.wrapping_sub(self.held) as i64).max(0) as u64;
         }
         error.into()
@@ -366,7 +366,7 @@ impl EngineJob for RefusedWriteCounts {
         let more = open
             .access_denials
             .save_refused_write_counts(&mut |principal, counts| {
-                let mut staged = open.turn_for_job()?.begin()?;
+                let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
                 let changes = staged.work().changes;
                 let commit = Commit::new(changes.commit_number(), 0, principal, None);
                 for denial in counts {
@@ -501,7 +501,7 @@ impl Jobs {
     pub(super) fn new(open: &Arc<OpenStore>) -> Self {
         Self {
             store: Arc::downgrade(open),
-            signal: open.signal.clone(),
+            signal: open.maintenance_signal.clone(),
             state: State::default(),
             sink_calls: open.sink_calls.clone(),
             schedule_calls: open.schedule_calls.clone(),
@@ -525,7 +525,8 @@ impl Jobs {
         let routed =
             (work & commit::ROUTED != 0).then(|| std::mem::take(&mut *locked(&open.routed)));
         let due = std::mem::take(&mut *locked(&self.state.due));
-        let catalog = (work == u32::MAX).then(|| ordered(&open.newest).catalog.clone());
+        let catalog =
+            (work == u32::MAX).then(|| ordered(&open.last_committed_state).catalog.clone());
         let mut list = ordered(&self.list);
         if let Some(catalog) = catalog {
             let count = list.len();
@@ -597,7 +598,7 @@ impl Jobs {
                     }
                     0
                 }
-                Job::DroppedRecords(_) => commit::OWED,
+                Job::DroppedRecords(_) => commit::DROPPED,
                 Job::Compaction(_) => commit::FREED,
                 Job::OldEvents(_) => commit::RETIRE,
                 Job::RefusedWriteCounts(_) => commit::REFUSED,
@@ -989,7 +990,7 @@ fn steps(
     while !jobs.signal.stopped()
         && let Some(open) = store.upgrade()
     {
-        let now = open.cancels(0);
+        let now = open.cancels_so_far();
         if *generation.get_or_insert(now) != now {
             return Error::QueryCanceled.into();
         }
@@ -1025,7 +1026,7 @@ fn steps(
             state => state,
         };
         if counts.finished > 0 && priority <= Priority::FreesDisk {
-            open.signal.name(commit::SPACE);
+            open.maintenance_signal.name(commit::SPACE);
         }
         if matches!(key, Job::IndexBuild(_) | Job::WaitingVectors(_)) {
             jobs.state.count(|report| {
@@ -1145,7 +1146,7 @@ impl MaintenanceJob {
 
 impl Jobs {
     pub(crate) fn report(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<MaintenanceJob>> {
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let mut rows = vec![];
         for s in ordered(&self.list).iter() {
             held.room(&mut rows, usize::MAX)?;
@@ -1164,7 +1165,7 @@ impl Jobs {
     }
     pub(super) fn rows(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<JobRow>> {
         let rows = self.report(open, held)?;
-        let catalog = ordered(&open.newest).catalog.clone();
+        let catalog = ordered(&open.last_committed_state).catalog.clone();
         let can_run = |job: &JobName| match job {
             JobName::Sink { sink } => {
                 let (_, sink) = catalog.sink(sink)?;
@@ -1271,7 +1272,7 @@ impl Jobs {
         Ok(())
     }
     pub(crate) fn vacuum(&self, open: &OpenStore) -> Result<(u64, bool)> {
-        let generation = open.cancels(0);
+        let generation = open.cancels_so_far();
         let _one = locked(&self.vacuum);
         let before = open.store.recovery_state()?.used_bytes;
         {
@@ -1292,7 +1293,7 @@ impl Jobs {
                     .iter()
                     .find(|s| matches!(s.job, Job::FreePageRecovery(_)));
                 let compact = list.iter().find(|s| matches!(s.job, Job::Compaction(_)));
-                if open.cancels(0) != generation {
+                if open.cancels_so_far() != generation {
                     // Stop asking for more pages, but let a save already moving them finish.
                     *locked(&self.state.vacuum) = Vacuum::Idle;
                     if !compact.is_some_and(|s| s.running) {

@@ -13,7 +13,7 @@ use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result};
 
 /// Find a partition whose waiting list has reached the declared limit. The scan does
-/// not need the writer's turn. Recheck it under the turn in seal.
+/// not need the commit lock. Recheck it under the lock in seal.
 pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Result<Option<Work>> {
     let mut due = None;
     let Some(limit) = read

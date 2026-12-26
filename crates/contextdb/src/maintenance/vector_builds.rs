@@ -1,7 +1,7 @@
-//! Plan and build each partition independently, computing outside the turn to save.
+//! Plan and build each partition independently, computing without the commit lock.
 use super::jobs::*;
 use crate::{
-    commit::{self, CommitKind::Bookkeeping, OpenStore},
+    commit::{self, CommitKind::Bookkeeping, CommittedState, OpenStore},
     store::Read,
     system::{self, locked, ordered},
     types::{Error, Result},
@@ -27,9 +27,9 @@ pub(crate) struct IndexBuild {
 impl EngineJob for DueIndexes {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         if let Some((_, column)) = catalog.vector(self.column) {
-            let vectors = ordered(&open.live).live(self.column);
+            let vectors = ordered(&open.vector_totals).live(self.column);
             let mut held = step.memory.split(0);
             let mut due = vector::unindexed_work(&view, column, &mut held, vectors)?;
             let mut i = 0;
@@ -51,7 +51,7 @@ impl EngineJob for DueIndexes {
 impl EngineJob for WaitingVectors {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let Some((_, column)) = catalog.vector(self.column) else {
             return Ok(JobState::Done);
         };
@@ -60,7 +60,7 @@ impl EngineJob for WaitingVectors {
         };
         let base = view.commit();
         drop(view);
-        let mut staged = open.turn_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
         let s = staged.work();
         let n = vector::seal(s.changes, s.catalog, s.quota, &work)?;
         if n == 0 {
@@ -72,17 +72,17 @@ impl EngineJob for WaitingVectors {
             }
             return Err(e);
         }
-        open.signal.name(commit::VECTORS);
+        open.maintenance_signal.name(commit::VECTORS);
         Ok(step.go_on(Saved::Yes, n))
     }
 }
 fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
-    let mut staged = store.turn_for_job()?.begin()?;
-    ordered(&store.work).vectors_compared += step.compared;
+    let mut staged = store.acquire_commit_lock_for_job()?.begin()?;
+    ordered(&store.work_done).vectors_compared += step.compared;
     if staged.catalog.vector(step.work.vector).is_none() {
         return Ok((Saved::Overtaken, 0));
     }
-    let vectors = ordered(&store.live).live(step.work.vector);
+    let vectors = ordered(&store.vector_totals).live(step.work.vector);
     let done = vector::stage_step(step, staged.work().changes, vectors)?;
     if staged.changes.is_empty() {
         return Ok((Saved::Overtaken, 0));
@@ -95,20 +95,20 @@ impl EngineJob for IndexBuild {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
         let work = &self.work;
-        let (view, catalog) = open.newest()?;
-        let view = view.until(&open.signal);
-        let vectors = ordered(&open.live).live(work.vector);
+        let CommittedState { view, catalog } = open.last_committed_state()?;
+        let view = view.until(&open.maintenance_signal);
+        let vectors = ordered(&open.vector_totals).live(work.vector);
         let base = view.commit();
         let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
         let scoped = || {
             let _stack = open.quota.lease(STACK, "background work")?;
             system::prepare_index(STACK as usize, || {
-                open.signal.notice.enter(true);
+                open.maintenance_signal.notice.enter(true);
                 prepare()
             })
         };
         // A step too large for the half leaves the program the second stack.
-        let whole = open.signal.notice.whole.load(SeqCst);
+        let whole = open.maintenance_signal.notice.whole.load(SeqCst);
         // Give back the second stack before trying the same step on the run's own stack.
         let prepared = match (!whole).then(scoped) {
             None
@@ -137,7 +137,7 @@ impl EngineJob for IndexBuild {
                     requested_bytes, ..
                 },
             ) => {
-                let mut staged = open.turn_for_job()?.begin()?;
+                let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
                 let s = staged.work();
                 vector::stage_refusal(work, requested_bytes, s.changes, s.catalog, step.memory)?;
                 staged.commit(Bookkeeping)?;
@@ -159,7 +159,7 @@ fn record_disk_wait(
     held: &mut crate::memory::Lease,
     e: &Error,
 ) -> Result<()> {
-    let (view, catalog) = open.newest()?;
+    let CommittedState { view, catalog } = open.last_committed_state()?;
     if view.commit() == base
         && let Some(at) = vector::stamp(
             &view,

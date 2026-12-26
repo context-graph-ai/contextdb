@@ -58,7 +58,7 @@ pub(super) fn declare(
     quota: &Quota,
 ) -> Result<Declared> {
     let mut declared = Declared::from(catalog.next(quota)?);
-    let Some(name) = super::subject(plan) else {
+    let Some(name) = super::changed_table(plan) else {
         return Ok(declared);
     };
     let if_exists = matches!(plan, Plan::DropTable(d) if d.if_exists)
@@ -425,7 +425,7 @@ fn altered(
 
 /// A DROP INDEX that names no table, resolved once against `catalog`: carried as the drop of the
 /// one table's index of that name, and with no table when none has one under IF EXISTS.
-pub(crate) fn named(plan: &mut Plan, catalog: &Catalog) -> Result<()> {
+pub(crate) fn fill_in_table_of_drop_index(plan: &mut Plan, catalog: &Catalog) -> Result<()> {
     if let Plan::DropIndex(drop @ sql::ast::DropIndex { table: None, .. }) = plan {
         let mut tables = catalog.tables();
         tables.retain(|t| t.meta.indexes.iter().any(|i| made(i, &drop.name)));

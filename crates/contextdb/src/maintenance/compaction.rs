@@ -1,6 +1,7 @@
 //! Give free space back to disk, one step without waiting for readers.
 use super::jobs::*;
 use crate::{
+    commit::CommittedState,
     settings::{CompactionInterval, CompactionStart, CompactionStop, Setting},
     store::Read,
     system::{locked, ordered},
@@ -44,7 +45,7 @@ impl EngineJob for Compaction {
         if matches!(next, JobState::Done)
             && !asked
             && let Some(at) = *locked(&state.last_sweep)
-            && let Ok((view, _)) = open.newest()
+            && let Ok(CommittedState { view, .. }) = open.last_committed_state()
             && let Ok(interval) = view.setting(CompactionInterval as usize)
         {
             let delay = interval.number().unwrap_or(CompactionInterval.default());
@@ -61,13 +62,13 @@ impl EngineJob for Compaction {
 /// Takes one step of the pass. `Done` says that the pass rests until its interval is over.
 fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (open, state) = (step.store, step.state);
-    let (view, _) = open.newest()?;
+    let view = open.last_committed_state()?.view;
     let settings = view.settings()?;
     let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);
     let now = open.clock.monotonic();
-    let held = open.turn_for_job()?;
+    let guard = open.acquire_commit_lock_for_job()?;
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.
@@ -75,7 +76,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let left = (disk.limit.bytes()).map(|limit| limit.saturating_sub(disk.used_bytes));
     let forced = asked || left.is_some_and(|left| left < 4096);
     // With no disk limit a refused step met only the tidy-up's own rule that it never lengthens
-    // the file, which is no disk refusal and owes no smaller move.
+    // the file, which is no disk refusal and asks for no smaller move.
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
     let refused = |readers: bool| match readers {
         true => JobState::Waits(vec![WaitsFor::Readers]),
@@ -135,7 +136,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     });
     // The newest view is read again, so it holds no page the step let go.
     let commit = {
-        let mut newest = ordered(&open.newest);
+        let mut newest = ordered(&open.last_committed_state);
         newest.view = None;
         newest.commit
     };
@@ -156,7 +157,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
                     return Ok(JobState::MoreToDo);
                 }
                 RefusalAction::Stop { terminal } => {
-                    drop(held);
+                    drop(guard);
                     let terminal = terminal || k == u32::MAX;
                     open.store
                         .remember(|refused| refused.retry = (mark, k.saturating_add(1), terminal));
@@ -184,9 +185,9 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             }
         }
     }
-    // Asked before the turn is given back: the next write's own snapshot is no reader.
+    // Asked before the lock is given back: the next write's own snapshot is no reader.
     let readers = open.store.readers_hold()?;
-    drop(held);
+    drop(guard);
     open.store
         .remember(|refused| refused.retry = Default::default());
     if packed.moved > 0 {

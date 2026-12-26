@@ -73,7 +73,7 @@ fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
         (Some(0), Some(0))
     );
     let metrics = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((metrics.entries_examined, metrics.queued), (0, 0));
+    assert_eq!((metrics.entries_examined, metrics.waiting), (0, 0));
     assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
     // The routed table beside it saves its row and delivers it.
     run(&db, "INSERT INTO queued VALUES (1, 'x')");
@@ -292,12 +292,12 @@ fn a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_
     // The pass read none of the paused sink's backlog, and the active sink's own three alone.
     let paused = db.sink_metrics("paused").unwrap();
     assert_eq!(
-        (paused.entries_examined, paused.queued, paused.delivered),
+        (paused.entries_examined, paused.waiting, paused.delivered),
         (0, 10_000, 0)
     );
     let sent = db.sink_metrics("active").unwrap();
     assert_eq!(
-        (sent.entries_examined, sent.queued, sent.delivered),
+        (sent.entries_examined, sent.waiting, sent.delivered),
         (3, 0, 3)
     );
     assert_eq!(sink_row(&db, "paused")["waiting"], Value::Int64(10_000));
@@ -495,7 +495,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(shown["last_failure"], text("function failed"));
     let metrics = db.sink_metrics("runner").unwrap();
     assert_eq!(metrics.blocked_on_event, Some(pending));
-    assert_eq!(metrics.queued, 1);
+    assert_eq!(metrics.waiting, 1);
     assert_eq!(metrics.missed_deliveries, 0);
     assert_eq!(metrics.delivered, 1);
     assert_eq!(metrics.retried, 0);
@@ -506,7 +506,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     let metrics = db.sink_metrics("runner").unwrap();
     assert_eq!(metrics.blocked_on_event, None);
-    assert_eq!(metrics.queued, 0);
+    assert_eq!(metrics.waiting, 0);
     assert_eq!(metrics.missed_deliveries, 1);
     assert_eq!(metrics.delivered, 1);
     assert_eq!(metrics.retried, 1);
@@ -1118,7 +1118,7 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
     }
     // Route `a` inserts row 1; route `z` repeats it and is refused, so it stays pending.
     db.finish_background_work().unwrap();
-    assert_eq!(db.sink_metrics(name).unwrap().queued, 1);
+    assert_eq!(db.sink_metrics(name).unwrap().waiting, 1);
     let replaced = "CREATE OR REPLACE FUNCTION f AS 'INSERT INTO done (id) VALUES ($t.id + 100)'";
     run(&db, replaced);
     assert_eq!(int(&db, "SELECT COUNT(*) FROM done"), 1);
@@ -1139,7 +1139,7 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
         drop(db);
         let db = open(&copy);
         let done = int(&db, "SELECT COUNT(*) FROM done");
-        let waiting = db.sink_metrics(name).unwrap().queued;
+        let waiting = db.sink_metrics(name).unwrap().waiting;
         close(db);
         match cycle {
             Err(Error::MemoryLimitExceeded { .. }) => {

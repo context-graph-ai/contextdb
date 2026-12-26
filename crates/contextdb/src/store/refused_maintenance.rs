@@ -1,6 +1,6 @@
 //! The file `refused_maintenance` in the store's folder: the clean-up work that the disk limit
 //! refused, so that it is tried again. The commit that was refused cannot hold it. Only the writer
-//! writes the file, by replacing it whole; any process reads it. Each entry names the committed
+//! writes the file, under the commit lock, by replacing it whole; any process reads it. Each entry names the committed
 //! state it was decided at and counts only while that state holds, so a missing or damaged file says
 //! nothing, never something wrong.
 
@@ -16,7 +16,7 @@ use crate::system::{self, Folder, Opening};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RefusedMaintenance {
     /// The release mark the retry was chosen under, the next candidate's ordinal, and whether
-    /// the refused attempt had chosen nothing, so no smaller move is owed.
+    /// the refused attempt had chosen nothing, so no smaller move is to be tried.
     pub retry: ((u64, u64), u32, bool),
     /// Partitions whose seal or build step was refused for room, by column and number, with the
     /// stamp of the partition's committed state then, and whether the disk was full rather than

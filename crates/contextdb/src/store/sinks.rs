@@ -1,4 +1,4 @@
-//! How far each sink has got in the saved events, and the deliveries it is still owed.
+//! How far each sink has got in the saved events, and the deliveries still waiting for it.
 //! A sink stands at one event and route until delivery finishes. A pending record keeps
 //! its attempts, or marks another route of the same event skipped by the administrator.
 //!
@@ -57,7 +57,7 @@ pub(crate) struct SinkPosition {
     pub(crate) waiting: u64,
     /// The saved event bill of each delivery counted in `waiting`.
     pub(crate) waiting_bytes: u64,
-    /// Deliveries the sink lost while they were still owed.
+    /// Deliveries the sink lost while they still waited.
     pub(crate) missed_deliveries: u64,
     pub(crate) last_delivered_at_ms: Option<i64>,
     /// The mark just past the latest delivery the sink lost to retention or overflow.
@@ -153,7 +153,7 @@ impl SinkPosition {
         Some(())
     }
 
-    /// Settles one owed delivery. A count that would fall below zero is damage.
+    /// Settles one waiting delivery. A count that would fall below zero is damage.
     pub(crate) fn settle(&mut self, bytes: u64) -> Option<()> {
         let waiting = self.waiting.checked_sub(1)?;
         let waiting_bytes = self.waiting_bytes.checked_sub(bytes)?;
@@ -161,7 +161,7 @@ impl SinkPosition {
         Some(())
     }
 
-    /// Settles one owed delivery that the sink never got.
+    /// Settles one waiting delivery that the sink never got.
     pub(crate) fn settle_missed(&mut self, bytes: u64) -> Option<()> {
         self.settle(bytes)?;
         self.missed()

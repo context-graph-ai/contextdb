@@ -44,7 +44,7 @@ impl ExpiredRows {
     fn batch(&self, step: &mut StepContext<'_>, scan: &mut Scan, limit: u64) -> Result<JobState> {
         let open = step.store;
         let now = system::now_millis(&*open.clock);
-        let mut staged = open.turn_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
         let catalog = staged.catalog.clone();
         let Some(table) = catalog
             .tables()
@@ -88,7 +88,7 @@ impl ExpiredRows {
             keys.sort();
             let work = query::Work::engine(open.closing());
             let s = staged.work();
-            let (done, deferred) = stage::expire_keys(
+            let (done, deferred) = stage::delete_expired_rows(
                 &table.name,
                 &keys,
                 work.gateway(s.catalog),

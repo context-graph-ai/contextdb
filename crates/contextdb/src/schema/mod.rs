@@ -32,10 +32,10 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
 
-pub(crate) use self::alter::{Declared, named};
+pub(crate) use self::alter::{Declared, fill_in_table_of_drop_index};
 pub(crate) use self::define::{
-    Precedence, Step, declare, declared_object, precedence, stage_index_metadata, standing, step,
-    subject,
+    Precedence, Standing, catalog_with_index, changed_table, declare, declared_object, precedence,
+    standing,
 };
 pub(crate) use self::dependencies::{
     check_declared, check_dependencies, check_statement_dependencies,
@@ -47,8 +47,8 @@ use crate::sql::ast::{NamedDeclaration, OnConflict};
 use crate::sql::plan::{CreateTablePlan, InsertPlan};
 use crate::sql::{self, Expr, Plan};
 use crate::store::{
-    Cell, ChangeSet, Entry, EntryShape, IndexId, OWED, Read, Record, Row, SCHEDULE, TableId,
-    VectorId, View,
+    Cell, ChangeSet, DROPPED_RANGE, Entry, EntryShape, IndexId, Read, Record, Row, SCHEDULE,
+    TableId, VectorId, View,
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
@@ -270,7 +270,7 @@ impl Table {
             .meta
             .indexes
             .iter()
-            .filter(|index| rules::is_rule(index))
+            .filter(|index| rules::is_key_or_unique(index))
         {
             let at = index.columns.iter().map(|(name, _)| self.column(name));
             let declared = at.collect::<Result<Vec<_>>>()?;
@@ -666,9 +666,9 @@ impl Catalog {
                 Ok(true)
             },
         )?;
-        // A number an owed range names is not given again while it owes.
+        // A number a dropped range names is not given again while its mark is there.
         for (source, n) in catalog.numbers.iter_mut().enumerate() {
-            let range = [source as u8, source as u8 + 1].map(|at| [OWED, at]);
+            let range = [source as u8, source as u8 + 1].map(|at| [DROPPED_RANGE, at]);
             view.runtime_records(
                 (Included(&range[0][..]), Excluded(&range[1][..])),
                 &mut |key, _| {
@@ -826,7 +826,7 @@ impl Catalog {
         now: u32,
         quota: &Quota,
     ) -> Result<()> {
-        for name in plans.filter_map(subject) {
+        for name in plans.filter_map(changed_table) {
             let stamped = |t: &&Table| t.meta.retain.is_some() && t.rules.retain_since.is_none();
             let Some(mut table) = self.table(name).filter(stamped).cloned() else {
                 continue;
@@ -873,7 +873,7 @@ impl Catalog {
     /// A table's declaration as `.schema` prints it, or `TableNotFound`.
     /// The text, run again, declares the same table.
     pub(crate) fn declaration(&self, name: &str, quota: &Quota) -> Result<Owned<String>> {
-        let name = crate::sql::identifier(name);
+        let name = crate::sql::truncate_identifier(name);
         let table = self.require_table(name)?;
         let mut held = quota.lease(SCHEMA * u64::from(table.stored), "rendering a declaration")?;
         let text = render::declaration(table);
@@ -892,7 +892,7 @@ impl Catalog {
 
     /// [`Self::table_meta`] as an answer charged to `quota`, which holds twice the table's heap.
     pub(crate) fn meta_answer(&self, name: &str, quota: &Quota) -> Result<Owned<TableMeta>> {
-        let name = crate::sql::identifier(name);
+        let name = crate::sql::truncate_identifier(name);
         let heap = self.table(name).map_or(0, |t| t.heap);
         let held = quota.lease(2 * heap, "table metadata answer")?;
         Ok(Owned::charged(self.table_meta(name)?, held))

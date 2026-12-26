@@ -12,7 +12,7 @@ impl EngineJob for FreePageRecovery {
             let Some(before) = open.store.recovery_state()?.finding else {
                 return Ok(JobState::Done);
             };
-            let _held = open.turn_for_job()?;
+            let _held = open.acquire_commit_lock_for_job()?;
             let left = open.store.recovery_step(4096)?;
             Ok(step.go_on(Saved::Yes, before.saturating_sub(left)))
         };

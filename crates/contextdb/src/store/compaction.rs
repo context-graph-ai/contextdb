@@ -81,8 +81,8 @@ impl Store {
         readers_hold(self.data()).map_err(|e| failure::failed(&self.held.folder, "readers_hold", e))
     }
 
-    /// With no disk limit, a commit of nothing under the turn, so a later transaction takes the
-    /// pages the last commit freed; the commit number stays.
+    /// With no disk limit, a commit of nothing under the commit lock, so a later transaction
+    /// takes the pages the last commit freed; the commit number stays.
     pub(crate) fn commit_to_reclaim_freed_pages(&self) -> Result<()> {
         self.refresh_data_size_limit();
         let release = super::write::release_freed(self.data());

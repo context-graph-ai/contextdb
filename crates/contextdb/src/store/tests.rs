@@ -1019,7 +1019,11 @@ fn a_batch_with_no_allowance_left_keeps_the_mark_of_the_slices_it_reaches() {
     let cursor = [&[0; 11][..], &[1], &[0xFF; 9]].concat();
     let verify = || crate::Database::open(&folder)?.verify().map(drop);
     for (what, key, value) in [
-        ("missing owed record kind", vec![super::OWED], vec![0; 8]),
+        (
+            "missing owed record kind",
+            vec![super::DROPPED_RANGE],
+            vec![0; 8],
+        ),
         ("reserved vector ID", mark(VECTOR, &[0xFF; 4]), vec![0; 8]),
         ("reversed slice range", slice_mark(1), vec![0; 8]),
         ("slice end out of range", slice_mark(0), vec![255; 8]),

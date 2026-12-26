@@ -3,14 +3,14 @@ use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{SyncSender, TrySendError};
 
-thread_local! { static HOST: RefCell<Vec<*const OpenStore>> = const { RefCell::new(Vec::new()) }; }
-pub(crate) fn active(open: &OpenStore) -> bool {
-    HOST.with(|held| held.borrow().contains(&(open as *const OpenStore)))
+thread_local! { static IN_PLUG_IN_CALL: RefCell<Vec<*const OpenStore>> = const { RefCell::new(Vec::new()) }; }
+pub(crate) fn is_in_plug_in_call(open: &OpenStore) -> bool {
+    IN_PLUG_IN_CALL.with(|held| held.borrow().contains(&(open as *const OpenStore)))
 }
-struct Host;
-impl Drop for Host {
+struct PlugInCall;
+impl Drop for PlugInCall {
     fn drop(&mut self) {
-        HOST.with(|held| {
+        IN_PLUG_IN_CALL.with(|held| {
             held.borrow_mut().pop();
         });
     }
@@ -29,24 +29,24 @@ pub(crate) enum Sent {
 }
 pub(crate) type Subscribers = (Vec<(Sent, Lease)>, u64, u64);
 impl OpenStore {
-    pub(crate) fn host<T>(&self, call: impl FnOnce(&dyn DatabasePlugin) -> T) -> T {
+    pub(crate) fn call_plug_in<T>(&self, call: impl FnOnce(&dyn DatabasePlugin) -> T) -> T {
         if self.plugin.is_none() {
             return call(&CorePlugin);
         }
-        HOST.with(|held| held.borrow_mut().push(self as *const OpenStore));
-        let _host = Host;
+        IN_PLUG_IN_CALL.with(|held| held.borrow_mut().push(self as *const OpenStore));
+        let _call = PlugInCall;
         let _locks = crate::memory::OuterLocks::take();
         call(self.plugin())
     }
     pub(crate) fn plugin(&self) -> &dyn DatabasePlugin {
         self.plugin.as_deref().unwrap_or(&CorePlugin)
     }
-    pub(crate) fn failed(&self, changes: &ChangeSet, source: CommitSource, error: &Error) {
+    pub(super) fn tell_plug_in_commit_failed(&self, staged: &Staged, error: &Error) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.host(|plugin| plugin.commit_failed(changes, source, error))
+            self.call_plug_in(|plugin| plugin.commit_failed(&staged.changes, staged.source, error))
         }));
     }
-    pub(crate) fn observed(
+    pub(crate) fn run_with_query_hooks(
         &self,
         sql: &str,
         run: impl FnOnce() -> Result<QueryResult>,
@@ -56,7 +56,7 @@ impl OpenStore {
         };
         let start = self.clock.monotonic();
         let result = self
-            .host(|plugin| plugin.on_query(sql))
+            .call_plug_in(|plugin| plugin.on_query(sql))
             .and_then(|()| run());
         let duration = self.clock.monotonic().saturating_sub(start);
         let outcome = match &result {
@@ -68,13 +68,29 @@ impl OpenStore {
             },
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.host(|plugin| plugin.post_query(sql, duration, &outcome))
+            self.call_plug_in(|plugin| plugin.post_query(sql, duration, &outcome))
         }));
         result
     }
-    pub(super) fn confirmed(&self, read: Option<&Staged>, event: CommitEvent) {
+    pub(super) fn ask_plug_in_about_declaration(&self, sql: &str) -> Result<()> {
+        self.call_plug_in(|plugin| plugin.on_ddl(sql))
+    }
+
+    pub(super) fn ask_plug_in_about_commit(&self, staged: &Staged) -> Result<()> {
+        self.call_plug_in(|plugin| plugin.before_commit(&staged.changes, staged.source))
+    }
+
+    /// Counts a refused write under the principal a successful commit would record.
+    pub(crate) fn note_denial(&self, reader: &query::Reader, error: &Error) {
+        let principal = CommitKind::User.principal(reader);
+        self.access_denials.note(&self.quota, principal, error);
+        self.maintenance_signal.name(REFUSED);
+    }
+
+    /// Tells the plug-in, then the subscribers, of a saved commit.
+    pub(super) fn announce_commit(&self, read: Option<&Staged>, event: CommitEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            read.map(|s| self.host(|plugin| plugin.after_commit(&s.changes, s.source)))
+            read.map(|s| self.call_plug_in(|plugin| plugin.after_commit(&s.changes, s.source)))
         }));
         let (subscribers, sent, dropped) = &mut *ordered(&self.subscribers);
         fn keep<T>(
@@ -90,5 +106,47 @@ impl OpenStore {
             Sent::Full(tx) => keep(tx.try_send(event.clone()), sent, dropped),
             Sent::Scoped(tx) => keep(tx.try_send(event.commit), sent, dropped),
         });
+    }
+
+    /// Names the jobs this commit can unblock, and records the sinks and tables involved.
+    pub(super) fn jobs_to_wake(&self, staged: &mut Staged, vectors: bool, delivery: bool) -> u32 {
+        let mut wake = 0;
+        if !staged.declared.is_empty() || staged.kind == Staging::Schema {
+            wake = u32::MAX;
+        }
+        let changes = &mut staged.changes;
+        if changes.versions_dropped {
+            wake |= DROPPED;
+        }
+        if staged.erasing == Erasure::Purge
+            || changes.reclaim.is_some()
+            || changes
+                .changed_tables()
+                .any(|t| t.ops.may_include(crate::types::RowOperation::Delete))
+        {
+            wake |= FREED;
+        }
+        if !changes.expiry.is_empty() {
+            let mut due = locked(&self.expiry);
+            for (id, at) in std::mem::take(&mut changes.expiry) {
+                let earliest = due.entry(id).or_insert(at);
+                *earliest = (*earliest).min(at);
+            }
+            wake |= EXPIRY;
+        }
+        if vectors {
+            wake |= VECTORS;
+        }
+        if delivery {
+            locked(&self.routed).events.append(&mut changes.routed);
+            wake |= ROUTED;
+        }
+        if !changes.released.events.is_empty() || changes.retention_changed {
+            wake |= ROOM | RETIRE;
+        }
+        if changes.more_retention.is_some() {
+            wake |= RETIRE;
+        }
+        wake
     }
 }

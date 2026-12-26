@@ -39,7 +39,7 @@ impl RowRead {
             let at = table.column(column)?;
             let value = match read(at, column, held)? {
                 Some(value) => value,
-                None => table.default_value(at, held)?,
+                None => table.value_for_missing_cell(at, held)?,
             };
             params.insert(param_name(of, column), value);
         }
@@ -48,7 +48,7 @@ impl RowRead {
 }
 
 impl Table {
-    pub(crate) fn default_value(&self, at: usize, held: &mut Lease) -> Result<Value> {
+    pub(crate) fn value_for_missing_cell(&self, at: usize, held: &mut Lease) -> Result<Value> {
         let default = &self.missing[at];
         held.grow(crate::types::heap_bytes(default))?;
         Ok(default.clone())

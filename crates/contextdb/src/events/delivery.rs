@@ -299,8 +299,8 @@ impl Deliveries {
         Ok((generation, replaced))
     }
 
-    /// Disconnects the sink's code if it is still the connection of `generation`; what it is
-    /// owed stays in the store. The code is let go with no lock held. Answers whether it was.
+    /// Disconnects the sink's code if it is still the connection of `generation`; what waits for
+    /// it stays in the store. The code is let go with no lock held. Answers whether it was.
     pub(crate) fn disconnect(&self, name: &str, generation: u64) -> bool {
         let mut callbacks = ordered(&self.callbacks);
         let current = callbacks
@@ -312,10 +312,10 @@ impl Deliveries {
         current
     }
 
-    /// Forgets a dropped sink after publication and under the writer's turn. Registration
+    /// Forgets a dropped sink after publication and under the commit lock. Registration
     /// reads the published catalog under the callback lock, so a registration for this name
     /// still belongs to the dropped sink across policy replacements. Redeclaration needs
-    /// the writer's turn.
+    /// the commit lock.
     /// Returns the removed code for the caller to let go once it holds no lock.
     pub(crate) fn forget(&self, name: &str) -> Option<Arc<ConnectedSink>> {
         let removed = ordered(&self.callbacks).remove(name);
@@ -377,15 +377,16 @@ impl Deliveries {
         }
     }
 
-    /// The sink's metrics: this open's counters, and what the store says it is owed.
+    /// The sink's metrics: this open's counters, and what the store says waits for it.
     pub(crate) fn metrics(&self, quota: &Quota, view: &View, sink: &str) -> Result<SinkMetrics> {
         let mut key = quota.lease(0, "sink metrics")?;
         self.sink_metrics(view, sink, true, &mut key)
     }
 
     /// The sink's metrics: with `live`, this open's counters, and otherwise none; and what the
-    /// store says it is owed: `queued` is its `waiting`, and `uncertain` is at least its pending
-    /// deliveries that may have acted. The key its position is read under is charged to `key`.
+    /// store says waits for it: `waiting` is the count of its position, and `uncertain` is at
+    /// least its pending deliveries that may have acted. The key its position is read under is
+    /// charged to `key`.
     fn sink_metrics(
         &self,
         view: &View,
@@ -404,7 +405,7 @@ impl Deliveries {
             }
         }
         let position = view.sink_position(sink, key)?;
-        metrics.queued = position.map_or(0, |position| position.waiting);
+        metrics.waiting = position.map_or(0, |position| position.waiting);
         metrics.waiting_bytes = position.map_or(0, |position| position.waiting_bytes);
         metrics.missed_deliveries = position.map_or(0, |position| position.missed_deliveries);
         metrics.missed_before = position.and_then(|position| position.missed_before);
@@ -493,6 +494,15 @@ impl Deliveries {
             }
         }
         Ok(crate::Owned::charged(status, held))
+    }
+
+    /// Refuses a statement that runs alone when a sink's own code asks for it.
+    pub(crate) fn check_not_in_sink_call(&self, statement: &str) -> Result<()> {
+        if self.in_sink_call() {
+            let statement = statement.to_owned();
+            return Err(Error::StatementInSink { statement });
+        }
+        Ok(())
     }
 
     pub(crate) fn in_sink_call(&self) -> bool {

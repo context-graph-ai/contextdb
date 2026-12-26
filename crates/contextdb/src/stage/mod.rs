@@ -23,7 +23,7 @@ mod rules;
 #[cfg(test)]
 mod tests;
 pub(crate) use self::commit::{
-    check_at_commit, check_provenance, parent, stage_retention, written,
+    check_rows_against_others, check_rows_unchanged_since, parent, put_expiry_entries, written,
 };
 pub(crate) use self::counts::fill_kept_count;
 
@@ -204,7 +204,7 @@ pub(crate) fn fill_index(
     })
 }
 
-pub(crate) fn expire_keys(
+pub(crate) fn delete_expired_rows(
     name: &str,
     keys: &[Key],
     gateway: Gateway<'_>,
@@ -743,7 +743,7 @@ impl<'a> Rules<'a> {
             self.remove(changes, Some(partitions), visible, &key, cells)?;
             if parent
                 && let Err(err) =
-                    check_at_commit(changes, given.gateway, None, given.quota, |each| {
+                    check_rows_against_others(changes, given.gateway, None, given.quota, |each| {
                         each((table.id, &key, None, false))
                     })
             {

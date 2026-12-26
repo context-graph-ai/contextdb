@@ -13,20 +13,20 @@ pub use delivery::SinkResponse;
 pub(crate) use delivery::{CallOut, Calls, ConnectedSink, Deliveries, SinkAnswer, SinkMovement};
 pub(crate) use denied::AccessDenials;
 pub(crate) use erase::{erase_gone, erase_table, erase_taken};
-pub(crate) use notes::{RanDeclaration, save_statements, save_summary};
-pub(crate) use rows::{primary_key, save_job_event, save_purges, save_rows};
+pub(crate) use notes::{RanDeclaration, save_statements, stage_commit_summary};
+pub(crate) use rows::{primary_key, save_job_event, save_purges, stage_row_events};
 pub(crate) use select::triggers_on;
 pub use summary::CommitEvent;
 pub(crate) use summary::summary;
 
-/// Delivery counters for this open, with what the sink is owed read from the committed store.
+/// Delivery counters for this open, with what waits for the sink read from the committed store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct SinkMetrics {
     pub delivered: u64,
-    /// The deliveries the sink is still owed, one for each saved event and route: its
-    /// `waiting`, which `SHOW SINKS` prints too.
-    pub queued: u64,
+    /// The deliveries still waiting for the sink, one for each saved event and route: its
+    /// `waiting` in `SHOW SINKS`.
+    pub waiting: u64,
     /// Bytes retained for waiting deliveries.
     pub waiting_bytes: u64,
     /// Deliveries removed before they could be delivered.
@@ -42,8 +42,8 @@ pub struct SinkMetrics {
     /// Like [`crate::QueryResult::rows_examined`], this counts work in memory. It resets when
     /// [`crate::Database::seek_sink`] succeeds and when the store reopens.
     pub entries_examined: u64,
-    pub window_refusals: u64,
-    pub window_refused: bool,
+    pub memory_refusals: u64,
+    pub memory_refused: bool,
 }
 /// A name a route can use and the row change or tick it selects.
 #[derive(Debug, Clone, serde::Serialize)]

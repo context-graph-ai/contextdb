@@ -6,7 +6,7 @@ impl EngineJob for SqlSink {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
         let name = &self.name;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let Some((_, decl)) = catalog.sink(name) else {
             return Ok(JobState::Done);
         };
@@ -28,7 +28,7 @@ impl EngineJob for SqlSink {
         let now = system::now_millis(&*open.clock);
         let (_, previous) = choose::commit_header(&view, event, step.memory)?;
         let cause = cause(event, previous);
-        let generation = open.cancels(0);
+        let generation = open.cancels_so_far();
         let mut reads_live = false;
         let mut params = bind(
             (&view, &catalog),
@@ -37,9 +37,8 @@ impl EngineJob for SqlSink {
             step.memory,
             &mut reads_live,
         );
-        let mut staged = open
-            .turn_for_job()?
-            .stage_plan(&function.plan, &Reader::admin())?;
+        let guard = open.acquire_commit_lock_for_job()?;
+        let mut staged = begin_statement(guard, &function.plan, &Reader::admin())?;
         let changes = staged.work().changes;
         let Some(mut position) = current(changes, &snapshot, name, place)? else {
             return Ok(step.go_on(Saved::Overtaken, 0));
@@ -67,8 +66,8 @@ impl EngineJob for SqlSink {
             };
             let text = function.declared.text.as_str();
             let parsing = crate::sql::charge(text, &staged.quota)?;
-            open.observed(text, || {
-                staged.run(&function.plan, (text, parsing, None), &params, generation)
+            open.run_with_query_hooks(text, || {
+                staged.run_without_undo(&function.plan, (text, parsing, None), &params, generation)
             })?;
             delivered = true;
             first.done(
@@ -84,9 +83,7 @@ impl EngineJob for SqlSink {
         } else {
             Bookkeeping
         };
-        let committed = staged
-            .finish_staging(attempt)
-            .and_then(|(stage, ())| stage.commit_delivery(kind));
+        let committed = staged.commit_or_roll_back(attempt, kind);
         let retried = || {
             if first.pending.is_some_and(PendingDelivery::failed) {
                 open.deliveries
@@ -103,7 +100,7 @@ impl EngineJob for SqlSink {
         // Time the retry from the refusal, even when saving it waits for another writer.
         let interval = open.interval.load(std::sync::atomic::Ordering::Relaxed);
         let retry = (open.clock.monotonic()).saturating_add(Duration::from_millis(interval));
-        let mut staged = open.turn_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
         let work = staged.work();
         if let Some(mut at) = current(work.changes, &snapshot, name, place)? {
             let state = first.fail(work.changes, &mut at, decl.suspend_after_failures, failure)?;

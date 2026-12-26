@@ -12,11 +12,10 @@ use std::thread::ThreadId;
 use super::{OpenStore, Staged};
 use crate::events::triggers_on;
 use crate::memory::{Lease, Quota};
-use crate::query::{QueryResult, Reader};
+use crate::query::Reader;
 use crate::schema::{Catalog, Function, Table};
 use crate::settings::{CascadeDepthLimit, Setting};
-use crate::sql::Plan;
-use crate::sql::ast::NamedDeclaration;
+use crate::sql::{Plan, ast::NamedDeclaration};
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
 use crate::system::{locked, ordered};
 use crate::types::{
@@ -80,7 +79,7 @@ impl Triggers {
 
     /// Checks the Rust code needed to declare a trigger or callback schedule.
     /// SQL triggers and event schedules require no registration.
-    pub(crate) fn require_callback(&self, declared: &NamedDeclaration) -> Result<()> {
+    pub(super) fn require_callback(&self, declared: &NamedDeclaration) -> Result<()> {
         match declared {
             NamedDeclaration::Trigger(trigger) if trigger.trigger_type == TriggerType::Callback => {
                 self.trigger_callback(&trigger.name).map(|_| ())
@@ -97,11 +96,12 @@ impl Triggers {
         }
     }
 
-    /// Refuses a write to `table`, as the statement is admitted, while one of its triggers
+    /// Refuses a write to a table, as the statement is admitted, while one of its triggers
     /// that run Rust code has no code in this open. A trigger that runs a function needs no
     /// code given at open and is not asked.
-    pub(crate) fn admit(&self, catalog: &Catalog, table: &str) -> Result<()> {
-        let Some(table) = catalog.table(table) else {
+    pub(crate) fn admit(&self, catalog: &Catalog, plan: &Plan) -> Result<()> {
+        let written = plan.written_table().filter(|_| self.without_code);
+        let Some(table) = written.and_then(|name| catalog.table(name)) else {
             return Ok(());
         };
         catalog
@@ -113,7 +113,7 @@ impl Triggers {
         matches!(&*locked(&self.firing), Some((on, ..)) if *on == std::thread::current().id())
     }
 
-    pub(crate) fn firing_elsewhere(&self) -> Option<String> {
+    pub(super) fn firing_elsewhere(&self) -> Option<String> {
         let here = std::thread::current().id();
         let on = locked(&self.firing).clone();
         on.filter(|on| on.0 != here).map(|on| on.1)
@@ -147,8 +147,8 @@ impl Triggers {
 
 /// Whether this thread runs code of `open`'s store: a trigger, a schedule, a plug-in hook or
 /// delivery code.
-pub(crate) fn running_here(open: &OpenStore) -> bool {
-    open.triggers.firing_here() || super::active(open) || open.deliveries.in_sink_call()
+pub(crate) fn is_in_callback(open: &OpenStore) -> bool {
+    open.triggers.firing_here() || super::is_in_plug_in_call(open) || open.deliveries.in_sink_call()
 }
 
 /// What trigger and schedule code is handed while it runs: the transaction of the save that
@@ -172,17 +172,17 @@ pub struct InSave<'s> {
     gate: &'s super::Gate,
     /// The count of cancels when the save that fires the code began; `None` for a schedule.
     begun: Option<u64>,
-    staged: &'s RefCell<Staged>,
-    reader: &'s Reader,
+    pub(super) staged: &'s RefCell<&'s mut Staged>,
+    pub(super) reader: &'s Reader,
     _here: PhantomData<*const ()>,
 }
 
 pub(crate) enum ScheduleAnswer {
-    Wrote(Box<super::Draft>),
+    Wrote(Box<super::OpenTransaction>),
     Failed(Error),
     Panicked(String),
 }
-impl super::Draft {
+impl super::OpenTransaction {
     pub(crate) fn schedule(
         self,
         gate: Arc<super::Gate>,
@@ -191,7 +191,7 @@ impl super::Draft {
     ) -> ScheduleAnswer {
         let mut rows = self.staged;
         rows.kind = super::Staging::Rows;
-        let staged = RefCell::new(rows);
+        let staged = RefCell::new(&mut rows);
         let save = InSave {
             gate: &gate,
             begun: None,
@@ -200,9 +200,9 @@ impl super::Draft {
             _here: PhantomData,
         };
         match catch_unwind(AssertUnwindSafe(|| code(&save))) {
-            Ok(Ok(())) => ScheduleAnswer::Wrote(Box::new(super::Draft {
-                staged: staged.into_inner(),
-                transaction: None,
+            Ok(Ok(())) => ScheduleAnswer::Wrote(Box::new(super::OpenTransaction {
+                staged: rows,
+                _counted: None,
                 next: Some(next),
             })),
             Ok(Err(e)) => ScheduleAnswer::Failed(e),
@@ -260,7 +260,7 @@ impl OpenStore {
         let id = found.id;
         let rows = query::batch_for_write(&asked, None, &staged.changes, &self.quota)?;
         let read = staged.changes.rows_read.get();
-        ordered(&self.work).rows_read += read - std::mem::replace(staged.work().counted, read);
+        ordered(&self.work_done).rows_read += read - std::mem::replace(staged.work().counted, read);
         let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
             return Ok(false);
         };
@@ -275,7 +275,7 @@ impl OpenStore {
     }
 }
 impl InSave<'_> {
-    fn store(&self) -> Result<super::Statement<'_>> {
+    pub(super) fn store(&self) -> Result<super::Statement<'_>> {
         let mut held = self.gate.enter(self.begun.is_some())?;
         held.generation = self.begun.unwrap_or(held.generation);
         Ok(held)
@@ -298,52 +298,6 @@ impl InSave<'_> {
             key_value,
             predicates,
         )
-    }
-
-    /// Runs one SQL statement inside the firing transaction, as [`crate::Transaction::execute`]
-    /// runs one. To refuse the save, return an error from the code.
-    ///
-    /// # Errors
-    ///
-    /// The statement's own refusals, and [`crate::Error::CallbackReentry`] for a `SET` or a
-    /// `DROP TRIGGER`.
-    pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let held = self.store()?;
-        let open = &held.open;
-        let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-        let refused = plan
-            .admin_only()
-            .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
-        if let Some(operation) = refused {
-            return Err(Error::CallbackReentry {
-                operation: operation.into(),
-            });
-        }
-        self.run_planned(held, &plan, (sql, parsing, form), params)
-    }
-
-    /// Runs a planned statement inside the firing transaction: the plug-in's `on_query` hears
-    /// it, it is staged, and a refusal rewinds it.
-    fn run_planned(
-        &self,
-        held: super::Statement<'_>,
-        plan: &Plan,
-        (sql, parsing, form): (&str, Lease, Option<Arc<str>>),
-        params: &HashMap<String, Value>,
-    ) -> Result<QueryResult> {
-        let open = &held.open;
-        open.observed(sql, || {
-            let staged = &mut *self.staged.borrow_mut();
-            let mark = staged.changes.mark();
-            let generation = held.generation;
-            let text = (sql, parsing, form);
-            let result = open.run(plan, text, params, staged, self.reader, generation);
-            if result.is_err() {
-                staged.changes.rewind(mark);
-                staged.partitions.forget();
-            }
-            result
-        })
     }
 }
 
@@ -390,17 +344,10 @@ struct Dispatch<'c> {
     through: Option<RowOperation>,
 }
 
-/// A write after host code ran on it. The write comes back even when the code failed, so that
-/// the caller can undo it and let go of its storage transaction.
-pub(crate) struct HostRun {
-    pub(crate) write: Staged,
-    pub(crate) result: Result<()>,
-}
-
 /// Fires every trigger that listens to what `staged` changed.
 ///
 /// When no changed table has a trigger for the kinds of statement that wrote it, the write
-/// comes back at once: no row is read and no memory is taken.
+/// is left as it is: no row is read and no memory is taken.
 ///
 /// A trigger fires once for each table and key, however often the row was staged. A row written
 /// by a trigger's code is looked at after that code returns, one level deeper. A firing beyond
@@ -408,16 +355,16 @@ pub(crate) struct HostRun {
 /// the statement's rows are read one at a time from their notes, as the statement left them,
 /// or, for a DELETE, as the statement found them.
 ///
-/// A trigger that runs a function runs the catalog's plan of it inside the firing transaction,
-/// by the part of `InSave::execute` that runs a planned statement. Only the columns the
-/// statement names are read from the firing row and bound as `$table.column`, each with the
-/// value as the statement left it, or, for a DELETE, as the statement found it. A large value stored outside the row is read only when it is
-/// named. The function's plan is borrowed from the catalog, not copied; its text and the bound
-/// values are charged to the write before the statement runs and let go when it returns. The
-/// statement's answer is thrown away. Its refusal refuses the write with
-/// `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it is.
-/// The rows it wrote fire triggers one level deeper.
-pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
+/// A trigger that runs a function runs the catalog's plan of it inside the firing transaction, by
+/// the part of `InSave::execute` that runs a planned statement. Only the columns the statement
+/// names are read from the firing row and bound as `$table.column`, each with the value as the
+/// statement left it, or, for a DELETE, as the statement found it. A large value stored outside
+/// the row is read only when it is named. The function's plan is borrowed from the catalog, not
+/// copied; its text and the bound values are charged to the write before the statement runs and
+/// let go when it returns. The statement's answer is thrown away. Its refusal refuses the write
+/// with `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it
+/// is. The rows it wrote fire triggers one level deeper.
+pub(super) fn fire(open: &OpenStore, staged: &mut Staged) -> Result<()> {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
     let fires = |op| {
         changes.changed_tables().any(|table| {
@@ -426,10 +373,7 @@ pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
     };
     use RowOperation::{Delete, Insert, Update};
     if staged.erasing == super::Erasure::Purge || ![Insert, Update, Delete].into_iter().any(fires) {
-        return HostRun {
-            write: staged,
-            result: Ok(()),
-        };
+        return Ok(());
     }
     let quota = staged.quota.clone();
     let begun = open.trigger_cancels.load(Relaxed);
@@ -438,7 +382,7 @@ pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
         .filter(|&op| changes.streaming() && fires(op));
     // Row writes cannot change declarations, so dispatch borrows one fixed catalog.
     let catalog = Arc::clone(&staged.catalog);
-    with_bound(open, staged, begun, |save| {
+    run_callback(open, staged, begun, |save| {
         let mut dispatch = Dispatch {
             catalog: &catalog,
             table: None,
@@ -589,7 +533,7 @@ fn fired<'c>(
                 held.grow(column.name.len() as u64 + 128)?;
                 let value = match read(at, &column.name, &mut held)? {
                     Some(value) => value,
-                    None => table.default_value(at, &mut held)?,
+                    None => table.value_for_missing_cell(at, &mut held)?,
                 };
                 row.insert(column.name.clone(), value);
             }
@@ -611,43 +555,37 @@ fn fired<'c>(
 /// Changes the firing marker under the commit lock. The first callback wakes indefinite
 /// waiters so they can apply the rules for waiting behind a callback.
 fn set_firing(open: &OpenStore, name: Option<String>) {
-    let _turn = locked(&open.committing.0);
+    let _turn = locked(&open.commit_lock.0);
     let on = std::thread::current().id();
     let mut firing = locked(&open.triggers.firing);
     let starting = firing.is_none() && name.is_some();
     *firing = name.map(|name| (on, name));
     if starting {
-        open.committing.1.notify_all();
+        open.commit_lock.1.notify_all();
     }
 }
 
 /// Lends the write to `run`, host code, and takes it back when the code returns or panics.
-fn with_bound(
+fn run_callback(
     open: &OpenStore,
-    mut staged: Staged,
+    staged: &mut Staged,
     begun: u64,
     run: impl FnOnce(&InSave<'_>) -> Result<()>,
-) -> HostRun {
+) -> Result<()> {
     // To its callbacks, what was staged before they run is rows, as a statement's rows are.
     if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
         staged.kind = super::Staging::Rows;
     }
-    // A callback's statements are nested even if the firing statement ran alone.
-    staged.alone = false;
     let reader = staged.reader.clone();
     let staged = RefCell::new(staged);
     let _firing = Firing(open);
-    let result = run(&InSave {
+    run(&InSave {
         gate: &open.gate,
         begun: Some(begun),
         staged: &staged,
         reader: &reader,
         _here: PhantomData,
-    });
-    HostRun {
-        write: staged.into_inner(),
-        result,
-    }
+    })
 }
 
 impl<'c> Dispatch<'c> {

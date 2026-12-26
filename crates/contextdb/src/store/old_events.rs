@@ -3,12 +3,12 @@
 //! keeping its id. When a write is refused for room, this works out whether
 //! deleting saved events could make it fit. The events themselves are in `events.rs`.
 //!
-//! A sink is owed an event while its scan of the log has not yet passed the event, or while a
-//! delivery of the event to it is still pending. An event is protected, and so cannot be
-//! deleted, while it is owed to a sink whose declaration keeps its owed events (any sink with a
-//! backlog limit, against the retention limits; only one that refuses writes past that limit,
-//! when a write needs disk room). The summary that records when the event's commit happened
-//! and who made it is protected with it. The code calls a protected event pinned, and a
+//! An event still waits for a sink while the sink's scan of the log has not yet passed the event,
+//! or while a delivery of the event to it is still pending. An event is protected, and so cannot
+//! be deleted, while it waits for a sink whose declaration keeps its waiting events (any sink
+//! with a backlog limit, against the retention limits; only one that refuses writes past that
+//! limit, when a write needs disk room). The summary that records when the event's commit
+//! happened and who made it is protected with it. The code calls a protected event pinned, and a
 //! stretch of protected events within one commit a pinned run.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -65,7 +65,7 @@ pub(crate) enum Earliest {
 }
 
 /// What the scan of the oldest events has learned, kept between writes. The writer takes it
-/// while it holds its turn and puts it back only with progress that was committed.
+/// while it holds the commit lock and puts it back only with progress that was committed.
 #[derive(Default)]
 pub(crate) struct Retention {
     /// Tables that may have saved row events. Unknown after open, until a full walk or
@@ -328,24 +328,24 @@ impl ChangeSet {
         self.deleting_old_events.as_ref().map_or(0, |d| d.count)
     }
 
-    /// Deletes the oldest saved events past the size or age limit, reading at most `keys`
-    /// events in this call, kept ones included. When `holds` answers true for a sink, every
-    /// event that sink is still owed is protected, and so is the summary of that event's commit.
+    /// Deletes the oldest saved events past the size or age limit, reading at most `keys` events
+    /// in this call, kept ones included. When `holds` answers true for a sink, every event that
+    /// still waits for that sink is protected, and so is the summary of that event's commit.
     /// Returns whether any events were deleted.
     ///
     /// It reads `self.base`, the moment the commit's current part sits on, because the count and
     /// the records it walks are that moment's. (`record_write_shortfall` reads `first()`, the
     /// moment the write began, because only events saved before the write can be deleted for it.)
     ///
-    /// It never deletes this commit's own events or events after the last commit given.
-    /// For each event it deletes, a sink still owed it loses its pending record,
-    /// has it taken off `waiting`, and gets `missed_before`, in this same commit. A sink that had
-    /// finished it, or that no route of it names, is left alone. A batch ends early when the
-    /// sinks' records or the keys kept within the range would not fit the memory left.
-    /// The storage library's memory for the deleted keys is charged first. A count too large
-    /// to add this commit's events to, an event that takes more bytes than the count still has,
-    /// a sink owed a delivery that counts nothing waiting, or a record that cannot be read is
-    /// damage, refused as `StoreCorrupted`.
+    /// It never deletes this commit's own events or events after the last commit given. For each
+    /// event it deletes, a sink it still waits for loses its pending record, has it taken off
+    /// `waiting`, and gets `missed_before`, in this same commit. A sink that had finished it, or
+    /// that no route of it names, is left alone. A batch ends early when the sinks' records or
+    /// the keys kept within the range would not fit the memory left. The storage library's memory
+    /// for the deleted keys is charged first. A count too large to add this commit's events to,
+    /// an event that takes more bytes than the count still has, a delivery that waits for a sink
+    /// that counts nothing waiting, or a record that cannot be read is damage, refused as
+    /// `StoreCorrupted`.
     pub(crate) fn stage_old_events_deletion(
         &mut self,
         keep: Ceiling,
@@ -506,7 +506,7 @@ impl ChangeSet {
         Ok(at)
     }
 
-    /// Drops the oldest deliveries `sink` is owed down to `limit` bytes. Pending records
+    /// Drops the oldest deliveries waiting for `sink` down to `limit` bytes. Pending records
     /// precede the sink's next position. Earlier writes in this change set can add either.
     pub(crate) fn drop_oldest_deliveries(&mut self, sink: &str, limit: u64) -> Result<()> {
         let mut sinks = SinkChanges::new(self.reserved.split(0));
@@ -551,10 +551,10 @@ impl ChangeSet {
         sinks.stage(self)
     }
 
-    /// Erases one row event: its values, its slices and its pending deliveries. Sinks still owed
-    /// it settle each delivery and keep their missed mark. `EVENT_BYTES` loses what the erased record
-    /// no longer takes. Deleting old events later in this commit counts the event at its erased
-    /// size.
+    /// Erases one row event: its values, its slices and its pending deliveries. Sinks it still
+    /// waits for settle each delivery and keep their missed mark. `EVENT_BYTES` loses what the
+    /// erased record no longer takes. Deleting old events later in this commit counts the event
+    /// at its erased size.
     pub(crate) fn erase_event(&mut self, id: EventId) -> Result<()> {
         let at = key(id);
         let mut sinks = SinkChanges::new(self.reserved.split(0));
@@ -667,7 +667,7 @@ impl SinkChanges {
     }
 
     /// An event can have several routes to the same sink, delivered in stored order.
-    fn owed<'a>(
+    fn undelivered<'a>(
         &self,
         changes: &ChangeSet,
         event: EventId,
@@ -687,8 +687,8 @@ impl SinkChanges {
             event,
             route: route.route,
         };
-        let owed = event >= position.next() && index >= position.route(event) as usize;
-        Ok(owed.then_some((id, position)))
+        let undelivered = event >= position.next() && index >= position.route(event) as usize;
+        Ok(undelivered.then_some((id, position)))
     }
 
     /// Whether the event is protected: a sink for which `holds` answers true has a pending
@@ -701,14 +701,14 @@ impl SinkChanges {
         holds: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
         for (index, route) in record.routes().enumerate() {
-            if holds(route.sink) && self.owed(changes, id, index, route)?.is_some() {
+            if holds(route.sink) && self.undelivered(changes, id, index, route)?.is_some() {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Settles every owed delivery of a deleted or erased event. When `overflow` names a sink
+    /// Settles every waiting delivery of a deleted or erased event. When `overflow` names a sink
     /// and its backlog byte limit, settles only that sink's deliveries of this event, while its
     /// waiting bytes are over the limit; the caller hands it the sink's events oldest first.
     /// That sink's other deliveries of the same event, left once the limit is met, become
@@ -727,7 +727,8 @@ impl SinkChanges {
             if overflow.is_some_and(|(sink, _)| route.sink != sink) {
                 continue;
             }
-            let Some((pending_id, mut position)) = self.owed(changes, id, index, route)? else {
+            let Some((pending_id, mut position)) = self.undelivered(changes, id, index, route)?
+            else {
                 continue;
             };
             if overflow.is_none_or(|(_, limit)| position.waiting_bytes > limit) {

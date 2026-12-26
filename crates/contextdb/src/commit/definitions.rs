@@ -1,19 +1,16 @@
-//! Applies the definitions a program gives when it opens a store for writing: all of them in
-//! one commit, or none. They are read and rehearsed before the writer's turn is taken, so a
-//! refused definition deletes no old event to make room, and a store the open creates gets its
-//! name `data` only after the commit.
+//! The SQL a program gives when it opens a store: all of it in one commit, or none. It is tried
+//! out first with nothing locked, so that a refused definition deletes no old event for room. A
+//! store the open creates gets its name `data` only after the commit.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 
-use super::turn::Held;
-use super::{CommitKind, OpenStore, Staged};
+use super::{CommitKind, OpenStore, Staged, settings};
 use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
-use crate::schema::{self, Precedence, Step};
-use crate::settings::{Declared, DiskLimit};
+use crate::schema::{self, Precedence, Standing};
+use crate::settings::{Declared, DiskLimit, disk_ceiling};
 use crate::sql::ast::{IfDeclared, NamedDeclaration};
 use crate::sql::{self, DefinitionStatement, Plan};
 use crate::system::locked;
@@ -70,7 +67,9 @@ impl ReadStatement<'_> {
 }
 
 impl OpenStore {
-    /// Reads the SQL files. A syntax error stops here, before anything is touched. The text and
+    /// Reads the SQL files. A syntax error stops here, before anything is touched.
+    ///
+    /// Finds for each statement whether a later definition declares the same thing. The text and
     /// plans are held under `quota`; the limit a store remembers is put on it later, in `load`.
     pub(crate) fn read_definitions<'t>(
         definitions: &'t [Definition],
@@ -100,53 +99,37 @@ impl OpenStore {
     }
 
     /// Tries all of them out, then saves them in one commit. If one is refused, none is saved. If
-    /// the store already has all of them, nothing is written. `disk_limit` is saved first when it
-    /// raises the limit, so that they fit.
+    /// the store already has all of them, nothing is written.
+    ///
+    /// The commit is a user's, with the host as its principal. A higher `disk_limit` given at
+    /// this open is saved first, so that the definitions fit.
     pub(crate) fn apply_definitions_at_open(
         &self,
-        definitions: ReadDefinitions<'_>,
+        definitions: &ReadDefinitions<'_>,
         disk_limit: Option<crate::types::DiskLimit>,
     ) -> Result<()> {
-        if !self.rehearse(&definitions)? {
+        let mut rehearsed = Staged::on_last_committed_state(self)?;
+        let changed = self.stage_definitions(definitions, &mut rehearsed, true)?;
+        self.triggers.check_callbacks(&rehearsed.catalog)?;
+        if !changed {
             return Ok(());
         }
-        if let Some(limit) = disk_limit.map(Declared::from)
-            && crate::settings::disk_ceiling(limit) > *locked(&self.disk)
-        {
-            self.set_and_delete_old_events(DiskLimit, limit, false)?;
+        self.ask_plug_in_about_commit(&rehearsed)
+            .inspect_err(|error| self.tell_plug_in_commit_failed(&rehearsed, error))?;
+        drop(rehearsed);
+        let raised = |limit: &Declared| disk_ceiling(*limit) > *locked(&self.disk_limit);
+        if let Some(limit) = disk_limit.map(Declared::from).filter(raised) {
+            settings::save(self, DiskLimit, limit)?;
         }
         // The background worker is not started yet, so room is made without waiting for it.
-        let turn = self.turn()?.delete_old_events_without_waiting()?;
-        self.define(turn, definitions)
-    }
-
-    /// Runs the definitions once on work that is thrown away, without the writer's turn and
-    /// without writing to the disk. The plug-in hears each statement here, and every refusal a
-    /// statement can meet comes here, before the turn is taken, so it deletes no old event to
-    /// make room. An index on a table the store holds is compared with the store but not
-    /// filled: the commit fills it, writing to the disk. Answers whether anything is to be
-    /// declared.
-    fn rehearse(&self, definitions: &ReadDefinitions<'_>) -> Result<bool> {
-        let mut staged = self.begin()?;
-        let changed = self.stage_definitions(definitions, &mut staged, true)?;
-        self.triggers.check_callbacks(&staged.catalog)?;
-        if !changed {
-            return Ok(false);
-        }
-        self.host(|plugin| plugin.before_commit(&staged.changes, staged.source))
-            .inspect_err(|error| self.failed(&staged.changes, staged.source, error))?;
-        Ok(true)
-    }
-
-    /// Applies the definitions under the writer's `turn`, in one transaction written through to
-    /// the disk and committed as a user's commit with the host as its principal. They were
-    /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
-    fn define(&self, turn: Held<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
-        let mut stage = turn.stage(true, &Reader::admin())?;
-        let result = self.stage_definitions(&definitions, &mut stage.0, false);
-        let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
-        stage.0.definitions_approved = true;
-        stage.commit(CommitKind::User)
+        let guard = self.acquire_commit_lock()?.make_room_without_waiting()?;
+        let mut under_lock = guard.begin_writing_in_parts(&Reader::admin())?;
+        under_lock.staged.plug_in_approved = true;
+        // Tried out, so only a refusal for memory, for the disk or by a cancel is left to meet.
+        let staging_result = self.stage_definitions(definitions, &mut under_lock.staged, false);
+        under_lock
+            .commit_or_roll_back(staging_result.map(drop), CommitKind::User)
+            .map_err(|refusal| refusal.into_error())
     }
 
     /// Declares into `staged` each statement that differs from the catalog as staged so far, as
@@ -167,7 +150,7 @@ impl OpenStore {
         staged: &mut Staged,
         rehearsal: bool,
     ) -> Result<bool> {
-        let (generation, reader) = (self.cancelled.load(Relaxed), Reader::admin());
+        let (generation, reader) = (self.cancels_so_far(), Reader::admin());
         let stored = Arc::clone(&staged.catalog);
         let mut ran = Vec::new();
         let statements = &definitions.statements;
@@ -195,18 +178,18 @@ impl OpenStore {
             }
             let plan = &stmt.statement.plan;
             let standing = schema::standing(plan, &staged.catalog, &staged.quota);
-            let plan = match schema::step(stmt.precedence, standing.map_err(|e| stmt.refused(e))?) {
-                Step::Skip => continue,
-                // A named declaration runs as a replacing one, so that the whole write is
-                // judged together at its end and not each statement alone.
-                Step::Declare | Step::Replace => match plan.clone() {
-                    Plan::DeclareNamed(declared, _) => {
-                        Plan::DeclareNamed(declared, IfDeclared::Replace)
-                    }
-                    other => other,
-                },
+            if standing.map_err(|e| stmt.refused(e))? == Standing::Same {
+                continue;
+            }
+            // A named declaration runs as a replacing one, so that the whole write is judged
+            // together at its end and not each statement alone.
+            let plan = match plan.clone() {
+                Plan::DeclareNamed(declared, _) => {
+                    Plan::DeclareNamed(declared, IfDeclared::Replace)
+                }
+                other => other,
             };
-            let on_stored = schema::subject(&plan).is_some_and(|t| stored.table(t).is_some());
+            let on_stored = schema::changed_table(&plan).is_some_and(|t| stored.table(t).is_some());
             let text = stmt.statement.text;
             let mut run = || {
                 if let (true, Plan::CreateIndex(index), true) = (rehearsal, &plan, on_stored) {
@@ -222,24 +205,18 @@ impl OpenStore {
                         )?
                         .catalog
                     } else {
-                        schema::stage_index_metadata(index, &staged.catalog, &staged.quota)?
+                        schema::catalog_with_index(index, &staged.catalog, &staged.quota)?
                     });
                     return Ok(QueryResult::affected(0));
                 }
                 let parsing = sql::charge(text, &staged.quota)?;
-                self.run(
-                    &plan,
-                    (text, parsing, None),
-                    &HashMap::new(),
-                    staged,
-                    &reader,
-                    generation,
-                )
+                let (text, none) = ((text, parsing, None), HashMap::new());
+                self.run_without_undo(&plan, text, &none, staged, (&reader, generation))
             };
             let result = match rehearsal {
                 false => run(),
-                true => self.observed(text, || {
-                    self.host(|plugin| plugin.on_ddl(text))?;
+                true => self.run_with_query_hooks(text, || {
+                    self.ask_plug_in_about_declaration(text)?;
                     run()
                 }),
             };
@@ -255,7 +232,7 @@ impl OpenStore {
             let stmt = &statements[at];
             let catalog = &staged.catalog;
             schema::check_declared(&stmt.statement.plan, catalog).map_err(|e| stmt.refused(e))?;
-            self.check_sink_kind(
+            self.check_sink_kind_may_change(
                 staged.changes.base(),
                 &stored,
                 &stmt.statement.plan,

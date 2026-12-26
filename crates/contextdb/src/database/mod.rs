@@ -24,7 +24,8 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{CommitKind, Erasure, OpenStore, Sent};
+use crate::commit::{CommitKind, CommittedState, Erasure, OpenStore, Sent, StagedUnderLock, Text};
+use crate::commit::{execute_in_own_transaction, execute_in_transaction};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
@@ -57,7 +58,7 @@ use crate::reader::{Channel, Draining, OwnerRequestHandler, Retirements, Unstart
 use crate::reader::{ReadLimits, ReadProgressObserver, ReadSession, ReadSessionOptions};
 use crate::reader::{RowVersions, row_versions};
 use crate::schema;
-use crate::sql::{self, Effect, Plan};
+use crate::sql::{self, Plan};
 use crate::store::Read as _;
 use crate::system::{self, ordered};
 use crate::types::{Error, Result, StoreId, TableMeta, TxId, Value};
@@ -123,7 +124,7 @@ impl Access {
     }
     fn enter(&self) -> Result<Statement<'_>> {
         match self {
-            Self::Owner(owner) => Ok(Statement::Owner(&owner.0, owner.0.open.cancels(0))),
+            Self::Owner(owner) => Ok(Statement::Owner(&owner.0, owner.0.open.cancels_so_far())),
             Self::Sink(gate, writer) => {
                 let held = gate.enter(false)?;
                 let writer = writer.upgrade().ok_or_else(|| Error::StoreClosed {
@@ -279,13 +280,13 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::MemoryLimitExceeded`] when the limit is below the smallest this open
-    /// can take: 1 MiB, its page and plan caches, what open transactions and live results
-    /// hold, and the room to commit one setting. That is never less than the open's floor, and is more for a store opened
-    /// with no limit in force. The refusal names it; a limit below the caches of a store opened
-    /// under a larger limit is given as [`DatabaseOpenOptions::memory_limit`] when the store is
-    /// opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both cases, and
-    /// when a plug-in refuses or panics in its commit, the limit stays what it was.
+    /// [`crate::Error::MemoryLimitExceeded`] when the limit is below the smallest this open can
+    /// take: 1 MiB, its page and plan caches, what open transactions and live results hold, and
+    /// the room to commit one setting. That is never less than the open's floor, and is more for
+    /// a store opened with no limit in force. The refusal names it; a limit below the caches of a
+    /// store opened under a larger limit is given as [`DatabaseOpenOptions::memory_limit`] when
+    /// the store is opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both
+    /// cases, and when a plug-in refuses or panics in its commit, the limit stays what it was.
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
@@ -295,8 +296,7 @@ impl Database {
             self.control("set_memory_limit")?,
             Declared::from(limit.into()),
         );
-        open.set_and_delete_old_events(MemoryLimit, limit, false)
-            .map(drop)
+        crate::commit::settings::save(&open, MemoryLimit, limit)
     }
 
     /// Changes the store's disk limit, the most its files may hold together: `data` and the
@@ -322,8 +322,7 @@ impl Database {
             self.control("set_disk_limit")?,
             Declared::from(limit.into()),
         );
-        open.set_and_delete_old_events(DiskLimit, limit, false)
-            .map(drop)
+        crate::commit::settings::save(&open, DiskLimit, limit)
     }
 
     /// Checks one committed store without changing it, returning content bytes by table.
@@ -338,7 +337,7 @@ impl Database {
     /// when verification cannot reserve its working memory, plus the control refusals above.
     pub fn verify(&self) -> Result<crate::Owned<crate::VerifyReport>> {
         let open = self.control("verify")?;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         maintenance::verify(&view, &catalog, &open.quota)
     }
 
@@ -361,7 +360,7 @@ impl Database {
 
     pub fn page_slack_ratio(&self) -> Option<f64> {
         let open = self.opened().ok()?;
-        open.newest().ok()?.0.page_slack().ok()
+        open.last_committed_state().ok()?.view.page_slack().ok()
     }
 
     /// Running work totals for this open.
@@ -373,23 +372,16 @@ impl Database {
     /// The control refusals above.
     pub fn work_done(&self) -> Result<WorkDone> {
         let open = self.control("work_done")?;
-        let work = *ordered(&open.work);
+        let work = *ordered(&open.work_done);
         Ok(work)
     }
 }
 
 impl Handle {
-    /// Count a refused write under the same principal a successful commit would record.
-    fn note_denial(&self, open: &OpenStore, error: &Error) {
-        let principal = CommitKind::User.principal(&self.reader);
-        open.access_denials.note(&open.quota, principal, error);
-        open.signal.name(crate::commit::REFUSED);
-    }
-
     /// The open store, refused on the firing thread during dispatch and after a failed write.
     fn opened(&self) -> Result<Statement<'_>> {
         let open = self.writer.enter()?;
-        if open.triggers.firing_here() || crate::commit::active(&open) {
+        if open.triggers.firing_here() || crate::commit::is_in_plug_in_call(&open) {
             return Err(Error::ControlInCallback);
         }
         open.store.valid()?;
@@ -419,7 +411,7 @@ impl<A> Database<A> {
 
     /// The id kept by this store across reopen, move and restore.
     pub fn store_id(&self) -> Result<StoreId> {
-        self.opened()?.newest()?.0.store_id()
+        self.opened()?.last_committed_state()?.view.store_id()
     }
 
     fn subscription<T>(
@@ -440,8 +432,8 @@ impl<A> Database<A> {
     /// Cancels the statements and background runs under way. Later ones can run.
     pub fn cancel(&self) {
         if let Ok(open) = self.inner.writer.enter() {
-            open.cancels(1);
-            open.signal.changed();
+            open.cancel_statements();
+            open.maintenance_signal.changed();
         }
     }
 
@@ -461,7 +453,7 @@ impl<A> Database<A> {
     pub fn plugin_health(&self) -> PluginHealth {
         self.inner.writer.enter().map_or_else(
             |e| PluginHealth::Unhealthy(e.to_string()),
-            |open| open.host(|plugin| plugin.health()),
+            |open| open.call_plug_in(|plugin| plugin.health()),
         )
     }
 
@@ -469,7 +461,7 @@ impl<A> Database<A> {
     pub fn plugin_describe(&self) -> serde_json::Value {
         self.inner.writer.enter().map_or_else(
             |_| serde_json::json!({}),
-            |open| open.host(|plugin| plugin.describe()),
+            |open| open.call_plug_in(|plugin| plugin.describe()),
         )
     }
 
@@ -482,8 +474,8 @@ impl<A> Database<A> {
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
-    /// Inherits this handle's contexts, labels and principal. Opens the store files again
-    /// and reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
+    /// Inherits this handle's contexts, labels and principal. Opens the store files again and
+    /// reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
     ///
     /// # Errors
     ///
@@ -496,8 +488,8 @@ impl<A> Database<A> {
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
-    /// Inherits this handle's contexts, labels and principal. Opens the store files again
-    /// and reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
+    /// Inherits this handle's contexts, labels and principal. Opens the store files again and
+    /// reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
     ///
     /// # Errors
     ///
@@ -529,7 +521,8 @@ impl<A> Database<A> {
     }
 
     /// A table as it was declared, as of the newest commit: its columns, its UNIQUE rules, its
-    /// indexes and the options `TableMeta` has fields for. A primary key column is not nullable, however the key was written.
+    /// indexes and the options `TableMeta` has fields for. A primary key column is not nullable,
+    /// however the key was written.
     ///
     /// # Errors
     ///
@@ -540,13 +533,15 @@ impl<A> Database<A> {
     /// Metadata reads use the reader quota and bounds, as statement reads do.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
         let open = self.opened()?;
-        ordered(&open.newest).catalog.meta_answer(name, &open.quota)
+        ordered(&open.last_committed_state)
+            .catalog
+            .meta_answer(name, &open.quota)
     }
 
     /// The older versions of one row, as [`crate::ReadSession::row_versions`] lists them.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         let (open, reader) = (self.opened()?, &self.inner.reader);
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let work = query::Work::unlimited(reader, open.stop(open.generation()));
         let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &open.quota, (table, key, n));
@@ -563,7 +558,7 @@ impl<A> Database<A> {
     pub fn declared_events(&self) -> Result<crate::Owned<crate::types::DeclaredEvents>> {
         use sql::ast::NamedDeclaration::*;
         let open = self.control("declared_events")?;
-        let newest = ordered(&open.newest);
+        let newest = ordered(&open.last_committed_state);
         let held = newest.catalog.answering(&open.quota, 1)?;
         let mut answer = crate::types::DeclaredEvents::default();
         for (event, _) in newest.catalog.named_values() {
@@ -609,21 +604,42 @@ impl<A> Database<A> {
     /// function refusals. See [`Database::maintenance_jobs`] for background failures.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let open = self.opened()?;
-        let generation = open.generation();
-        let (mut seen, mut writes) = (None, false);
-        let reader = &self.inner.reader;
-        // The code a DROP SINK disconnects, let go once no lock is held.
-        let mut released = None;
-        let attempt = || {
-            let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
-            let effect = plan.effect();
-            writes = effect != Effect::Reads;
-            let alone = plan.runs_alone();
-            match (&plan, alone) {
-                (Plan::Vacuum, Some(statement)) => {
-                    query::admin(reader, Some(statement))?;
+        let by = (&self.inner.reader, open.generation());
+        // A DELETE or a PURGE: the rows it selects, and all that follows them, are staged for
+        // removal.
+        let erase = |staged: &mut StagedUnderLock<'_>, plan: &Plan, text: Text<'_>| {
+            let (selections, mode) = match plan {
+                Plan::Purge(selections) => (selections.as_slice(), Erasure::Purge),
+                Plan::Delete(delete) => (std::slice::from_ref(delete), Erasure::Delete),
+                _ => unreachable!("only these two are handed here"),
+            };
+            let ((_, mut parsing, form), quota) = (text, staged.quota.clone());
+            parsing.grow(sql::planning(sql))?;
+            quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
+            let now = system::now_millis(&*open.clock);
+            open.with_work_recorded(form.as_deref(), by.1, (by.0, &quota), |work| {
+                let catalog = staged.catalog.clone();
+                let gateway = work.gateway(&catalog);
+                let work = staged.work();
+                let result =
+                    crate::erase::stage(&open, selections, mode, params, work, now, gateway)
+                        .map(QueryResult::affected);
+                let read = staged.changes.rows_read.get();
+                *staged.work().counted = read;
+                (result, read)
+            })
+        };
+        let after_purge = || open.jobs().purge(&open);
+        // Each in a commit of its own.
+        let change_admin = |plan: &Plan| {
+            let alone = plan
+                .runs_alone()
+                .expect("an administrator's change runs alone");
+            query::admin(by.0, Some(alone))?;
+            match plan {
+                Plan::Vacuum => {
                     let (bytes, readers) = open.jobs().vacuum(&open)?;
-                    return Ok(QueryResult::answer(
+                    Ok(QueryResult::answer(
                         vec!["given_back_bytes".into(), "waits_for".into()],
                         vec![vec![
                             Value::Int64(bytes as i64),
@@ -634,11 +650,10 @@ impl<A> Database<A> {
                             },
                         ]],
                         open.quota.lease(256, "VACUUM")?,
-                    ));
+                    ))
                 }
-                (Plan::ResumeSchedule(name), Some(statement)) => {
-                    query::admin(reader, Some(statement))?;
-                    let mut stage = open.turn()?.begin()?;
+                Plan::ResumeSchedule(name) => {
+                    let mut stage = open.acquire_commit_lock()?.begin()?;
                     let mut due = stage.catalog.schedules.get(name).copied().ok_or_else(|| {
                         Error::DeclarationNotFound {
                             kind: crate::types::Kind::Schedule.words().0,
@@ -649,11 +664,10 @@ impl<A> Database<A> {
                     due.failures_in_a_row = 0;
                     stage.work().save_due(name, due)?;
                     stage.commit(CommitKind::Bookkeeping)?;
-                    open.signal.wake();
-                    return Ok(QueryResult::affected(0));
+                    open.maintenance_signal.wake();
+                    Ok(QueryResult::affected(0))
                 }
-                (Plan::ResumeSink(sink), Some(_)) => {
-                    query::admin(reader, alone)?;
+                Plan::ResumeSink(sink) => {
                     events::commit_bookkeeping(&open, None, |changes, catalog| {
                         catalog.require_sink(sink)?;
                         if let Some(mut position) = changes.staged_position(sink)? {
@@ -664,11 +678,10 @@ impl<A> Database<A> {
                         Ok(())
                     })?;
                     open.sink_changed(sink);
-                    return Ok(QueryResult::affected(0));
+                    Ok(QueryResult::affected(0))
                 }
-                (Plan::SkipEvent { sink, event, route }, Some(statement)) => {
-                    query::admin(reader, alone)?;
-                    events::outside_sink(&open, statement)?;
+                Plan::SkipEvent { sink, event, route } => {
+                    open.deliveries.check_not_in_sink_call(alone)?;
                     events::commit_bookkeeping(
                         &open,
                         Some((sink, crate::events::SinkMovement::Skip)),
@@ -678,107 +691,19 @@ impl<A> Database<A> {
                             maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
                         },
                     )?;
-                    return Ok(QueryResult::affected(0));
+                    Ok(QueryResult::affected(0))
                 }
-                (Plan::RegenerateStoreId, Some(statement)) => {
-                    query::admin(reader, alone)?;
-                    events::outside_sink(&open, statement)?;
+                Plan::RegenerateStoreId => {
+                    open.deliveries.check_not_in_sink_call(alone)?;
                     events::commit_bookkeeping(&open, None, |changes, _| {
                         changes.put_store_id(system::new_store_id())
                     })?;
-                    return Ok(QueryResult::affected(0));
+                    Ok(QueryResult::affected(0))
                 }
-                _ => {}
-            }
-            if let Effect::Sets(at, n) = effect {
-                let quota = open.quota.for_statement();
-                return open.recorded(form.as_deref(), generation, (reader, &quota), |work| {
-                    let result = (|| {
-                        parse.grow(sql::planning(sql))?;
-                        open.admit_statement(&plan, None, work)?;
-                        quota.reset_peak(open.quota.used());
-                        drop(parse);
-                        open.set_sql(at, n, &quota)
-                    })();
-                    (result, 0)
-                });
-            }
-            if matches!(effect, Effect::Declares | Effect::WritesRows) {
-                // Checked before the writing turn and before `on_ddl`, so an unauthorized
-                // statement never waits for a turn, deletes old events, or reaches the plug-in.
-                let trial = query::Work::unlimited(reader, open.stop(generation));
-                let admit = || open.admit_statement(&plan, None, &trial);
-                admit()?;
-                if effect == Effect::Declares {
-                    open.host(|plugin| plugin.on_ddl(sql))?;
-                }
-                if let Some(statement) = alone {
-                    events::outside_sink(&open, statement)?;
-                }
-                // Taken before the statement reads anything, so no other commit can overtake it.
-                let held = open.writing_turn_after_deleting_old_events(&admit)?;
-                let mut staged = held.stage_plan(&plan, reader)?;
-                staged.alone(alone.is_some());
-                let quota = staged.quota.clone();
-                let selection = match &plan {
-                    Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
-                    Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
-                    _ => None,
-                };
-                let staging = if let Some((selections, mode)) = selection {
-                    parse.grow(sql::planning(sql))?;
-                    quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
-                    let now = system::now_millis(&*open.clock);
-                    open.recorded(form.as_deref(), generation, (reader, &quota), |work| {
-                        let staged = &mut staged;
-                        let catalog = staged.catalog.clone();
-                        let gateway = work.gateway(&catalog);
-                        let work = staged.work();
-                        let result = crate::erase::stage(
-                            &open, selections, mode, params, work, now, gateway,
-                        )
-                        .map(QueryResult::affected);
-                        let read = staged.changes.rows_read.get();
-                        *staged.work().counted = read;
-                        (result, read)
-                    })
-                } else {
-                    staged.run(&plan, (sql, parse, form), params, generation)
-                };
-                let (staged, result) =
-                    staged.finish_staging(staging).map_err(|r| r.into_error())?;
-                let (committed, detached) = match &plan {
-                    Plan::DropNamed {
-                        kind: crate::types::Kind::Sink,
-                        name,
-                        ..
-                    } => staged.commit_dropping_sink(name),
-                    _ => (staged.commit(CommitKind::User), None),
-                };
-                released = detached;
-                committed?;
-                if matches!(plan, Plan::Purge(_)) {
-                    open.jobs().purge(&open)?;
-                }
-                Ok(result.measured(&quota, reader))
-            } else {
-                // Check the answer against the view the statement read.
-                let mut staged = open.begin()?;
-                seen = (!writes).then(|| staged.changes.base().clone());
-                let text = (sql, parse, form);
-                open.run(&plan, text, params, &mut staged, reader, generation)
+                _ => unreachable!("not an administrator's change"),
             }
         };
-        let result = open.observed(sql, attempt);
-        drop(released);
-        if let Some(view) = &seen {
-            view.valid()?;
-        }
-        result.inspect_err(|error| {
-            if writes {
-                self.inner.note_denial(&open, error);
-            }
-        })
+        execute_in_own_transaction(&open, sql, params, by, erase, after_purge, change_admin)
     }
 
     /// Begins a transaction over the newest commit. Nothing it does is visible to anyone else
@@ -792,7 +717,8 @@ impl<A> Database<A> {
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn transaction(&self) -> Result<Transaction<'_>> {
         let open = self.opened()?;
-        let staged = open.transaction_stage(
+        let staged = crate::commit::begin_transaction(
+            &open,
             &self.inner.reader,
             matches!(self.inner.writer, Access::Owner(_)),
         )?;
@@ -815,7 +741,7 @@ impl<A> Database<A> {
     /// [`crate::DiskLimit::Unlimited`] when none is set. Refuses the firing thread during
     /// trigger dispatch.
     pub fn disk_limit(&self) -> Result<crate::types::DiskLimit> {
-        Ok((*locked(self.opened()?.disk())).into())
+        Ok((*locked(self.opened()?.disk_limit())).into())
     }
 
     /// The bytes counted against the memory limit at this moment: what every open sets aside,
@@ -833,22 +759,25 @@ impl<A> Database<A> {
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn table_names(&self) -> Result<crate::Owned<Vec<String>>> {
         let open = self.opened()?;
-        ordered(&open.newest).catalog.table_names(&open.quota, None)
+        ordered(&open.last_committed_state)
+            .catalog
+            .table_names(&open.quota, None)
     }
 
     /// A table's declaration as SQL text, as of the newest commit: the `CREATE TABLE` statement
     /// that would declare the table as it stands, with every clause left at its default not
-    /// written (except `MAX_PARTITIONS`, which is printed for every column with a `PARTITION_KEY`), then one `CREATE INDEX` statement for each index that was made with one. Each
-    /// statement ends with `;` and a new line.
+    /// written (except `MAX_PARTITIONS`, which is printed for every column with a
+    /// `PARTITION_KEY`), then one `CREATE INDEX` statement for each index that was made with one.
+    /// Each statement ends with `;` and a new line.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::TableNotFound`] when the store has no table of this name. The answer is not read
-    /// from the disk. Metadata reads are charged and bounded by the reader quota.
+    /// [`crate::Error::TableNotFound`] when the store has no table of this name. The answer is
+    /// not read from the disk. Metadata reads are charged and bounded by the reader quota.
     /// `ControlInCallback` is also returned during trigger callback dispatch.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         let open = self.opened()?;
-        ordered(&open.newest).declaration(table, &open.quota)
+        ordered(&open.last_committed_state).declaration(table, &open.quota)
     }
 
     /// The number of the newest commit on disk: 0 for a store nothing was ever committed to,
@@ -865,7 +794,7 @@ impl<A> Database<A> {
     /// A refused write whose triggers fired advances it by the commit that stores
     /// their rolled-back entries, past numbers other writes may hold.
     pub fn committed_watermark(&self) -> Result<TxId> {
-        Ok(ordered(&self.opened()?.newest).commit)
+        Ok(ordered(&self.opened()?.last_committed_state).commit)
     }
 
     /// What a statement would do as of the newest commit, without running it, as text of one
@@ -883,7 +812,7 @@ impl<A> Database<A> {
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
         let ((plan, parsing, _), open) = self.planned(sql)?;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let now = system::now_millis(&*open.clock);
         let work = query::Work::unlimited(&self.inner.reader, open.stop(open.generation()));
         let gateway = work.gateway(&catalog);
@@ -906,7 +835,7 @@ impl<A> Database<A> {
 /// shared::<contextdb::Transaction<'static>>();
 /// ```
 pub struct Transaction<'db> {
-    staged: RefCell<crate::commit::Draft>,
+    staged: RefCell<crate::commit::OpenTransaction>,
     db: &'db Handle,
 }
 
@@ -926,31 +855,9 @@ impl Transaction<'_> {
     /// `SET MEMORY_LIMIT` is not part of the transaction. It takes hold at once, and a rollback
     /// does not undo it.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let (open, mut effect) = (self.db.opened()?, None);
-        let result = open.observed(sql, || {
-            let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-            effect = Some(plan.effect());
-            let _stage = crate::memory::Place::<0>::take();
-            let draft = &mut *self.staged.borrow_mut();
-            let mark = draft.changes.mark();
-            let generation = open.generation();
-            let result = draft.run(&open, &plan, (sql, parsing, form), params, generation);
-            if result.is_err() {
-                let work = draft.work();
-                work.changes.rewind(mark);
-                work.partitions.forget();
-            }
-            result
-        });
-        match effect {
-            Some(Effect::Reads) => {
-                let _stage = crate::memory::Place::<0>::take();
-                self.staged.borrow().changes.base().valid()?;
-                result
-            }
-            Some(_) => result.inspect_err(|error| self.db.note_denial(&open, error)),
-            None => result,
-        }
+        let open = self.db.opened()?;
+        let by = (&self.db.reader, open.generation());
+        execute_in_transaction(&open, &self.staged, sql, params, by)
     }
 
     /// Commits and consumes this transaction. Success is on disk; refused growth writes nothing
@@ -976,17 +883,17 @@ impl Transaction<'_> {
     ///
     /// Also [`crate::Error::StoreIo`] when the commit cannot be written.
     ///
-    /// Final validation can also return `ParentRowMissing` or `RowStillReferenced` (references are deferred),
-    /// `CycleDetected`, `VectorPartitionLimitExceeded`, `MemoryLimitExceeded` or
-    /// `StoreCorrupted`. Trigger dispatch can return
-    /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
-    /// or `ControlInCallback` or `CallbackActive`.
+    /// Final validation can also return `ParentRowMissing` or `RowStillReferenced` (references
+    /// are deferred), `CycleDetected`, `VectorPartitionLimitExceeded`, `MemoryLimitExceeded` or
+    /// `StoreCorrupted`. Trigger dispatch can return `TriggerCascadeDepthExceeded`,
+    /// `TriggerCallbackFailed`, a callback's own error, or `ControlInCallback` or
+    /// `CallbackActive`.
     pub fn commit(self) -> Result<()> {
         let open = self.db.opened()?;
         self.staged
             .into_inner()
             .commit(&open)
-            .inspect_err(|error| self.db.note_denial(&open, error))
+            .inspect_err(|error| open.note_denial(&self.db.reader, error))
     }
 
     /// The transaction's number, taken when it began: above every commit there was then and
@@ -1058,7 +965,7 @@ impl Database {
     /// Declared events and confirmed delivery counters.
     pub fn event_bus_status(&self) -> Result<crate::Owned<EventBusStatus>> {
         let open = self.control("event_bus_status")?;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let mode = crate::events::StatusMode::Live {
             opened_without_code: open.triggers.without_code,
         };
@@ -1067,7 +974,7 @@ impl Database {
     /// Confirmed outcomes and committed pending depth.
     pub fn sink_metrics(&self, sink: &str) -> Result<SinkMetrics> {
         let open = self.control("sink_metrics")?;
-        let (view, _) = open.newest()?;
+        let view = open.last_committed_state()?.view;
         open.deliveries.metrics(&open.quota, &view, sink)
     }
 }

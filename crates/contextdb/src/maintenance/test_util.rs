@@ -147,7 +147,7 @@ impl super::jobs::Jobs {
         let now = open.store.recovery_state()?;
         counts.reclaimed_bytes = Some(before.saturating_sub(now.used_bytes));
         counts.recovery_pages_remaining = Some(now.finding.unwrap_or(0));
-        let (view, catalog) = open.newest()?;
+        let crate::commit::CommittedState { view, catalog } = open.last_committed_state()?;
         for count in [
             &mut counts.expired_rows,
             &mut counts.removed_records,
@@ -169,7 +169,7 @@ impl super::jobs::Jobs {
         for table in catalog.tables() {
             for column in &table.vectors {
                 let mut memory = open.quota.lease(0, "maintenance")?;
-                let n = ordered(&open.live).live(column.id);
+                let n = ordered(&open.vector_totals).live(column.id);
                 for w in crate::vector::unindexed_work(&view, column, &mut memory, n)? {
                     let (left, building, blocked) =
                         crate::vector::progress(&w, &view, &catalog, &mut memory, n)?;
@@ -185,7 +185,7 @@ impl super::jobs::Jobs {
         counts.vector.remaining_partitions = Some(parts);
         counts.vector.stalled_partitions = Some(stalled);
 
-        counts.dropped_records_remain = Some(view.any_owed()?);
+        counts.dropped_records_remain = Some(view.has_dropped_records()?);
         // A full drive ends only after the worker has found no job ready. One that waits for a
         // reader has work left.
         counts.work_remaining = Some(

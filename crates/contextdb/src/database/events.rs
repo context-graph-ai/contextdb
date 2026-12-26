@@ -28,7 +28,7 @@ impl<A> Database<A> {
         F: Fn(Database<A>, SinkEvent, crate::events::SinkResponse) + Send + Sync + 'static,
     {
         let open = self.opened()?;
-        let newest = || Ok(open.newest()?.1);
+        let newest = || Ok(open.last_committed_state()?.catalog);
         let given = (
             &newest as &dyn Fn() -> Result<Arc<_>>,
             &open.quota,
@@ -91,7 +91,7 @@ pub struct SinkConnection {
 
 impl SinkConnection {
     /// Disconnects the code, unless a later connection has replaced it or the store has closed.
-    /// What the sink is owed stays, for the next code connected to it.
+    /// What waits for the sink stays, for the next code connected to it.
     pub fn disconnect(self) {
         if let Some(deliveries) = self.deliveries.upgrade()
             && deliveries.disconnect(&self.sink, self.generation)
@@ -130,14 +130,14 @@ pub(super) fn asked_sink(
     sink: &str,
 ) -> Result<Option<Weak<Owned<Named>>>> {
     Ok(open
-        .newest()?
-        .1
+        .last_committed_state()?
+        .catalog
         .sink(sink)
         .map(|(entry, _)| Arc::downgrade(entry)))
 }
 
 /// Moves the position of the sink declared as `asked` to `to`, with the writer's
-/// turn held. A sink a DROP SINK removed while this waited is refused, even when one was
+/// commit lock held. A sink a DROP SINK removed while this waited is refused, even when one was
 /// declared again under its name, and no position is made or moved. The write goes through to
 /// the data file in parts, so removing a backlog of any length holds a bounded part of it in
 /// memory, and still commits once.
@@ -147,7 +147,7 @@ pub(super) fn seek_declared(
     asked: Option<&Weak<Owned<Named>>>,
     to: Option<EventId>,
 ) -> Result<()> {
-    outside_sink(open, "seek_sink")?;
+    open.deliveries.check_not_in_sink_call("seek_sink")?;
     commit_bookkeeping(
         open,
         Some((sink, SinkMovement::Seek)),
@@ -160,13 +160,13 @@ pub(super) fn seek_declared(
             }
             let base = changes.base();
             let next = start_at(base, to)?;
-            let owed = base.deliveries_from(sink, next)?;
+            let backlog = base.deliveries_from(sink, next)?;
             let mut position = changes
                 .staged_position(sink)?
                 .unwrap_or(SinkPosition::new(next));
             position.seek(next);
-            position.waiting = owed.deliveries;
-            position.waiting_bytes = owed.bytes;
+            position.waiting = backlog.deliveries;
+            position.waiting_bytes = backlog.bytes;
             position.missed_before = None;
             changes.remove_pending_of(sink)?;
             changes.put_sink_position(sink, &position)
@@ -174,30 +174,25 @@ pub(super) fn seek_declared(
     )
 }
 
-pub(super) fn outside_sink(open: &super::OpenStore, statement: &str) -> Result<()> {
-    if open.deliveries.in_sink_call() {
-        let statement = statement.to_owned();
-        return Err(Error::StatementInSink { statement });
-    }
-    Ok(())
-}
-
 /// Stages administrative bookkeeping and commits it while the
-/// writer's turn is held. A statement refused for room as it stages a part deletes the oldest
+/// commit lock is held. A statement refused for room as it stages a part deletes the oldest
 /// saved events that make the room it missed, as any refused write does.
 pub(super) fn commit_bookkeeping(
     open: &super::OpenStore,
     moved: Option<(&str, SinkMovement)>,
     stage: impl FnOnce(&mut ChangeSet, &crate::schema::Catalog) -> Result<()>,
 ) -> Result<()> {
-    let mut staged = open.turn()?.stage(true, &crate::query::Reader::admin())?;
+    let mut staged = open
+        .acquire_commit_lock()?
+        .begin_writing_in_parts(&crate::query::Reader::admin())?;
     let work = staged.work();
     let result = stage(work.changes, work.catalog);
     if let Some((sink, SinkMovement::Seek)) = moved {
         work.changes.void_sinks.insert(sink.into());
     }
-    let (staged, ()) = staged.finish_staging(result).map_err(|r| r.into_error())?;
-    staged.commit(Bookkeeping)?;
+    staged
+        .commit_or_roll_back(result, Bookkeeping)
+        .map_err(|r| r.into_error())?;
     if let Some((sink, movement)) = moved {
         open.deliveries.sink_moved(sink, movement);
         open.sink_changed(sink);

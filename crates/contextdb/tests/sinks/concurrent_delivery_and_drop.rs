@@ -117,7 +117,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let metrics = db.sink_metrics("out").unwrap();
     assert_eq!(metrics.entries_examined, 2, "the hidden row was chosen");
     assert_eq!(
-        metrics.queued, 2,
+        metrics.waiting, 2,
         "the next connection is owed rows 2 and 3"
     );
     let next = connect(&db, "out");
@@ -137,7 +137,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     assert_eq!(row_ids(&next.events), [2, 3]);
     let metrics = db.sink_metrics("out").unwrap();
-    assert_eq!((metrics.queued, metrics.uncertain), (1, 0));
+    assert_eq!((metrics.waiting, metrics.uncertain), (1, 0));
     let pending = sink_row(&db, "out");
     assert_eq!(pending["next_event"], text(&event.to_string()));
     assert_eq!(whole(&pending, "attempts"), 0);
@@ -831,7 +831,7 @@ fn code_disconnected_while_a_pass_holds_the_turn_is_let_go_by_the_disconnect() {
         "{returned:?}"
     );
     assert_eq!(rows(&*db, "SELECT id FROM gone"), [[Value::Int64(1)]]);
-    assert_eq!(db.sink_metrics("out").unwrap().queued, 1);
+    assert_eq!(db.sink_metrics("out").unwrap().waiting, 1);
     close(Arc::into_inner(db).unwrap());
 }
 
@@ -918,7 +918,7 @@ fn a_failure_stops_only_its_sink_and_the_retry_comes_first() {
         "retry first, then in order"
     );
     assert!(made[2].1.is_empty());
-    assert_eq!(db.sink_metrics("out").unwrap().queued, 0);
+    assert_eq!(db.sink_metrics("out").unwrap().waiting, 0);
     close(db);
 
     let sinks: Vec<String> = (0..257).map(|at| format!("s{at:03}")).collect();
@@ -928,7 +928,7 @@ fn a_failure_stops_only_its_sink_and_the_retry_comes_first() {
     assert_eq!(made[1].0.0, Some(0));
     assert_eq!(made[1].1.len(), 256);
     let s256 = db.sink_metrics("s256").unwrap();
-    assert_eq!((s256.delivered, s256.queued), (1, 0));
+    assert_eq!((s256.delivered, s256.waiting), (1, 0));
     close(db);
 
     let sinks = ["a", "b", "c"].map(str::to_owned);
@@ -992,10 +992,10 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
             let copy = support::folder("backlog-under-one-limit-copy");
             std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
             let db = open_limited(&copy, limit as usize);
-            assert_eq!(db.sink_metrics("out").unwrap().queued, rows as u64);
+            assert_eq!(db.sink_metrics("out").unwrap().waiting, rows as u64);
             let removed = removal(&db);
             if name == "seek" {
-                assert_eq!(db.sink_metrics("out").unwrap().queued, rows as u64);
+                assert_eq!(db.sink_metrics("out").unwrap().waiting, rows as u64);
             } else {
                 assert!(shown(&db, "SHOW SINKS").is_empty());
             }
@@ -1031,14 +1031,14 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
     }
     tx.commit().unwrap();
     pending_backlog(&db, 8000, 8000);
-    assert_eq!(db.sink_metrics("out").unwrap().queued, 320_000);
+    assert_eq!(db.sink_metrics("out").unwrap().waiting, 320_000);
     close(db);
     let oldest = raw::saved_event_ids(&folder)[0];
     let db = open(&folder);
     let limit = data_file(&folder);
     db.set_disk_limit(limit).unwrap();
     db.seek_sink("out", None).unwrap();
-    assert_eq!(db.sink_metrics("out").unwrap().queued, 320_000);
+    assert_eq!(db.sink_metrics("out").unwrap().waiting, 320_000);
     assert!(data_file(&folder) <= limit);
     assert!(still_saved(&db, oldest));
     close(db);

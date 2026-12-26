@@ -648,7 +648,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         assert_eq!(attempts.lock().unwrap().len(), attempted);
         if matches!(case, "pending" | "transient" | "uncertain" | "skipped") {
             let metrics = db.sink_metrics("outgoing").unwrap();
-            assert_eq!(metrics.queued, u64::from(!success && case != "skipped"));
+            assert_eq!(metrics.waiting, u64::from(!success && case != "skipped"));
             assert_eq!(metrics.delivered, u64::from(success));
             assert_eq!(metrics.uncertain, u64::from(case == "uncertain"));
             let sinks = support::shown(&db, "SHOW SINKS");
@@ -731,7 +731,7 @@ fn purge_and_drop_keep_event_byte_counts_across_write_through_parts() {
         let saved = insert_events(&db);
         assert_eq!(saved.len(), row_count as usize);
         for sink in &sinks {
-            assert_eq!(db.sink_metrics(sink).unwrap().queued, row_count as u64);
+            assert_eq!(db.sink_metrics(sink).unwrap().waiting, row_count as u64);
         }
         db.verify().expect("the routed log before erasure");
 
@@ -739,7 +739,7 @@ fn purge_and_drop_keep_event_byte_counts_across_write_through_parts() {
 
         assert!(insert_events(&db).is_empty());
         for sink in &sinks {
-            assert_eq!(db.sink_metrics(sink).unwrap().queued, 0);
+            assert_eq!(db.sink_metrics(sink).unwrap().waiting, 0);
         }
         db.verify().expect("the event count after erasure");
         close(db);
@@ -773,7 +773,7 @@ fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
     assert_eq!(deliver(1), Some(1));
     first.disconnect();
     assert_eq!(deliver(2), Some(0));
-    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 1);
+    assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 1);
     assert_eq!(
         db.event_bus_status().unwrap().sinks[0].connected,
         Some(false)
@@ -782,7 +782,7 @@ fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
     let _ = connect("replacing");
     stale.disconnect();
     assert_eq!(deliver(3), Some(2), "the queued action and the new one");
-    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
+    assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 0);
     let id = Value::Int64;
     let wanted = [("first", id(1)), ("replacing", id(2)), ("replacing", id(3))];
     assert_eq!(*calls.lock().unwrap(), wanted);
@@ -860,12 +860,12 @@ fn an_unloadable_head_holds_later_deliveries_in_order() {
     assert_eq!(first.vector.maintenance_vectors_done, Some(1));
     assert!(row_ids(&seen).is_empty());
     let m = || db.sink_metrics("outgoing").unwrap();
-    assert_eq!((m().window_refusals, m().queued), (1, 5));
+    assert_eq!((m().memory_refusals, m().waiting), (1, 5));
     assert_eq!(
         db.finish_background_work().unwrap().deferred_deliveries,
         Some(1)
     );
-    assert_eq!((m().window_refusals, m().window_refused), (2, true));
+    assert_eq!((m().memory_refusals, m().memory_refused), (2, true));
     assert_eq!(m().entries_examined, 1, "only the head was examined");
     db.set_memory_limit(128 << 20).unwrap();
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(5));
@@ -882,8 +882,8 @@ fn an_unloadable_head_holds_later_deliveries_in_order() {
             text(&"x".repeat(if id == 5 { 8 } else { 2 << 20 }))
         );
     }
-    assert_eq!((m().window_refusals, m().window_refused), (2, false));
-    assert_eq!(m().queued, 0);
+    assert_eq!((m().memory_refusals, m().memory_refused), (2, false));
+    assert_eq!(m().waiting, 0);
 
     // Keep compaction from starting between the two passes.
     let options = clock_options(Arc::new(At(Default::default())));
@@ -937,7 +937,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
                 // Action 257 is selected, past the first 256-record batch.
                 run(&db, "INSERT INTO queued VALUES(2,'small'),(1,'small')");
             }
-            assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 257);
+            assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 257);
         }
         run(&db, "DROP ROUTE notify");
         if terminal == "purge" {
@@ -969,7 +969,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
             db.finish_background_work().unwrap();
         }
         db.set_memory_limit(256 << 20).unwrap();
-        assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
+        assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 0);
         let empty = queue_sizes_on(open(&path.join("empty")), []);
         let before = empty.export_snapshot(path.join("empty-export")).unwrap();
         let after = db.export_snapshot(path.join("clean-export")).unwrap();
@@ -1137,7 +1137,7 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     }
     tx.commit().unwrap();
     let db = reopen(db, &path);
-    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 600);
+    assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 600);
     assert_eq!(
         db.event_bus_status().unwrap().sinks[0].connected,
         Some(false)
@@ -1268,7 +1268,7 @@ fn hidden_events_are_settled_and_only_visible_events_are_delivered() {
     );
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(row_ids(&narrowed.events), [3]);
-    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
+    assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 0);
     let whole = connect(&db, "outgoing");
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     assert!(row_ids(&whole.events).is_empty());

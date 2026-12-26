@@ -25,7 +25,7 @@ pub(super) fn prepare<J: CallbackJob>(
     code: impl FnOnce(CallOut) + Send + 'static,
 ) -> Result<mpsc::Sender<CallOut>> {
     let (start, wait) = mpsc::channel();
-    let signal = Arc::clone(&step.store.signal);
+    let signal = Arc::clone(&step.store.maintenance_signal);
     let running = step.state.calling();
     call(job, &step.state.calls, move || {
         signal.notice.enter(false);

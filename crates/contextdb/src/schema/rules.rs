@@ -81,7 +81,7 @@ pub(super) fn position(table: &str, meta: &TableMeta, name: &str) -> Result<usiz
 }
 
 /// Whether the index is one behind a key or a UNIQUE rule.
-pub(super) fn is_rule(index: &IndexDecl) -> bool {
+pub(super) fn is_key_or_unique(index: &IndexDecl) -> bool {
     index.name.starts_with("__pk_") || index.name.starts_with("__unique_")
 }
 
@@ -157,7 +157,7 @@ pub(super) fn of(
         };
         let covers = |index: &IndexDecl| {
             let names = index.columns.iter().map(|(name, _)| name);
-            is_rule(index) && names.eq(&written.columns)
+            is_key_or_unique(index) && names.eq(&written.columns)
         };
         if parent.is_some_and(|parent| !parent.indexes.iter().any(covers)) {
             return Err(Error::ReferenceNotToKey {
@@ -323,7 +323,7 @@ pub(super) fn counts(
     // A list that holds every column of a key or a UNIQUE rule counts one row at most.
     let bounded = |list: &[(String, SortDirection)]| {
         let listed = |(column, _): &(String, SortDirection)| list.iter().any(|(c, _)| c == column);
-        indexes().any(|index| is_rule(index) && index.columns.iter().all(listed))
+        indexes().any(|index| is_key_or_unique(index) && index.columns.iter().all(listed))
     };
     let lists = match &meta.kept_counts {
         None | Some(KeptCounts::None) => return Ok(Vec::new()),

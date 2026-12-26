@@ -100,7 +100,7 @@ pub(crate) use changes::TriggerRow;
 use changes::*;
 pub(crate) use compaction::COMPACTION_ROOM;
 use disk::{CommittedTables, Tables};
-pub(crate) use disk::{OWED, Record, SCHEDULE, set_ivf_being_read};
+pub(crate) use disk::{DROPPED_RANGE, Record, SCHEDULE, set_ivf_being_read};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
     Access, ChangedRow, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader, Saved,
@@ -894,15 +894,16 @@ impl Store {
     /// Writes a change set as one commit and waits for the disk.
     ///
     /// Whatever is dropped whole goes after the staged records, and takes with it those staged
-    /// under its number: every row of a table with its large values, every entry of an index,
-    /// or one cell of every row of a table, a storage page or a row at a time. Rows, the values kept beside them, index entries, counts, schema records, the vector
-    /// part's records and numbers and the list of changed keys go in one storage transaction:
-    /// after a kill either all of it is there or none. A large text or JSON value is compressed
-    /// on its way in, in a buffer counted against the change set's lease while it is
-    /// used. The commit takes the number the change set's transaction took, or the next after
-    /// the newest commit when that is higher. The caller holds the commit lock and has laid the change set over the newest
-    /// moment; one over an older moment is refused with `StoreIo` and writes nothing. Returns
-    /// the commit's number.
+    /// under its number: every row of a table with its large values, every entry of an index, or
+    /// one cell of every row of a table, a storage page or a row at a time. Rows, the values kept
+    /// beside them, index entries, counts, schema records, the vector part's records and numbers
+    /// and the list of changed keys go in one storage transaction: after a kill either all of it
+    /// is there or none. A large text or JSON value is compressed on its way in, in a buffer
+    /// counted against the change set's lease while it is used. The commit takes the number the
+    /// change set's transaction took, or the next after the newest commit when that is higher.
+    /// The caller holds the commit lock and has laid the change set over the newest moment; one
+    /// over an older moment is refused with `StoreIo` and writes nothing. Returns the commit's
+    /// number.
     pub(crate) fn commit(
         &self,
         mut changes: impl std::borrow::BorrowMut<ChangeSet>,

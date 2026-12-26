@@ -1,0 +1,139 @@
+//! The commit lock. A store commits one write at a time.
+
+use super::*;
+
+/// Writers and at most one job queue in arrival order. Each departing job lets one more join.
+#[derive(Default)]
+pub(crate) struct Lock(pub(crate) Mutex<Queue>, pub(crate) std::sync::Condvar);
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    next: u64,
+    saves: std::collections::VecDeque<u64>,
+    jobs: std::collections::VecDeque<(u64, Arc<std::sync::Condvar>)>,
+    job: Option<u64>,
+}
+
+impl Queue {
+    fn leave(&mut self, n: u64) {
+        if self.saves.front() == Some(&n) {
+            self.saves.pop_front();
+        } else {
+            self.saves.retain(|id| *id != n);
+        }
+        if self.job == Some(n) {
+            self.job = self.jobs.pop_front().map(|(next, wake)| {
+                self.saves.push_back(next);
+                wake.notify_one();
+                next
+            });
+        }
+    }
+}
+
+impl Lock {
+    fn acquire(open: &OpenStore, job: bool) -> Result<Guard<'_>> {
+        let place = crate::memory::Place::take();
+        let this = &open.commit_lock;
+        let mut taken = locked(&this.0);
+        taken.next += 1;
+        let mine = taken.next;
+        if job && taken.job.is_some() {
+            let wake = Arc::new(std::sync::Condvar::new());
+            taken.jobs.push_back((mine, wake.clone()));
+            while taken.job != Some(mine) {
+                taken = wake.wait(taken).unwrap_or_else(PoisonError::into_inner);
+            }
+        } else {
+            taken.saves.push_back(mine);
+            if job {
+                taken.job = Some(mine)
+            }
+        }
+        let mut first = None;
+        let mut sampled = None;
+        while taken.saves.front() != Some(&mine) {
+            let Some(callback) = open.triggers.firing_elsewhere() else {
+                sampled = None;
+                first = None;
+                taken = this.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let Some(now) = sampled.take() else {
+                // Sample the host clock unlocked, then recheck who holds the commit lock.
+                drop(taken);
+                let time = system::sample(&*open.clock, |clock| clock.monotonic());
+                taken = locked(&this.0);
+                match time {
+                    Ok(now) => sampled = Some(now),
+                    Err(panic) => {
+                        taken.leave(mine);
+                        this.1.notify_all();
+                        drop(taken);
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+                continue;
+            };
+            let waited = now.saturating_sub(*first.get_or_insert(now));
+            let Some(left) = open.callback_wait.checked_sub(waited) else {
+                taken.leave(mine);
+                this.1.notify_all();
+                return Err(Error::CallbackActive {
+                    callback: excerpt(callback),
+                    waited_ms: waited.as_millis() as u64,
+                });
+            };
+            taken = system::wait_at_most(&this.1, taken, left);
+        }
+        Ok(Guard {
+            open,
+            number: mine,
+            _place: place,
+        })
+    }
+}
+
+/// The commit lock of one open store, held. Work is committed only as a [`StagedUnderLock`] made
+/// from it, which carries it, so the lock of one store never commits the work of another.
+pub(crate) struct Guard<'a> {
+    pub(super) open: &'a OpenStore,
+    number: u64,
+    _place: crate::memory::Place<1>,
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        locked(&self.open.commit_lock.0).leave(self.number);
+        self.open.commit_lock.1.notify_all();
+    }
+}
+
+impl OpenStore {
+    /// Takes the commit lock, first finishing a `PURGE` that is not finished yet.
+    pub(crate) fn acquire_commit_lock(&self) -> Result<Guard<'_>> {
+        let guard = Lock::acquire(self, false)?;
+        self.finish_purge(&guard)?;
+        Ok(guard)
+    }
+
+    /// For a transaction that is to commit. With nothing staged it needs no room: only its row
+    /// guards are checked. Otherwise its declarations are checked against the last committed ones
+    /// before any old event is deleted for room. One that staged nothing can still change the
+    /// catalog when it runs again.
+    pub(super) fn acquire_commit_lock_for_staged(&self, staged: &Staged) -> Result<Guard<'_>> {
+        if staged.changes.is_empty()
+            && staged.declared.is_empty()
+            && staged.erasing != Erasure::Purge
+        {
+            return self.acquire_commit_lock();
+        }
+        self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))
+    }
+
+    pub(crate) fn acquire_commit_lock_for_job(&self) -> Result<Guard<'_>> {
+        let guard = Lock::acquire(self, true)?;
+        self.finish_purge(&guard)?;
+        Ok(guard)
+    }
+}

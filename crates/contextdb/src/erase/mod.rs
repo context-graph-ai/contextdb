@@ -30,7 +30,7 @@ pub(crate) fn stage(
     let passes = RefCell::new(staged.passes);
     let part = |changes: &mut ChangeSet| {
         let passes = &mut passes.borrow_mut();
-        open.part(changes, staged.catalog, staged.quota, passes)
+        open.end_part(changes, staged.catalog, staged.quota, passes)
     };
     let given = Given {
         part: Some(&part),
@@ -139,8 +139,8 @@ pub(crate) fn stage(
         return Ok(count.get());
     }
     // Rounds until one takes nothing: the live children of each key taken, by an equality walk
-    // on the values its reference names, then the keys with no row of each table owed a look.
-    let mut owed: BTreeSet<usize> = (0..selections.len()).collect();
+    // on the values its reference names, then the keys with no row of each table still to look at.
+    let mut to_visit: BTreeSet<usize> = (0..selections.len()).collect();
     let mut after = vec![b'F'];
     loop {
         while let Some((id, named, _held)) = changes.next_note(b'F', &mut after, given.quota)? {
@@ -155,9 +155,9 @@ pub(crate) fn stage(
             let (filter, bound) = query::equal(tables[at], &r.columns, &values[1..]);
             let entry = rules.get_mut(&id).unwrap();
             walk(tables[at], Some(&filter), &bound, changes, entry)?;
-            owed.insert(at);
+            to_visit.insert(at);
         }
-        let Some(at) = owed.pop_first() else {
+        let Some(at) = to_visit.pop_first() else {
             break;
         };
         let filter = selections.get(at).map(|s| s.where_clause.as_ref());
@@ -193,11 +193,11 @@ pub(crate) fn stage(
 }
 
 /// Takes the keys of `table` with no row in the first view whose copy is selected: by `filter`
-/// when the statement names the table, or by meeting the values a parent taken left for it.
-/// Each key is tested by its newest kept version. A key with no version left is tested by each
-/// saved event of its row, one at a time. A visible saved copy is selected if it matches or
-/// omits a column the condition needs. Selected copies must be writable. Only the columns
-/// that visibility, the condition and the references read are loaded. Returns how many keys it took.
+/// when the statement names the table, or by meeting the values a parent taken left for it. Each
+/// key is tested by its newest kept version. A key with no version left is tested by each saved
+/// event of its row, one at a time. A visible saved copy is selected if it matches or omits a
+/// column the condition needs. Selected copies must be writable. Only the columns that
+/// visibility, the condition and the references read are loaded. Returns how many keys it took.
 fn rowless(
     open: &OpenStore,
     changes: &mut ChangeSet,

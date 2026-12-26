@@ -807,7 +807,8 @@ pub struct SinkDecl {
     pub name: String,
     /// Whether this sink calls Rust code or runs a SQL function after commit.
     pub sink_type: SinkType,
-    /// The most event bytes this sink may be owed. An unset limit holds no events past retention.
+    /// The most event bytes that may wait for this sink. An unset limit holds no events past
+    /// retention.
     pub max_waiting_bytes: Option<u64>,
     /// What to do when a commit would take the sink past its limit.
     pub overflow_policy: SinkOverflowPolicy,
@@ -821,14 +822,14 @@ impl SinkDecl {
         connected || self.sink_type.function().is_some()
     }
 
-    /// Whether the sink keeps the events it is still owed once the log is past its retention
+    /// Whether the sink keeps the events still waiting for it once the log is past its retention
     /// limits: any sink that declares a backlog limit does.
     #[must_use]
     pub(crate) fn holds_events_past_retention(&self) -> bool {
         self.max_waiting_bytes.is_some()
     }
 
-    /// Whether the sink keeps the events it is still owed when a write at the disk limit needs
+    /// Whether the sink keeps the events still waiting for it when a write at the disk limit needs
     /// room: only a sink with a backlog limit that refuses writes past it does.
     #[must_use]
     pub(crate) fn holds_events_for_room(&self) -> bool {
@@ -837,7 +838,7 @@ impl SinkDecl {
     }
 }
 
-/// What a commit does when a sink would be owed more than its declared byte limit.
+/// What a commit does when more would wait for a sink than its declared byte limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SinkOverflowPolicy {
     /// End the oldest deliveries until the sink is within its limit.

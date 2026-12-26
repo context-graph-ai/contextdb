@@ -6,7 +6,7 @@ use super::{
 use crate::{
     commit::{
         CommitKind::{Bookkeeping, Reaction},
-        OpenStore,
+        CommittedState, OpenStore, begin_statement,
     },
     events::{self, CallOut, SinkAnswer, SinkResponse},
     memory::Lease,
@@ -87,7 +87,7 @@ fn saved(
     if delivered {
         step.store.deliveries.update_counters(sink, |c| {
             c.metrics.delivered += 1;
-            c.metrics.window_refused = false;
+            c.metrics.memory_refused = false;
         });
         step.state
             .count(|counts| *counts.delivered.get_or_insert(0) += 1);
@@ -189,7 +189,7 @@ impl ProgramSink {
         let open = step.store;
         let name = &self.name;
         let calls = &open.sink_calls;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let Some((_, decl)) = catalog.sink(name) else {
             return Ok(JobState::Done);
         };
@@ -212,7 +212,7 @@ impl ProgramSink {
         let snapshot = ChangeSet::new(view, &open.quota)?;
         let mut after = position;
         let reply = if let Some((call, answer)) = answer {
-            // The sink was owed nothing before the event that went out, so look from there on.
+            // Nothing waited for the sink before the event that went out, so look from there on.
             let mut place = position;
             if let Some(event) = call.event.filter(|event| *event > place.next()) {
                 place.seek(event);
@@ -220,7 +220,7 @@ impl ProgramSink {
             let first = choose::head(&snapshot, name, &place)?.filter(Delivery::in_flight);
             let Some(delivery) = first else {
                 // Overflow or retention took the delivery. Its code still had to finish.
-                let _turn = open.turn_for_job()?;
+                let _turn = open.acquire_commit_lock_for_job()?;
                 if calls.is_out(name, call) {
                     calls.make_void(name);
                 }
@@ -269,7 +269,7 @@ impl ProgramSink {
         self.save(step, decl, snapshot, position, reply, next)
     }
 
-    /// Recheck the position and the connection under the turn before saving either change.
+    /// Recheck the position and the connection under the commit lock before saving either change.
     fn save(
         &self,
         step: &mut StepContext<'_>,
@@ -286,7 +286,7 @@ impl ProgramSink {
         let kind = next.as_ref().map_or(Bookkeeping, |next| {
             crate::commit::CommitKind::Admission(name, next.generation)
         });
-        let mut stage = open.turn_for_job()?.begin()?;
+        let mut stage = open.acquire_commit_lock_for_job()?.begin()?;
         let work = stage.work();
         let changes = work.changes;
         if reply.as_ref().is_some_and(|r| !calls.is_out(name, r.call))
@@ -424,8 +424,8 @@ impl ProgramSink {
                 }
                 Err(error @ Error::MemoryLimitExceeded { .. }) => {
                     open.deliveries.update_counters(name, |c| {
-                        c.metrics.window_refused = true;
-                        c.metrics.window_refusals += 1;
+                        c.metrics.memory_refused = true;
+                        c.metrics.memory_refusals += 1;
                     });
                     step.state.count(|counts| counts.defer(1));
                     step.stopped_by(error)

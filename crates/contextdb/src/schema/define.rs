@@ -318,32 +318,9 @@ pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<
     })
 }
 
-/// What the open does with one statement of the definitions.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Step {
-    /// Leave the store's declaration as it is.
-    Skip,
-    Declare,
-    /// Declare it in place of the one the catalog holds.
-    Replace,
-}
-
-/// Decides what to do with a statement from its precedence (whether a later definition declares
-/// the same object) and its standing (how it compares with the catalog). A statement that a
-/// later one overrides is still declared when the store has nothing of that name, so that
-/// statements after it that depend on it, such as a trigger on a new table, can be declared.
-/// The later statement then replaces it in the same commit.
-pub(crate) fn step(precedence: Precedence, standing: Standing) -> Step {
-    match (precedence, standing) {
-        (_, Standing::New) => Step::Declare,
-        (_, Standing::Same) | (Precedence::Overridden, Standing::Replaces) => Step::Skip,
-        (Precedence::Counts, Standing::Replaces) => Step::Replace,
-    }
-}
-
 /// Checks a CREATE INDEX and returns a catalog with its metadata staged without filling the
 /// index, so later declarations in the same definition rehearsal see it.
-pub(crate) fn stage_index_metadata(
+pub(crate) fn catalog_with_index(
     create: &crate::sql::ast::CreateIndex,
     catalog: &Catalog,
     quota: &Quota,
@@ -363,7 +340,7 @@ pub(crate) fn stage_index_metadata(
 }
 
 /// The table a table or index declaration is of.
-pub(crate) fn subject(plan: &Plan) -> Option<&String> {
+pub(crate) fn changed_table(plan: &Plan) -> Option<&String> {
     match plan {
         Plan::CreateTable(create) => Some(&create.name),
         Plan::CreateIndex(create) => Some(&create.table),

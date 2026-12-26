@@ -18,7 +18,7 @@
 //!
 //! After the walk it checks the totals: the saved events against the store's oldest-event mark
 //! and its count of their bytes, each sink's waiting deliveries and bytes against the pending
-//! records and log entries it is owed, and each table's row count, index
+//! records and the log entries that wait for it, and each table's row count, index
 //! entry counts and kept counts against what the walk met.
 
 use std::collections::BTreeMap;
@@ -351,9 +351,9 @@ impl<'a> Walk<'a> {
     fn finish(self) -> Result<crate::Owned<VerifyReport>> {
         self.events.finish(self.view)?;
         for (sink, &(position, pending, pending_bytes)) in &self.sinks {
-            let owed = self.view.deliveries_from(sink, position.next())?;
-            if position.waiting.checked_add(pending) != Some(owed.deliveries)
-                || position.waiting_bytes.checked_add(pending_bytes) != Some(owed.bytes)
+            let backlog = self.view.deliveries_from(sink, position.next())?;
+            if position.waiting.checked_add(pending) != Some(backlog.deliveries)
+                || position.waiting_bytes.checked_add(pending_bytes) != Some(backlog.bytes)
             {
                 return Err(self.view.damaged(Damage::SinkCounts {
                     sink: excerpt(sink),

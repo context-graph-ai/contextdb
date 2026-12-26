@@ -318,7 +318,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     let fault = report::Fault::new("dependent-validation-sentinel");
     let db = open(fault.options(Default::default()).storage);
     let opened = db.opened().unwrap();
-    let (view, catalog) = opened.newest().unwrap();
+    let crate::commit::CommittedState { view, catalog } = opened.last_committed_state().unwrap();
     let child = catalog.table("b_child").unwrap();
     let reference = &child.rules.references[0];
     let key = Key::from_values(&[Value::Int64(10000)], &[]).unwrap();
@@ -383,7 +383,7 @@ fn a_declaration_whose_answer_is_refused_keeps_nothing() {
         db.opened().unwrap(),
         Quota::new(Ceiling::Unlimited).unwrap(),
     );
-    let mut staged = open.begin().unwrap();
+    let mut staged = crate::commit::Staged::on_last_committed_state(&open).unwrap();
     let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY)";
     let plan = crate::sql::plan(crate::sql::parse(sql, &free).unwrap().0).unwrap();
     let (before, catalog) = (staged.catalog.clone(), staged.catalog.next(&free).unwrap());
@@ -436,9 +436,9 @@ fn a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused() {
         matches!(&seek, Err(Error::SinkNotDeclared { sink_name }) if sink_name == "out"),
         "{seek:?}"
     );
-    assert_eq!(db.sink_metrics("out").expect("metrics").queued, 0);
+    assert_eq!(db.sink_metrics("out").expect("metrics").waiting, 0);
     db.seek_sink("out", None)
         .expect("the new sink is sent back");
-    assert_eq!(db.sink_metrics("out").expect("metrics").queued, 2);
+    assert_eq!(db.sink_metrics("out").expect("metrics").waiting, 2);
     db.close().expect("close");
 }

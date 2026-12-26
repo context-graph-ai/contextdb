@@ -163,7 +163,7 @@ pub fn block_comment(text: &str) -> (Option<usize>, Option<Error>) {
 }
 
 /// The first 63 bytes of an identifier, ending on a whole UTF-8 character.
-pub(crate) fn identifier(text: &str) -> &str {
+pub(crate) fn truncate_identifier(text: &str) -> &str {
     let mut end = text.len().min(63);
     while !text.is_char_boundary(end) {
         end -= 1;

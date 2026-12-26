@@ -38,7 +38,7 @@ pub enum Statement {
     Vacuum,
     ResumeSink(String),
     ResumeSchedule(String),
-    /// End the deliveries of an event still owed to a sink.
+    /// End the deliveries of an event that still waits for a sink.
     SkipEvent {
         sink: String,
         event: crate::types::event::EventId,
