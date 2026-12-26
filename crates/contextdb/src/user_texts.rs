@@ -2328,6 +2328,8 @@ pub(crate) enum Awaited {
 
 /// What the engine says of a delivery whose code said nothing.
 pub(crate) const RESPONSE_DROPPED: &str = "the response was dropped";
+/// Stands in a job's report for the text of a failure from before a `PURGE`.
+pub(crate) const FAILURE_CLEARED: &str = "PURGE cleared the text";
 
 user_texts! {
 /// One kind of quantity that a user writes.

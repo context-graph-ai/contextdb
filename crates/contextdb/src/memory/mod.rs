@@ -431,6 +431,7 @@ impl Quota {
         counts.limit.load(SeqCst).min(counts.pending.load(SeqCst))
     }
 
+    #[cold]
     fn available_limit(&self, limit: u64) -> u64 {
         self.counts
             .notice
@@ -451,11 +452,15 @@ impl Quota {
         loop {
             let limit = self.held_under();
             let next = used.saturating_add(bytes);
-            // The share reserved for statements is at most one MiB.
-            if limit.saturating_sub(next) < MIB {
+            // Runs are never held to less than half of the limit.
+            if next > limit / 2 {
                 let allowed = self.available_limit(limit);
                 let available = allowed.saturating_sub(used);
                 if bytes > available {
+                    if let Some(run) = self.of_run() {
+                        run.refused
+                            .store(run.own.load(SeqCst).wrapping_add(bytes), SeqCst);
+                    }
                     return Err(refused(operation, bytes, available, allowed));
                 }
             }
@@ -471,6 +476,9 @@ impl Quota {
                         return Err(refused);
                     }
                     counts.peak.fetch_max(next, SeqCst);
+                    if let Some(run) = self.of_run() {
+                        run.own.fetch_add(bytes, SeqCst);
+                    }
                     return Ok(());
                 }
                 // The limit changed between the look and the count: uncount, and ask again.
@@ -485,6 +493,9 @@ impl Quota {
             return;
         }
         self.counts.used.fetch_sub(bytes, SeqCst);
+        if let Some(run) = self.of_run() {
+            run.own.fetch_sub(bytes, SeqCst);
+        }
         if self.counts.waiting.load(SeqCst)
             && let Some(notice) = self.counts.notice.get()
         {

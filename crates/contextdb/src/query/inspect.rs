@@ -14,7 +14,9 @@ use super::search::{self, Scope, Search};
 use super::{QueryResult, Reader, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn};
+use crate::schema::{
+    Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn, render,
+};
 use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan};
 use crate::store::{Key, Read, ReportedJobs, VectorNumber};
@@ -767,7 +769,7 @@ pub(crate) fn explain(
 ) -> Result<crate::Owned<String>> {
     let allowed = work.and_then(|work| work.limits.tables.as_ref());
     let given = (catalog, read, reader, quota);
-    let (said, mut held) = check_and_explain(plan, params, given, (now, allowed, parsing))?;
+    let (said, mut held) = check_and_explain(plan, params, given, (now, allowed, Some(parsing)))?;
     if said.is_empty() {
         return Err(Error::ExplainNotSupported);
     }
@@ -852,16 +854,17 @@ pub(crate) fn check_function(
         });
     }
     let given = (catalog, read, &Reader::admin(), quota);
-    check_and_explain(&plan, &params, given, (0, None, 0)).map(drop)
+    check_and_explain(&plan, &params, given, (0, None, None)).map(drop)
 }
 
 /// Runs the checks EXPLAIN runs on `plan`, with `params` bound and no row read, and returns the
-/// lines EXPLAIN prints for it, with the lease that holds their memory.
+/// lines EXPLAIN prints for it, with the lease that holds their memory. With no `parsing`, the
+/// size of an EXPLAIN's own text, it checks and plans no search.
 fn check_and_explain(
     plan: &Plan,
     params: &HashMap<String, Value>,
     (catalog, read, reader, quota): (&Catalog, &dyn Read, &Reader, &Quota),
-    (now, allowed, parsing): (i64, Option<&BTreeSet<String>>, u64),
+    (now, allowed, parsing): (i64, Option<&BTreeSet<String>>, Option<u64>),
 ) -> Result<(Vec<String>, Lease)> {
     let named = subquery::tables_read(plan, Some(catalog), None)?;
     let bytes: u64 = named
@@ -869,11 +872,11 @@ fn check_and_explain(
         .filter_map(|n| catalog.table(n))
         .map(|t| t.heap)
         .sum();
-    let held = RefCell::new(quota.lease(3 * (parsing + bytes), "explanation")?);
+    let held = RefCell::new(quota.lease(3 * (parsing.unwrap_or(0) + bytes), "explanation")?);
     let said = RefCell::new(Vec::new());
     let kept = super::Kept::new(quota.peak_lease("expression evaluation")?);
     let mut ctx = EvalContext::new(params, now, &kept);
-    (ctx.said, ctx.explained, ctx.held) = (Some(&said), Some(plan), Some(&held));
+    (ctx.said, ctx.explained, ctx.held) = (Some(&said), parsing.map(|_| plan), Some(&held));
     let given = Given {
         allowed,
         params,
@@ -1067,14 +1070,14 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             .filter(|(at, _)| *at < columns.len() && !scope.key.contains(at))
             .partition(|(_, fact)| matches!(fact, filter::Fact::Among { .. }));
         let wanted = values.iter().chain(ranges.first()).map(|(at, _)| at);
-        let wanted = scope.key.iter().chain(wanted).map(|at| &columns[*at].name);
-        let wanted: Vec<&str> = wanted.map(String::as_str).collect();
+        let wanted: Vec<usize> = scope.key.iter().chain(wanted).copied().collect();
+        let named: Vec<&str> = wanted.iter().map(|at| &*columns[*at].name).collect();
         let uncountable = rest.is_some() && decided.iter().any(|d| d.path.is_none());
         if (uncountable || planned.is_empty() && path.is_none()) && !wanted.is_empty() {
             let missing = PlanLine::IndexMissing {
-                index: format!("{}_{}_idx", table.name, wanted.join("_")),
-                table: table.name.clone(),
-                columns: wanted.join(", "),
+                index: render::name(&format!("{}_{}_idx", table.name, named.join("_"))),
+                table: render::name(&table.name),
+                columns: super::counts::names(table, wanted.into_iter()),
             };
             lines.push(missing.to_string());
         }

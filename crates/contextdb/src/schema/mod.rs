@@ -22,7 +22,7 @@ mod define;
 mod dependencies;
 mod function;
 mod record;
-mod render;
+pub(crate) mod render;
 mod rules;
 #[cfg(test)]
 mod tests;

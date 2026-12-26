@@ -318,6 +318,27 @@ fn code_replaced_after_each_choice_is_never_called_and_the_job_finishes() {
     close(Arc::into_inner(db).unwrap());
 }
 
+#[test]
+fn replacing_sink_code_voids_a_response_kept_after_the_call_returns() {
+    let db = delivery_queue(&folder("replaced-after-call"), 0, 2);
+    let (keep, answers) = mpsc::channel();
+    db.connect_sink("outgoing", None, move |_, _, answer| {
+        keep.send(answer).unwrap();
+    })
+    .unwrap();
+    db.finish_background_work().unwrap();
+    let stale = answers.try_recv().unwrap();
+
+    let replacement = connect(&db, "outgoing");
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
+    let settled = db.sink_metrics("outgoing").unwrap();
+
+    stale.success();
+    db.finish_background_work().unwrap();
+    assert_eq!(row_ids(&replacement.events), [1, 2]);
+    assert_eq!(db.sink_metrics("outgoing").unwrap(), settled);
+}
+
 /// A sink is dropped only once no route sends to it, and then wholly: `SHOW SINKS` no longer
 /// lists it, a `schema.drop` event is saved, its place and pending deliveries leave the store,
 /// which verifies, and its connected code is called no more and is not connected to a sink
@@ -1477,4 +1498,33 @@ mod delivery_turn {
             close(db);
         }
     }
+}
+
+/// Admission saved the delivery, but the program has not been given its body yet.
+#[test]
+fn a_purge_before_the_callback_starts_keeps_the_erased_body_out_of_the_call() {
+    let (pause, options) = paused_commit();
+    let db = open_with(&folder("purge-before-callback"), options).unwrap();
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY, body TEXT)");
+    run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    run(&db, "CREATE SINK out TYPE callback");
+    run(&db, "CREATE ROUTE send EVENT made TO out");
+    run(&db, "INSERT INTO t VALUES (1, 'river violet'), (2, 'kept')");
+    db.finish_background_work().unwrap();
+    let seen = connect(&db, "out").events;
+    pause.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| db.finish_background_work());
+        pause.meet.wait();
+        run(&db, "PURGE FROM t WHERE id = 1");
+        let before = seen.lock().unwrap().len();
+        let left = row_events(&db);
+        pause.meet.wait();
+        pass.join().unwrap().unwrap();
+        assert_eq!(before, 0);
+        assert_eq!(left.len(), 1);
+    });
+    let seen = seen.lock().unwrap();
+    let bodies: Vec<_> = seen.iter().map(|e| e.values()["body"].clone()).collect();
+    assert_eq!(bodies, [text("kept")]);
 }

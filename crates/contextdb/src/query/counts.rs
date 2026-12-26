@@ -3,7 +3,7 @@
 use super::expression::{EvalContext, Scope};
 use super::filter::{self, Columns, Reading, pins};
 use super::visible::Reader;
-use crate::schema::Table;
+use crate::schema::{Table, render};
 use crate::sql::Expr;
 use crate::store::{Key, Read};
 use crate::types::{Result, SortDirection, Value};
@@ -88,8 +88,8 @@ pub(super) fn say_unused(table: &Table, ctx: &EvalContext, why: WhyUnused) {
 
 /// The names of `columns` of `table`, between commas.
 pub(super) fn names(table: &Table, columns: impl Iterator<Item = usize>) -> String {
-    let names: Vec<&str> = columns
-        .map(|at| table.meta.columns[at].name.as_str())
+    let names: Vec<String> = columns
+        .map(|at| render::name(&table.meta.columns[at].name))
         .collect();
     names.join(", ")
 }
@@ -111,7 +111,7 @@ pub(super) fn undeclared(table: &Table, wanted: &str) -> String {
         format!("({columns}), ")
     });
     let line = PlanLine::CountNotDeclared {
-        table: table.name.clone(),
+        table: render::name(&table.name),
         lists: format!("{}({wanted})", kept.collect::<String>()),
     };
     line.to_string()

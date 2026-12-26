@@ -79,29 +79,30 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
         let now = system::sample(&*open.clock, Now::read).unwrap_or_default();
         // Read once for the whole look: were a run to end between two reads, a job that gave up
         // its place would start again past those refused memory.
-        let mut alone = jobs.active.load(SeqCst) == 0;
-        let mut ready = jobs_with_work(jobs, now, alone);
+        let running = signal.notice.runs.load(SeqCst);
+        let mut alone = running == 0;
+        let mut ready = jobs_with_work(jobs, now, running);
         if !started.load(SeqCst) {
             // Opening with a lower limit may itself have to wait for disk space.
             ready.retain(|j| j.priority() <= super::jobs::Priority::FreesDisk);
         }
         steps.select(jobs, &mut ready, alone);
         let idle = alone && ready.is_empty();
-        let (mut first, mut sinks_wait) = (None, false);
+        let mut first = None;
+        jobs.put_off.store(false, SeqCst);
         for job in ready {
             let priority = job.priority();
             if signal.stopped() || first.is_some_and(|p| p < priority) {
                 break;
             }
-            if job.is_sink() && (sinks_wait || jobs.sinks_full()) {
-                sinks_wait = true;
+            if job.is_sink() && (jobs.put_off.load(SeqCst) || jobs.sinks_full()) {
+                jobs.put_off.store(true, SeqCst);
                 continue;
             }
             if jobs.start(job, &open, std::mem::take(&mut alone)) {
                 first = Some(priority);
             }
         }
-        jobs.sinks_wait.store(sinks_wait, SeqCst);
         steps.finish(jobs, idle, seen);
         let delay = jobs.publish(&mut after, jobs.delay(now, interval));
         drop(open);
@@ -109,7 +110,7 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
     }
     let _change = crate::memory::Place::<7>::take();
     let mut active = crate::system::locked(&signal.notice.changes);
-    while jobs.active.load(SeqCst) != 0 || jobs.writing.load(SeqCst) {
+    while signal.notice.runs.load(SeqCst) != 0 || jobs.writing.load(SeqCst) {
         active = signal
             .notice
             .woken

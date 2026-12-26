@@ -426,7 +426,7 @@ impl ProgramSink {
                         c.metrics.window_refusals += 1;
                     });
                     step.state.count(|counts| counts.defer(1));
-                    error.into()
+                    step.stopped_by(error)
                 }
                 Err(e) => return Err(e),
             }

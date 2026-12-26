@@ -285,6 +285,7 @@ impl Deliveries {
             Some((
                 _,
                 Call::Unanswered
+                    | Call::Kept
                     | Call::Panicking(..)
                     | Call::Answered(_, SinkAnswer::Failure(_) | SinkAnswer::Panicked(_))
             ))

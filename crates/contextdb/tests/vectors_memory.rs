@@ -794,6 +794,9 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
                 tight - support::opening::open_floor()
             );
         }
+        // The report writer can still hold its copy of the jobs after the cycle.
+        #[cfg(target_os = "linux")]
+        support::all_others_wait();
         assert_eq!(
             support::used(&db),
             set_aside,
@@ -834,6 +837,8 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
     assert_eq!(counts.vector.maintenance_vectors_done, Some(0));
     assert_eq!(counts.vector.maintenance_vectors_remaining, Some(200));
     assert!(db.maintenance_jobs().unwrap().iter().any(|j|matches!(j.job,contextdb::JobName::WaitingVectors{..})&&matches!(&j.state,contextdb::JobState::Waits(w) if matches!(&w[..],[contextdb::WaitsFor::Memory{..}]))));
+    #[cfg(target_os = "linux")]
+    support::all_others_wait();
     assert_eq!(
         support::used(&db),
         set_aside,

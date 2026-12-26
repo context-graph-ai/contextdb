@@ -153,8 +153,9 @@ that finds the store damaged stops until the store is opened again.
 at once, and a schedule wakes when due.
 
 Failure text can contain row values. Protect the store folder, including the file `jobs`
-that the shell reads. `PURGE` clears the text both there and in memory. A clean close
-removes the file. With no writer, `SHOW MAINTENANCE_JOBS` returns `JobsUnknown`.
+that the shell reads. `PURGE` clears the text both there and in memory, and no report
+names a partition whose last row it erased. A clean close removes the file. With no
+writer, `SHOW MAINTENANCE_JOBS` returns `JobsUnknown`.
 It returns `JobsNotWritten` if the program is running but the shell cannot read its
 report. Use `SHOW SINKS` and `SHOW SCHEDULES` for the saved
 positions and failure counts: with no report they give the `state` as `unknown`.

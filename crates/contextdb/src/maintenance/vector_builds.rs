@@ -7,6 +7,7 @@ use crate::{
     types::{Error, Result},
     vector,
 };
+use std::sync::atomic::Ordering::SeqCst;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DueIndexes {
@@ -99,19 +100,22 @@ impl EngineJob for IndexBuild {
         let vectors = ordered(&open.live).live(work.vector);
         let base = view.commit();
         let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
-        let scoped = open
-            .quota
-            .lease(STACK, "background work")
-            .and_then(|_stack| {
-                system::prepare_index(STACK as usize, || {
-                    open.signal.notice.enter(true);
-                    prepare()
-                })
-            });
+        let scoped = || {
+            let _stack = open.quota.lease(STACK, "background work")?;
+            system::prepare_index(STACK as usize, || {
+                open.signal.notice.enter(true);
+                prepare()
+            })
+        };
+        // A step too large for the half leaves the program the second stack.
+        let whole = open.signal.notice.whole.load(SeqCst);
         // Give back the second stack before trying the same step on the run's own stack.
-        let prepared = match scoped {
-            Err(Error::MemoryLimitExceeded { .. } | Error::MaintenanceFailed { .. }) => prepare(),
-            prepared => prepared,
+        let prepared = match (!whole).then(scoped) {
+            None
+            | Some(Err(Error::MemoryLimitExceeded { .. } | Error::MaintenanceFailed { .. })) => {
+                prepare()
+            }
+            Some(prepared) => prepared,
         };
         drop((view, catalog));
         let save = match prepared {

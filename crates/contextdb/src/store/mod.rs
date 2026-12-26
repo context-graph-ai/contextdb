@@ -557,11 +557,11 @@ impl View {
             ..self.clone()
         }
     }
-    /// A copy of this view whose every read is refused once the store is closing.
-    pub(crate) fn until(&self, stop: &Arc<crate::system::Signal>) -> View {
+    /// This view, whose every read is refused once the store is closing.
+    pub(crate) fn until(self, stop: &Arc<crate::system::Signal>) -> View {
         View {
             ends: Some(stop.clone()),
-            ..self.clone()
+            ..self
         }
     }
     fn tally(&self, rows: u64) {

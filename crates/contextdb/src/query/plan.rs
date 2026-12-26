@@ -378,9 +378,9 @@ pub(super) fn one<'a>(
             };
             // Every search says itself. That of the SELECT explained does so in place of what the
             // statements inside it said, but for the searches and the sorts they make.
-            if let Some(said) = ctx.said {
+            if let (Some(said), Some(explained)) = (ctx.said, ctx.explained) {
                 let mut inner = said.take();
-                if matches!(ctx.explained, Some(Plan::Select(top)) if std::ptr::eq(top, select)) {
+                if matches!(explained, Plan::Select(top) if std::ptr::eq(top, select)) {
                     inner.retain(|line| line == "Sort" || line.starts_with("search: "));
                 }
                 inner.push(super::inspect::searched(&search)?);

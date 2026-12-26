@@ -181,7 +181,7 @@ const ENTRY: usize = 105;
 
 /// The partition a column has under a key tuple at the committed moment, `None` when it has
 /// none.
-pub(super) fn partition(
+pub(crate) fn partition(
     read: &dyn Read,
     column: &VectorColumn,
     tuple: &Key,

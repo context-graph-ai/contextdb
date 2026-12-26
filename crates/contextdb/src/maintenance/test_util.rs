@@ -182,7 +182,7 @@ impl super::jobs::Jobs {
                 && !super::jobs::jobs_with_work(
                     self,
                     super::jobs::Now::read(&*open.clock),
-                    self.active.load(SeqCst) == 0,
+                    self.signal.notice.runs.load(SeqCst),
                 )
                 .is_empty(),
         );

@@ -810,6 +810,33 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         let opened = |limit: contextdb::MemoryLimit| {
             let mut options = contextdb::DatabaseOpenOptions::default();
             options.memory_limit = limit;
+            #[cfg(target_os = "linux")]
+            if matches!(limit, MemoryLimit::Bytes(_)) {
+                // The job reports the shortfall, so its available bytes must be the
+                // same in both stores. Before the step reserves its workspace, let
+                // the thread publishing the jobs give back its copy of the report.
+                struct StepClock {
+                    caller: std::thread::ThreadId,
+                    worker: std::sync::OnceLock<std::thread::ThreadId>,
+                }
+                impl contextdb::Clock for StepClock {
+                    fn now(&self) -> std::time::SystemTime {
+                        std::time::UNIX_EPOCH
+                    }
+                    fn monotonic(&self) -> std::time::Duration {
+                        let me = std::thread::current().id();
+                        // The worker reads the clock before it starts any run.
+                        if me != self.caller && me != *self.worker.get_or_init(|| me) {
+                            support::all_others_wait();
+                        }
+                        std::time::Duration::ZERO
+                    }
+                }
+                options.clock = Some(std::sync::Arc::new(StepClock {
+                    caller: std::thread::current().id(),
+                    worker: Default::default(),
+                }));
+            }
             options.storage = Some(support::storage({
                 let reads = reads.clone();
                 move |call| {
@@ -849,7 +876,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
             support::data_file(&folder),
             support::watermark(&db),
         );
-        let report = db.finish_background_work().unwrap();
+        let report = db.step_background_work().unwrap();
         assert_eq!(report.memory_refused, Some(true));
         let jobs = db.maintenance_jobs().unwrap();
         let job = jobs
@@ -884,6 +911,8 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         // limit's change, memory given back; under the ordinary limit it answered.
         let window = "WITH r AS (SELECT ROW_NUMBER() OVER (ORDER BY body) AS n FROM notes) SELECT COUNT(*) FROM r WHERE n = 1";
         assert_eq!(support::int(&db, window), 1);
+        #[cfg(target_os = "linux")]
+        support::all_others_wait();
         let used = support::used(&db);
         db.set_memory_limit((used + support::limit_work_bytes() + 64 * 1024) as u64)
             .unwrap();

@@ -229,12 +229,13 @@ impl CallbackJob for ScheduleCallback {
             failure.clear_text();
         }
         let mut stage = turn.begin()?;
-        let Some((decl, mut due)) = schedule(&stage.catalog, name) else {
+        let Some((decl, due)) = schedule(&stage.catalog, name) else {
             return Ok(JobState::Done);
         };
+        let now = system::now_millis(&*open.clock).max(0) as u64;
+        let mut due = due.by_clock(decl.every_ms, now);
         due.suspended = failure.count(&mut due.failures_in_a_row, decl.suspend_after_failures);
         due.last_failure = Some(failure.word());
-        let now = system::now_millis(&*open.clock).max(0) as u64;
         let next = due.after(decl, now.saturating_sub(due.at_ms) / decl.every_ms + 1)?;
         stage.work().save_due(name, due)?;
         stage.commit(if due.suspended {

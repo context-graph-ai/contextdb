@@ -342,6 +342,25 @@ fn a_search_reads_even_a_long_list_of_named_keys_directly() {
 }
 
 #[test]
+fn the_suggested_index_serves_the_quoted_table() {
+    fn advice(plan: &str) -> Option<&str> {
+        plan.lines()
+            .find_map(|line| line.strip_prefix("recovery: "))
+    }
+
+    let db = support::open(&support::folder("quoted-index-advice"));
+    support::declare_docs(&db, 2, "");
+    support::run(
+        &db,
+        r#"CREATE TABLE "Docs" (id INTEGER PRIMARY KEY, "Tag" INTEGER, v VECTOR(2))"#,
+    );
+    let query = r#"SELECT id FROM "Docs" WHERE "Tag" = 3 ORDER BY v <=> [1,0] LIMIT 1"#;
+    let before = explained(&db, query);
+    support::run(&db, advice(&before).expect("suggest an index"));
+    assert!(advice(&explained(&db, query)).is_none());
+}
+
+#[test]
 fn an_alias_keeps_the_filter_path_costs_and_recovery_advice() {
     let db = support::open(&support::folder("explain-aliased-filter"));
     support::declare_docs(&db, 2, "PARTITION_KEY (ctx)");

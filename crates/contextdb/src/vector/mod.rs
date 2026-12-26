@@ -41,6 +41,7 @@ mod unindexed;
 pub(crate) use build::{
     Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
 };
+pub(crate) use directory::partition;
 pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
 pub(crate) use seal::{seal, waiting_partition};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};

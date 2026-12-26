@@ -665,6 +665,40 @@ fn catch_up_keeps_its_interval_while_the_clock_is_behind() {
 }
 
 #[test]
+fn a_failed_callback_after_clock_rollback_keeps_the_next_tick() {
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = clock_options(Arc::new(At(now.clone())));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    options.schedule("advance", {
+        let (now, calls) = (now.clone(), calls.clone());
+        move |_| {
+            let at = now.load(SeqCst);
+            calls.lock().unwrap().push(at);
+            if at == 150 {
+                now.store(153, SeqCst); // The tick ages out while the callback runs.
+                return Err(Error::Raised {
+                    message: "callback failed".into(),
+                });
+            }
+            Ok(())
+        }
+    });
+    let db = open_with(&folder("clock-rollback-failure"), options).unwrap();
+    run(&db, "SET MAINTENANCE_POLL_INTERVAL 60 SECONDS");
+    run(
+        &db,
+        "CREATE SCHEDULE timer EVERY 10 SECONDS EXECUTE CALLBACK advance \
+         MISSED_TICK_POLICY 'catch-up' WITHIN 1 SECOND",
+    );
+    for at in [140, 112, 150, 160] {
+        now.store(at, SeqCst);
+        let work = db.finish_background_work().unwrap();
+        assert_eq!(work.failure.is_some(), at == 150, "at {at}: {work:?}");
+    }
+    assert_eq!(*calls.lock().unwrap(), [140, 150, 160]);
+}
+
+#[test]
 fn a_one_second_schedule_is_due_at_the_same_time_with_either_spelling() {
     let now = Arc::new(AtomicU64::new(100));
     let options = clock_options(Arc::new(At(now.clone())));

@@ -10,17 +10,18 @@ use crate::{
     memory::Lease,
     schema::Catalog,
     sql::ast::NamedDeclaration,
-    store::JobRow,
+    store::{JobRow, View},
     system::{self, Ordered, locked, ordered},
     types::{
         Error, Result, ScheduleDecl, ScheduleKind, SinkDecl, SinkType, Value,
         event::{Change, Commit, EventId},
     },
-    user_texts::{Awaited, DiskHelp},
+    user_texts::{Awaited, DiskHelp, FAILURE_CLEARED},
+    vector,
 };
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    atomic::{AtomicBool, Ordering::SeqCst},
 };
 use std::time::Duration;
 
@@ -102,6 +103,8 @@ pub(crate) struct StepCounts {
     /// When a failed step is tried again, on the monotonic clock.
     pub(crate) retry_at: Option<Duration>,
     needed: u64,
+    /// Memory was refused at the half that runs share.
+    beside: bool,
 }
 
 pub(crate) struct StepContext<'a> {
@@ -109,9 +112,22 @@ pub(crate) struct StepContext<'a> {
     pub(crate) memory: &'a mut Lease,
     pub(crate) state: &'a State,
     pub(crate) counts: &'a mut StepCounts,
+    /// What runs held when the step began.
+    held: u64,
 }
 
 impl StepContext<'_> {
+    /// What the job waits for after this error. A refusal of memory tells what the step takes.
+    pub(crate) fn stopped_by(&mut self, error: Error) -> JobState {
+        if let Error::MemoryLimitExceeded { limit_bytes, .. } = error {
+            let [half, whole] = [false, true].map(|whole| self.store.quota.share(whole));
+            self.counts.beside = limit_bytes == half && half < whole;
+            // It may have given back what it did not take itself.
+            let refused = self.store.signal.notice.refused.load(SeqCst);
+            self.counts.needed = (refused.wrapping_sub(self.held) as i64).max(0) as u64;
+        }
+        error.into()
+    }
     pub(crate) fn go_on(&mut self, saved: Saved, finished: u64) -> JobState {
         match saved {
             Saved::Yes => {
@@ -236,9 +252,10 @@ impl Job {
     pub(super) fn is_sink(&self) -> bool {
         matches!(self, Job::SqlSink(_) | Job::ProgramSink(_))
     }
+    /// `None` when what the job works on is gone: no report names the key of a purged partition.
     #[deny(clippy::wildcard_enum_match_arm)]
     #[deny(clippy::match_wildcard_for_single_variants)]
-    fn name(&self, catalog: &Catalog) -> Option<JobName> {
+    fn name(&self, view: &View, catalog: &Catalog) -> Option<JobName> {
         use JobName::*;
         let column = |id| {
             catalog
@@ -275,6 +292,12 @@ impl Job {
                 WaitingVectors { table, column }
             }
             Job::IndexBuild(i) => {
+                let (_, declared) = catalog.vector(i.work.vector)?;
+                if let Ok(part) = vector::partition(view, declared, &i.work.tuple)
+                    && part.is_none_or(|part| part.number != i.work.number)
+                {
+                    return None;
+                }
                 let (table, column) = column(i.work.vector)?;
                 Index {
                     table,
@@ -393,6 +416,11 @@ impl Standing {
             memory: None,
         }
     }
+    /// What this job is known to take. The opening allowance covers the stack of a run alone.
+    fn asks(&self, alone: bool) -> u64 {
+        let needed = if self.named { 0 } else { self.counts.needed };
+        needed.saturating_add(if alone { 0 } else { STACK })
+    }
     fn memory_wait(&self) -> bool {
         !self.running
             && self
@@ -438,11 +466,9 @@ impl Standing {
             JobState::Waits(on) => on.iter().any(|w| match w {
                 WaitsFor::Response { .. } | WaitsFor::EndOfCode => true,
                 WaitsFor::Recovery => recovered,
-                WaitsFor::Memory { .. } if self.counts.needed == 0 => {
-                    // The opening allowance covers the first stack.
-                    alone || free >= STACK || due || self.named
+                WaitsFor::Memory { .. } => {
+                    free >= self.asks(alone) || alone && self.counts.beside || due
                 }
-                WaitsFor::Memory { .. } => free >= self.counts.needed || due || self.named,
                 _ => self.named || due,
             }),
         }
@@ -460,10 +486,10 @@ pub(crate) struct Jobs {
     pub(super) writing: AtomicBool,
     file: Mutex<()>,
     vacuum: Mutex<()>,
-    pub(super) active: AtomicUsize,
     runs: Arc<system::Threads>,
-    /// A sink is ready and every place of a sink's run is taken.
-    pub(super) sinks_wait: AtomicBool,
+    /// A ready job was put off: every place of a sink's run is taken, or one run has the whole
+    /// room.
+    pub(super) put_off: AtomicBool,
     pub(super) control: super::test_util::Control,
 }
 
@@ -480,9 +506,8 @@ impl Jobs {
             writing: false.into(),
             file: Mutex::default(),
             vacuum: Mutex::default(),
-            active: 0.into(),
             runs: system::Threads::with_stack(STACK as usize),
-            sinks_wait: false.into(),
+            put_off: false.into(),
             control: super::test_util::Control {
                 held: open.held,
                 ..Default::default()
@@ -593,10 +618,10 @@ impl Jobs {
                 || s.notified(work);
         }
     }
-    pub(crate) fn place_is_wanted(&self, by: Priority) -> bool {
-        ordered(&self.list)
-            .iter()
-            .any(|s| !s.running && s.job.priority() <= by && s.memory_wait())
+    fn place_is_wanted(&self, by: Priority, quota: &crate::memory::Quota) -> bool {
+        let list = ordered(&self.list);
+        let first = |s: &Standing| s.job.priority() <= by && s.memory_wait();
+        list.iter().any(first) || next_alone(&list, quota).is_some()
     }
     /// Whether every place of a sink's run is taken.
     pub(super) fn sinks_full(&self) -> bool {
@@ -746,7 +771,24 @@ impl Now {
         }
     }
 }
-pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, alone: bool) -> Vec<Job> {
+/// The job that gets on only if it runs alone: it needs more than runs may take side by side, or
+/// all that run go before it in the order and would always take the room first.
+fn next_alone<'a>(list: &'a [Standing], quota: &crate::memory::Quota) -> Option<&'a Standing> {
+    let share = quota.share(true).saturating_sub(quota.share(false));
+    let last = list.iter().filter(|s| s.running).map(|s| s.job.priority());
+    let last = last.max();
+    list.iter().find(|s| {
+        let stuck = s.asks(false) > share || last < Some(s.job.priority());
+        s.memory_wait() && s.counts.beside && stuck
+    })
+}
+/// What runs may still take, less what those at work are known to ask for.
+fn room(list: &[Standing], open: &OpenStore, whole: bool) -> u64 {
+    let claims = list.iter().filter(|s| s.running).map(|s| s.counts.needed);
+    let taken = claims.fold(open.quota.used(), u64::saturating_add);
+    open.quota.share(whole).saturating_sub(taken)
+}
+pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, running: usize) -> Vec<Job> {
     let Some(open) = jobs.store.upgrade() else {
         return vec![];
     };
@@ -765,12 +807,16 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, alone: bool) -> Vec<Job> {
         .any(|s| matches!(s.job, Job::FreePageRecovery(_)) && matches!(s.state, JobState::Done));
     open.quota
         .wake_on_return(list.iter().any(Standing::memory_wait));
-    let free = open.quota.free_for_runs();
+    let free = room(&list, &open, running == 0);
     let mut found: Vec<_> = list
         .iter()
-        .filter(|s| s.ready(now, free, recovered, alone))
+        .filter(|s| s.ready(now, free, recovered, running == 0))
         .map(|s| s.job.clone())
         .collect();
+    // The runs at work end after their step. Then this one starts, and nothing beside it.
+    if let Some(s) = next_alone(&list, &open.quota) {
+        found.retain(|job| running == 0 && *job == s.job);
+    }
     let frees = |s: &&Standing| s.job.priority() <= Priority::FreesDisk;
     let busy = list
         .iter()
@@ -805,23 +851,40 @@ impl Jobs {
     /// The first stack fits in the opening allowance, even at the smallest limit.
     pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> bool {
         let stack = if alone { 0 } else { STACK };
-        let memory = open.quota.lease(stack, "background work");
         let mut list = ordered(&self.list);
+        // A step that may take the whole room keeps it. Its run then ends and wakes the worker.
+        if !alone && self.signal.notice.whole.load(SeqCst) {
+            self.put_off.store(true, SeqCst);
+            return false;
+        }
+        self.signal.notice.runs.fetch_add(1, SeqCst);
+        let free = room(&list, open, false);
         let entry = list.iter_mut().find(|s| s.job == job).unwrap();
         let waited = entry.memory_wait();
-        entry.counts.needed = 0;
+        let bytes = entry.asks(alone).saturating_sub(free);
+        let memory = if alone || bytes == 0 {
+            open.quota
+                .lease(stack, "background work")
+                .map_err(Into::into)
+        } else {
+            entry.counts.beside = true;
+            Err(JobState::Waits(vec![WaitsFor::Memory { bytes }]))
+        };
+        let whole = alone && (entry.counts.beside || bytes > 0);
         entry.named = false;
         (entry.due_at, entry.retry_at) = (i64::MAX, Duration::MAX);
         let memory = match memory {
             Ok(m) => m,
             Err(e) => {
                 drop(list);
-                self.stands(&job, e.into(), self.signal.purges.load(SeqCst));
+                self.signal.notice.runs.fetch_sub(1, SeqCst);
+                self.stands(&job, e, self.signal.purges.load(SeqCst));
                 return false;
             }
         };
         entry.memory = Some(memory);
         entry.running = true;
+        self.signal.notice.whole.store(whole, SeqCst);
         if matches!(job, Job::Compaction(_)) {
             let mut request = locked(&self.state.vacuum);
             if matches!(*request, Vacuum::Asked) {
@@ -837,15 +900,14 @@ impl Jobs {
         let jobs = self.clone();
         let weak = self.store.clone();
         let next = job.clone();
-        self.active.fetch_add(1, SeqCst);
         let started = self.runs.launch(move || {
             jobs.signal.notice.enter(true);
             run(next, weak, jobs.clone());
-            jobs.active.fetch_sub(1, SeqCst);
+            jobs.signal.notice.runs.fetch_sub(1, SeqCst);
             jobs.signal.changed();
         });
         if let Err(e) = started {
-            self.active.fetch_sub(1, SeqCst);
+            self.signal.notice.runs.fetch_sub(1, SeqCst);
             self.stands(
                 &job,
                 Error::MaintenanceFailed {
@@ -912,13 +974,12 @@ fn steps(
     jobs: &Jobs,
     one: impl Fn(&mut StepContext<'_>) -> Result<JobState>,
 ) -> JobState {
-    let mut memory = ordered(&jobs.list)
-        .iter_mut()
-        .find(|s| s.job == *key)
-        .unwrap()
-        .memory
-        .take()
-        .unwrap();
+    let (mut memory, mut again) = {
+        let mut list = ordered(&jobs.list);
+        let entry = list.iter_mut().find(|s| s.job == *key).unwrap();
+        let again = entry.counts.needed > 0 && !entry.counts.beside;
+        (entry.memory.take().unwrap(), again)
+    };
     let (stack, priority) = (memory.bytes(), key.priority());
     let mut generation = None;
     while !jobs.signal.stopped()
@@ -938,16 +999,17 @@ fn steps(
         {
             return JobState::Waits(vec![WaitsFor::Recovery]);
         }
-        let room = open.quota.free_for_runs();
         let purges = jobs.signal.purges.load(SeqCst);
+        let free = open.quota.share(true).saturating_sub(open.quota.used());
         let mut counts = StepCounts::default();
-        let state = one(&mut StepContext {
+        let mut step = StepContext {
             store: &open,
             memory: &mut memory,
             state: &jobs.state,
             counts: &mut counts,
-        })
-        .unwrap_or_else(Into::into);
+            held: jobs.signal.notice.own.load(SeqCst),
+        };
+        let state = one(&mut step).unwrap_or_else(|error| step.stopped_by(error));
         memory.shrink(memory.bytes() - stack);
         let state = match state {
             JobState::Failed(Failure::Other(ref error))
@@ -955,14 +1017,6 @@ fn steps(
             {
                 counts.overtaken += 1;
                 JobState::MoreToDo
-            }
-            JobState::Waits(ref waits) => {
-                for w in waits {
-                    if let WaitsFor::Memory { bytes } = w {
-                        counts.needed = room.saturating_add(*bytes);
-                    }
-                }
-                state
             }
             state => state,
         };
@@ -994,14 +1048,26 @@ fn steps(
         if counts.failure.is_some() && jobs.signal.purges.load(SeqCst) == purges {
             saved.failure = counts.failure;
         }
-        saved.needed = counts.needed;
+        // Refused again although it had what it needs: the program takes it meanwhile. Then the
+        // job waits until more is free than was, or for the next check.
+        if again && counts.needed > 0 {
+            counts.needed = counts.needed.max(free + 1);
+        }
+        again &= counts.needed > 0;
+        (saved.needed, saved.beside) = (counts.needed, counts.beside);
         saved.start = counts.start;
         (saved.due_at, saved.retry_at) = (counts.due_at, counts.retry_at);
+        let notice = &jobs.signal.notice;
+        if counts.beside && notice.runs.load(SeqCst) == 1 {
+            // A start needs the list too, so nothing runs beside this step's next try.
+            notice.whole.store(true, SeqCst);
+            continue;
+        }
         drop(list);
         if !matches!(state, JobState::MoreToDo)
             || jobs.control.single()
-            || jobs.place_is_wanted(priority)
-            || key.is_sink() && jobs.sinks_wait.load(SeqCst)
+            || jobs.place_is_wanted(priority, &open.quota)
+            || (key.is_sink() || notice.whole.load(SeqCst)) && jobs.put_off.load(SeqCst)
         {
             return state;
         }
@@ -1075,12 +1141,12 @@ impl MaintenanceJob {
 
 impl Jobs {
     pub(crate) fn report(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<MaintenanceJob>> {
-        let catalog = ordered(&open.newest).catalog.clone();
+        let (view, catalog) = open.newest()?;
         let mut rows = vec![];
         for s in ordered(&self.list).iter() {
             held.room(&mut rows, usize::MAX)?;
             held.grow(s.counts.failure.as_ref().map_or(0, |t| t.len() as u64 * 2) + 128)?;
-            if let Some(job) = s.job.name(&catalog) {
+            if let Some(job) = s.job.name(&view, &catalog) {
                 rows.push(MaintenanceJob {
                     job,
                     state: s.state.clone(),
@@ -1125,8 +1191,14 @@ impl JobState {
     }
 
     fn clear_text(&mut self) {
-        if let JobState::Failed(Failure::Reported(r)) = self {
-            r.clear_text()
+        match self {
+            JobState::Failed(Failure::Reported(r)) => r.clear_text(),
+            JobState::Failed(Failure::Other(error)) => {
+                *error = Arc::new(Error::MaintenanceFailed {
+                    reason: FAILURE_CLEARED.into(),
+                })
+            }
+            _ => (),
         }
     }
 }

@@ -1604,6 +1604,27 @@ fn an_indexed_search_names_the_first_clause_that_stops_it() {
 }
 
 #[test]
+fn declaring_a_function_needs_no_room_to_explain_its_inner_search() {
+    let db = support::open(&support::folder("function-inner-search"));
+    support::declare_docs(&db, 2, "PARTITION_KEY(ctx)");
+    let tx = db.transaction().unwrap();
+    support::insert_docs(&tx, 1..=256, 2, |n| format!("{n:02000}"));
+    tx.commit().unwrap();
+    db.set_memory_limit(db.memory_used().unwrap() + (4 << 20))
+        .unwrap();
+
+    let query = "SELECT (SELECT id FROM docs ORDER BY v <=> [1,0] LIMIT 1)";
+    assert!(matches!(
+        db.explain(query),
+        Err(Error::MemoryLimitExceeded {
+            operation: "explanation",
+            ..
+        })
+    ));
+    support::run(&db, &format!("CREATE FUNCTION nearest AS '{query}'"));
+}
+
+#[test]
 fn a_search_inside_another_statement_gets_the_same_refusal() {
     let db = support::open(&support::folder("nested-search-refusal"));
     support::declare_docs(&db, 2, "");

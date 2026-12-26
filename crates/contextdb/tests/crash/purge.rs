@@ -20,6 +20,62 @@ fn snapshot(db: &Database, dest: &Path) -> Records {
 }
 
 #[test]
+fn purge_erases_a_partition_from_the_maintenance_report() {
+    const MARKER: &str = "purge_partition_marker";
+    const KEPT: &str = "kept_partition_marker";
+    let in_sql = |db: &Database, marker: &str| {
+        rows(db, "SHOW MAINTENANCE_JOBS")
+            .iter()
+            .flatten()
+            .any(|value| matches!(value, Value::Text(text) if text.contains(marker)))
+    };
+    let observe = |db: &Database, folder: &Path, marker: &str| {
+        let sql = in_sql(db, marker);
+        let file = match fs::read(folder.join("jobs")) {
+            Ok(bytes) => bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => panic!("read the jobs file: {error}"),
+        };
+        format!("SQL={sql}, jobs file={file}")
+    };
+
+    if let Some(role) = role() {
+        let db = open(&role.folder);
+        declare_docs(&db, 16, "PARTITION_KEY(ctx) INDEXING_THRESHOLD 20");
+        run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+        load_docs(&db, 1..=64, MARKER, |n| gathered(n, 16));
+        load_docs(&db, 65..=128, KEPT, |n| gathered(n, 16));
+        db.step_background_work().unwrap();
+        assert!(in_sql(&db, MARKER) && in_sql(&db, KEPT));
+        run(&db, &format!("PURGE FROM docs WHERE ctx = '{MARKER}'"));
+        assert_eq!(observe(&db, &role.folder, KEPT), "SQL=true, jobs file=true");
+        say(observe(&db, &role.folder, MARKER));
+        hear();
+        return;
+    }
+
+    let folder = folder("purge-reported-partition");
+    let mut child = Child::start(
+        "purge::purge_erases_a_partition_from_the_maintenance_report",
+        "purger",
+        &folder,
+    );
+    let after_purge = child.line().expect("observations after PURGE returned");
+    child.kill();
+    let db = open(&folder);
+    let after_reopen = observe(&db, &folder, MARKER);
+    let kept = format!("SELECT COUNT(*) FROM docs WHERE ctx = '{KEPT}'");
+    assert_eq!(int(&db, &kept), 64);
+    assert_eq!(
+        [after_purge.as_str(), after_reopen.as_str()],
+        ["SQL=false, jobs file=false"; 2],
+        "presence of {MARKER} after PURGE returned and after kill and reopen, respectively"
+    );
+}
+
+#[test]
 fn a_purge_leaves_no_copy_in_either_commit_slot() {
     if let Some(role) = role() {
         let db = open(&role.folder);

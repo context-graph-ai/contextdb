@@ -1175,6 +1175,9 @@ fn the_worker_checks_compaction_on_time_after_the_clock_is_set_back() {
     let clock = Arc::new(TwoClocks::default());
     clock.wall.store(100_000, SeqCst);
     let (_, db) = working("compaction-recheck", clock_options(clock.clone()));
+    // Start the first window before the writes grow the file. Otherwise a
+    // pass can be due at the next check and wait for the sink's reader.
+    finish(&db);
     run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 60 SECONDS");
     feed(&db, &["asked"]);
     insert_row(&db, "fed", 1);
@@ -2389,6 +2392,447 @@ fn an_index_step_takes_no_sinks_place() {
     );
 }
 
+// ---- background work under a small memory limit ----
+
+/// Seal one block and reopen cold so the storage hook sees the build read it.
+fn cold_build(name: &str) -> (PathBuf, StoppedSave, DatabaseOpenOptions) {
+    let (folder, db) = held(name, still_clock().1);
+    declare_docs(&db, 1024, "INDEXING_THRESHOLD 20");
+    load_docs(&db, 1..=40, "a", |n| vector(n, 1024));
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    db.step_background_work().unwrap();
+    db.set_memory_limit((opening::open_floor() + (3 << 20)) as u64)
+        .unwrap();
+    close(db);
+
+    let (block, mut options) =
+        stopping(|call| matches!(call, Call::Read(_, bytes) if bytes.len() > 32 << 10));
+    options.clock = still_clock().1.clock;
+    (folder, block, options)
+}
+
+fn answer_during_read(db: &Database, block: &StoppedSave, bytes: usize) -> contextdb::QueryResult {
+    block.reached.recv().unwrap();
+    let result = db.execute("SELECT $body", &params! {"body" => "y".repeat(bytes)});
+    block.go.send(()).unwrap();
+    result.unwrap()
+}
+
+#[test]
+fn a_lone_build_leaves_half_the_room_for_a_statement() {
+    let (folder, block, options) = cold_build("lone-share");
+    let db = open_with(&folder, options).unwrap();
+    // Find the partition and start its build. The next round reads the block.
+    for _ in 0..3 {
+        db.step_background_work().unwrap();
+    }
+    block.armed.store(true, SeqCst);
+    std::thread::scope(|s| {
+        s.spawn(|| db.step_background_work().unwrap());
+        // Of the 3 MiB above opening, the answer needs just under half.
+        let answer = answer_during_read(&db, &block, 1400 << 10);
+        assert_eq!(answer.rows().len(), 1);
+    });
+}
+
+#[test]
+fn a_build_saves_in_the_room_a_writer_frees_beside_it() {
+    let (folder, block, options) = cold_build("disk-beside-writer");
+    let db = open_with(&folder, options).unwrap();
+    run(&db, "CREATE TABLE log (id INT PRIMARY KEY, body TEXT)");
+    run(&db, "INSERT INTO log VALUES (1, '')");
+    let write = |n| {
+        let body = params! {"body" => letters(n, 1 << 10)};
+        db.execute("UPDATE log SET body = $body WHERE id = 1", &body)
+    };
+    // Find the partition and start its build. The next round reads the block.
+    for _ in 0..3 {
+        db.step_background_work().unwrap();
+    }
+    block.armed.store(true, SeqCst);
+    std::thread::scope(|s| {
+        let step = s.spawn(|| db.step_background_work().unwrap());
+        block.reached.recv().unwrap();
+        // Each write frees the pages of the one before, and the build's view still holds them.
+        db.set_disk_limit(4 << 20).unwrap();
+        let refused = (0..).find_map(|n| write(n).err()).unwrap();
+        block.go.send(()).unwrap();
+        step.join().unwrap();
+        assert!(matches!(refused, Error::DiskLimitExceeded { .. }));
+    });
+    let index = JobName::Index {
+        table: "docs".into(),
+        column: "v".into(),
+        partition: vec![],
+    };
+    for n in 0.. {
+        let state = job(&db, &index).state;
+        assert!(!matches!(state, JobState::Waits(_)), "{state:?}");
+        if built_indexes(&db) == 1 {
+            break;
+        }
+        write(n).unwrap();
+        db.step_background_work().unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_resumes_when_an_answer_is_dropped() {
+    let (folder, block, mut options) = cold_build("lone-need");
+    // Hold the worker at its first clock reading until the first answer
+    // occupies the shared half. The build must start on its own stack.
+    struct Start {
+        caller: std::thread::ThreadId,
+        ready: std::sync::OnceLock<()>,
+    }
+    impl contextdb::Clock for Start {
+        fn now(&self) -> SystemTime {
+            if std::thread::current().id() != self.caller {
+                self.ready.wait();
+            }
+            UNIX_EPOCH + Duration::from_secs(1_000)
+        }
+        fn monotonic(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+    let start = Arc::new(Start {
+        caller: std::thread::current().id(),
+        ready: Default::default(),
+    });
+    options.clock = Some(start.clone());
+    let db = Database::open_with_options(&folder, options).unwrap();
+    let earlier = db.execute("SELECT $body", &params! {"body" => "x".repeat(1800 << 10)});
+    block.armed.store(true, SeqCst);
+    start.ready.set(()).unwrap();
+    let _earlier = earlier.unwrap();
+    // The second answer arrives during the step and leaves too little for its commit.
+    let answer = answer_during_read(&db, &block, 1000 << 10);
+    all_others_wait();
+    let index = JobName::Index {
+        table: "docs".into(),
+        column: "v".into(),
+        partition: vec![],
+    };
+    assert!(matches!(
+        waits_for(&db, &index)[..],
+        [WaitsFor::Memory { .. }]
+    ));
+    // Only returning the second answer may wake the build. Driving the
+    // worker explicitly would make it reconsider every job.
+    drop(answer);
+    all_others_wait();
+    assert_eq!(built_indexes(&db), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_refused_twice_waits_for_more_room() {
+    let mut options = still_clock().1;
+    options.memory_limit =
+        contextdb::MemoryLimit::Bytes((opening::open_floor() + (6 << 20)) as u64);
+    let (ask, requests) = channel();
+    let (tell, attempts) = channel();
+    options.trigger("look", move |save, _| {
+        let (send, receive) = channel::<contextdb::QueryResult>();
+        // Once the ten short answers have ended, the sink can run without one.
+        drop(ask.send(send));
+        let _short = receive.recv().ok();
+        let result = save.execute("SELECT $body", &params! {"body" => "x".repeat(2 << 20)});
+        tell.send(matches!(result, Err(Error::MemoryLimitExceeded { .. })))
+            .unwrap();
+        result.map(drop)
+    });
+    let (_, db) = working("lone-twice", options);
+    recording_sink(&db);
+    finish(&db);
+    // The sink has room for 2 MiB until the program takes another MiB
+    // after the sink starts. Each short answer lasts through one attempt.
+    let earlier = db
+        .execute("SELECT $body", &params! {"body" => "x".repeat(3200 << 10)})
+        .unwrap();
+    insert_row(&db, "fed", 1);
+    for _ in 0..10 {
+        all_others_wait();
+        let short = db
+            .execute("SELECT $body", &params! {"body" => "x".repeat(1 << 20)})
+            .unwrap();
+        if let Ok(send) = requests.try_recv() {
+            send.send(short).unwrap();
+        }
+    }
+    drop(requests);
+    all_others_wait();
+    assert_eq!(attempts.try_iter().collect::<Vec<_>>(), [true, true]);
+    assert!(matches!(
+        waits_for(&db, &sink("busy"))[..],
+        [WaitsFor::Memory { .. }]
+    ));
+    drop(earlier);
+    all_others_wait();
+    assert_eq!(ids(&db, "SELECT id FROM seen"), [1]);
+}
+
+#[cfg(target_os = "linux")]
+fn recording_sink(db: &Database) {
+    feed(db, &[]);
+    db.run_all(&[
+        "CREATE TABLE seen (id INT PRIMARY KEY)",
+        "CREATE TRIGGER look ON seen WHEN INSERT",
+        "CREATE FUNCTION record AS 'INSERT INTO seen VALUES ($fed.id)'",
+        "CREATE SINK busy FUNCTION record",
+        "CREATE ROUTE to_busy EVENT added TO busy",
+    ]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_chosen_to_run_alone_keeps_its_turn() {
+    let (folder, db) = held("build-alone", still_clock().1);
+    declare_docs(&db, 4096, "INDEXING_THRESHOLD 20");
+    load_docs(&db, 1..=64, "a", |n| vector(n, 4096));
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    for _ in 0..3 {
+        db.step_background_work().unwrap();
+    }
+    db.set_memory_limit((opening::open_floor() + (5 << 20)) as u64)
+        .unwrap();
+    close(db);
+
+    let (block, mut options) =
+        stopping(|call| matches!(call, Call::Read(_, bytes) if bytes.len() > 32 << 10));
+    options.clock = still_clock().1.clock;
+    let (save, plugin) = paused_commit();
+    options.plugin = plugin.plugin;
+    let pause = save.clone();
+    options.trigger("look", move |_, _| {
+        pause.armed.store(true, SeqCst);
+        Ok(())
+    });
+    let db = open_with(&folder, options).unwrap();
+    recording_sink(&db);
+    db.step_background_work().unwrap();
+    insert_row(&db, "fed", 1);
+
+    // The answer leaves no room for a second stack during the first delivery.
+    let kept = db
+        .execute("SELECT $body", &params! {"body" => "y".repeat(1 << 20)})
+        .unwrap();
+    let index = JobName::Index {
+        table: "docs".into(),
+        column: "v".into(),
+        partition: vec![],
+    };
+    block.armed.store(true, SeqCst);
+    let (before, early) = std::thread::scope(|s| {
+        s.spawn(|| finish(&db));
+        save.meet.wait();
+        all_others_wait();
+        let before = job(&db, &index);
+        save.meet.wait();
+        block.reached.recv().unwrap();
+        drop(kept);
+        all_others_wait();
+        // Wake the worker during the cold read, before the build asks for its centroids.
+        insert_row(&db, "fed", 2);
+        all_others_wait();
+        let early = ids(&db, "SELECT id FROM seen ORDER BY id");
+        block.go.send(()).unwrap();
+        all_others_wait();
+        save.meet.wait();
+        save.meet.wait();
+        (before, early)
+    });
+    assert!(
+        matches!(before.state, JobState::Waits(w) if matches!(w[..], [WaitsFor::Memory { .. }]))
+    );
+    assert_eq!(early, [1]);
+    assert_eq!(built_indexes(&db), 1);
+    assert_eq!(ids(&db, "SELECT id FROM seen ORDER BY id"), [1, 2]);
+}
+
+/// Two SQL sinks get the same event. Stop the first just after its commit and
+/// the second while it holds the result (or refusal) of a 9 MiB query.
+/// Of the 14 MiB above opening, the jobs together can take 7 MiB.
+/// The query fits when one sink runs alone.
+#[cfg(target_os = "linux")]
+fn two_sinks<T>(
+    name: &str,
+    during: impl FnOnce(&Database, &PausedHook, Sender<()>) -> T,
+) -> (T, Vec<bool>, Database) {
+    let (first, mut options) = paused_commit();
+    options.clock = still_clock().1.clock;
+    let (tell, attempts) = channel();
+    let (go, wait) = channel();
+    let wait = Mutex::new(wait);
+    let pause = first.clone();
+    let calls = AtomicU64::new(0);
+    options.trigger("look", move |save, _| {
+        let call = calls.fetch_add(1, SeqCst);
+        if call == 0 {
+            wait.lock().unwrap().recv().unwrap(); // the original insert has returned
+            pause.armed.store(true, SeqCst);
+            return Ok(());
+        }
+        if call == 1 {
+            all_others_wait(); // only the two sinks should still need their stacks
+        }
+        let result = save.execute("SELECT $body", &params! {"body" => "x".repeat(9 << 20)});
+        tell.send(result.is_ok()).unwrap();
+        if call == 1 {
+            wait.lock().unwrap().recv().unwrap();
+        }
+        result.map(drop)
+    });
+    // Set the ceiling before the declarations can start jobs and lease their stacks.
+    options.memory_limit =
+        contextdb::MemoryLimit::Bytes((opening::open_floor() + (14 << 20)) as u64);
+    let (_, db) = working(name, options);
+    feed(&db, &["later"]);
+    db.run_all(&[
+        "CREATE TABLE seen (id INT PRIMARY KEY)",
+        "CREATE TRIGGER look ON seen WHEN INSERT",
+        "CREATE FUNCTION one AS 'INSERT INTO seen VALUES ($fed.id)'",
+        "CREATE FUNCTION two AS 'INSERT INTO seen VALUES ($fed.id + 1)'",
+        "CREATE SINK a FUNCTION one",
+        "CREATE SINK b FUNCTION two",
+        "CREATE ROUTE to_a EVENT added TO a",
+        "CREATE ROUTE to_b EVENT added TO b",
+    ]);
+    finish(&db);
+    insert_row(&db, "fed", 1);
+    go.send(()).unwrap();
+    first.meet.wait();
+    let mut results = vec![attempts.recv().unwrap()];
+    let observed = during(&db, &first, go);
+    all_others_wait();
+    results.extend(attempts.try_iter());
+    (observed, results, db)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parallel_jobs_leave_half_the_room_for_a_statement() {
+    let (answer, _, _) = two_sinks("jobs-and-statement", |db, first, go| {
+        let answer = db
+            .execute("SELECT $body", &params! {"body" => "x".repeat(6 << 20)})
+            .map(|result| result.rows().len());
+        first.meet.wait();
+        go.send(()).unwrap();
+        answer
+    });
+    assert_eq!(answer.unwrap(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_step_refused_beside_another_runs_alone_even_if_the_other_has_ended() {
+    let (_, attempts, db) = two_sinks("refused-beside", |_, first, go| {
+        first.meet.wait();
+        all_others_wait(); // the first run ends before the second reports its refusal
+        go.send(()).unwrap();
+    });
+    assert_eq!(attempts, [false, true]);
+    assert_eq!(ids(&db, "SELECT id FROM seen ORDER BY id"), [1, 2]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_that_needs_more_than_half_gets_its_turn_before_new_arrivals() {
+    let ((early, events), attempts, _) = two_sinks("needs-more-than-half", |db, first, go| {
+        go.send(()).unwrap();
+        all_others_wait(); // the large step has been refused, its peer is still running
+        let events = answering(db, "later");
+        all_others_wait();
+        let early = events.try_recv();
+        first.meet.wait();
+        (early, events)
+    });
+    assert_eq!(attempts, [false, true]);
+    assert!(matches!(early, Err(std::sync::mpsc::TryRecvError::Empty)));
+    assert_eq!(id_of(&events.try_recv().unwrap()), 1);
+}
+
+/// Leave one build due for each partition, with no job running.
+fn two_builds_due(db: &Database, dimension: usize) {
+    declare_docs(db, dimension, "PARTITION_KEY (ctx) INDEXING_THRESHOLD 20");
+    let tx = db.transaction().unwrap();
+    insert_docs(&tx, 1..=40, dimension, |n| format!("p{}", n % 2));
+    tx.commit().unwrap();
+    run(db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    db.step_background_work().unwrap(); // seal the first partition
+    let step = db.step_background_work().unwrap();
+    assert_eq!(step.vector.remaining_partitions, Some(2));
+}
+
+#[test]
+fn refused_builds_wait_for_the_room_they_need_and_then_all_finish() {
+    let (_, db) = held("builds-need", still_clock().1);
+    two_builds_due(&db, 1024);
+    db.set_memory_limit((opening::open_floor() + (3 << 20)) as u64)
+        .unwrap();
+    // The answer leaves less than the room for a build to save its step.
+    let kept = db
+        .execute("SELECT $body", &params! {"body" => "x".repeat(2700 << 10)})
+        .unwrap();
+    db.step_background_work().unwrap();
+    let step = db.step_background_work().unwrap();
+    assert_eq!(step.memory_refused, Some(true));
+    let waiting = db
+        .maintenance_jobs()
+        .unwrap()
+        .iter()
+        .filter(|j| {
+            matches!(j.job, JobName::Index { .. })
+                && matches!(&j.state, JobState::Waits(w) if matches!(w[..], [WaitsFor::Memory { .. }]))
+        })
+        .count();
+    assert_eq!(waiting, 2);
+    assert_eq!(step.work_remaining, Some(false));
+    drop(kept);
+    let done = db.finish_background_work().unwrap();
+    assert_eq!(done.vector.remaining_partitions, Some(0));
+    assert_eq!(built_indexes(&db), 2);
+}
+
+fn built_indexes(on: &impl Run) -> usize {
+    shown(on, "SHOW VECTOR_PARTITIONS FOR docs.v")
+        .iter()
+        .filter(|p| p["lists"] != Value::Null)
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn small_indexes_are_built_while_a_sink_still_has_events() {
+    let mut options = still_clock().1;
+    let (tell, observed) = channel();
+    options.trigger("look", move |save, _| {
+        all_others_wait(); // the worker has considered the builds before this delivery ends
+        tell.send(built_indexes(save)).unwrap();
+        Ok(())
+    });
+    let (_, db) = held("sink-and-builds", options);
+    recording_sink(&db);
+    db.set_memory_limit((opening::open_floor() + (6 << 20)) as u64)
+        .unwrap();
+    two_builds_due(&db, 16);
+    for id in 1..=48 {
+        insert_row(&db, "fed", id);
+    }
+    // Each job fits in the shared 3 MiB. Keep enough of it in use that a
+    // second stack (2 MiB) cannot start alongside the sink.
+    let _kept = db
+        .execute("SELECT $body", &params! {"body" => "x".repeat(1536 << 10)})
+        .unwrap();
+    finish(&db);
+    let builds: Vec<_> = observed.try_iter().collect();
+    assert_eq!(builds.len(), 48);
+    assert_eq!(builds[0], 0);
+    assert_eq!(builds[47], 2);
+}
+
 // ---- memory, disk and what a user reads ----
 
 #[test]
@@ -2560,14 +3004,22 @@ fn vacuum_goes_on_after_a_cancelled_search_for_free_pages() {
 
     let (save, mut options) = stopping(|call| matches!(call, support::Call::Read(..)));
     options.clock = still_clock().1.clock; // nothing is tried again because time has passed
-    save.armed.store(true, SeqCst);
-    let db = Database::open_with_options(&killed, options).unwrap();
-    save.reached.recv().unwrap();
-    db.cancel();
-    save.go.send(()).unwrap();
+    // Open wakes recovery again when it admits the store. Start the search
+    // after both wakes, so only VACUUM can restart it after cancellation.
+    let db = open_with(&killed, options).unwrap();
     all_others_wait();
+    save.armed.store(true, SeqCst);
+    std::thread::scope(|scope| {
+        scope.spawn(|| finish(&db));
+        save.reached.recv().unwrap();
+        db.cancel();
+        save.go.send(()).unwrap();
+    });
     let search = job(&db, &JobName::FreePageRecovery).state;
-    assert!(matches!(search, JobState::Failed(_)), "{search:?}");
+    assert!(
+        matches!(&search, JobState::Failed(contextdb::Failure::Other(e)) if matches!(**e, Error::QueryCanceled)),
+        "{search:?}"
+    );
 
     let answer = db.execute("VACUUM", &params! {}).map(drop);
     assert!(

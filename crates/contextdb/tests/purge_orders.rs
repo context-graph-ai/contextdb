@@ -1,0 +1,269 @@
+//! What a PURGE leaves of the rows it erased once it has answered, for each piece of work that
+//! was under way when it ran. Each search is shown to find the erased bytes before the PURGE.
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+
+use contextdb::{Error, params};
+use support::*;
+
+fn has(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|part| part == needle)
+}
+
+#[cfg(target_os = "linux")]
+mod index_builds {
+    use super::*;
+    use contextdb::{ChangeSet, CommitSource, Database, DatabaseOpenOptions};
+    use std::collections::BTreeSet;
+    use std::sync::Barrier;
+    use support::records::{DIM, assert_derived, grouped, id_of, key_of, slots, under};
+
+    /// Once armed, stops the next thread that comes by, until it is met twice.
+    struct Stop {
+        armed: AtomicBool,
+        meet: Barrier,
+    }
+
+    impl Stop {
+        fn new() -> Arc<Stop> {
+            let (armed, meet) = (false.into(), Barrier::new(2));
+            Arc::new(Stop { armed, meet })
+        }
+
+        fn pass(&self) {
+            if self.armed.swap(false, SeqCst) {
+                self.meet.wait();
+                self.meet.wait();
+            }
+        }
+    }
+
+    /// Stops a commit that has the writer's turn and is not saved yet.
+    struct HeldTurn(Arc<Stop>);
+
+    impl contextdb::DatabasePlugin for HeldTurn {
+        fn before_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
+            self.0.pass();
+            Ok(())
+        }
+    }
+
+    /// Every step of an index build in turn is worked out from the rows before the PURGE, waits for
+    /// the PURGE to be saved and then comes to save itself. No block, code, centroid or mean keeps a
+    /// vector of an erased row, neither then nor after the next build. Erased are a row far from
+    /// every other, a whole group, rows in the tail, and rows deleted, moved to another partition or
+    /// left without a vector meanwhile.
+    #[test]
+    fn a_build_step_worked_out_before_a_purge_brings_no_erased_vector_back() {
+        let mut phases = BTreeSet::new();
+        for first in [true, false] {
+            for at in 0..60 {
+                let folder = folder(&format!("purge-build-{first}-{at}"));
+                let held = || {
+                    let mut options = DatabaseOpenOptions::default();
+                    options.hold_background_work();
+                    options
+                };
+                let db = open_with(&folder, held()).unwrap();
+                declare_docs(&db, DIM, "PARTITION_KEY(ctx) INDEXING_THRESHOLD 100");
+                // Row 7 lies alone, far from every other.
+                let place = |n| match n {
+                    7 => (0..DIM).map(|at| [1.0, -1.0][at % 2]).collect(),
+                    n => gathered(n, DIM),
+                };
+                load_docs(&db, 1..=300, "a", place);
+                if !first {
+                    index_all(&db);
+                    run(&db, "DELETE FROM docs WHERE id = 2");
+                    load_docs(&db, 301..=500, "a", place);
+                }
+                run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+                for step in 0..at {
+                    db.step_background_work().unwrap();
+                    if step == 3 {
+                        run(&db, "DELETE FROM docs WHERE id IN (3, 303)");
+                        run(&db, "UPDATE docs SET v = NULL WHERE id = 4");
+                        run(&db, "UPDATE docs SET ctx = 'b' WHERE id = 5");
+                    }
+                }
+                let records = |db: &Database, name: &str| {
+                    db.verify().unwrap();
+                    let copy = folder.join(name);
+                    db.export_snapshot(&copy).unwrap();
+                    vector_records(&copy)
+                };
+                let before = records(&db, "before");
+                let build = before.iter().find(|(key, _)| key[0] == 5);
+                let phase = build.map(|(_, record)| record[65]);
+                let mut gone = vec![1, 2, 3, 4, 5, 7, 303, 304];
+                let centroids =
+                    |ivf: &[u8]| before.keys().any(|k| k[0] == 4 && under(k) == under(ivf));
+                if let Some(ivf) = before.keys().find(|key| key[0] == 3 && centroids(key)) {
+                    let own = before
+                        .iter()
+                        .filter(|(key, _)| [0, 3, 4].contains(&key[0]) && under(key) == under(ivf));
+                    let (_, _, members) =
+                        grouped(&own.map(|(k, v)| (k.clone(), v.clone())).collect());
+                    let whole = members
+                        .iter()
+                        .filter(|(key, _, group)| *group == 1 && !key.is_empty());
+                    gone.extend(whole.map(|(key, ..)| id_of(key)));
+                }
+                let keys: Vec<_> = gone.iter().map(|id| key_of(*id)).collect();
+                let blocks = before.iter().filter(|(key, _)| key[0] == 0);
+                let codes: BTreeSet<Vec<u8>> = blocks
+                    .flat_map(|(_, block)| slots(block))
+                    .filter(|(key, _)| keys.iter().any(|gone| gone == key))
+                    .map(|(_, slot)| slot[8..].to_vec())
+                    .collect();
+                assert!(at == 0 || codes.len() >= 4, "the search finds them before");
+
+                let ids: Vec<_> = gone.iter().map(i64::to_string).collect();
+                let purge = format!("PURGE FROM docs WHERE id IN ({})", ids.join(","));
+                // Opened again, a step reads its blocks from the file, on the thread of the lowest
+                // priority: there it stops, after the other jobs of its cycle have saved.
+                close(db);
+                let (turn, build) = (Stop::new(), Stop::new());
+                let mut options = held();
+                options.plugin = Some(Arc::new(HeldTurn(turn.clone())));
+                let door = build.clone();
+                options.storage = Some(storage(move |call| {
+                    let lowest = || {
+                        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+                        // The thread's nice value is the 17th word after its name.
+                        let (_, rest) = stat.rsplit_once(')').unwrap();
+                        rest.split_whitespace().nth(16) == Some("19")
+                    };
+                    if matches!(call, Call::Read(..)) && lowest() {
+                        door.pass();
+                    }
+                }));
+                let db = open_with(&folder, options).unwrap();
+                db.step_background_work().unwrap(); // finds the build that is under way
+                build.armed.store(true, SeqCst);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| db.step_background_work().unwrap());
+                    all_others_wait();
+                    if build.armed.swap(false, SeqCst) {
+                        run(&db, &purge); // the step read no block
+                        return;
+                    }
+                    build.meet.wait();
+                    // Those who wait for the writer's turn get it in the order they came.
+                    turn.armed.store(true, SeqCst);
+                    scope.spawn(|| run(&db, "CREATE TABLE other (id INT)"));
+                    turn.meet.wait();
+                    scope.spawn(|| run(&db, &purge));
+                    all_others_wait();
+                    build.meet.wait();
+                    all_others_wait(); // the step is worked out and waits behind the PURGE
+                    turn.meet.wait();
+                });
+                let jobs = db.maintenance_jobs().unwrap();
+                if jobs.iter().any(|job| job.overtaken > 0) {
+                    phases.insert(phase);
+                }
+                for when in ["after", "rebuilt"] {
+                    let after = records(&db, when);
+                    for (key, record) in &after {
+                        let kept = keys.iter().any(|gone| has(key, gone) || has(record, gone))
+                            || codes.iter().any(|code| has(record, code));
+                        assert!(!kept, "{when}, step {at}, phase {phase:?}: kind {}", key[0]);
+                    }
+                    assert_derived(&after);
+                    index_all(&db);
+                }
+                if at > 8 && phase.is_none() {
+                    break;
+                }
+            }
+        }
+        // Training, sorting into groups, packing, the two measurements and the switch. The last phase works
+        // nothing out: it only deletes what the new index replaced.
+        let every: BTreeSet<_> = (0..=5).map(Some).collect();
+        assert!(
+            phases.is_superset(&every),
+            "a PURGE met every phase: {phases:?}"
+        );
+    }
+}
+
+/// An answer another program moved to `work/`: the PURGE empties it, whether that program still
+/// has its cursor open or was killed before.
+#[test]
+fn a_purge_empties_the_working_rows_of_another_program_alive_or_killed() {
+    let words = letters(41, 60);
+    if let Some(role) = role() {
+        let reader = open_reader(&role.folder, Some(16 << 20));
+        let big = params! {"big" => letters(1, 512 << 10)};
+        let sql = "SELECT DISTINCT id, name, $big FROM t";
+        let mut cursor = reader.open_cursor(sql, &big).unwrap();
+        cursor.fetch(std::num::NonZeroUsize::new(1)).unwrap();
+        say("holding");
+        hear();
+        let cut = cursor.fetch(None).unwrap_err();
+        assert!(matches!(cut, Error::AuthoritativeErasure), "{cut:?}");
+        say("cut off");
+        return;
+    }
+    let test = "a_purge_empties_the_working_rows_of_another_program_alive_or_killed";
+    for killed in [false, true] {
+        let folder = folder(&format!("purge-other-work-{killed}"));
+        let db = open(&folder);
+        declare(&db);
+        insert_together(&db, 1..=60);
+        run(&db, &format!("UPDATE t SET name = '{words}'"));
+        let mut child = Child::start(test, "reader", &folder);
+        child.expect("holding");
+        if killed {
+            child.kill();
+        }
+        let kept = || {
+            let work = folder.join("work");
+            let stores = listing(&work).into_iter();
+            let read = |name| std::fs::read(work.join(name).join("data")).unwrap_or_default();
+            stores.map(read).any(|bytes| has(&bytes, words.as_bytes()))
+        };
+        assert!(kept(), "the answer is in work/ before");
+        run(&db, "PURGE FROM t");
+        assert!(!kept(), "the erased rows stay in work/ (killed: {killed})");
+        if !killed {
+            child.tell("go");
+            child.expect("cut off");
+        }
+    }
+}
+
+/// `PURGE` clears the text of failures "both there and in memory". The report of a job the engine
+/// could not finish holds that text twice: in `last_failure` and in the failure of its `state`.
+#[test]
+fn a_purge_clears_the_failure_text_in_a_jobs_state_too() {
+    let words = "blue heron";
+    let refuses = Arc::new(AtomicBool::new(false));
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = clock_options(Arc::new(At(now.clone())));
+    let asked = refuses.clone();
+    options.plugin = Some(refusing_plugin(move || {
+        asked
+            .load(SeqCst)
+            .then_some("not to be deleted: blue heron")
+    }));
+    let db = open_with(&folder("purge-job-state"), options).unwrap();
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, body TEXT) RETAIN 1 SECONDS",
+    );
+    run(&db, "INSERT INTO t VALUES (1, 'blue heron')");
+    now.store(500, SeqCst);
+    refuses.store(true, SeqCst);
+    db.finish_background_work().unwrap();
+    refuses.store(false, SeqCst);
+    let report = || format!("{:?}", db.maintenance_jobs().unwrap());
+    assert_eq!(report().matches(words).count(), 2, "{}", report());
+    assert_eq!(run(&db, "PURGE FROM t").rows_affected(), 1);
+    assert!(!format!("{:?}", shown(&db, "SHOW MAINTENANCE_JOBS")).contains(words));
+    assert!(!report().contains(words), "{}", report());
+}
