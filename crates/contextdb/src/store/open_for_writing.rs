@@ -11,7 +11,7 @@ use super::data::DataFile;
 use super::disk_usage::SharedDiskUsage;
 use super::failure::{self, Stored};
 use super::file_lock::Locked;
-use super::readers::oldest_held;
+use super::readers::oldest_held_commit;
 use super::spill::{Sweep, sweep};
 use super::unfinished_files::{CREATING, DISK_USAGE_CREATING, prepare_open};
 use super::writer_lock::take_lock;
@@ -152,7 +152,7 @@ pub(super) fn writing_in(
                     pins.retain(|_, pin| pin.strong_count() != 0);
                     let local = pins.first_key_value().map(|(commit, _)| *commit);
                     let now = system::monotonic_millis(&*clock);
-                    let external = oldest_held(&gate, own, now).unwrap_or(Some(0));
+                    let external = oldest_held_commit(&gate, own, now).unwrap_or(Some(0));
                     local.into_iter().chain(external).min()
                 }
             })

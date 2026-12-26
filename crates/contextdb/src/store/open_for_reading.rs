@@ -1,5 +1,5 @@
 //! A store folder held for reading: no commit, no part written through, no compaction and no
-//! recovery exist on it, and each view it makes is fixed by a reader's file in `readers/`, or in
+//! recovery exist on it, and each view it makes is kept by a reader's file in `readers/`, or in
 //! a read-only folder by the store's lock held shared.
 
 use std::fs::File;
@@ -12,7 +12,7 @@ use super::data::DataFile;
 use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::format::{self, Lines};
-use super::readers::Fixing;
+use super::readers::ReadersFolder;
 use super::writer_lock::{self, admit};
 use super::{
     CACHE_NEEDED, Held, Pages, View, Viewing, WrapStorage, reader_commit_check_bytes,
@@ -24,29 +24,29 @@ use crate::types::{Error, Result, StoreFormat};
 use redb::ReadableDatabase;
 
 /// One store folder held for reading. The format lines' handle to the data file goes first, so
-/// the storage library's makes the file's last call; that handle goes before the lock its fixing
+/// the storage library's makes the file's last call; that handle goes before the lock `readers`
 /// may hold on the folder.
 pub(crate) struct ReadStore {
     lines: Lines,
     data: Arc<redb::ReadOnlyDatabase>,
-    pub(super) fixing: Mutex<Fixing>,
+    pub(super) readers: Mutex<ReadersFolder>,
     pub(super) held: Held,
 }
 
 /// A reading store's parts as its open leaves them.
-type Opened = (Lines, Arc<redb::ReadOnlyDatabase>, Mutex<Fixing>);
+type Opened = (Lines, Arc<redb::ReadOnlyDatabase>, Mutex<ReadersFolder>);
 
 impl Viewing for ReadStore {
     /// Takes the short shared lock, reads which commit is newest and leaves the reader's file
     /// naming it; a view of the commit this store already holds costs no file work.
     fn view_on(&self, standing: &Quota, alone: bool) -> Result<View> {
-        let mut fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
-        let fixed = fixing.fixed(&self.data, alone);
-        drop(fixing);
-        let fixed = self
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let held_read = readers.hold_newest_commit(&self.data, alone);
+        drop(readers);
+        let held_read = self
             .lines
-            .begun(fixed, |(read, ..)| read, &self.held.folder);
-        self.held.view(standing, fixed)
+            .begun(held_read, |(read, ..)| read, &self.held.folder);
+        self.held.view(standing, held_read)
     }
 }
 
@@ -78,7 +78,8 @@ impl ReadStore {
             dir => dir.map_err(|e| failure::failed(folder, "open", e))?,
         };
         let opened = Self::reading(folder, &dir, storage, cache, &maps);
-        let Some((lines, data, fixing)) = opened.map_err(|e| failure::failed(folder, "open", e))?
+        let Some((lines, data, readers)) =
+            opened.map_err(|e| failure::failed(folder, "open", e))?
         else {
             return Err(missing());
         };
@@ -93,7 +94,7 @@ impl ReadStore {
         Ok(ReadStore {
             lines,
             data,
-            fixing,
+            readers,
             held,
         })
     }
@@ -104,13 +105,13 @@ impl ReadStore {
     }
 
     /// Whether a commit has come after `view`'s, read from the file's header alone: no file is
-    /// left and nothing is charged. It reads under the store's fixing, as a view is fixed, so
-    /// no view is fixed while it reloads the header.
+    /// left and nothing is charged. It locks `readers`, as a view does, so no view is made while
+    /// it reloads the header.
     pub(crate) fn past(&self, view: &View) -> Result<bool> {
-        let fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
+        let readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
         let read = self.data.begin_read().map_err(Into::into);
         let read = self.lines.begun(read, |read| read, &self.held.folder);
-        drop(fixing);
+        drop(readers);
         let read = read.map_err(|e| failure::failed(&self.held.folder, "read", e))?;
         Ok(read.commit_id() > view.tables.physical)
     }
@@ -132,8 +133,8 @@ impl ReadStore {
     /// Whether this open, alone on the store under its shared lock, dropped a damaged newest
     /// commit. Beside a writer it is never asked: a commit the writer replaced fails the same way.
     pub(crate) fn past_damage(&self) -> bool {
-        let fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
-        fixing.shared.is_some() && self.data.opened_past_damaged_commit()
+        let readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        readers.shared.is_some() && self.data.opened_past_damaged_commit()
     }
 
     pub(crate) fn writer_running(&self) -> Result<bool> {
@@ -174,14 +175,18 @@ impl ReadStore {
         };
         // Opened once admitted: a creation's or a replace's `data` appears whole, under the mark
         let file = data()?;
-        let fixing = Fixing {
+        let readers = ReadersFolder {
             gate,
             hold: Weak::new(),
             shared,
         };
         // The open checks the newest commit, so it holds every commit while it does, as a view
         // does; each view then holds the commit it reads.
-        let pinned = fixing.shared.is_none().then(|| fixing.pin()).transpose()?;
+        let pinned = readers
+            .shared
+            .is_none()
+            .then(|| readers.hold_all_commits())
+            .transpose()?;
         let mut data = redb::Builder::new();
         data.set_incremental_recovery(true)
             .set_verify_on_read(true)
@@ -192,7 +197,7 @@ impl ReadStore {
         }
         let lines = Lines(backend.clone(), Mutex::new(None));
         // With the mark or `lock` held no writer runs: the open takes the store as one would
-        let data = if alone.is_some() || fixing.shared.is_some() {
+        let data = if alone.is_some() || readers.shared.is_some() {
             data.open_alone_with_backend(backend)
         } else {
             data.open_beside_writer_with_backend(backend)
@@ -200,6 +205,6 @@ impl ReadStore {
         // Read again after the open's read of the newest commit, for a raise landed between
         let data = format::opened(&lines.0, folder).and(data.map_err(Into::into))?;
         drop((pinned, alone));
-        Ok(Some((lines, Arc::new(data), Mutex::new(fixing))))
+        Ok(Some((lines, Arc::new(data), Mutex::new(readers))))
     }
 }

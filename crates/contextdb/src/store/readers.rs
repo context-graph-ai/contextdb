@@ -20,57 +20,63 @@ use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::open_for_reading::ReadStore;
 use super::unfinished_files::Removed;
-use super::{Fixed, Read as _, View};
+use super::{HeldRead, Read as _, View};
 use crate::system::{self, Opening};
 use crate::types::{Error, Result};
 
-/// What a reading store fixes a view with: the `readers/` folder, open as the short lock, the
-/// file its newest view left there, or the store's lock held shared when it may leave none.
-pub(super) struct Fixing {
+/// What a reading store keeps the commit of a view with: the `readers/` folder, open to be locked
+/// for a short time, and the file its newest view left there. Where it may leave no file, it holds
+/// the file `lock` shared.
+pub(super) struct ReadersFolder {
     pub(super) gate: File,
     pub(super) hold: Weak<Hold>,
     pub(super) shared: Option<Locked>,
 }
 
-impl Fixing {
-    /// Pins every commit while verifying outside the short lock, then fixes the chosen view.
-    pub(super) fn fixed(&mut self, data: &redb::ReadOnlyDatabase, alone: bool) -> Stored<Fixed> {
+impl ReadersFolder {
+    /// Keeps every commit while the newest is checked, without the lock on `readers/`. Then takes
+    /// that lock and leaves the file that names the commit read.
+    pub(super) fn hold_newest_commit(
+        &mut self,
+        data: &redb::ReadOnlyDatabase,
+        alone: bool,
+    ) -> Stored<HeldRead> {
         if self.shared.is_some() {
             return Ok((data.begin_read()?, None, None));
         }
-        let pinned = self.pin()?;
+        let pinned = self.hold_all_commits()?;
         let read = data.begin_read()?;
         let gate = Locked::shared(&self.gate)?;
-        let fixed = (|| {
+        let held_read = (|| {
             if !pinned.valid()? {
                 return Err(Error::AuthoritativeErasure.into());
             }
-            Self::fix(&mut self.hold, &gate, read, alone)
+            Self::hold_commit(&mut self.hold, &gate, read, alone)
         })();
         gate.release()?;
-        fixed
+        held_read
     }
 
-    /// Leaves a file holding every commit, under the short lock, before a commit is checked.
-    pub(super) fn pin(&self) -> Stored<Hold> {
+    /// Leaves a file that keeps every commit, before one is checked. Locks `readers/` for it.
+    pub(super) fn hold_all_commits(&self) -> Stored<Hold> {
         let gate = Locked::shared(&self.gate)?;
-        let pinned = Hold::leave(&gate, 0);
+        let pinned = Hold::take(&gate, 0);
         gate.release()?;
         Ok(pinned?)
     }
 
-    /// Makes sure a file names the verified commit.
-    fn fix(
+    /// Makes sure a file names the checked commit. The caller holds the lock on `readers/`.
+    fn hold_commit(
         held: &mut Weak<Hold>,
         readers: &Locked<&File>,
         read: redb::ReadTransaction,
         alone: bool,
-    ) -> Stored<Fixed> {
+    ) -> Stored<HeldRead> {
         let commit = read.commit_id();
         let hold = match held.upgrade() {
             Some(hold) if hold.commit == commit && !alone => hold,
             _ => {
-                let hold = Arc::new(Hold::leave(readers, commit)?);
+                let hold = Arc::new(Hold::take(readers, commit)?);
                 if !alone {
                     *held = Arc::downgrade(&hold);
                 }
@@ -106,7 +112,7 @@ impl Hold {
     /// Leaves a file naming `commit` under a name no other file has, an earlier process's
     /// under the same number included. It is unlocked for a moment, in which only the
     /// lock on `readers` keeps another program from taking it for left behind.
-    pub(super) fn leave(readers: &Locked<&File>, commit: u64) -> io::Result<Hold> {
+    pub(super) fn take(readers: &Locked<&File>, commit: u64) -> io::Result<Hold> {
         // Two stores read in one process leave two files.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // Open `"."` on `readers` for a fresh open file description so concurrent holds never
@@ -152,7 +158,7 @@ impl Hold {
 /// The oldest commit that a living reader's file names, found under the short lock: the
 /// `readers/` folder open as `gate`, which is also the folder looked through. A file whose
 /// reader is gone is removed.
-pub(super) fn oldest_held(gate: &File, own: bool, now: u64) -> io::Result<Option<u64>> {
+pub(super) fn oldest_held_commit(gate: &File, own: bool, now: u64) -> io::Result<Option<u64>> {
     let Ok(gate) = Locked::try_exclusive(gate)? else {
         return Ok(Some(0));
     };
@@ -242,11 +248,11 @@ impl View {
         if self.hold.is_none() {
             return Ok(self.clone());
         }
-        let fixing = store.fixing.lock().unwrap_or_else(PoisonError::into_inner);
+        let readers = store.readers.lock().unwrap_or_else(PoisonError::into_inner);
         let left = (|| -> Stored<Hold> {
-            let gate = Locked::shared(&fixing.gate)?;
+            let gate = Locked::shared(&readers.gate)?;
             let left: Stored<Hold> = (self.valid().map_err(Into::into))
-                .and_then(|()| Ok(Hold::leave(&gate, self.tables.physical)?));
+                .and_then(|()| Ok(Hold::take(&gate, self.tables.physical)?));
             gate.release()?;
             left
         })();

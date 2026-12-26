@@ -704,12 +704,12 @@ impl Store {
 }
 
 /// A read of the storage library and, in a reading process, the file that holds its commit.
-type Fixed = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
+type HeldRead = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
 
 impl Held {
-    /// The moment a fixed read is of. The short lock has gone before a page of it is read.
-    fn view(&self, standing: &Quota, fixed: Stored<Fixed>) -> Result<View> {
-        let opened = fixed.and_then(|(read, hold, pin)| {
+    /// The moment a held read is of. The short lock has gone before a page of it is read.
+    fn view(&self, standing: &Quota, held_read: Stored<HeldRead>) -> Result<View> {
+        let opened = held_read.and_then(|(read, hold, pin)| {
             let (fresh, named) = (&self.quota, "pinned view");
             let roots = (standing.lease(0, named)?, fresh.lease(0, named)?);
             let place = (self.folder.clone(), self.dir.clone(), self.backend.clone());
@@ -729,7 +729,7 @@ impl Held {
 impl Viewing for Store {
     /// Writing views count their pins in memory until dropped.
     fn view_on(&self, standing: &Quota, _alone: bool) -> Result<View> {
-        let fixed = (|| -> Stored<Fixed> {
+        let held_read = (|| -> Stored<HeldRead> {
             let mut held = locked(&self.pins);
             let read = self.data().begin_read()?;
             let commit = read.commit_id();
@@ -753,7 +753,7 @@ impl Viewing for Store {
                 )),
             ))
         })();
-        self.held.view(standing, fixed)
+        self.held.view(standing, held_read)
     }
 }
 
