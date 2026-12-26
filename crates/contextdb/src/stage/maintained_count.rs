@@ -1,9 +1,9 @@
-//! Kept counts: for each list of columns a table declared with MAINTAIN COUNT, the number of
-//! its rows under each set of values of those columns.
+//! Maintained counts: for each list of columns a table declared with MAINTAIN COUNT, the number
+//! of its rows under each set of values of those columns.
 //!
 //! A count changes with the row: where a row is written and where a row is removed, and
 //! nowhere else. It is never worked out by reading rows when a row is written; the rows are
-//! read once, when a count is declared on a table that has them.
+//! read once, when a declaration makes the count for a table that has them.
 
 use std::collections::HashMap;
 
