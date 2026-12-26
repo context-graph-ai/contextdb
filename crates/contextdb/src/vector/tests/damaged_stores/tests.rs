@@ -52,7 +52,7 @@ pub(super) fn a_store_with_vectors(test: &str, reached: Reached) -> (PathBuf, Da
     (folder, db)
 }
 
-fn vectors_for_damage(test: &str, count: u64) -> (PathBuf, Database) {
+pub(super) fn vectors_for_damage(test: &str, count: u64) -> (PathBuf, Database) {
     let folder = fresh(test);
     let db = opened(&folder);
     let threshold = if count == 0 {
@@ -202,7 +202,7 @@ pub(super) fn records_from(view: &View, from: VectorRecord<'_>) -> usize {
 }
 
 /// The one partition of `docs.v` as SHOW gives it: its maintenance state and the reason.
-fn maintenance_shown(db: &Database, state: &str) -> [Value; 2] {
+pub(super) fn maintenance_shown(db: &Database, state: &str) -> [Value; 2] {
     let shown = db
         .execute("SHOW VECTOR_PARTITIONS FOR docs.v", &HashMap::new())
         .unwrap_or_else(|told| panic!("{state}: SHOW answers beside a damaged build: {told:?}"));
@@ -214,7 +214,7 @@ fn maintenance_shown(db: &Database, state: &str) -> [Value; 2] {
 
 /// Closes the store: how many slots its `SlotPlaces` records note in blocks the partition keeps
 /// no more, and how many `Departed` records the column keeps.
-fn loose(folder: &Path, db: Database) -> (usize, usize) {
+pub(super) fn loose(folder: &Path, db: Database) -> (usize, usize) {
     let (store, _, column, p) = beneath(folder, db);
     let (view, none, mut loose) = (store.view().unwrap(), Key::from_bytes(&[]), 0);
     let live = |&[under, block, _]: &[u32; 3]| {

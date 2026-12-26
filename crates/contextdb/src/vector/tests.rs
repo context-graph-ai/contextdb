@@ -45,8 +45,8 @@ use records_and_arithmetic::{
 mod damaged_stores;
 use damaged_stores::{
     BUILT, Damage, IN_FORCE, Kind, a_store_with_vectors, advance_to, beneath, build_under_way,
-    damage_stores, damaged, first_record, gathered, insert_gathered, met, opened, records_from,
-    ten,
+    damage_stores, damaged, first_record, gathered, insert_gathered, loose, maintenance_shown, met,
+    opened, records_from, ten, vectors_for_damage,
 };
 
 thread_local! {
@@ -683,6 +683,168 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         db.close().expect("close");
         let after = vector_records(&folder);
         assert_eq!(after, [0; 11], "records left by the emptied partition");
+        std::fs::remove_dir_all(&folder).expect("remove the test's folder");
+    }
+}
+
+/// Copies of one store at each phase of a build whose record then loses its last byte: of the
+/// first build of a partition, and of a later one beside the IVF in force. Row 5, and in
+/// the later build row 6, changed its vector after the build began, so a slot of it is stale.
+fn stores_with_a_damaged_build(test: &str) -> Vec<(String, PathBuf)> {
+    let (mut stores, mut every) = (Vec::new(), Vec::new());
+    for later in [false, true] {
+        let (source, mut db) = vectors_for_damage(&format!("{test}-source-{later}"), 300);
+        // Enough that the column keeps its size when three of its rows are erased.
+        insert_gathered(&db, 301..=320);
+        if later {
+            db = advance_to(&source, db, IN_FORCE);
+            // A build that reads a stale slot has departed rows to remove at its end.
+            db.execute("DELETE FROM docs WHERE id = 8", &HashMap::new())
+                .expect("leave a stale slot");
+            insert_gathered(&db, 321..=640);
+        }
+        let mut met = Vec::new();
+        for _ in 0..40 {
+            db = advance_to(&source, db, |_, _| true);
+            let (store, quota, column, entry) = beneath(&source, db);
+            let held = &mut quota.lease(0, "query").expect("a lease");
+            let view = store.view().expect("the newest commit");
+            let build = Build::read(&view, column, entry.number, BUILT, held).expect("the build");
+            drop((view, store));
+            db = opened(&source);
+            let Some(build) = build else { continue };
+            let phase = std::mem::discriminant(&build.phase);
+            if met.contains(&phase) {
+                continue;
+            }
+            met.push(phase);
+            every.push(phase);
+            let state = format!("{:?}, a later build: {later}", build.phase);
+            if met.len() == 1 {
+                let changed = crate::params! { "id" => 5 + i64::from(later), "v" => gathered(50_000 + u64::from(later)) };
+                db.execute("UPDATE docs SET v = $v WHERE id = $id", &changed)
+                    .expect("change a vector the build reads");
+            }
+            db.verify().expect("the store is sound before the damage");
+            db.close().expect("close");
+            let folder = fresh(&format!("{test}-{}-{later}", met.len()));
+            std::fs::create_dir(&folder).expect("a copy's folder");
+            std::fs::copy(source.join("data"), folder.join("data")).expect("copy the store");
+            let (store, quota, column, entry) = beneath(&folder, opened(&folder));
+            let mut cut = build.encode();
+            cut.pop();
+            put(
+                &store,
+                &quota,
+                VectorRecord::Build(column, entry.number),
+                cut,
+            );
+            stores.push((state, folder));
+            db = opened(&source);
+        }
+        db.close().expect("close");
+        std::fs::remove_dir_all(&source).expect("remove the source");
+    }
+    let phases: std::collections::HashSet<_> = every.into_iter().collect();
+    let states: Vec<_> = stores.iter().map(|(state, _)| state).collect();
+    assert_eq!(phases.len(), 7, "a build is met in each phase: {states:?}");
+    stores
+}
+
+#[test]
+fn a_purge_beside_a_damaged_build_erases_its_rows_and_the_build_is_made_again() {
+    for (state, folder) in stores_with_a_damaged_build("purge-damaged-build") {
+        let db = opened(&folder);
+        assert_eq!(
+            maintenance_shown(&db, &state),
+            ["pending", "damaged"].map(|word| Value::Text(word.into())),
+            "{state}: SHOW says that the index is to be built again and that its build is damaged"
+        );
+        // The numbers of an erased vector as its row has them and as a block has them.
+        let erased = [5, 6, 7, 50_000, 50_001].map(gathered);
+        let kept = |folder: &Path| -> Vec<bool> {
+            let file = std::fs::read(folder.join("data")).expect("read the store");
+            let find = |part: &[u8]| file.windows(part.len()).any(|bytes| bytes == part);
+            let forms = erased.iter().flat_map(|numbers| {
+                let mut quantized = vec![0; quantized_len(BUILT)];
+                write_quantized(numbers, &mut quantized);
+                let row: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+                [quantized[8..].to_vec(), row]
+            });
+            forms.map(|form| find(&form)).collect()
+        };
+        assert!(
+            kept(&folder).contains(&true),
+            "{state}: the search finds them before"
+        );
+        let purged = db
+            .execute("PURGE FROM docs WHERE id IN (5, 6, 7)", &HashMap::new())
+            .unwrap_or_else(|told| {
+                panic!("{state}: a PURGE works beside a damaged build: {told:?}")
+            });
+        assert_eq!(purged.rows_affected(), 3, "{state}: the rows it erased");
+        let after = folder.join("after");
+        db.export_snapshot(&after).expect("export");
+        assert_eq!(
+            kept(&after),
+            [false; 10],
+            "{state}: once a PURGE has answered, no record of the store has an erased vector"
+        );
+        db.verify()
+            .unwrap_or_else(|told| panic!("{state}: the PURGE leaves a sound store: {told:?}"));
+        for _ in 0..60 {
+            db.step_background_work().expect("a maintenance cycle");
+        }
+        assert_eq!(
+            maintenance_shown(&db, &state),
+            ["idle", "none"].map(|word| Value::Text(word.into())),
+            "{state}: the index is built again without the erased rows"
+        );
+        let exact = ten(&db, "EXACT").expect("EXACT answers");
+        assert_eq!(
+            ten(&db, "INDEXED").expect("INDEXED answers"),
+            exact,
+            "{state}"
+        );
+        db.verify().expect("the rebuilt store is sound");
+        assert_eq!(
+            loose(&folder, db),
+            (0, 0),
+            "{state}: at rest no note names a block that is gone, and no departed row is kept"
+        );
+        std::fs::remove_dir_all(&folder).expect("remove the test's folder");
+    }
+}
+
+#[test]
+fn a_delete_of_every_row_beside_a_damaged_build_empties_the_partition() {
+    for (state, folder) in stores_with_a_damaged_build("delete-damaged-build") {
+        let db = opened(&folder);
+        db.execute("DELETE FROM docs", &HashMap::new())
+            .unwrap_or_else(|told| {
+                panic!("{state}: a DELETE works beside a damaged build: {told:?}")
+            });
+        assert_eq!(
+            maintenance_shown(&db, &state),
+            ["idle", "none"].map(|word| Value::Text(word.into())),
+            "{state}: a partition with no vector has no index to build"
+        );
+        db.verify().expect("the emptied store is sound");
+        db.close().expect("close");
+        assert_eq!(
+            vector_records(&folder),
+            [0; 11],
+            "{state}: records left by the emptied partition, by kind"
+        );
+        let db = opened(&folder);
+        insert_gathered(&db, 1..=20);
+        assert_eq!(
+            ten(&db, "EXACT").expect("a search").len(),
+            10,
+            "{state}: the partition is made anew by the rows that come"
+        );
+        db.verify().expect("the store is sound");
+        drop(db);
         std::fs::remove_dir_all(&folder).expect("remove the test's folder");
     }
 }
