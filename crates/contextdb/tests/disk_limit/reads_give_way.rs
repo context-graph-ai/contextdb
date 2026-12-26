@@ -310,16 +310,17 @@ impl Clock for Line {
     }
 }
 
-/// Runs `first`, which finds too little room beside a held session, with an INSERT of the row 999
-/// of `big` waiting behind it. A third write holds both back in its trigger, until each stands in
+/// Runs `first`, which finds too little room beside a held session, with the INSERT `queued`
+/// waiting behind it. A third write holds both back in its trigger, until each stands in
 /// the line. Both must go in, and `first` must have ended the session for its room.
-fn with_an_insert_waiting_behind(name: &str, first: &str) -> Database {
+fn with_an_insert_waiting_behind(name: &str, first: &str, queued: &str) -> Database {
     let clock = Arc::new(Line::default());
     let mut options = DatabaseOpenOptions::default();
     options.clock = Some(clock.clone());
     let folder = support::folder(name);
     let db = support::open_with(&folder, options).unwrap();
     declare_big(&db);
+    declare_small(&db);
     db.run_all(&[
         "CREATE TABLE calls (id INTEGER PRIMARY KEY)",
         "CREATE TABLE stamps (id INTEGER PRIMARY KEY, made TIMESTAMP)",
@@ -338,7 +339,6 @@ fn with_an_insert_waiting_behind(name: &str, first: &str) -> Database {
         in_trigger.recv().unwrap();
         let first = scope.spawn(|| db.execute(first, &params! {}));
         let ahead = line.recv().unwrap();
-        let queued = "INSERT INTO big VALUES (999, 0, 'queued')";
         let queued = scope.spawn(|| db.execute(queued, &params! {}));
         // The one ahead may look at the clock again.
         while line.recv().unwrap() == ahead {}
@@ -356,10 +356,11 @@ fn with_an_insert_waiting_behind(name: &str, first: &str) -> Database {
 
 #[test]
 fn a_delete_that_runs_again_deletes_no_row_of_the_write_that_waits_behind_it() {
-    let db = with_an_insert_waiting_behind("delete-again-in-line", "DELETE FROM big");
+    let (delete, insert) = ("DELETE FROM small", "INSERT INTO small VALUES (99999)");
+    let db = with_an_insert_waiting_behind("delete-again-in-line", delete, insert);
     assert_eq!(
-        support::ids(&db, "SELECT id FROM big"),
-        [999],
+        support::ids(&db, "SELECT id FROM small"),
+        [99999],
         "the row was saved after the DELETE was asked for, and its INSERT was told so"
     );
     support::close(db);
@@ -368,7 +369,8 @@ fn a_delete_that_runs_again_deletes_no_row_of_the_write_that_waits_behind_it() {
 #[test]
 fn an_update_that_runs_again_changes_no_row_of_the_write_that_waits_behind_it() {
     let update = "UPDATE big SET n = n + 1, body = 'after'";
-    let db = with_an_insert_waiting_behind("update-again-in-line", update);
+    let insert = "INSERT INTO big VALUES (999, 0, 'queued')";
+    let db = with_an_insert_waiting_behind("update-again-in-line", update, insert);
     assert_eq!(
         support::ids(&db, "SELECT id FROM big WHERE n = 0"),
         [999],
@@ -546,23 +548,32 @@ fn an_insert_whose_trigger_ran_code_goes_in_beside_a_held_session_and_the_code_r
 
 #[test]
 fn code_registered_for_another_table_does_not_keep_an_update_from_running_again() {
-    let folder = support::folder("code-of-another-table");
-    let (options, calls) = copying_trigger("copies");
-    let db = support::open_with(&folder, options).unwrap();
-    declare_big(&db);
-    db.run_all(&[
-        "CREATE TABLE watched (id INTEGER PRIMARY KEY)",
-        "CREATE TRIGGER copies ON watched WHEN UPDATE",
-    ]);
-    let session = support::full_beside_a_session(&db, &folder, 16);
-    let body = params! { "body" => support::letters(7, 3500) };
-    db.execute(UPDATE_BIG, &body)
-        .expect("no code ran for this UPDATE, so nothing is done twice when it runs again");
-    support::assert_ended_for_old_rows(session.execute("SELECT id FROM t", &params! {}));
-    assert_eq!(calls.load(SeqCst), 0, "no row of its table was updated");
-    let once = "SELECT COUNT(*) FROM big WHERE n = 1";
-    assert_eq!(support::int(&db, once), 320, "each row is updated once");
-    support::close(db);
+    // With more room each time, a later part of the UPDATE is the first to find none.
+    for spare_pages in (0..).step_by(40) {
+        let folder = support::folder(&format!("code-of-another-table-{spare_pages}"));
+        let (options, calls) = copying_trigger("copies");
+        let db = support::open_with(&folder, options).unwrap();
+        declare_big(&db);
+        db.run_all(&[
+            "CREATE TABLE watched (id INTEGER PRIMARY KEY)",
+            "CREATE TRIGGER copies ON watched WHEN UPDATE",
+        ]);
+        let session = support::full_beside_a_session(&db, &folder, spare_pages);
+        let body = params! { "body" => support::letters(7, 3500) };
+        db.execute(UPDATE_BIG, &body)
+            .expect("no code ran for this UPDATE, so nothing is done twice when it runs again");
+        assert_eq!(calls.load(SeqCst), 0, "no row of its table was updated");
+        let once = "SELECT COUNT(*) FROM big WHERE n = 1";
+        assert_eq!(support::int(&db, once), 320, "each row is updated once");
+        let read = session.execute("SELECT id FROM t", &params! {});
+        let had_room = read.is_ok();
+        support::close(db);
+        if had_room {
+            assert!(spare_pages > 0, "the UPDATE found too little room at first");
+            break;
+        }
+        support::assert_ended_for_old_rows(read);
+    }
 }
 
 #[test]
