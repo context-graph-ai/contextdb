@@ -6,6 +6,7 @@
 //! record names the IVF in force, and one commit replaces that name. The IVF owns
 //! its packed members' mean, which supplies the reference for the partition's tail codes.
 
+mod assign;
 pub(super) mod build;
 pub(super) mod grouped_blocks;
 mod train;

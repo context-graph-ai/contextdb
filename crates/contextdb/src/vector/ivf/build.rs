@@ -7,13 +7,13 @@
 //! one commit. A step is worked out from one committed moment with no lock held, and staged
 //! under the commit lock only if the build has not moved since.
 
-use super::{grouped_blocks, train};
+use super::{assign, grouped_blocks, train};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result, VectorSearchMode};
 use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
-use crate::vector::calculation::centroids::{ROUNDS, groups_for, nearest_among};
+use crate::vector::calculation::centroids::{ROUNDS, groups_for};
 use crate::vector::ivf::{self, LEVELS, Place, centroids_per_record};
 use crate::vector::partition::{self, Grouped, Partition, kept};
 use crate::vector::ungrouped_blocks;
@@ -654,7 +654,7 @@ pub(crate) fn prepare(
     };
     match ground.build.phase {
         Phase::Train { round } => train::train(&ground, &mut step, round)?,
-        Phase::Assign { next } => assign(&ground, &mut step, next)?,
+        Phase::Assign { next } => assign::assign(&ground, &mut step, next)?,
         Phase::Pack { group } => grouped_blocks::pack(&ground, &mut step, group)?,
         Phase::Measure { done, most } => grouped_blocks::measure(&ground, &mut step, [done, most])?,
         Phase::Width {
@@ -1013,125 +1013,4 @@ pub(in crate::vector) fn left_at(
     let sound = |pairs: &[(u64, u64); 2]| pairs[0].1 > 0 && pairs.iter().all(sound);
     let damage = Damage::LeftSlot;
     pairs.filter(sound).ok_or_else(|| read.damaged(damage))
-}
-
-/// The step that gives the slots of the next blocks their groups: whole blocks while their
-/// slots times the build's groups come to at most `STEP_COMPARISONS`, and one block at least.
-/// A block's groups are one record, two bytes a slot, `0xFFFF` for a stale slot. After the
-/// last block the build packs, from the first place.
-///
-/// A slot goes to the group whose centroid is nearest; a build of one group reads no centroid.
-/// A build with stale slots first looks up when the row of the slot's key last left a slot,
-/// and the slot is stale when it was sealed before then: a slot of the IVF the build
-/// reads, all sealed before that IVF's `upto`, when the row left at that count or
-/// later; a tail slot when its own place among the slots ever sealed is below the count.
-///
-/// The step's lease is grown first by the build's record and its copy, the centroids,
-/// and two bytes for each slot of a block.
-fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<()> {
-    let (build, read, dimension) = (&ground.build, ground.read, ground.dimension);
-    let (vector, groups, held) = (ground.column.id, build.groups, &mut step.held);
-    held.grow(HEAD as u64 + 8 * u64::from(groups))?;
-    let mut after = build.clone();
-    let mut centroids = Vec::new();
-    if groups > 1 {
-        centroids = ivf::centroids(read, vector, build.number, groups, dimension, held)?;
-    }
-    let starts = if build.reusing {
-        ivf::Ivf::read(read, vector, build.from.expect("kept IVF"), held)?.starts
-    } else {
-        Vec::new()
-    };
-    let from = build.from.map(|from| (from.blocks, from.slots, from.upto));
-    let (inside, grouped, _) = from.unwrap_or_default();
-    // The place of the next tail slot among the slots ever sealed. The build's tail slots are
-    // the last before its `upto`, and the records of the tail blocks whose slots have their
-    // groups say how many came before this step's.
-    let mut sealed = build.upto - (build.slots - grouped);
-    if build.stale {
-        let given = VectorRecord::Assigned(vector, build.number, inside);
-        read.vectors(given, &mut |record, given| {
-            let earlier = matches!(record, VectorRecord::Assigned(column, number, place)
-                if (column, number) == (vector, build.number) && place < next);
-            if earlier && (given.len() % 2 != 0 || given.len() as u64 / 2 > MAX_SLOTS) {
-                return Err(read.damaged(Damage::BuildGroups));
-            }
-            sealed += u64::from(earlier) * given.len() as u64 / 2;
-            Ok(earlier)
-        })?;
-    }
-    let (mut place, mut taken) = (next, 0);
-    while place < build.blocks() {
-        let more = input(ground, place, &mut |block| {
-            let slots = block.len() as u64;
-            if taken > 0 && (taken + slots) * u64::from(groups) > STEP_COMPARISONS {
-                return Ok(false);
-            }
-            held.grow(2 * slots)?;
-            let mut given = Vec::with_capacity(2 * block.len());
-            for at in 0..block.len() {
-                let stale = stale(ground, place, sealed + at as u64, &block.key(at))?;
-                let here = Place {
-                    block: place,
-                    slot: at as u32,
-                };
-                let group = match (stale, groups) {
-                    (true, _) => u16::MAX,
-                    (false, _) if build.reusing && place < inside => {
-                        (starts[..groups as usize].partition_point(|start| *start <= here) - 1)
-                            as u16
-                    }
-                    (false, 1) => 0,
-                    (false, _) => {
-                        let live = |group: usize| starts[group] != starts[group + 1];
-                        let eligible = build.reusing.then_some(&live as &dyn Fn(usize) -> bool);
-                        let fine = (0..centroids.len() / dimension)
-                            .filter(|at| eligible.is_none_or(|e| e(*at)));
-                        step.compared += fine.count() as u64;
-                        nearest_among(&centroids, dimension, block.slot(at), eligible).0 as u16
-                    }
-                };
-                if !stale {
-                    let count = &mut after.counts[usize::from(group)];
-                    *count = count
-                        .checked_add(1)
-                        .ok_or_else(|| read.damaged(Damage::BuildGroups))?;
-                    after.outside += u64::from(place >= inside);
-                }
-                given.extend(group.to_le_bytes());
-            }
-            let record = VectorRecord::Assigned(vector, build.number, place);
-            step.puts.push((record, given));
-            sealed += if place < inside { 0 } else { slots };
-            taken += slots;
-            Ok(true)
-        })?;
-        if !more {
-            break;
-        }
-        place += 1;
-    }
-    after.phase = Phase::Assign { next: place };
-    if place == build.blocks() {
-        after.phase = Phase::Pack { group: 0 };
-        after.starts = vec![Place::default()];
-        if build.reusing && ground.partition.assigned + after.outside >= u64::from(groups).pow(2) {
-            held.grow((place as u64 + u64::from(groups)) * size_of::<VectorRecord<'_>>() as u64)?;
-            step.puts.clear();
-            step.removes.extend(
-                build
-                    .written(vector, ground.partition.number, dimension)
-                    .skip(1),
-            );
-            after.groups = groups_for(build.slots);
-            held.grow(4 * u64::from(after.groups))?;
-            after.counts = vec![0; after.groups as usize];
-            after.starts.clear();
-            after.reusing = false;
-            after.outside = 0;
-            after.phase = Phase::Train { round: 0 };
-        }
-    }
-    moved(ground, step, after);
-    Ok(())
 }
