@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{CommitKind, OpenStore, Staged};
+use super::{CommitKind, OpenStore, Staged, settings};
 use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
@@ -119,7 +119,7 @@ impl OpenStore {
         drop(rehearsed);
         let raised = |limit: &Declared| disk_ceiling(*limit) > *locked(&self.disk_limit);
         if let Some(limit) = disk_limit.map(Declared::from).filter(raised) {
-            self.set_and_delete_old_events(DiskLimit, limit, false)?;
+            settings::save(self, DiskLimit, limit)?;
         }
         // Jobs start only after the definitions are committed.
         let guard = self.acquire_commit_lock()?.make_room_without_waiting()?;

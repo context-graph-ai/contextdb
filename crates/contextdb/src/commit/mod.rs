@@ -11,7 +11,7 @@ mod plugin;
 mod purge;
 mod save;
 mod saved_events;
-mod settings;
+pub(crate) mod settings;
 mod staged;
 mod state;
 mod statement;
@@ -23,7 +23,6 @@ use lock::Guard;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, is_in_plug_in_call};
 use save::ToStore;
-use settings::memory_ceiling;
 pub(crate) use staged::{
     CatalogEffect, Declaration, Erasure, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
 };
@@ -496,7 +495,9 @@ impl OpenStore {
         if options.memory_limit.is_default() {
             let remembered = settings[MemoryLimit as usize];
             cache_limit = remembered.number();
-            quota.set_ceiling(memory_ceiling(remembered, || view.file_bytes())?)?;
+            quota.set_ceiling(settings::resolve_memory_limit(remembered, || {
+                view.file_bytes()
+            })?)?;
         }
         let disk_started_under = crate::settings::disk_ceiling(settings[DiskLimit as usize]);
         store.set_disk_ceiling(disk_started_under);

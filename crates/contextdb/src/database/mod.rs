@@ -471,8 +471,7 @@ impl Database {
             self.control("set_memory_limit")?,
             Declared::from(limit.into()),
         );
-        open.set_and_delete_old_events(MemoryLimit, limit, false)
-            .map(drop)
+        crate::commit::settings::save(&open, MemoryLimit, limit)
     }
 
     /// Changes the store's disk limit, the most its files may hold together: `data` and the
@@ -498,8 +497,7 @@ impl Database {
             self.control("set_disk_limit")?,
             Declared::from(limit.into()),
         );
-        open.set_and_delete_old_events(DiskLimit, limit, false)
-            .map(drop)
+        crate::commit::settings::save(&open, DiskLimit, limit)
     }
 
     /// Checks one committed store without changing it, returning content bytes by table.

@@ -73,7 +73,7 @@ pub(crate) fn execute_in_own_transaction(
                         open.check_may_run_on_its_own(&plan, work)?;
                         quota.reset_peak(open.quota.used());
                         drop(parsing);
-                        open.set_sql(at, n, &quota)
+                        settings::run_set_statement(open, at, n, &quota)
                     })();
                     (result, 0)
                 })
@@ -288,7 +288,7 @@ impl OpenStore {
             // succeeded, and a rollback does not undo it. A disk limit answers with its row.
             Effect::Sets(at, n) => {
                 drop(parsing);
-                self.set_sql(at, n, quota)
+                settings::run_set_statement(self, at, n, quota)
             }
         }
     }

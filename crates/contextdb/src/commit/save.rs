@@ -1,9 +1,7 @@
 //! Writes a commit to the disk.
 
-use super::settings::RaisedDiskLimit;
 use super::*;
 use crate::store::DiskMeasurement;
-use crate::user_texts::DiskHelp;
 
 impl OpenStore {
     /// Writes the commit to `data` with `to_store`, with the limits it changes in force around
@@ -19,35 +17,16 @@ impl OpenStore {
         staged: &mut Staged,
         to_store: ToStore,
     ) -> Result<StoreCommit> {
-        let changes = &mut staged.changes;
-        let disk_limit = changes
-            .changed_setting(DiskLimit as usize)
-            .map(crate::settings::disk_ceiling);
-        let statistics_limit = changes.changed_setting(StatementStatisticsLimit as usize);
-        let raised = staged
-            .raised_disk_limit
-            .map(|next| RaisedDiskLimit::new(&self.store, next));
-        let _lowering = staged
-            .memory_limit
-            .map(|next| self.quota.lowering(next))
-            .transpose()?;
-        let written = to_store(self, changes).map_err(|mut error| {
-            if let (Some(_), Error::DiskLimitExceeded { help, .. }) = (&raised, &mut error) {
-                *help = DiskHelp::RaiseFurther;
-                changes.missing_pages = None;
-            }
-            error
-        })?;
-        if let Some(next) = staged.memory_limit {
-            self.memory_limit_after_commit(next);
+        let limits = settings::use_new_limits_during_save(self, staged)?;
+        let mut written = to_store(self, &mut staged.changes);
+        if staged.raised_disk_limit.is_some()
+            && matches!(written, Err(Error::DiskLimitExceeded { .. }))
+        {
+            staged.changes.missing_pages = None;
+            written = written.map_err(settings::explain_refused_raise);
         }
-        if let Some(next) = disk_limit {
-            self.disk_limit_after_commit(next);
-        }
-        if let Some(limit) = statistics_limit {
-            self.statements
-                .set_limit(StatementStatisticsLimit.effective(limit).unwrap_or(0));
-        }
+        let written = written?;
+        limits.put_in_force(self, staged);
         Ok(written)
     }
 
