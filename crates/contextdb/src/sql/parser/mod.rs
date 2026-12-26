@@ -525,7 +525,7 @@ fn ident(pair: &Pair<'_>) -> String {
         None if pair.as_rule() == Rule::as_written => raw.to_owned(),
         None => raw.to_ascii_lowercase(),
     };
-    name.truncate(super::identifier(&name).len());
+    name.truncate(super::truncate_identifier(&name).len());
     name
 }
 
