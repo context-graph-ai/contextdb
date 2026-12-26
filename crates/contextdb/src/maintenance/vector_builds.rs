@@ -167,7 +167,7 @@ fn record_disk_wait(
 ) -> Result<()> {
     let (view, catalog) = open.newest()?;
     if view.commit() == base
-        && let Some(at) = vector::stamp(
+        && let Some(at) = vector::partition_state_hash(
             &view,
             &catalog,
             (work.vector, work.number, Some(&work.tuple)),

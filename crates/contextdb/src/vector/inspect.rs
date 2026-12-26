@@ -23,11 +23,12 @@ pub(crate) enum State {
     /// A build is under way.
     Building,
     /// A build is under way and its last step was refused for memory.
-    Stalled,
-    /// Its last seal or build step was refused for disk room, as the store folder's `space`
-    /// file says while the partition stays as it was then: true when the disk was full, false
-    /// when the folder was at its limit.
-    Full(bool),
+    MemoryLimit,
+    /// Its last step was refused because the store's folder was at its declared limit, as the
+    /// folder's `space` file says while the partition stays as it was then.
+    DiskLimit,
+    /// The same, because the disk itself was full.
+    DiskFull,
 }
 
 /// One partition as its records describe it.
@@ -60,7 +61,7 @@ pub(crate) struct Inspected {
     /// is due and not begun: the partition's slots and zero.
     pub total: u64,
     pub done: u64,
-    /// The bytes a refused step needed; zero unless `state` is `Stalled`.
+    /// The bytes a refused step needed; zero unless `state` is `MemoryLimit`.
     pub needing: u64,
     /// True when the IVF in force cannot be read, or the writer's process met damage in it.
     pub damage: bool,
@@ -147,15 +148,16 @@ fn inspected(
     let refused = if full.is_empty() {
         None
     } else {
-        let key = (p.number, stamped(p, build.as_ref()));
+        let key = (p.number, state_hash(p, build.as_ref()));
         let at = full.partition_point(|f| (f.1, f.2) < key);
         full.get(at).filter(|f| (f.1, f.2) == key)
     };
     let (state, total, done, needing) = match build {
-        _ if refused.is_some() => (State::Full(refused.is_some_and(|f| f.3)), slots, 0, 0),
+        _ if refused.is_some_and(|f| f.3) => (State::DiskFull, slots, 0, 0),
+        _ if refused.is_some() => (State::DiskLimit, slots, 0, 0),
         Some(build) => {
             let state = if build.needing > 0 {
-                State::Stalled
+                State::MemoryLimit
             } else {
                 State::Building
             };
@@ -185,16 +187,16 @@ fn inspected(
     })
 }
 
-/// The stamp of a partition's committed state: its record and its build's count of steps.
-fn stamped(p: &Partition, build: Option<&Build>) -> u64 {
+/// The hash of a partition's committed state: its record and its build's count of steps.
+fn state_hash(p: &Partition, build: Option<&Build>) -> u64 {
     let steps = build.map_or(u64::MAX, |build| build.steps);
     crate::store::fnv(&[p.encode(), steps.to_le_bytes().to_vec()].concat())
 }
 
-/// The stamp of the committed state of the partition of `vector` numbered `number`, found
+/// The hash of the committed state of the partition of `vector` numbered `number`, found
 /// under `tuple` when it is given and else among the column's partitions; `None` when the
 /// column or the partition is gone.
-pub(crate) fn stamp(
+pub(crate) fn partition_state_hash(
     read: &dyn Read,
     catalog: &crate::schema::Catalog,
     (vector, number, tuple): (crate::store::VectorId, u32, Option<&Key>),
@@ -215,7 +217,7 @@ pub(crate) fn stamp(
         return Ok(None);
     };
     let build = Build::read(read, vector, p.number, table.dimension(column).get(), held)?;
-    Ok(Some(stamped(&p, build.as_ref())))
+    Ok(Some(state_hash(&p, build.as_ref())))
 }
 
 /// Numbers owned by a column, resolved once before inspecting its records.

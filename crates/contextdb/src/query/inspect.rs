@@ -584,7 +584,7 @@ fn state_name(state: State) -> &'static str {
         State::Idle => "idle",
         State::Pending => "pending",
         State::Building => "building",
-        State::Stalled | State::Full(_) => "stalled",
+        State::MemoryLimit | State::DiskLimit | State::DiskFull => "stalled",
     }
 }
 
@@ -592,9 +592,9 @@ fn state_name(state: State) -> &'static str {
 fn recovery(state: State) -> Recovery {
     match state {
         State::Idle | State::Pending | State::Building => Recovery::Nothing,
-        State::Stalled => Recovery::RaiseMemoryLimit,
-        State::Full(false) => Recovery::RaiseDiskLimit,
-        State::Full(true) => Recovery::FreeDisk,
+        State::MemoryLimit => Recovery::RaiseMemoryLimit,
+        State::DiskLimit => Recovery::RaiseDiskLimit,
+        State::DiskFull => Recovery::FreeDisk,
     }
 }
 
@@ -665,7 +665,8 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
         whole(done),
         whole(total - done),
         whole(unavailable),
-        whole(count(|part| part.state >= State::Stalled)),
+        // The three that a report calls stalled.
+        whole(count(|part| part.state >= State::MemoryLimit)),
         text("fan_out"),
         text(&recovery(state).to_string()),
     ])
@@ -678,9 +679,9 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
     let reason = match part.state {
         _ if part.damage => "damaged",
         State::Idle => "none",
-        State::Stalled => "memory_limit",
-        State::Full(false) => "disk_limit",
-        State::Full(true) => "disk_full",
+        State::MemoryLimit => "memory_limit",
+        State::DiskLimit => "disk_limit",
+        State::DiskFull => "disk_full",
         _ if part.groups == 0 => "unindexed",
         _ if part.enough_tombstones => "tombstones",
         _ => "changes",
