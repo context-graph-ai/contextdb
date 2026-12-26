@@ -46,7 +46,7 @@ impl OpenStore {
             self.call_plug_in(|plugin| plugin.commit_failed(changes, source, error))
         }));
     }
-    pub(crate) fn observed(
+    pub(crate) fn run_with_query_hooks(
         &self,
         sql: &str,
         run: impl FnOnce() -> Result<QueryResult>,

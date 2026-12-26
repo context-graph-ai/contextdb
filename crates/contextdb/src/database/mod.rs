@@ -946,7 +946,7 @@ impl<A> Database<A> {
                 open.run(&plan, text, params, &mut staged, reader, generation)
             }
         };
-        let result = open.observed(sql, attempt);
+        let result = open.run_with_query_hooks(sql, attempt);
         drop(released);
         query::handed(result, seen.as_ref()).inspect_err(|error| {
             if writes {
@@ -1138,7 +1138,7 @@ impl Transaction<'_> {
     /// does not undo it.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let (open, mut effect) = (self.db.opened()?, None);
-        let result = open.observed(sql, || {
+        let result = open.run_with_query_hooks(sql, || {
             let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
             effect = Some(plan.effect());
             let _stage = crate::memory::Place::<0>::take();

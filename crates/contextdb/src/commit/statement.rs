@@ -55,7 +55,7 @@ impl InSave<'_> {
         params: &HashMap<String, Value>,
     ) -> Result<QueryResult> {
         let open = &held.open;
-        open.observed(sql, || {
+        open.run_with_query_hooks(sql, || {
             let staged = &mut *self.staged.borrow_mut();
             let mark = staged.changes.mark();
             let generation = held.generation;

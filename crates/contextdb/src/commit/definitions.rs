@@ -215,7 +215,7 @@ impl OpenStore {
             };
             let result = match rehearsal {
                 false => run(),
-                true => self.observed(text, || {
+                true => self.run_with_query_hooks(text, || {
                     self.call_plug_in(|plugin| plugin.on_ddl(text))?;
                     run()
                 }),
