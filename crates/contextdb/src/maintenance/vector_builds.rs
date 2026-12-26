@@ -125,8 +125,8 @@ impl EngineJob for IndexBuild {
         };
         match save {
             Ok((saved, n)) => {
-                open.store.remember(|space| {
-                    space
+                open.store.remember(|refused| {
+                    refused
                         .full
                         .retain(|&(id, part, ..)| (id, part) != (work.vector, work.number))
                 });
@@ -168,11 +168,11 @@ fn record_disk_wait(
             held,
         )?
     {
-        open.store.remember(|space| {
-            space
+        open.store.remember(|refused| {
+            refused
                 .full
                 .retain(|&(id, n, ..)| (id, n) != (work.vector, work.number));
-            space.full.push((
+            refused.full.push((
                 work.vector,
                 work.number,
                 at,

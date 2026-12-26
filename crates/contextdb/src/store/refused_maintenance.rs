@@ -14,7 +14,7 @@ use crate::system::{self, Folder, Opening};
 
 /// The compaction retry and the partitions refused for room, as the writer decided them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Space {
+pub(crate) struct RefusedMaintenance {
     /// The release mark the retry was chosen under, the next candidate's ordinal, and whether
     /// the refused attempt had chosen nothing, so no smaller move is owed.
     pub retry: ((u64, u64), u32, bool),
@@ -46,30 +46,30 @@ fn int<const N: usize>(at: &mut &[u8]) -> Option<[u8; N]> {
     take(at, N)?.try_into().ok()
 }
 
-impl Space {
+impl RefusedMaintenance {
     /// The file in the open folder `dir`, wherever it has since been moved; a missing or
     /// damaged one, or one of another version, is empty.
-    pub(crate) fn read(dir: &File) -> Space {
-        Space::read_from(system::open_in(dir, "space".as_ref(), Opening::Read, true))
+    pub(crate) fn read(dir: &File) -> RefusedMaintenance {
+        RefusedMaintenance::read_from(system::open_in(dir, "space".as_ref(), Opening::Read, true))
     }
 
-    fn read_from(file: std::io::Result<File>) -> Space {
+    fn read_from(file: std::io::Result<File>) -> RefusedMaintenance {
         let mut bytes = Vec::new();
         let read = file.and_then(|f| f.take(LIMIT as u64).read_to_end(&mut bytes));
         read.ok()
-            .and_then(|_| Space::decode(&bytes))
+            .and_then(|_| RefusedMaintenance::decode(&bytes))
             .unwrap_or_default()
     }
 
     /// The writer's copy at open, from its folder open as `dir`, after removing a replacement a
     /// kill left half written, and that the file holds it.
-    pub(super) fn opened(dir: &Folder) -> std::sync::Mutex<(Space, bool)> {
+    pub(super) fn opened(dir: &Folder) -> std::sync::Mutex<(RefusedMaintenance, bool)> {
         drop(system::unlink_in(&dir.0, "space.tmp".as_ref()));
         let file = dir.open("space".as_ref(), Opening::Read);
-        std::sync::Mutex::new((Space::read_from(file), true))
+        std::sync::Mutex::new((RefusedMaintenance::read_from(file), true))
     }
 
-    fn decode(bytes: &[u8]) -> Option<Space> {
+    fn decode(bytes: &[u8]) -> Option<RefusedMaintenance> {
         let (mut at, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
         if fnv(at).to_le_bytes() != sum || take(&mut at, 1)? != [VERSION] {
             return None;
@@ -87,7 +87,7 @@ impl Space {
             let stamp = u64::from_le_bytes(int(&mut at)?);
             full.push((vector, number, stamp, take(&mut at, 1)? == [1]));
         }
-        Some(Space { retry, full })
+        Some(RefusedMaintenance { retry, full })
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -130,19 +130,19 @@ impl Space {
 
 impl Store {
     /// The writer's copy of the folder's `space` file.
-    pub(crate) fn space(&self) -> Space {
-        locked(&self.space).0.clone()
+    pub(crate) fn refused_maintenance(&self) -> RefusedMaintenance {
+        locked(&self.refused_maintenance).0.clone()
     }
 
     /// Changes the writer's copy and writes the file when it changed or an earlier write
     /// failed. A failure to write, a full file system included, leaves the old file, and the
     /// writer goes on from its copy and writes it again at the next change.
-    pub(crate) fn remember(&self, change: impl FnOnce(&mut Space)) {
-        let (space, written) = &mut *locked(&self.space);
-        let before = space.clone();
-        change(space);
-        if *space != before || !*written {
-            *written = space.write(&self.dir).is_ok();
+    pub(crate) fn remember(&self, change: impl FnOnce(&mut RefusedMaintenance)) {
+        let (refused, written) = &mut *locked(&self.refused_maintenance);
+        let before = refused.clone();
+        change(refused);
+        if *refused != before || !*written {
+            *written = refused.write(&self.dir).is_ok();
         }
     }
 }

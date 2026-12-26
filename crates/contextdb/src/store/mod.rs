@@ -124,7 +124,7 @@ pub(crate) use readers::Stamp;
 pub(crate) use record::{
     join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
 };
-pub(crate) use refused_maintenance::{Space, fnv};
+pub(crate) use refused_maintenance::{RefusedMaintenance, fnv};
 pub(crate) use sinks::{
     DeliveryFailure, DoneBy, OwnedPendingId, PendingDelivery, PendingId, PendingState,
     SinkPosition, SinkRecord, read_record,
@@ -679,7 +679,7 @@ pub(crate) struct Store {
     /// The fewest free pages a commit left itself since the tidy-up last looked.
     surplus: Mutex<Option<u64>>,
     /// The writer's copy of the folder's `space` file, and whether the file holds it.
-    space: Mutex<(Space, bool)>,
+    refused_maintenance: Mutex<(RefusedMaintenance, bool)>,
     /// The folder's two numbers, once counted.
     room: Arc<std::sync::OnceLock<disk_usage::Room>>,
     held: Held,

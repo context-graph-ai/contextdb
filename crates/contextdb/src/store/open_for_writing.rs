@@ -179,7 +179,7 @@ pub(super) fn writing_in(
         created,
         marks: Default::default(),
         surplus: Default::default(),
-        space: super::refused_maintenance::Space::opened(&dir),
+        refused_maintenance: super::refused_maintenance::RefusedMaintenance::opened(&dir),
         dir,
         room: file.2.clone(),
         held: Held {

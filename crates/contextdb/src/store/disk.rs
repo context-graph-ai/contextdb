@@ -724,8 +724,8 @@ impl View {
         Ok(slack as f64 / (held + slack).max(1) as f64)
     }
     /// The folder's `space` file, read through the folder this view opened.
-    pub(crate) fn space(&self) -> super::Space {
-        super::Space::read(&self.tables.dir)
+    pub(crate) fn refused_maintenance(&self) -> super::RefusedMaintenance {
+        super::RefusedMaintenance::read(&self.tables.dir)
     }
     /// The bytes of `data`, from the active backend when held, else read through this view's folder.
     pub(crate) fn file_bytes(&self) -> Result<u64> {

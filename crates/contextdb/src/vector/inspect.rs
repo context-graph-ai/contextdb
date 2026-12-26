@@ -77,7 +77,7 @@ pub(crate) fn partitions(
     most: Option<u64>,
     held: &mut Held,
 ) -> Result<Vec<Inspected>> {
-    let mut full = read.committed().space().full;
+    let mut full = read.committed().refused_maintenance().full;
     full.retain(|f| f.0 == column.id);
     full.sort_by_key(|f| (f.1, f.2));
     // Whether an IVF is due depends on the rows with a vector in the whole column.

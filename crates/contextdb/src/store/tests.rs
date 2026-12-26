@@ -1041,10 +1041,10 @@ fn a_batch_with_no_allowance_left_keeps_the_mark_of_the_slices_it_reaches() {
 fn a_space_file_that_failed_to_be_written_is_written_at_the_next_chance() {
     let folder = fresh_folder("space-written-again");
     let (store, _) = opened(&folder);
-    let read = || super::Space::read(&std::fs::File::open(&folder).unwrap()).full;
+    let read = || super::RefusedMaintenance::read(&std::fs::File::open(&folder).unwrap()).full;
     // A folder where the replacement goes refuses the write, and the file stays as it was.
     std::fs::create_dir(folder.join("space.tmp")).unwrap();
-    store.remember(|space| space.full = vec![(VectorId(1), 2, 3, true)]);
+    store.remember(|refused| refused.full = vec![(VectorId(1), 2, 3, true)]);
     assert!(read().is_empty());
     std::fs::remove_dir(folder.join("space.tmp")).unwrap();
     store.remember(|_| {});
@@ -1066,8 +1066,8 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
         .map(|n| (VectorId(n), n, u64::from(n), n % 2 == 1))
         .collect();
     let (store, _quota) = opened(&folder);
-    store.remember(|space| (space.retry, space.full) = (((1, 2), 3, true), full.clone()));
-    let read = super::Space::read(&std::fs::File::open(&folder).unwrap());
+    store.remember(|refused| (refused.retry, refused.full) = (((1, 2), 3, true), full.clone()));
+    let read = super::RefusedMaintenance::read(&std::fs::File::open(&folder).unwrap());
     assert_eq!(read.retry, ((1, 2), 3, true), "the retry is never dropped");
     assert!(read.full.len() > 1 << 16 && full.starts_with(&read.full));
     assert!(
@@ -1194,14 +1194,14 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("data"), b"x").unwrap();
     let store = temp.writer(&quota, &Default::default()).unwrap();
-    store.remember(|space| space.retry.1 = 1);
+    store.remember(|refused| refused.retry.1 = 1);
     let changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     store.commit(changes).unwrap();
     let bytes = store.publish(temp, &home.join("copy")).unwrap();
     let copy = moved.join("copy");
     assert_eq!(bytes, std::fs::metadata(copy.join("data")).unwrap().len());
     assert_eq!(
-        super::Space::read(&std::fs::File::open(&copy).unwrap())
+        super::RefusedMaintenance::read(&std::fs::File::open(&copy).unwrap())
             .retry
             .1,
         1
