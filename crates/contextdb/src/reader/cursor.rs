@@ -194,7 +194,8 @@ impl Cursor {
         let (due, _) = Self::deadline(&self.limits, self.opened, self.touched);
         let result = check_still_readable((store, writer), &at.view).and(result);
         let next = (result.is_ok() && at.has_more()).then_some(Stamp::WriteDeadline(due));
-        let result = at.view.stamp(next.unwrap_or(Stamp::Inspect)).and(result);
+        let stamped = at.view.stamp(next.unwrap_or(Stamp::Inspect));
+        let result = result.and_then(|page| stamped.map(|_| page));
         let (statements, form, so_far) = &mut self.counted;
         let page = cost.counts();
         *so_far = std::array::from_fn(|at| so_far[at] + page[at]);

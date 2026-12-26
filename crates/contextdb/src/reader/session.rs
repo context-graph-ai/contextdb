@@ -501,11 +501,14 @@ impl ReadSession {
         }
     }
     fn committed_state(&self) -> Result<KeptCommittedState> {
-        self.writer.as_ref().map_or(Ok(()), Health::valid)?;
+        let writer = || self.writer.as_ref().map_or(Ok(()), Health::valid);
+        writer()?;
         if let Some(core) = &self.pinned {
             return core.held_again(&self.store);
         }
-        let view = self.store.view_on(self.quota.standing(), false)?;
+        // A writer whose `PURGE` failed cut the view off too: its failure is what is told.
+        let view = (self.store.view_on(self.quota.standing(), false))
+            .or_else(|error| writer().and(Err(error)))?;
         if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {
             self.statements.set_limit(limit);
         }

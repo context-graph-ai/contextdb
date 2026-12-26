@@ -964,7 +964,7 @@ macro_rules! user_texts {
     #[error("canceling statement due to user request")]
     QueryCanceled,
     /// A purge cut off this held view before it could publish its answer.
-    #[error("a PURGE erased rows while this read was open, so the read was stopped")]
+    #[error("a PURGE began while this read was open, so the read was stopped")]
     #[help("run it again; reopen a cursor or a one-moment session")]
     AuthoritativeErasure,
     /// A write found no room on the disk while this read held some that it needed. What can be
@@ -1124,7 +1124,7 @@ io {
     #[error("store I/O failed during {operation} at {path}: {reason}")]
     StoreIo { operation: &'static str, path: PathBuf, reason: String },
     #[error("a commit to the store at {path} did not finish")]
-    #[help("open the store again")]
+    #[help("open the store for writing again")]
     CommitNotFinished { path: PathBuf },
     #[error("staged on an older commit; nothing was written")]
     StagedOnOlderCommit,
