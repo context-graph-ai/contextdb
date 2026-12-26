@@ -1,7 +1,7 @@
 //! The library's refusals. Their texts stand in `crate::user_texts`.
 
 use super::event::EventId;
-use super::format::{RELEASE, StoreFormat};
+use super::store_format::{RELEASE, StoreFormat};
 use super::*;
 use crate::user_texts::{
     Diagnostic, DiskHelp, MemoryHelp, NotASearch, OpenOption, SqlStatement, Takes, qualified,
