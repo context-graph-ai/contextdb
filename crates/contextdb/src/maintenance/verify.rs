@@ -350,7 +350,7 @@ impl<'a> Walk<'a> {
     /// After the walk: what was met agrees with what the store counts, for the saved events, the
     /// deliveries that wait for each sink, and each table.
     fn check_totals(&self) -> Result<()> {
-        self.events.finish(self.view)?;
+        self.events.check_totals(self.view)?;
         for (sink, &(position, pending, pending_bytes)) in &self.sinks {
             let backlog = self.view.deliveries_from(sink, position.next())?;
             if position.waiting.checked_add(pending) != Some(backlog.deliveries)
@@ -521,7 +521,7 @@ impl EventsMet {
     /// Checks the events met against what the store counts of them: the first is the oldest
     /// kept, the last ends its commit, and their bytes are the bill. With none kept, the bill
     /// is zero.
-    fn finish(&self, view: &View) -> Result<()> {
+    fn check_totals(&self, view: &View) -> Result<()> {
         let oldest = view.oldest_event_mark()?;
         if oldest.index() == u32::MAX
             || oldest.commit().get() > view.commit().get().saturating_add(1)
