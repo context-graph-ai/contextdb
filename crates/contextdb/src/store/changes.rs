@@ -37,6 +37,9 @@ pub struct ChangeSet {
     pub(super) schema: BTreeMap<String, Option<Vec<u8>>>,
     /// What is to be dropped whole, in the order it was staged.
     pub(super) dropped: Vec<Dropped>,
+    /// What the ids of the rows of a [`Dropped::Added`] are made from. They outlast a rebase,
+    /// which stages the declarations again.
+    pub(super) row_ids: crate::system::RowIds,
     /// Tables whose replaced rows are versions, true when a removed row's is too (no RETAIN).
     pub(super) keeps: BTreeMap<u32, bool>,
     /// A PURGE or an expiry: a removed row's versions go with it.
@@ -247,6 +250,7 @@ impl ChangeSet {
             kept: BTreeMap::new(),
             schema: BTreeMap::new(),
             dropped: Vec::new(),
+            row_ids: Default::default(),
             keeps: BTreeMap::new(),
             erasing: false,
             purging: false,
@@ -728,15 +732,32 @@ impl ChangeSet {
         self.calls.is_empty() && !self.written && self.reclaim.is_none()
     }
 
-    /// A stored row of `table` as it is once the cells this change set drops are gone, so that
-    /// a row is read by the same places inside the transaction as after its commit.
-    pub(super) fn shaped(&self, table: TableId, mut row: Row) -> Row {
+    /// The stored row of `table` under `key` as it is once the cells this change set drops are
+    /// gone and those it adds are there, so that a row is read by the same places inside the
+    /// transaction as after its commit.
+    pub(crate) fn shaped(&self, table: TableId, key: &Key, mut row: Row) -> Row {
         for dropped in &self.dropped {
-            if let Dropped::Cell(of, slot) = *dropped
-                && of == table
-                && slot < row.cells.len()
-            {
-                row.cells.remove(slot);
+            match dropped {
+                Dropped::Cell(of, slot) if *of == table && *slot < row.cells.len() => {
+                    row.cells.remove(*slot);
+                }
+                Dropped::Added {
+                    table: of,
+                    at,
+                    text,
+                    missing,
+                } if *of == table => {
+                    // A row read by the new declaration has the column already, with no id.
+                    row.cells.truncate(missing.len());
+                    let missed = missing.iter().skip(row.cells.len()).cloned();
+                    row.cells.extend(missed.map(Cell::Here));
+                    let id = (self.row_ids).of(*at, missing.len(), &keys::stored(table.0, &key.0));
+                    let id = drop::added(id, *text);
+                    row.bytes += (row.cells.len() + 1) as u64 * size_of::<Cell>() as u64;
+                    row.bytes += crate::types::heap_bytes(&id);
+                    row.cells.push(Cell::Here(id));
+                }
+                _ => {}
             }
         }
         row

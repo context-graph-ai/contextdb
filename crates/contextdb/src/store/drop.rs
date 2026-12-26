@@ -3,7 +3,7 @@
 //! keeps and the rest of a large value a batch had no room for are owed ranges: a mark in the
 //! vector part's table names each, and a batch of the removal loop inspects records before
 //! deleting them. A drop that fits one batch leaves nothing behind. One cell goes
-//! from every row of a table, one row in memory at a time.
+//! from every row of a table, or comes to each, one row in memory at a time.
 
 use std::ops::Bound::{Excluded, Included};
 use std::ops::Range;
@@ -18,7 +18,7 @@ use super::write::{self, ByteTable};
 use super::{Beside, PeakLease};
 use super::{ChangeSet, CountId, IndexId, STAGED_BYTES, TableId, Undo, VectorId, VectorNumber};
 use crate::memory::Lease;
-use crate::types::{Damage, Result};
+use crate::types::{Damage, Result, Uuid, Value, heap_bytes};
 
 /// One thing a transaction has staged to drop.
 pub(crate) enum Dropped {
@@ -31,6 +31,15 @@ pub(crate) enum Dropped {
     /// The cell at this position of every row of a table, with the large value it keeps. A row
     /// that has no cell there stays as it is.
     Cell(TableId, usize),
+    /// The other way: a cell to be added at the end of every row of a table, and of its versions,
+    /// an id of the row's own made at `at`, as `text` or as a UUID. `missing` is what a row with
+    /// no cell for one of the columns before it reads there.
+    Added {
+        table: TableId,
+        at: i64,
+        text: bool,
+        missing: Vec<Value>,
+    },
     /// Every record and number of a VECTOR column, and its rows' place among those unindexed:
     /// the column's pending total.
     Vectors(VectorId, u64),
@@ -338,10 +347,18 @@ impl ChangeSet {
 
     /// Stages the removal of one thing whole.
     pub(crate) fn stage_drop(&mut self, dropped: Dropped) -> Result<()> {
-        self.write_room(STAGED_BYTES)?;
+        let bytes = match &dropped {
+            // Held here, and once more in the row being written.
+            Dropped::Added { missing, .. } => {
+                let one = |value| size_of::<Value>() as u64 + heap_bytes(value);
+                STAGED_BYTES + 2 * missing.iter().map(one).sum::<u64>()
+            }
+            _ => STAGED_BYTES,
+        };
+        self.write_room(bytes)?;
         self.undo.room(&mut self.dropped, usize::MAX)?;
         self.dropped.push(dropped);
-        self.calls.push((Undo::Dropped, STAGED_BYTES));
+        self.calls.push((Undo::Dropped, bytes));
         Ok(())
     }
 }
@@ -360,15 +377,15 @@ pub(super) fn write(
     let commit = changes.commit_number().0.to_le_bytes();
     let mut marks = Vec::new();
     for dropped in &changes.dropped {
-        let (source, id) = match *dropped {
-            Dropped::Rows(table) => {
+        let (source, id) = match dropped {
+            &Dropped::Rows(table) => {
                 numbers.remove(disk::count_of(table.0))?;
                 (ROWS, table.0)
             }
-            Dropped::Index(id) => (INDEX, id.0),
-            Dropped::Kept(id) => (KEPT, id.0),
-            Dropped::Versions(table) => (VERSIONS, table.0),
-            Dropped::Vectors(column, pending) => {
+            &Dropped::Index(id) => (INDEX, id.0),
+            &Dropped::Kept(id) => (KEPT, id.0),
+            &Dropped::Versions(table) => (VERSIONS, table.0),
+            &Dropped::Vectors(column, pending) => {
                 let unindexed = disk::vector_number_at(VectorNumber::Pending);
                 let left = disk::number(numbers, unindexed)?
                     .checked_sub(pending)
@@ -378,7 +395,28 @@ pub(super) fn write(
                 numbers.remove(disk::vector_number_at(VectorNumber::NextPartition(column)))?;
                 (VECTOR, column.0)
             }
-            Dropped::Cell(table, slot) => {
+            Dropped::Added {
+                table,
+                at,
+                text,
+                missing,
+            } => {
+                let [rows, .., versions] = &mut *t;
+                // A version's key is its row's and the eight bytes of a commit.
+                for (records, commit) in [(versions, 8), (rows, 0)] {
+                    let add = |key: &[u8], row: &[u8]| {
+                        let id = changes
+                            .row_ids
+                            .of(*at, missing.len(), &key[..key.len() - commit]);
+                        let row = record::with_cell(row, missing, &added(id, *text))?;
+                        Ok(Some((row, None)))
+                    };
+                    let reserved = (&mut changes.reserved, &mut cover);
+                    rewrite(records, *table, add, reserved, write, |_, _| Ok(()))?;
+                }
+                continue;
+            }
+            &Dropped::Cell(table, slot) => {
                 // The versions first: a version's cell goes free at the last holder of it in
                 // commit order, unless the row holds it, whose own cell goes after.
                 let [rows, .., versions] = &mut *t;
@@ -406,13 +444,14 @@ pub(super) fn write(
                     last = key.map(|key| (key.to_vec(), kept));
                     Ok(())
                 };
+                let without = |_: &[u8], row: &[u8]| record::without_cell(row, slot);
                 let reserved = (&mut changes.reserved, &mut cover);
-                rewrite(versions, table, slot, reserved, write, |k: &[u8], v| {
+                rewrite(versions, table, without, reserved, write, |k: &[u8], v| {
                     held(Some(k), v)
                 })?;
                 held(None, None)?;
                 let reserved = (&mut changes.reserved, &mut cover);
-                rewrite(rows, table, slot, reserved, write, |_, kept| {
+                rewrite(rows, table, without, reserved, write, |_, kept| {
                     kept.map_or(Ok(()), |kept| write::remove_slices(slices, &kept, write))
                 })?;
                 continue;
@@ -443,12 +482,25 @@ pub(super) fn write(
     Ok(())
 }
 
-/// Writes each record of a table's run in `records` without the cell at `slot`, one at a time
-/// in key order, and hands `kept` its key and the large value the cell kept.
+/// The cell that holds a row's `id`.
+pub(super) fn added(id: Uuid, text: bool) -> Value {
+    match text {
+        true => Value::Text(id.to_string()),
+        false => Value::Uuid(id),
+    }
+}
+
+/// A record as a rewrite leaves it, and the large value of a cell it took out; `None` leaves
+/// it as it is.
+type Rewritten = Option<(Vec<u8>, Option<Beside>)>;
+
+/// Writes each record of a table's run in `records` as `change` makes it of its key and its
+/// plain bytes, one at a time in key order, and hands `kept` its key and the large value a
+/// removed cell kept.
 fn rewrite(
     records: &mut ByteTable<'_>,
     table: TableId,
-    slot: usize,
+    change: impl Fn(&[u8], &[u8]) -> Stored<Rewritten>,
     (reserved, cover): (&mut Lease, &mut PeakLease),
     write: &redb::WriteTransaction,
     mut kept: impl FnMut(&[u8], Option<Beside>) -> Stored<()>,
@@ -458,17 +510,17 @@ fn rewrite(
         let mut after = records.range(from.as_slice()..end.as_slice())?;
         let Some(next) = after.next() else { break };
         // The record is copied out, so that no page is lent while the table changes.
-        let (key, without) = {
+        let (key, changed) = {
             let (key, row) = next?;
             let plain = record::plain(row.value(), cover)?;
             cover.cover(2 * plain.len() as u64)?;
-            (key.value().to_vec(), record::without_cell(&plain, slot)?)
+            (key.value().to_vec(), change(key.value(), &plain)?)
         };
         drop(after);
         let mut held = None;
-        if let Some((mut without, cell)) = without {
-            let room = record::pack(&mut without, reserved);
-            records.insert_discard(key.as_slice(), without.as_slice())?;
+        if let Some((mut changed, cell)) = changed {
+            let room = record::pack(&mut changed, reserved);
+            records.insert_discard(key.as_slice(), changed.as_slice())?;
             reserved.shrink(room);
             held = cell;
         }

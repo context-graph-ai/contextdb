@@ -14,7 +14,7 @@ use crate::sql::{self, Plan};
 use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorId, VectorNumber};
 use crate::types::excerpt;
 use crate::types::{
-    ColumnDefault, Error, IndexDecl, KeptCounts, Result, Value, VectorIndexRef, listed,
+    ColumnDefault, ColumnType, Error, IndexDecl, KeptCounts, Result, Value, VectorIndexRef, listed,
 };
 use crate::user_texts::Takes;
 
@@ -237,6 +237,30 @@ fn altered(
                 *missing = match default {
                     ColumnDefault::Literal(value) => crate::types::typed(name, added, value)?,
                     ColumnDefault::Now => Value::Timestamp(now),
+                    // Each row has an id of its own, which the commit writes into it.
+                    ColumnDefault::Uuidv7 => {
+                        let slot = old.missing.len();
+                        let mut rules = table.rules.references.iter();
+                        // No parent has an id that is made here.
+                        if let Some(of) = rules.find(|r| r.columns == [slot])
+                            && changes.count(old.id)? > 0
+                        {
+                            let (table, columns) = named();
+                            return Err(Error::ParentRowMissing {
+                                table,
+                                columns,
+                                parent: excerpt(&of.parent),
+                                key: "uuidv7()".to_owned(),
+                            });
+                        }
+                        changes.stage_drop(Dropped::Added {
+                            table: old.id,
+                            at: now,
+                            text: added.column_type == ColumnType::Text,
+                            missing: old.missing.clone(),
+                        })?;
+                        Value::Null
+                    }
                 };
             }
             Ok(table)

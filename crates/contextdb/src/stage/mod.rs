@@ -365,7 +365,12 @@ impl<'a> Rules<'a> {
                 &first,
                 &mut held,
                 &mut |(key, cells, bytes), held| {
-                    each(changes, key, cells)?;
+                    let row = Row {
+                        cells,
+                        ..Default::default()
+                    };
+                    let row = changes.shaped(self.table.id, &key, row);
+                    each(changes, key, row.cells)?;
                     changes.part_full(Some(part))?;
                     held.shrink(bytes);
                     Ok(true)
