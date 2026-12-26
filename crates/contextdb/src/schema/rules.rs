@@ -41,6 +41,15 @@ pub(crate) struct Rules {
     pub retain_since: Option<u32>,
 }
 
+impl Rules {
+    /// The columns that decide who may see a row: its Context, its label and its grant.
+    pub(crate) fn access_columns(&self) -> [Option<usize>; 3] {
+        let label = self.scope_labels.as_ref().map(|(at, _)| *at);
+        let grant = self.acl.as_ref().map(|(at, ..)| *at);
+        [self.context_column, label, grant]
+    }
+}
+
 /// One reference of a table to a parent's key or UNIQUE rule.
 #[derive(Debug, Clone)]
 pub(crate) struct Reference {
