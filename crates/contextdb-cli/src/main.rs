@@ -121,6 +121,13 @@ enum Inspect {
     },
 }
 impl Args {
+    /// How a store is opened for writing: with the memory and the disk that the flags allow.
+    fn options_for_writing(&self) -> DatabaseOpenOptions {
+        let mut options = DatabaseOpenOptions::default();
+        options.memory_limit = self.memory_limit;
+        options.disk_limit = self.disk_limit;
+        options
+    }
     fn limits_for_reading(&self) -> ReadLimits {
         let mut l = ReadLimits::default();
         l.result_rows = self.read_result_rows;
@@ -300,9 +307,7 @@ fn open_and_run_shell(
 ) -> Result<u8, Refusal> {
     let terminal = std::io::stdin().is_terminal();
     let writer = if args.write {
-        let mut options = DatabaseOpenOptions::default();
-        options.memory_limit = args.memory_limit;
-        options.disk_limit = args.disk_limit;
+        let mut options = args.options_for_writing();
         for file in definitions {
             options.definition(&file.name, &file.text);
         }

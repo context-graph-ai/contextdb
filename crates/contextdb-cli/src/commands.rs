@@ -109,9 +109,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
             answer
         }
         Command::Purge { store, .. } | Command::Reset { store, .. } => {
-            let mut options = DatabaseOpenOptions::default();
-            options.memory_limit = args.memory_limit;
-            options.disk_limit = args.disk_limit;
+            let mut options = args.options_for_writing();
             options.create = if matches!(command, Command::Reset { .. }) {
                 Create::Fresh
             } else {
