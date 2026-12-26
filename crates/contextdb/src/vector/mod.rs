@@ -33,6 +33,7 @@ mod inspect;
 mod ivf;
 mod partition;
 mod partition_limit;
+mod purge;
 mod search;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -46,6 +47,7 @@ pub(crate) use ivf::build::{
 };
 pub(crate) use partition::partition;
 pub(crate) use partition_limit::Tally;
+pub(crate) use purge::{erase, left_behind};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
 pub(crate) use ungrouped_blocks::{seal, waiting_partition};
-pub(crate) use write::{Committed, Totals, erase, fill_default, left_behind, track_unindexed};
+pub(crate) use write::{Committed, Totals, fill_default, track_unindexed};
