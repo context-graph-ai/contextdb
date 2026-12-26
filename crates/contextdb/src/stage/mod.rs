@@ -818,7 +818,7 @@ impl<'a> Rules<'a> {
                 None => &*changes,
             },
         )?;
-        self.count(changes, Some(&row), None)?;
+        self.change_maintained_counts(changes, Some(&row), None)?;
         for index in &self.indexes {
             if let Some(entry) = index.entry(&row)? {
                 changes.delete_index(index.id, &entry.key, key)?;
@@ -933,7 +933,7 @@ impl<'a> Rules<'a> {
         if new_key && changes.contains(table.id, &key)? {
             return Err(self.violation(&table.key, &row));
         }
-        self.count(changes, was.map(|(_, old)| old), Some(&row))?;
+        self.change_maintained_counts(changes, was.map(|(_, old)| old), Some(&row))?;
         let own = was.map_or(&key, |(old, _)| old);
         for index in &self.indexes {
             let changed = differs(&index.columns);

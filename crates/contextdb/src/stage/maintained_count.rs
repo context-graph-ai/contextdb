@@ -19,7 +19,7 @@ impl Rules<'_> {
     /// of `row`, the row as it is written, and one fewer under the values of `was`, the row as
     /// it was. A new row has no `was` and a removed row no `row`. A count over columns in
     /// which the two agree is left alone.
-    pub(super) fn count(
+    pub(super) fn change_maintained_counts(
         &self,
         changes: &mut ChangeSet,
         was: Option<&[Value]>,
