@@ -212,7 +212,7 @@ fn wanted(select: &SelectPlan, scope: &Scope) -> Vec<bool> {
 }
 
 /// The parts of a condition that `by`, AND or OR, joins at its top.
-pub(crate) fn split_into_terms<'e>(condition: &'e Expr, by: BinOp, parts: &mut Vec<&'e Expr>) {
+fn split_into_terms<'e>(condition: &'e Expr, by: BinOp, parts: &mut Vec<&'e Expr>) {
     match condition {
         Expr::BinaryOp { left, op, right } if *op == by => {
             split_into_terms(left, by, parts);

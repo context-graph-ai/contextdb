@@ -225,9 +225,11 @@ fn access_values<T>(
     table: &Table,
     mut read: impl FnMut(usize) -> Result<T>,
 ) -> Result<[Option<T>; 3]> {
-    let [context, label, grant] = table.sight_columns();
+    let rules = &table.rules;
+    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
+    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
     Ok([
-        context.map(&mut read).transpose()?,
+        rules.context_column.map(&mut read).transpose()?,
         label.map(&mut read).transpose()?,
         grant.map(read).transpose()?,
     ])
@@ -240,7 +242,10 @@ fn access_values<T>(
 fn access_fixed(table: &Table) -> bool {
     let rules = &table.rules;
     let fixed = |at: &usize| rules.immutable_columns.contains(at);
-    table.meta.immutable || table.sight_columns().iter().flatten().all(fixed)
+    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
+    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
+    let access = [rules.context_column, label, grant];
+    table.meta.immutable || access.iter().flatten().all(fixed)
 }
 
 /// Builds the event header from the row's context, scope label and grant, borrowing the label.

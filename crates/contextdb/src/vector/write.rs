@@ -109,9 +109,6 @@ struct Move<S = Vec<u8>> {
     row: Key,
     leaves: Option<Key>,
     enters: Option<Key>,
-    /// The commit and whose the row was before it, as [`build::stale_slots`] gives them, when the
-    /// vector that leaves is in a block; empty when it waits.
-    whose: Vec<Value>,
     /// The quantized form of the vector that arrives, the value of its pending record.
     quantized: S,
 }
@@ -123,9 +120,6 @@ struct Touched {
     /// Its record as the commit leaves it: with no live vector, it has none.
     now: Partition,
 }
-
-/// The partitions touched so far, and what they take.
-type Partitions = (BTreeMap<(VectorId, Key), Touched>, Lease);
 
 /// What the commit does to the partitions of one column.
 #[derive(Default)]
@@ -156,9 +150,8 @@ pub(crate) fn stage_records(
     before: &Totals,
 ) -> Result<StagedTotals> {
     let mut held = quota.lease(0, "transaction")?;
-    let mut touched = (BTreeMap::new(), held.split(0));
-    let moves = moves(changes, catalog, &mut touched, &mut held)?;
-    apply_moves(changes, catalog, quota, before, (moves, touched), held)
+    let moves = moves(changes, catalog, &mut held)?;
+    apply_moves(changes, catalog, quota, before, moves, held)
 }
 
 /// Stages the new column's default vectors for the rows its declaration inherited, holding
@@ -202,7 +195,6 @@ pub(crate) fn fill_default(
                     row: key,
                     leaves: None,
                     enters,
-                    whose: Vec::new(),
                     quantized: quantized.as_slice(),
                 });
                 if moves.len() == BATCH {
@@ -211,7 +203,6 @@ pub(crate) fn fill_default(
             }
         }
         if moves.len() < BATCH {
-            let moves = (moves, (BTreeMap::new(), held.split(0)));
             return apply_moves(changes, catalog, quota, &totals, moves, held).map(drop);
         }
         // A full batch stopped on its last entering row. A short batch reached the end,
@@ -221,7 +212,6 @@ pub(crate) fn fill_default(
         cursor_held.grow(last.as_bytes().len() as u64)?;
         cursor = Some(last.clone());
         cursor_held.shrink(previous);
-        let moves = (moves, (BTreeMap::new(), held.split(0)));
         totals = apply_moves(changes, catalog, quota, &totals, moves, held)?.totals;
     }
 }
@@ -231,7 +221,7 @@ fn apply_moves<S: AsRef<[u8]>>(
     catalog: &Catalog,
     quota: &Quota,
     before: &Totals,
-    (moves, (mut touched, mut known)): (Vec<Move<S>>, Partitions),
+    moves: Vec<Move<S>>,
     mut held: Lease,
 ) -> Result<StagedTotals> {
     let mut result = StagedTotals {
@@ -248,6 +238,7 @@ fn apply_moves<S: AsRef<[u8]>>(
     let waited = changes.vector_number(VectorNumber::Pending)?;
     let mut pending = waited;
     let limit = changes.setting(UnindexedVectorLimit as usize)?.number();
+    let mut touched: BTreeMap<(VectorId, Key), Touched> = BTreeMap::new();
     let mut counts: BTreeMap<VectorId, Count> = BTreeMap::new();
 
     // Every vector that leaves, before any that enters: a row changed in place has its old and its
@@ -255,11 +246,12 @@ fn apply_moves<S: AsRef<[u8]>>(
     for moved in &moves {
         let Some(tuple) = &moved.leaves else { continue };
         let (table, column) = catalog.vector(moved.vector).expect("a staged column");
-        let left = &mut touch(&mut touched, &*changes, column, tuple, &mut known)?.now;
+        let left = &mut touch(&mut touched, &*changes, column, tuple, &mut held)?.now;
         let fewer = left.live.checked_sub(1);
         left.live = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
-        if moved.whose.is_empty() {
-            changes.delete_vector(VectorRecord::Pending(moved.vector, left.number, &moved.row))?;
+        let waiting = VectorRecord::Pending(moved.vector, left.number, &moved.row);
+        if partition::kept(&*changes, waiting, |_| ())?.is_some() {
+            changes.delete_vector(waiting)?;
             left.pending_bytes = left
                 .pending_bytes
                 .checked_sub(ungrouped_blocks::bytes(
@@ -275,36 +267,25 @@ fn apply_moves<S: AsRef<[u8]>>(
             pending = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         } else {
             // The row leaves a slot in a block: every slot of its key written so far is stale. A
-            // running build keeps the departure in force at its source view. The slots the key
-            // still has are the newest, so what is told of older ones goes.
+            // running build keeps the departure in force at its source view.
             let fence = changes.base().commit().0 + 1;
             let record = VectorRecord::Departed(moved.vector, left.number, &moved.row);
-            let (mut through, mut slots, mut room) = ((0, 0), Vec::new(), held.split(0));
-            let told = partition::kept(&*changes, record, |v| {
-                let pairs = build::decode_departed(&*changes, left, v)?;
-                Ok::<_, Error>((pairs, build::stale_slots(&*changes, v, &mut room)?))
-            })?;
-            if let Some(([last, before], earlier)) = told.transpose()? {
-                if let Some((_, source)) = left.building {
+            let mut through = (0, 0);
+            if let Some((_, source)) = left.building {
+                let at = |v: &[u8]| build::decode_departed(&*changes, left, v);
+                if let Some([last, before]) = partition::kept(&*changes, record, at)?.transpose()? {
                     through = if last.1 <= source { last } else { before };
                 }
-                let places = VectorRecord::SlotPlaces(moved.vector, left.number, &moved.row);
-                let count = |v: &[u8]| partition::slot_places(v).count();
-                let still = 4 * partition::kept(&*changes, places, count)?.unwrap_or(1);
-                slots = earlier;
-                slots.drain(..(slots.len() + 4).saturating_sub(still));
             }
-            slots.extend(moved.whose.iter().cloned());
             let pairs = [left.slots_written, fence, through.0, through.1].map(u64::to_le_bytes);
-            let slots = Key::from_values(&slots, &[])?;
-            changes.put_vector(record, [&pairs.concat(), slots.as_bytes()].concat())?;
+            changes.put_vector(record, pairs.concat())?;
         }
     }
     // Every vector that enters. It waits, until this commit or the worker writes it into a block.
     for moved in &moves {
         let Some(tuple) = &moved.enters else { continue };
         let (table, column) = catalog.vector(moved.vector).expect("a staged column");
-        let entry = touch(&mut touched, &*changes, column, tuple, &mut known)?;
+        let entry = touch(&mut touched, &*changes, column, tuple, &mut held)?;
         let new = entry.was.is_none();
         let entered = &mut entry.now;
         if entered.live == 0 && new {
@@ -487,12 +468,7 @@ pub(super) fn next_departed_key(
 /// The staged rows whose vector leaves a key tuple or arrives under one, in the order of
 /// table and row key. A row with a vector before and after moves when its key tuple or its
 /// vector changed: the vector it had is loaded to tell, and given back.
-fn moves(
-    changes: &ChangeSet,
-    catalog: &Catalog,
-    (touched, known): &mut Partitions,
-    held: &mut Lease,
-) -> Result<Vec<Move>> {
+fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec<Move>> {
     let base = changes.base();
     let mut moves = Vec::new();
     let mut cover = held.peak_lease();
@@ -526,26 +502,6 @@ fn moves(
                         continue;
                     }
                 }
-                let mut whose = Vec::new();
-                if let (Some(row), Some(tuple)) = (&before, &leaves) {
-                    let number = touch(touched, changes, column, tuple, known)?.now.number;
-                    let waiting = VectorRecord::Pending(column.id, number, key);
-                    if partition::kept(changes, waiting, |_| ())?.is_none() {
-                        held.grow(4 * size_of::<Value>() as u64)?;
-                        whose = Vec::with_capacity(4);
-                        whose.push(Value::Int64(changes.commit_number().0 as i64));
-                        for at in table.sight_columns() {
-                            whose.push(match at.map(|at| table.cell(row, at)).as_deref() {
-                                None => Value::Null,
-                                Some(Cell::Here(value)) => {
-                                    held.grow(crate::types::heap_bytes(value))?;
-                                    value.clone()
-                                }
-                                Some(Cell::Beside(beside)) => base.load(beside, held)?,
-                            });
-                        }
-                    }
-                }
                 let keys = [Some(key), leaves.as_ref(), enters.as_ref()];
                 let keys = keys.into_iter().flatten();
                 let bytes: usize = keys.map(|key| key.as_bytes().len()).sum();
@@ -562,7 +518,6 @@ fn moves(
                     row: key.clone(),
                     leaves,
                     enters,
-                    whose,
                     quantized,
                 });
             }

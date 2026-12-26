@@ -1,8 +1,8 @@
 //! Nothing of the vector of a row that a PURGE takes is left: its slots are blanked, and what was
 //! worked out from them is worked out again.
 //!
-//! One way in: the commit of a PURGE. `erase/mod.rs` first asks [`for_each_departed_key`] what
-//! stale slots tell of the rows that left them, and says which of them the PURGE takes; then
+//! One way in: the commit of a PURGE. `erase/mod.rs` first asks [`for_each_departed_key`] which
+//! rows deleted earlier still have a slot, and says which of them the PURGE takes; then
 //! `stage_records` (`write.rs`) takes the PURGE's own rows out as it does for any DELETE; then
 //! [`erase`] runs, in the same commit.
 //! One ending: no block, code, centroid or mean has anything of the rows it took. Refused for
@@ -22,30 +22,23 @@ use super::write::{abandon_build, next_departed_key};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{ChangeSet, KEY_LIMIT, Key, Read, TableId, VectorId, VectorRecord};
-use crate::types::{Damage, Error, Result, Value};
+use crate::types::{Damage, Error, Result};
 
-/// Takes a `Departed` record's column, partition key and row key, and its stale slots.
-type EachDeparted<'a> = dyn FnMut(&VectorColumn, [&Key; 2], &[Value]) -> Result<()> + 'a;
-
-/// Hands `each` every `Departed` record of `table`'s vectors, for vectors that rows left in blocks
-/// when they were deleted or changed, with what [`build::stale_slots`] reads in it.
+/// Hands `each` the key of every `Departed` record of `table`'s vectors: the rows deleted earlier
+/// whose vectors are still kept in blocks.
 pub(crate) fn for_each_departed_key(
     read: &dyn Read,
     table: &Table,
-    held: &mut Lease,
-    each: &mut EachDeparted<'_>,
+    each: &mut dyn FnMut(&Key) -> Result<()>,
 ) -> Result<()> {
     for column in &table.vectors {
-        partition::for_each(read, column, None, &mut |tuple, p| {
-            let from = VectorRecord::Departed(column.id, p.number, &Key::from_bytes(&[]));
-            read.vectors(from, &mut |record, value| match record {
-                VectorRecord::Departed(id, at, key) if (id, at) == (column.id, p.number) => {
-                    let slots = build::stale_slots(read, value, &mut held.split(0))?;
-                    each(column, [tuple, key], &slots)?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            })?;
+        partition::for_each(read, column, None, &mut |_, p| {
+            let mut cursor = Key::from_bytes(&[]);
+            while let Some(key) = next_departed_key(read, (column.id, p.number), &cursor)? {
+                each(&key)?;
+                // The least key past it.
+                cursor = Key::from_bytes(&[key.as_bytes(), &[0]].concat());
+            }
             Ok(true)
         })?;
     }
