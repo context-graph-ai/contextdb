@@ -500,9 +500,9 @@ const BOB: i64 = 900;
 /// The note, the large text and the vector of the version `of` a person.
 fn personal(of: i64) -> [Value; 3] {
     [
-        Value::Text(letters(of, 90).into()),
-        Value::Text(large_text(Kind::Scattered, of, 3000).into()),
-        Value::Vector(gathered(of, DIM).into()),
+        Value::Text(letters(of, 90)),
+        Value::Text(large_text(Kind::Scattered, of, 3000)),
+        Value::Vector(gathered(of, DIM)),
     ]
 }
 
@@ -884,42 +884,54 @@ fn a_purge_for_one_context_erases_the_index_vectors_of_its_own_deleted_rows() {
         assert_eq!(int(&db, "SELECT COUNT(*) FROM docs"), 17, "{name}");
     }
 
-    let folder = support::folder("purge-own-photos");
-    let db = open(&folder);
-    db.run_all(&[
-        "CREATE TABLE people (id INTEGER PRIMARY KEY, cx UUID CONTEXT_ID) HISTORY CURRENT ONLY SYNC OFF",
-        "CREATE TABLE photos (id INTEGER PRIMARY KEY, \
-         person INTEGER NOT NULL REFERENCES people(id) FOLLOWS PARENT PURGE, cx UUID CONTEXT_ID, \
-         v VECTOR(16) PARTITION_KEY (person) INDEXING_THRESHOLD 1000 COMPACTION NONE) \
-         HISTORY CURRENT ONLY SYNC OFF",
-    ]);
-    for id in [17i64, 18] {
-        let given = params! { "id" => id, "cx" => context(1) };
-        db.execute("INSERT INTO people VALUES ($id, $cx)", &given)
-            .unwrap();
+    // A copy keeps its PARTITION_KEY, so by one that names the person it is told whose photo it was.
+    for (partition, told) in [("", false), ("PARTITION_KEY (person)", true)] {
+        let folder = support::folder(&format!("purge-own-photos-{told}"));
+        let db = open(&folder);
+        run(
+            &db,
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, cx UUID CONTEXT_ID) \
+             HISTORY CURRENT ONLY SYNC OFF",
+        );
+        run(
+            &db,
+            &format!(
+                "CREATE TABLE photos (id INTEGER PRIMARY KEY, \
+                 person INTEGER NOT NULL REFERENCES people(id) FOLLOWS PARENT PURGE, \
+                 cx UUID CONTEXT_ID, \
+                 v VECTOR(16) {partition} INDEXING_THRESHOLD 1000 COMPACTION NONE) \
+                 HISTORY CURRENT ONLY SYNC OFF"
+            ),
+        );
+        for id in [17i64, 18] {
+            let given = params! { "id" => id, "cx" => context(1) };
+            db.execute("INSERT INTO people VALUES ($id, $cx)", &given)
+                .unwrap();
+        }
+        for (id, person) in [(1i64, 17i64), (2, 18), (3, 18), (4, 17)] {
+            let given = params! {
+                "id" => id, "person" => person, "cx" => context(1), "v" => gathered(id, DIM)
+            };
+            db.execute("INSERT INTO photos VALUES ($id, $person, $cx, $v)", &given)
+                .unwrap();
+        }
+        seal_all(&db);
+        run(&db, "DELETE FROM photos WHERE id IN (1, 2)");
+        assert_eq!(
+            left(&db, &folder.join("deleted"), [1, 2, 3]),
+            [true; 3],
+            "the index holds the vectors of both deleted photos"
+        );
+        run(&in_contexts(&db, &[1]), "PURGE FROM people WHERE id = 17");
+        assert_eq!(
+            left(&db, &folder.join("purged"), [1, 2, 3]),
+            [false, told, true],
+            "{partition:?}: the deleted photo of 17 goes with 17; that of 18 stays where it is told \
+             that it was of 18, who is still there, and photo 3 stays with its vector"
+        );
+        assert_eq!(ids(&db, "SELECT id FROM people"), [18]);
+        assert_eq!(ids(&db, "SELECT id FROM photos"), [3]);
     }
-    for (id, person) in [(1i64, 17i64), (2, 18), (3, 18), (4, 17)] {
-        let given = params! {
-            "id" => id, "person" => person, "cx" => context(1), "v" => gathered(id, DIM)
-        };
-        db.execute("INSERT INTO photos VALUES ($id, $person, $cx, $v)", &given)
-            .unwrap();
-    }
-    seal_all(&db);
-    run(&db, "DELETE FROM photos WHERE id IN (1, 2)");
-    let blue = in_contexts(&db, &[1]);
-    assert_eq!(
-        left(&db, &folder.join("deleted"), [1, 2, 3]),
-        [true; 3],
-        "the index holds the vectors of both deleted photos"
-    );
-    run(&blue, "PURGE FROM people WHERE id = 17");
-    assert_eq!(
-        left(&db, &folder.join("purged"), [1, 2, 3]),
-        [false, true, true],
-        "the deleted photo of 17 goes with 17; those of 18, who is still there, stay"
-    );
-    assert_eq!(ids(&db, "SELECT id FROM people"), [18]);
 }
 
 /// A PURGE follows every generation that follows a parent's erase, through live rows, kept
