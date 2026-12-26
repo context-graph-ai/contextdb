@@ -375,7 +375,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         let pending = changes.vector_number(crate::store::VectorNumber::Pending)?;
         let dimension = catalog.table("docs").unwrap().dimension(c).get();
         let mut first = None;
-        crate::vector::ivf::build::entries(&*changes, c, None, &mut |tuple, p| {
+        crate::vector::partition::for_each(&*changes, c, None, &mut |tuple, p| {
             first = Some((tuple.clone(), p));
             Ok(false)
         })?;

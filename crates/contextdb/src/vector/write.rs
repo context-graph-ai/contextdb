@@ -48,7 +48,7 @@ impl Totals {
 
     fn load_column(&mut self, read: &dyn Read, column: &VectorColumn) -> Result<u64> {
         let mut live = 0;
-        build::entries(read, column, None, &mut |_, p| {
+        partition::for_each(read, column, None, &mut |_, p| {
             live = plus(read, live, p.live)?;
             Ok(true)
         })?;
@@ -640,7 +640,7 @@ pub(crate) fn left_behind(
     each: &mut dyn FnMut(&Key) -> Result<()>,
 ) -> Result<()> {
     for column in &table.vectors {
-        build::entries(read, column, None, &mut |_, p| {
+        partition::for_each(read, column, None, &mut |_, p| {
             let mut cursor = Key::from_bytes(&[]);
             loop {
                 let mut next = None;
@@ -686,7 +686,7 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
             loop {
                 let mut held = quota.lease(0, "purge vectors")?;
                 let mut partitions = Vec::new();
-                build::entries(&*changes, column, after.as_ref(), &mut |tuple, p| {
+                partition::for_each(&*changes, column, after.as_ref(), &mut |tuple, p| {
                     held.room(&mut partitions, 128)?;
                     held.grow(tuple.as_bytes().len() as u64)?;
                     partitions.push((tuple.clone(), p));

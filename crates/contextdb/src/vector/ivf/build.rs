@@ -531,30 +531,10 @@ pub(in crate::vector) fn usable(
     }
 }
 
-/// Calls `each` with every partition after `after` and its key tuple until `each` answers false.
-pub(crate) fn entries(
-    read: &dyn Read,
-    column: &VectorColumn,
-    after: Option<&Key>,
-    each: &mut dyn FnMut(&Key, Partition) -> Result<bool>,
-) -> Result<()> {
-    let first = Key::from_values(&[], &[])?;
-    let from = VectorRecord::Partition(column.id, after.unwrap_or(&first));
-    read.vectors(from, &mut |record, entry| match record {
-        VectorRecord::Partition(vector, tuple) if vector == column.id => {
-            if after == Some(tuple) {
-                return Ok(true);
-            }
-            each(tuple, Partition::read(read, column, tuple, entry)?)
-        }
-        _ => Ok(false),
-    })
-}
-
 /// The vectors of `column` waiting in every one of its partitions, unindexed.
 pub(crate) fn pending_count(read: &dyn Read, column: &VectorColumn) -> Result<u64> {
     let mut pending = 0;
-    entries(read, column, None, &mut |_, partition| {
+    partition::for_each(read, column, None, &mut |_, partition| {
         pending = crate::vector::write::plus(read, pending, u64::from(partition.unindexed))?;
         Ok(true)
     })?;
@@ -588,7 +568,7 @@ pub(crate) fn unindexed_work(
     vectors: u64,
 ) -> Result<Vec<Work>> {
     let mut found = Vec::new();
-    entries(read, column, None, &mut |tuple, partition| {
+    partition::for_each(read, column, None, &mut |tuple, partition| {
         if partition.building.is_some()
             || partition.unindexed > 0
             || due(&partition, u64::from(partition.unindexed), column, vectors)

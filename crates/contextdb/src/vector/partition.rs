@@ -191,6 +191,26 @@ pub(crate) fn partition(
     kept(read, record, decode)?.transpose()
 }
 
+/// Calls `each` with every partition after `after` and its key tuple until `each` answers false.
+pub(super) fn for_each(
+    read: &dyn Read,
+    column: &VectorColumn,
+    after: Option<&Key>,
+    each: &mut dyn FnMut(&Key, Partition) -> Result<bool>,
+) -> Result<()> {
+    let first = Key::from_values(&[], &[])?;
+    let from = VectorRecord::Partition(column.id, after.unwrap_or(&first));
+    read.vectors(from, &mut |record, entry| match record {
+        VectorRecord::Partition(vector, tuple) if vector == column.id => {
+            if after == Some(tuple) {
+                return Ok(true);
+            }
+            each(tuple, Partition::read(read, column, tuple, entry)?)
+        }
+        _ => Ok(false),
+    })
+}
+
 /// What `read` gives for the value of one record of the vector part at the committed moment,
 /// `None` when the record is not there.
 pub(super) fn kept<T>(

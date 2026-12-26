@@ -22,7 +22,7 @@ pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Resul
     else {
         return Ok(None);
     };
-    super::ivf::build::entries(read, column, None, &mut |tuple, p| {
+    partition::for_each(read, column, None, &mut |tuple, p| {
         if p.unindexed > 0
             && u64::from(p.unindexed) >= limit
             && due.as_ref().is_none_or(|w: &Work| p.number < w.number)

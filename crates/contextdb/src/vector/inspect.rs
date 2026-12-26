@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::ivf::build::{self, Build, Phase};
 use super::ivf::{Ivf, LEVELS};
-use super::partition::Partition;
+use super::partition::{self, Partition};
 use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, reading};
@@ -83,7 +83,7 @@ pub(crate) fn partitions(
     // Whether an IVF is due depends on the rows with a vector in the whole column.
     let mut vectors = Some(0_u64);
     let mut entries = Vec::new();
-    build::entries(read, column, None, &mut |tuple, partition| {
+    partition::for_each(read, column, None, &mut |tuple, partition| {
         held.room(&mut entries, usize::MAX)?;
         held.grow(tuple.as_bytes().len() as u64)?;
         vectors = vectors.and_then(|sum| sum.checked_add(partition.live));
@@ -205,8 +205,8 @@ pub(crate) fn stamp(
     };
     let mut found = None;
     match tuple {
-        Some(tuple) => found = super::partition::partition(read, column, tuple)?,
-        None => build::entries(read, column, None, &mut |_, p| {
+        Some(tuple) => found = partition::partition(read, column, tuple)?,
+        None => partition::for_each(read, column, None, &mut |_, p| {
             found = (p.number == number).then_some(p);
             Ok(found.is_none())
         })?,
@@ -244,7 +244,6 @@ pub(crate) fn owners(
     held: &mut Held,
 ) -> Result<Owners> {
     use super::ivf;
-    use super::partition;
     let id = column.id;
     let mut owners = Owners(Default::default());
     for (_, p) in partition::selected(read, column, &[], held)? {
@@ -311,7 +310,7 @@ pub(crate) fn verify_record(
     cover: &mut crate::memory::PeakLease,
 ) -> Result<()> {
     use super::ivf::grouped_blocks;
-    use super::partition::{self, kept};
+    use super::partition::kept;
     use VectorRecord::*;
     let damage = || read.damaged(Damage::VectorOwner);
     let owner = |n| {
