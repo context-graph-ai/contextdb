@@ -26,7 +26,7 @@ pub struct Shell<'a> {
     pending: String,
     refused: bool,
     failed: bool,
-    stop: bool,
+    stop_at_first_refusal: bool,
     line_number: u64,
     statement_line_number: u64,
     trace: bool,
@@ -112,7 +112,7 @@ impl<'a> Shell<'a> {
             pending: String::new(),
             refused: false,
             failed: false,
-            stop: stop && !terminal,
+            stop_at_first_refusal: stop && !terminal,
             line_number: 0,
             statement_line_number: 1,
             trace: false,
@@ -366,7 +366,7 @@ impl<'a> Shell<'a> {
             }
         }
         self.interrupted |= interrupt::FIRED.swap(false, SeqCst) && !self.terminal;
-        if self.interrupted || self.stop && self.refused {
+        if self.interrupted || self.stop_at_first_refusal && self.refused {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
