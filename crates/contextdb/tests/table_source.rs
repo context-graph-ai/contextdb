@@ -278,8 +278,7 @@ fn a_join_by_key_casts_nothing_of_a_left_row_that_an_earlier_condition_excludes(
     support::run(&db, "CREATE TABLE r (u UUID PRIMARY KEY)");
     let case = case_id(1);
     let doc = contextdb::serde_json::json!({
-        "case": case.to_string(),
-        "pad": "x".repeat(1_200_000),
+        "case": [case.to_string(), "x".repeat(1_200_000)],
     });
     db.execute(
         "INSERT INTO l (k, doc) VALUES (1, $doc)",
@@ -288,7 +287,7 @@ fn a_join_by_key_casts_nothing_of_a_left_row_that_an_earlier_condition_excludes(
     .expect("insert a large document");
     db.execute("INSERT INTO r (u) VALUES ($u)", &params! { "u" => case })
         .expect("insert its case");
-    // Room for the row, and not for reading a field of its document.
+    // Room for the row, and not for the text of the large field its cast reads.
     let limits = contextdb::ReadLimits {
         memory: contextdb::MemoryLimit::Bytes(24 << 20),
         ..Default::default()

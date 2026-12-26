@@ -262,17 +262,19 @@ fn a_value_too_large_for_the_limit_is_refused_while_its_row_is_still_counted() {
     let db = support::open(&folder);
     support::run(&db, "CREATE TABLE fields(id INTEGER PRIMARY KEY, d JSON)");
     let field = "x".repeat(64 << 10);
-    for id in 1..=2_i64 {
+    // The second row's field is as long as all the room there will be.
+    for (id, times) in [(1_i64, 1), (2, 8)] {
         db.execute(
             "INSERT INTO fields VALUES ($id, $d)",
-            &params! { "id" => id, "d" => json!({"k": field.repeat(id as usize)}) },
+            &params! { "id" => id, "d" => json!({"k": field.repeat(times)}) },
         )
         .unwrap();
     }
     let sql = "SELECT d ->> 'k' FROM fields WHERE id = 1";
     drop(support::run(&db, sql));
-    // The JSON row plus one 18-times field figure fits; two figures cannot fit.
-    let room = 22 * field.len() + support::statement_text_bytes(sql);
+    // A field that is a text needs its own length beside its row, and not the eighteenfold that
+    // the text of any other JSON value may need.
+    let room = 8 * field.len() + support::statement_text_bytes(sql);
     let limit = support::used(&db) + room;
     db.set_memory_limit(limit as u64).unwrap();
     let answer = db.execute(sql, &params! {}).expect("one field figure fits");
@@ -290,6 +292,36 @@ fn a_value_too_large_for_the_limit_is_refused_while_its_row_is_still_counted() {
         ),
         "the larger field must exceed the same limit"
     );
+}
+
+#[test]
+fn a_json_field_needs_memory_for_itself_alone() {
+    let db = support::open(&support::folder("json-field-alone"));
+    support::run(&db, "CREATE TABLE fields (id INTEGER PRIMARY KEY, d JSON)");
+    let note = "x".repeat(64 << 10);
+    db.execute(
+        "INSERT INTO fields VALUES (1, $d)",
+        &params! { "d" => json!({ "note": note, "zone": "garden" }) },
+    )
+    .unwrap();
+    for (sql, expected) in [
+        ("SELECT d ->> 'zone' FROM fields", Value::from("garden")),
+        (
+            "SELECT id FROM fields WHERE d ->> 'zone' = 'garden'",
+            Value::Int64(1),
+        ),
+    ] {
+        drop(support::run(&db, sql));
+        let room = 8 * note.len() + support::statement_text_bytes(sql);
+        db.set_memory_limit((support::used(&db) + room) as u64)
+            .unwrap();
+        let answer = db.execute(sql, &params! {}).unwrap_or_else(|error| {
+            panic!("a field of six letters needs no memory for the note beside it: {sql}: {error}")
+        });
+        assert_eq!(answer.rows(), [[expected]], "{sql}");
+        drop(answer);
+        db.set_memory_limit(MemoryLimit::Unlimited).unwrap();
+    }
 }
 
 fn the_large_value_is_refused_and_its_row_counted(on: &impl Run, limit: usize) {
