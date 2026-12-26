@@ -47,8 +47,9 @@ pub(crate) fn handoff<T>(
 ) -> Result<T> {
     if let Some(view) = view {
         published((store, writer), view)?;
+        view.valid()?;
     }
-    query::handed(result, view)
+    result
 }
 
 /// `StoreIo` when the writer a session was opened through has failed, and

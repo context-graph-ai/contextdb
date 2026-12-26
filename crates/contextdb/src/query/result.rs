@@ -4,8 +4,7 @@ use std::fmt;
 
 use super::Reader;
 use crate::memory::{Lease, Quota};
-use crate::store::Read;
-use crate::types::{Result, Value, heap_bytes};
+use crate::types::{Value, heap_bytes};
 
 /// What a statement returned: the column names and rows of a SELECT, or the number of rows a
 /// write affected. Its rows stay counted against the memory limit until it is dropped.
@@ -125,12 +124,6 @@ impl QueryResult {
             _lease: None,
         }
     }
-}
-
-/// What a read hands out once all its work is done, unless an erasure cut its view off first.
-pub(crate) fn handed<T>(result: Result<T>, view: Option<&crate::store::View>) -> Result<T> {
-    view.map_or(Ok(()), Read::valid)?;
-    result
 }
 
 pub(super) fn columns_bytes(slots: usize, strings: impl Iterator<Item = usize>) -> u64 {

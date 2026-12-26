@@ -56,6 +56,7 @@ use crate::reader::{RowVersions, row_versions};
 use crate::reader::{defer, listening_here, retiring_here};
 use crate::schema;
 use crate::sql::{self, Effect, Plan};
+use crate::store::Read;
 use crate::system::{self, ordered};
 use crate::types::{Error, Result, StoreId, TableMeta, TxId, Value};
 
@@ -725,7 +726,8 @@ impl<A> Database<A> {
         let work = query::Work::unlimited(reader, open.stop(open.generation()));
         let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &open.quota, (table, key, n));
-        query::handed(versions, Some(&view))
+        view.valid()?;
+        versions
     }
 
     /// Lists committed triggers, event types, sinks and routes in name order
@@ -945,7 +947,8 @@ impl<A> Database<A> {
         };
         let result = open.observed(sql, attempt);
         drop(released);
-        query::handed(result, seen.as_ref()).inspect_err(|error| {
+        let valid = seen.as_ref().map_or(Ok(()), Read::valid);
+        valid.and(result).inspect_err(|error| {
             if writes {
                 self.inner.note_denial(&open, error);
             }
@@ -1150,7 +1153,8 @@ impl Transaction<'_> {
         match effect {
             Some(Effect::Reads) => {
                 let _stage = crate::memory::Place::<0>::take();
-                query::handed(result, Some(self.staged.borrow().changes.base()))
+                self.staged.borrow().changes.base().valid()?;
+                result
             }
             Some(_) => result.inspect_err(|error| self.db.note_denial(&open, error)),
             None => result,

@@ -41,7 +41,7 @@ pub(crate) use read_limits::{
 };
 pub use read_limits::{ReadLimits, ReadPhase, ReadProgress, ReadProgressObserver};
 pub use result::QueryResult;
-pub(crate) use result::{handed, row_bytes, row_overhead};
+pub(crate) use result::{row_bytes, row_overhead};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible, admin};
