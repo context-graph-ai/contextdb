@@ -90,18 +90,20 @@ impl Store {
     }
 
     /// Gives back the freed pages that nobody reads any more, 16 MiB in a commit, until the next
-    /// write finds `pages`, nothing is left to give back, or `until` is over. Under a disk limit
-    /// that write gives back the last 16 MiB itself.
-    pub(crate) fn reclaim_freed_pages(&self, pages: u64, until: std::time::SystemTime) {
-        let clock = crate::system::machine_clock();
+    /// write finds `pages` or a commit gave nothing back. Under a disk limit that write gives
+    /// back the last 16 MiB itself.
+    pub(crate) fn reclaim_freed_pages(&self, pages: u64) {
+        let mut last = None;
         // Where a commit finds no room itself, the write that asked is refused.
         while let Ok((free, _, waiting, ..)) =
             self.compaction(|t| Ok(t.compaction_space(&mut { 16 })?))
             && waiting > 0
+            && Some(free) > last
             && free + redb::RELEASE_PAGES as u64 <= pages
             && self.commit_to_reclaim_freed_pages().is_ok()
-            && clock.now() < until
-        {}
+        {
+            last = Some(free);
+        }
     }
 
     pub(crate) fn compaction_state(&self) -> Result<(u64, u64, u64, bool)> {
