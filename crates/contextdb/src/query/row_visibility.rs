@@ -172,10 +172,15 @@ impl<'a> Gateway<'a> {
         Ok(())
     }
 
-    /// Keeps the first index a path left unused, with why.
-    pub(super) fn left_unused(self, index: Option<(String, WhyUnused)>) {
+    /// Keeps the first index a path left unused, with why; `index` is asked while none is kept.
+    pub(super) fn left_unused(
+        self,
+        index: impl FnOnce() -> Result<Option<(String, WhyUnused)>>,
+    ) -> Result<()> {
         let unused = &self.measurements.unused;
-        unused.set(unused.take().or(index));
+        let kept = unused.take();
+        unused.set(if kept.is_some() { kept } else { index()? });
+        Ok(())
     }
 }
 

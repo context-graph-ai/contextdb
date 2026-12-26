@@ -98,20 +98,25 @@ impl Statements {
             };
             lines.insert(hash, (text, [0; 7], None, held));
         }
-        let (_, numbers, kept, _) = lines.get_mut(&hash).expect("the line of the form");
+        let (_, numbers, kept, held) = lines.get_mut(&hash).expect("the line of the form");
         numbers[0] += u64::from(call);
         for at in 0..3 {
             numbers[1 + at] += run[at];
             numbers[4 + at] = numbers[4 + at].max(so_far[at]);
         }
-        *kept = unused.or(kept.take().filter(|_| !call));
+        if call {
+            held.shrink(kept.take().map_or(0, |(index, _)| index.len() as u64));
+            *kept = unused.filter(|(index, _)| held.grow(index.len() as u64).is_ok());
+        }
     }
 
     /// The forms as rows of the report, most work first, from its offset and at most its limit.
-    pub(crate) fn rows(&self, show: &Show, push: Push<'_>) -> Result<()> {
+    /// The list that is sorted is charged to `held`.
+    pub(crate) fn rows(&self, show: &Show, held: &mut Lease, push: Push<'_>) -> Result<()> {
         let lines = locked(&self.lines);
+        held.grow((lines.len() * size_of::<&Line>()) as u64)?;
         let mut lines: Vec<&Line> = lines.values().collect();
-        lines.sort_by_key(|line| (Reverse(line.1[2] + line.1[3]), &line.0));
+        lines.sort_unstable_by_key(|line| (Reverse(line.1[2] + line.1[3]), &line.0));
         let shown = lines.into_iter().skip(show.offset as usize);
         let mut shown = shown.take(show.limit.map_or(usize::MAX, |limit| limit as usize));
         shown.try_for_each(|(text, numbers, unused, _)| {
