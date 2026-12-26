@@ -234,10 +234,9 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         after.len()
     );
     assert!(support::data_file(&folder) <= limit);
-    // A reader on an older commit holds every page the writes after it free: once they run out,
-    // a write is refused with that cause, and no event is deleted for it.
-    let held = db.read_session(Default::default()).unwrap();
-    let held = held.into_one_moment().unwrap();
+    // An open transaction on an older commit holds every page the writes after it free, and is
+    // not ended for them: once they run out, a write is refused with that cause.
+    let held = db.transaction().unwrap();
     let refused = (n + 500..n + 2500).find_map(|n| {
         let sql = format!("UPDATE t SET tag = {n} WHERE id = 2");
         db.execute(&sql, &params! {}).err().map(|error| (n, error))
@@ -245,7 +244,7 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     let reader = "a reader on an older commit holds the freed space; end that reader or raise the \
                   disk limit";
     let Some((n, Error::DiskLimitExceeded { help, .. })) = &refused else {
-        panic!("a held reader refuses a write in the end: {refused:?}")
+        panic!("an open transaction refuses a write in the end: {refused:?}")
     };
     assert_eq!(
         help.to_string(),
@@ -680,10 +679,10 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     let still = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
     let options = support::clock_options(std::sync::Arc::new(support::At(still)));
     let db = contextdb::Database::open_with_options(&folder, options).unwrap();
-    // A reader on the older commit keeps every page the delete frees, and the writer starts at
+    // A transaction on the older commit keeps every page the delete frees, and the writer starts at
     // zero free pages, so admission itself waits.
     let held = support::pinned_at_the_limit(&db, &folder);
-    // A row of one page: the writer needs only the room the reader's end lets go.
+    // A row of one page: the writer needs only the room the transaction's end lets go.
     let body = params! { "body" => support::letters(1, 3000) };
     let insert = "INSERT INTO t VALUES (1, $body)";
     let error = db
@@ -706,7 +705,7 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     );
     drop(held);
     db.execute(insert, &body)
-        .expect("the reader ended, so the cycles free the space it held");
+        .expect("the transaction ended, so the cycles free the space it held");
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 2);
     support::close(db);
 }
@@ -992,12 +991,11 @@ fn under_a_disk_limit_above_the_file_the_store_fills_to_within_a_page_of_it() {
         (length, kept),
         "the refused write kept no row and no byte of the file"
     );
-    // At a limit of the file's own length, with a reader keeping every page freed after it
-    // opened and the rest filled, no commit fits: not even the one that saves a setting.
+    // At a limit of the file's own length, with a transaction keeping every page freed after it
+    // began and the rest filled, no commit fits: not even the one that saves a setting.
     let full_bytes = support::data_file(&folder);
     db.set_disk_limit(full_bytes).unwrap();
-    let reader = support::open_reader(&folder, None);
-    let pinned = reader.open_cursor("SELECT id FROM t", &params! {}).unwrap();
+    let pinned = db.transaction().unwrap();
     let tiny = |id: i64| db.execute("INSERT INTO t VALUES ($id, 'x')", &params! { "id" => id });
     while put(kept).is_ok() || tiny(kept).is_ok() {
         kept += 1;
@@ -1026,7 +1024,7 @@ fn under_a_disk_limit_above_the_file_the_store_fills_to_within_a_page_of_it() {
     db.set_disk_limit(limit + (1 << 20)).unwrap();
     support::run(&db, "SET DISK_LIMIT UNLIMITED");
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), kept);
-    drop((pinned, reader));
+    drop(pinned);
     put(kept).unwrap();
     support::close(db);
 }

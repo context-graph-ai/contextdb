@@ -474,11 +474,12 @@ pub fn assert_format_refusal(error: &Error, says: &[&str]) {
 }
 
 /// Brings an empty store to its disk limit with every free page held: 400 rows deleted under
-/// a reader on the commit before, then a row that takes the free pages left but those the
-/// commit of the limit takes for its setting and its two events, and the file's length as the
-/// limit. While the returned reader lives, a writer starts at zero free pages,
-/// so its admission itself waits for maintenance, and a cycle can give back nothing.
-pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
+/// a transaction that reads the commit before, then a row that takes the free pages left but
+/// those the commit of the limit takes for its setting and its two events, and the file's length
+/// as the limit. While the returned transaction is open, a writer starts at zero free pages,
+/// so its admission itself waits for maintenance, and a cycle can give back nothing. A read of
+/// a session would be ended for the writer; a transaction of the writing handle never is.
+pub fn pinned_at_the_limit<'a>(db: &'a Database, folder: &Path) -> Transaction<'a> {
     run(db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
     run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
     let tx = db.transaction().unwrap();
@@ -488,8 +489,7 @@ pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
             .unwrap();
     }
     tx.commit().unwrap();
-    let held = db.read_session(Default::default()).unwrap();
-    let held = held.into_one_moment().unwrap();
+    let held = db.transaction().unwrap();
     run(db, "DELETE FROM t");
     let row = params! { "id" => 2, "body" => letters(2, 750) };
     db.execute("INSERT INTO t VALUES ($id, $body)", &row)

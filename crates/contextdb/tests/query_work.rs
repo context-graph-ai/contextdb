@@ -160,15 +160,15 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
         Ok(cursor)
     };
     let before = used(&db);
-    let spilled = fetched().unwrap();
+    let mut spilled = fetched().unwrap();
     let with_spill = used(&db);
     let limit = with_spill + (1 << 20);
     assert!(
         limit > before + (2 << 20),
         "the cursor holds a store in spill/: {before}, {limit}"
     );
-    // A writer commit refused while a spilled cursor is live reports data + spill/ in
-    // current_bytes.
+    // Under a limit that data + spill/ fill, a write is not refused for a spilled cursor: it
+    // takes the cursor's store, whose bytes leave the count, and the cursor says so.
     db.set_disk_limit(with_spill).unwrap();
     let mut raw = Vec::with_capacity(250_000);
     let mut seed = 0x1234_5678_9abc_def0_u64;
@@ -176,24 +176,28 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         raw.push(b'a' + ((seed >> 56) as u8 % 26));
     }
-    let write_refused = db
-        .execute(
-            "INSERT INTO big (id, body) VALUES (999, $body)",
-            &params! { "body" => Value::Text(String::from_utf8(raw).unwrap()) },
-        )
-        .unwrap_err();
+    db.execute(
+        "INSERT INTO big (id, body) VALUES (999, $body)",
+        &params! { "body" => Value::Text(String::from_utf8(raw).unwrap()) },
+    )
+    .expect("a read can be done again, so its store in spill/ gives way to a write");
+    assert_eq!(
+        used(&db),
+        support::data_file(folder),
+        "what the cursor held in spill/ counts no longer"
+    );
+    let ended = spilled.fetch(None).unwrap_err();
     assert!(
         matches!(
-            write_refused,
-            Error::DiskLimitExceeded {
-                current_bytes,
-                limit_bytes,
-                ..
-            } if current_bytes >= with_spill && limit_bytes == with_spill
+            ended,
+            Error::ReadEndedForWrite {
+                held: contextdb::HeldByRead::TemporaryFiles
+            }
         ),
-        "{write_refused:?}"
+        "the cursor says what took its rows, and gives no page as if it were at its end: {ended:?}"
     );
     drop(spilled);
+    support::run(&db, "DELETE FROM big WHERE id = 999");
     db.set_disk_limit(limit).unwrap();
     let refused = fetched().map(drop).unwrap_err();
     assert!(
