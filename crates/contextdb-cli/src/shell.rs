@@ -310,7 +310,7 @@ impl<'a> Shell<'a> {
         if sql.is_empty() {
             return ControlFlow::Continue(());
         }
-        if let Err(error) = self.tell_of_writer() {
+        if let Err(error) = self.announce_writer_stopped_or_back() {
             return self.answered(Err(error.into()), sql);
         }
         if let Some((command, rest)) = command_in(sql) {
@@ -338,7 +338,7 @@ impl<'a> Shell<'a> {
         self.answered(result.map_err(Refusal::from), sql)
     }
     /// Says when the program that writes the store has ended or begun since the last statement.
-    fn tell_of_writer(&mut self) -> contextdb::Result<()> {
+    fn announce_writer_stopped_or_back(&mut self) -> contextdb::Result<()> {
         let current = self.store.reader.writer_running()?;
         if self.writer.is_some_and(|old| old != current) {
             let commit = self.store.reader.committed_watermark()?;
