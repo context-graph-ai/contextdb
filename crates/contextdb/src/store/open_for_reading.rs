@@ -77,7 +77,7 @@ impl ReadStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(missing()),
             dir => dir.map_err(|e| failure::failed(folder, "open", e))?,
         };
-        let opened = Self::reading(folder, &dir, storage, cache, &state);
+        let opened = Self::open_data(folder, &dir, storage, cache, &state);
         let Some((lines, data, readers)) =
             opened.map_err(|e| failure::failed(folder, "open", e))?
         else {
@@ -144,7 +144,7 @@ impl ReadStore {
 
     /// Opens the data file with a page cache of `cache` bytes, or answers `None` when there is
     /// no data file.
-    fn reading(
+    fn open_data(
         folder: &Path,
         dir: &File,
         storage: Option<&WrapStorage>,
