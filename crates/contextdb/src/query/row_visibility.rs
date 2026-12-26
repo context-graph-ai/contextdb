@@ -178,8 +178,11 @@ impl<'a> Gateway<'a> {
         index: impl FnOnce() -> Result<Option<(String, WhyUnused)>>,
     ) -> Result<()> {
         let unused = &self.measurements.unused;
-        let kept = unused.take();
-        unused.set(if kept.is_some() { kept } else { index()? });
+        if unused.get().is_none()
+            && let Some(index) = index()?
+        {
+            let _ = unused.set(index);
+        }
         Ok(())
     }
 }
