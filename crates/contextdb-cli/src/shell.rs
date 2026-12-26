@@ -96,7 +96,7 @@ pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, 
             }
         }
         let rest = std::mem::take(&mut s.pending);
-        let _ = s.statement(&rest);
+        let _ = s.run_statement(&rest);
         succeeded(false, s.refused, s.failed)
     });
     (ok, s.interrupted)
@@ -174,7 +174,7 @@ impl<'a> Shell<'a> {
                 Scan::Ends(end) => {
                     let text: String = self.pending.drain(..end).collect();
                     let lines = text.bytes().filter(|b| *b == b'\n').count() as u64;
-                    if self.statement(&text).is_break() {
+                    if self.run_statement(&text).is_break() {
                         return ControlFlow::Break(());
                     }
                     self.statement_line_number += lines;
@@ -215,7 +215,7 @@ impl<'a> Shell<'a> {
                 found => Ok(self.output.help(found)),
             },
             (Quit, None, _) => return ControlFlow::Break(()),
-            (Verify, None, _) => return self.statement("SHOW CONTENT_SIZE"),
+            (Verify, None, _) => return self.run_statement("SHOW CONTENT_SIZE"),
             (EventsStatus, None, _) => {
                 let status = self.store.reader.event_bus_status();
                 self.measured("events", status.map(|v| json!(&*v)))
@@ -305,7 +305,7 @@ impl<'a> Shell<'a> {
         }
         Ok(self.output.tag("CLOSE CURSOR"))
     }
-    fn statement(&mut self, text: &str) -> ControlFlow<()> {
+    fn run_statement(&mut self, text: &str) -> ControlFlow<()> {
         let sql = text.trim().trim_end_matches(';').trim_end();
         if sql.is_empty() {
             return ControlFlow::Continue(());
