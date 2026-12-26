@@ -29,9 +29,9 @@ pub struct ChangeSet {
     /// Staged index entries by index, each entry joined to the key of its row: the length of
     /// the entry and where its first cut value's kept bytes end, or `None` for a removal.
     pub(super) index: Staged<Option<Joined>>,
-    /// The change to each table's kept row count.
+    /// The change to each table's row count.
     pub(super) row_counts: BTreeMap<u32, i64>,
-    /// The change to each record of a kept count, by count and key.
+    /// The change to each record of a maintained count, by count and key.
     pub(super) maintained_counts: Staged<i64>,
     /// Staged schema records by name: the record, or `None` for a removal.
     pub(super) schema: BTreeMap<String, Option<Vec<u8>>>,
@@ -79,7 +79,7 @@ pub struct ChangeSet {
     /// `ChangeSet::record_write_shortfall` in `store/old_events.rs` sets it when deleting saved
     /// events can help; `None` when it cannot.
     pub(crate) missing_pages: Option<std::num::NonZeroU64>,
-    /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
+    /// Stored rows, maintained counts and beside slices whose framing must remain unchanged.
     pub(super) copied: Vec<(super::export::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
     pub(super) made: u64,
@@ -499,7 +499,7 @@ impl ChangeSet {
         Ok(())
     }
 
-    /// Stages a change to a table's kept row count.
+    /// Stages a change to a table's row count.
     pub(crate) fn add_to_row_count(&mut self, table: TableId, delta: i64) -> Result<()> {
         self.write_room(STAGED_BYTES)?;
         let before = self.row_counts.get(&table.0).copied();
