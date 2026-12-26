@@ -157,7 +157,7 @@ impl<'a> Gateway<'a> {
     }
 
     /// Counts one row of the answer, of `bytes`, and holds the answer to its limits.
-    pub(super) fn result_row(self, bytes: u64) -> Result<()> {
+    pub(super) fn count_result_row(self, bytes: u64) -> Result<()> {
         let (given, limits) = (self.measurements, self.breaker.limits);
         let rows = given.rows.get().saturating_add(1);
         let bytes = given.bytes.get().saturating_add(bytes);

@@ -34,7 +34,7 @@ impl Staged {
         let mut rows = Vec::new();
         for index in dropped {
             let row = vec![Value::Text(index)];
-            query::result_row(&row, Some(&mut held), None)?;
+            held.grow(query::row_bytes(&row))?;
             held.room(&mut rows, usize::MAX)?;
             rows.push(row);
         }
@@ -603,8 +603,7 @@ impl OpenStore {
             Some(measured) => {
                 let fields = query::LIMIT_FIELDS.map(str::to_owned).to_vec();
                 let row = query::disk_row(crate::settings::disk_ceiling(n).bytes(), measured);
-                let actual = query::row_overhead(row.len())
-                    + row.iter().map(crate::types::heap_bytes).sum::<u64>()
+                let actual = query::row_bytes(&row)
                     + fields
                         .iter()
                         .map(|f| (size_of::<String>() + f.len()) as u64)

@@ -21,7 +21,7 @@
 use super::expression::{Scope, eval, reads};
 use super::select::{Each, Given};
 use super::subquery::{self, Pass};
-use super::{Values, row_overhead};
+use super::{Values, row_bytes, row_overhead};
 use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::sql::ast::Report;
@@ -149,8 +149,7 @@ impl Scan {
                 load_body(&mut row, &mut lease)?;
             }
             *left -= 1;
-            let charge =
-                row_overhead(row.len()) + row.iter().map(crate::types::heap_bytes).sum::<u64>();
+            let charge = row_bytes(&row);
             lease.grow(charge.saturating_sub(lease.bytes()))?;
             lease.give(held, charge);
             stopped = !each(row, charge, held)? || *left == 0;

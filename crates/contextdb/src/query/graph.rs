@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use super::expression::{EvalContext, Kept, Scope, eval, mark, reads};
 use super::expression_check::bind;
 use super::filter::{Columns, Fact, read};
-use super::row_overhead;
+use super::row_bytes;
 use super::row_visibility::Visible;
 use super::select::{self, Each, Given};
 use super::spill::{Keyed, Rows as Frontier};
@@ -24,9 +24,7 @@ use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{EdgeDirection, EdgeStep, GraphTable, NodePattern};
-use crate::types::{
-    ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt, heap_bytes,
-};
+use crate::types::{ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt};
 use crate::user_texts::PlanLine;
 
 /// The columns that hold the two ends of an edge: where it leaves, then where it arrives.
@@ -683,7 +681,7 @@ impl select::Source for Graph<'_> {
                 row.push(value);
             }
             row = self.picks.iter().map(|at| row[*at].clone()).collect();
-            let bytes = row_overhead(row.len()) + row.iter().map(heap_bytes).sum::<u64>();
+            let bytes = row_bytes(&row);
             lease.grow(bytes)?;
             each(row, bytes, lease)
         };

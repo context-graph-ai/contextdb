@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use super::{Gateway, Reader};
+use super::Reader;
 use crate::memory::{Lease, Quota};
 use crate::store::Read;
-use crate::types::{Result, Value};
+use crate::types::{Result, Value, heap_bytes};
 
 /// What a statement returned: the column names and rows of a SELECT, or the number of rows a
 /// write affected. Its rows stay counted against the memory limit until it is dropped.
@@ -133,18 +133,6 @@ pub(crate) fn handed<T>(result: Result<T>, view: Option<&crate::store::View>) ->
     result
 }
 
-pub(crate) fn result_row(
-    row: &[Value],
-    held: Option<&mut Lease>,
-    gateway: Option<Gateway<'_>>,
-) -> Result<()> {
-    let bytes = row_overhead(row.len()) + row.iter().map(crate::types::heap_bytes).sum::<u64>();
-    if let Some(held) = held {
-        held.grow(bytes)?;
-    }
-    gateway.map_or(Ok(()), |gateway| gateway.result_row(bytes))
-}
-
 pub(super) fn columns_bytes(slots: usize, strings: impl Iterator<Item = usize>) -> u64 {
     (slots * size_of::<String>() + strings.sum::<usize>()) as u64
 }
@@ -152,4 +140,9 @@ pub(super) fn columns_bytes(slots: usize, strings: impl Iterator<Item = usize>) 
 /// The memory a row of this many values takes before any text, JSON or vector in it.
 pub(crate) fn row_overhead(values: usize) -> u64 {
     (size_of::<Vec<Value>>() + values * size_of::<Value>()) as u64
+}
+
+/// The memory `row` takes, what its values hold included.
+pub(crate) fn row_bytes(row: &[Value]) -> u64 {
+    row_overhead(row.len()) + row.iter().map(heap_bytes).sum::<u64>()
 }

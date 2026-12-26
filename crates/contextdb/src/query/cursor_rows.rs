@@ -1,6 +1,6 @@
 //! Paging owns a continuation through the same sources that answer an ordinary query.
 use super::expression::{EvalContext, Kept};
-use super::result::{columns_bytes, row_overhead};
+use super::result::{columns_bytes, row_bytes};
 use super::select::Given;
 use super::spill::Rows;
 use super::{Gateway, QueryResult, Reports, Work, check_read_limit, select, show, show_events};
@@ -132,13 +132,12 @@ impl CursorRows {
             ))?;
             // A row is moved out of the answer with its charge; the page stops at its last row.
             answer.take(*next, &mut held, &mut |row, _, held| {
-                let values = row.iter().map(crate::types::heap_bytes);
-                let charge = row_overhead(row.len()) + values.sum::<u64>();
+                let charge = row_bytes(row);
                 if rows == 0 || !page.is_empty() && published + charge > full {
                     return Ok((false, false));
                 }
                 check_read_limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
-                gateway.result_row(charge)?;
+                gateway.count_result_row(charge)?;
                 published += charge;
                 held.room(&mut page, usize::MAX)?;
                 page.push(std::mem::take(row));
@@ -205,7 +204,7 @@ impl CursorRows {
                 page.len() as u64 + 1,
                 Some(rows),
             )?;
-            gateway.result_row(charge)?;
+            gateway.count_result_row(charge)?;
             published += charge;
             held.room(&mut page, usize::MAX)?;
             page.push(row);
@@ -240,13 +239,12 @@ impl QueryResult {
             .iter()
             .take(usize::try_from(rows).unwrap_or(usize::MAX))
         {
-            let charge =
-                row_overhead(row.len()) + row.iter().map(crate::types::heap_bytes).sum::<u64>();
+            let charge = row_bytes(row);
             if count > 0 && published + charge > full {
                 break;
             }
             check_read_limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
-            gateway.result_row(charge)?;
+            gateway.count_result_row(charge)?;
             published += charge;
             count += 1;
         }

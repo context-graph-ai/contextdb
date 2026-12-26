@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::expression::{EvalContext, Kept};
 use super::select::Given;
-use super::{Gateway, QueryResult, Reports};
+use super::{Gateway, QueryResult, Reports, row_bytes};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Compaction, Quantization, Table, VectorColumn};
 use crate::sql::Plan;
@@ -178,8 +178,13 @@ pub(super) fn show(
         if let Some((held, bytes)) = charge {
             held.give(&mut assembled, bytes);
         }
-        let held = (!setting && !funded).then_some(&mut assembled);
-        super::result_row(&row, held, counted.then_some(gateway))?;
+        let bytes = row_bytes(&row);
+        if !setting && !funded {
+            assembled.grow(bytes)?;
+        }
+        if counted {
+            gateway.count_result_row(bytes)?;
+        }
         if !setting {
             assembled.room(&mut rows, usize::MAX)?;
         }

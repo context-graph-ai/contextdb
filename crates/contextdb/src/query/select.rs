@@ -11,7 +11,7 @@ use super::aggregate::{Grouped, Groups, spelled};
 use super::explain::explain;
 use super::expression::{EvalContext, Kept, Scope, eval, most_bytes, numbers, reads, unbound};
 use super::graph::Graph;
-use super::result::{columns_bytes, result_row, row_overhead};
+use super::result::{columns_bytes, row_bytes, row_overhead};
 use super::row_visibility::{Gateway, Visible};
 use super::show::show;
 use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
@@ -75,7 +75,9 @@ pub(crate) fn run(
         let mut rows = Vec::new();
         for line in lines.lines() {
             let row = vec![Value::Text(line.to_owned())];
-            result_row(&row, Some(&mut held), Some(gateway))?;
+            let bytes = row_bytes(&row);
+            held.grow(bytes)?;
+            gateway.count_result_row(bytes)?;
             held.room(&mut rows, usize::MAX)?;
             rows.push(row);
         }
@@ -120,7 +122,7 @@ fn collect(
     let mut held = quota.lease(bytes, "materialize_answer")?;
     let mut rows = Vec::new();
     source.rows(&mut held, &mut |row, bytes, held| {
-        gateway.result_row(bytes)?;
+        gateway.count_result_row(bytes)?;
         held.room(&mut rows, usize::MAX)?;
         rows.push(row);
         Ok(true)
