@@ -32,7 +32,7 @@ fn last_callback_failure_follows_delivery_order() {
             );
             let metrics = db.sink_metrics("outgoing").unwrap();
             assert_eq!(
-                (metrics.waiting, metrics.window_refusals),
+                (metrics.waiting, metrics.memory_refusals),
                 (2, u64::from(order == "before"))
             );
             assert_eq!(sink_row(&db, "outgoing")["last_failure"], expected);
@@ -93,7 +93,7 @@ fn waiting_sibling_routes_keep_log_counts_and_order() {
             .unwrap();
         assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
         let before = db.sink_metrics("outgoing").unwrap();
-        assert_eq!((before.waiting, before.window_refusals), (258, 1));
+        assert_eq!((before.waiting, before.memory_refusals), (258, 1));
         assert!(seen.lock().unwrap().is_empty());
 
         db.set_memory_limit(contextdb::MemoryLimit::Unlimited)

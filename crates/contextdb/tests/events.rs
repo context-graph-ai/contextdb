@@ -860,12 +860,12 @@ fn an_unloadable_head_holds_later_deliveries_in_order() {
     assert_eq!(first.vector.maintenance_vectors_done, Some(1));
     assert!(row_ids(&seen).is_empty());
     let m = || db.sink_metrics("outgoing").unwrap();
-    assert_eq!((m().window_refusals, m().waiting), (1, 5));
+    assert_eq!((m().memory_refusals, m().waiting), (1, 5));
     assert_eq!(
         db.finish_background_work().unwrap().deferred_deliveries,
         Some(1)
     );
-    assert_eq!((m().window_refusals, m().window_refused), (2, true));
+    assert_eq!((m().memory_refusals, m().memory_refused), (2, true));
     assert_eq!(m().entries_examined, 1, "only the head was examined");
     db.set_memory_limit(128 << 20).unwrap();
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(5));
@@ -882,7 +882,7 @@ fn an_unloadable_head_holds_later_deliveries_in_order() {
             text(&"x".repeat(if id == 5 { 8 } else { 2 << 20 }))
         );
     }
-    assert_eq!((m().window_refusals, m().window_refused), (2, false));
+    assert_eq!((m().memory_refusals, m().memory_refused), (2, false));
     assert_eq!(m().waiting, 0);
 
     // Keep compaction from starting between the two passes.

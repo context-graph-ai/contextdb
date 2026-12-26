@@ -782,7 +782,7 @@ succeeds or the delivery ends.
 <!-- enforced by: excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refused, a_function_sink_decodes_only_the_values_it_reads, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, sink_limits_account_for_overflow_and_keep_owed_events_past_retention -->
 
 If the first event will not fit in memory, that sink waits at the event. Later events
-keep their order. `sink_metrics(name)` counts these refusals in `window_refusals`.
+keep their order. `sink_metrics(name)` counts these refusals in `memory_refusals`.
 A long backlog can be delivered one event at a time under a small memory limit.
 <!-- enforced by: an_unloadable_head_holds_later_deliveries_in_order, delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit -->
 

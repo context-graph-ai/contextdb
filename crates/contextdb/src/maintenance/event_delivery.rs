@@ -87,7 +87,7 @@ fn saved(
     if delivered {
         step.store.deliveries.update_counters(sink, |c| {
             c.metrics.delivered += 1;
-            c.metrics.window_refused = false;
+            c.metrics.memory_refused = false;
         });
         step.state
             .count(|counts| *counts.delivered.get_or_insert(0) += 1);
@@ -424,8 +424,8 @@ impl ProgramSink {
                 }
                 Err(error @ Error::MemoryLimitExceeded { .. }) => {
                     open.deliveries.update_counters(name, |c| {
-                        c.metrics.window_refused = true;
-                        c.metrics.window_refusals += 1;
+                        c.metrics.memory_refused = true;
+                        c.metrics.memory_refusals += 1;
                     });
                     step.state.count(|counts| counts.defer(1));
                     step.stopped_by(error)

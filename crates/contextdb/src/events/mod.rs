@@ -42,8 +42,8 @@ pub struct SinkMetrics {
     /// Like [`crate::QueryResult::rows_examined`], this counts work in memory. It resets when
     /// [`crate::Database::seek_sink`] succeeds and when the store reopens.
     pub entries_examined: u64,
-    pub window_refusals: u64,
-    pub window_refused: bool,
+    pub memory_refusals: u64,
+    pub memory_refused: bool,
 }
 /// A name a route can use and the row change or tick it selects.
 #[derive(Debug, Clone, serde::Serialize)]

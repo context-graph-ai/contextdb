@@ -54,8 +54,8 @@ fn offline_event_status_keeps_saved_sink_metrics() {
         "delivered",
         "retried",
         "entries_examined",
-        "window_refusals",
-        "window_refused",
+        "memory_refusals",
+        "memory_refused",
     ] {
         assert_eq!(metrics.get(key), Some(&Json::Null), "{key}: {metrics}");
     }
