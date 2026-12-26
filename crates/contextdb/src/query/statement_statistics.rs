@@ -65,9 +65,15 @@ impl Statements {
         self.add(form, true, run, run, cost.unused.into_inner());
     }
 
+    /// Adds what a cursor's next page cost to the call `form` was counted as when it opened, whose
+    /// counts are `so_far` with it.
+    pub(crate) fn add_page(&self, form: Option<&str>, page: [u64; 3], so_far: [u64; 3]) {
+        self.add(form, false, page, so_far, None);
+    }
+
     /// Adds a run of `form` that is a call when `call`; `so_far` is the call's counts so far,
     /// which a cursor's pages add up to. A form the record has no room for is not kept.
-    pub(crate) fn add(
+    fn add(
         &self,
         form: Option<&str>,
         call: bool,

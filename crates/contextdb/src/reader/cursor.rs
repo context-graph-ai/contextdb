@@ -182,7 +182,7 @@ impl Cursor {
         let (statements, form, so_far) = &mut self.counted;
         let page = cost.counts();
         *so_far = std::array::from_fn(|at| so_far[at] + page[at]);
-        statements.add(form.as_deref(), false, page, *so_far, None);
+        statements.add_page(form.as_deref(), page, *so_far);
         if result.is_err() || !at.has_more() {
             self.state = State::Finished;
         }
