@@ -372,7 +372,7 @@ pub(super) struct Grouped<'a> {
     pub(super) groups: Groups,
     pub(super) ctx: &'a EvalContext<'a>,
     pub(super) read: &'a dyn Read,
-    pub(super) work: &'a super::Work<'a>,
+    pub(super) breaker: &'a super::Breaker<'a>,
     pub(super) counted: Option<u64>,
     pub(super) kept: Option<Kept>,
     /// How many rows can leave, as [`Sort`](super::sort::Sort) has it.
@@ -430,7 +430,7 @@ impl Source for Entries<'_, '_> {
                 let end = end.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
                 for record in read.kept(kept.count, Bound::Included(&kept.given), end)? {
                     let (key, rows) = record?;
-                    grouped.work.passed(1, key.as_bytes().len() as u64)?;
+                    grouped.breaker.passed(1, key.as_bytes().len() as u64)?;
                     let values = key.values().ok_or_else(damaged)?;
                     let found: Option<Vec<_>> = kept
                         .places

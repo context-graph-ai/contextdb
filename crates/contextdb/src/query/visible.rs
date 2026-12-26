@@ -1,12 +1,13 @@
 //! Who is asking, and the one filter that says which rows of a table that reader may see and
 //! write.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::Work;
 use super::expression::{EvalContext, reads};
 use super::table::Source;
+use super::{Breaker, Measurements, Work, limit};
 use crate::memory::{Lease, PeakLease};
 use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
@@ -15,6 +16,7 @@ use crate::types::excerpt;
 use crate::types::{
     ColumnType, ContextId, Error, Principal, Result, ScopeLabel, Subject, Uuid, Value,
 };
+use crate::user_texts::{OpenOption, WhyUnused};
 
 /// Who is asking. Each rule a reader declares narrows what it is shown; `None` declares
 /// nothing for that rule. A reader with no principal acts as [`Principal::HOST`]; one that
@@ -51,14 +53,27 @@ impl Reader {
     }
 }
 
-/// What every row is reached through: who asks, the declarations its rules are read from, and
-/// what the read is counted and stopped by. It names no view, because a write changes the rows
+/// What every row is reached through: who asks, the declarations its rules are read from, what
+/// stops the read and what it is counted in. It names no view, because a write changes the rows
 /// while a filter made from it lives.
 #[derive(Clone, Copy)]
 pub(crate) struct Gateway<'a> {
     identity: &'a Reader,
     policy: &'a Catalog,
-    breaker: &'a Work<'a>,
+    breaker: &'a Breaker<'a>,
+    measurements: &'a Measurements,
+}
+
+impl Work<'_> {
+    /// The one way a gateway is made: for the reader of this statement, by the rules of `policy`.
+    pub(crate) fn gateway<'g>(&'g self, policy: &'g Catalog) -> Gateway<'g> {
+        Gateway {
+            identity: self.reader,
+            policy,
+            breaker: &self.breaker,
+            measurements: &self.measurements,
+        }
+    }
 }
 
 /// What a table is read for, which says to whose sum its rows go.
@@ -71,19 +86,6 @@ pub(super) enum Purpose {
 }
 
 impl<'a> Gateway<'a> {
-    pub(crate) fn new(identity: &'a Reader, policy: &'a Catalog, breaker: &'a Work<'a>) -> Self {
-        Gateway {
-            identity,
-            policy,
-            breaker,
-        }
-    }
-
-    /// What the engine reads for itself, with no reader who asks.
-    pub(crate) fn engine(policy: &'a Catalog, breaker: &'a Work<'a>) -> Self {
-        Gateway::new(&ADMIN, policy, breaker)
-    }
-
     pub(crate) fn identity(self) -> &'a Reader {
         self.identity
     }
@@ -92,7 +94,7 @@ impl<'a> Gateway<'a> {
         self.policy
     }
 
-    pub(crate) fn breaker(self) -> &'a Work<'a> {
+    pub(crate) fn breaker(self) -> &'a Breaker<'a> {
         self.breaker
     }
 
@@ -112,23 +114,65 @@ impl<'a> Gateway<'a> {
 
     /// Counts rows the caller asked for and is shown, before what they hold is looked at.
     pub(super) fn examined(self, rows: u64) -> Result<()> {
-        self.breaker.count(&self.breaker.examined, rows)
+        self.count(&self.measurements.examined, rows)
     }
 
     /// Counts distances worked out for the caller.
     pub(super) fn compared(self, distances: u64) -> Result<()> {
-        self.breaker.count(&self.breaker.evaluations, distances)
+        self.count(&self.measurements.evaluations, distances)
     }
 
     /// Counts a row that is not the caller's, of `bytes`.
     pub(super) fn beside(self, bytes: u64) -> Result<()> {
-        self.breaker.others.set(self.breaker.others.get() + 1);
+        let others = &self.measurements.others;
+        others.set(others.get() + 1);
         self.breaker.passed(1, bytes)
+    }
+
+    /// Adds `amount` to one of the caller's two counters, and holds them to his limit.
+    fn count(self, counter: &Cell<u64>, amount: u64) -> Result<()> {
+        let before = self.measurements.work();
+        counter.set(counter.get().saturating_add(amount));
+        let total = before.saturating_add(amount);
+        limit(OpenOption::Work, total, self.breaker.limits.work)?;
+        // A cancel is observed on the next row. Progress is reported every 1024.
+        let reported = total / 1024 != before / 1024;
+        self.breaker.look(reported.then_some(self.measurements))
+    }
+
+    /// One more than the work the statement may still do: what a count reads at most, so that
+    /// it is refused past the limit without reading further.
+    pub(super) fn left(self) -> u64 {
+        self.breaker.limits.work.map_or(u64::MAX, |work| {
+            work.saturating_sub(self.measurements.work())
+                .saturating_add(1)
+        })
+    }
+
+    /// Counts one row of the answer, of `bytes`, and holds the answer to its limits.
+    pub(super) fn result_row(self, bytes: u64) -> Result<()> {
+        let (given, limits) = (self.measurements, self.breaker.limits);
+        let rows = given.rows.get().saturating_add(1);
+        let bytes = given.bytes.get().saturating_add(bytes);
+        limit(OpenOption::ResultRows, rows, limits.result_rows)?;
+        limit(OpenOption::ResultBytes, bytes, limits.result_bytes)?;
+        given.rows.set(rows);
+        given.bytes.set(bytes);
+        match rows.is_multiple_of(1024) {
+            true => self.breaker.look(Some(given)),
+            false => Ok(()),
+        }
+    }
+
+    /// Keeps the first index a path left unused, with why.
+    pub(super) fn left_unused(self, index: Option<(String, WhyUnused)>) {
+        let unused = &self.measurements.unused;
+        unused.set(unused.take().or(index));
     }
 }
 
 /// The reader the engine reads its own work through.
-static ADMIN: Reader = Reader::admin();
+pub(super) static ADMIN: Reader = Reader::admin();
 
 /// How many access ids a filter remembers the grants of.
 const REMEMBERED: usize = 1024;

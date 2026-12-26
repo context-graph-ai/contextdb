@@ -722,8 +722,8 @@ impl<A> Database<A> {
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         let (open, reader) = (self.opened()?, &self.inner.reader);
         let (view, catalog) = open.newest()?;
-        let work = query::Work::unlimited(open.stop(open.generation()));
-        let gateway = query::Gateway::new(reader, &catalog, &work);
+        let work = query::Work::unlimited(reader, open.stop(open.generation()));
+        let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &open.quota, (table, key, n));
         query::handed(versions, Some(&view))
     }
@@ -824,7 +824,7 @@ impl<A> Database<A> {
                     stage.work().save_due(name, due)?;
                     stage.commit(CommitKind::Bookkeeping)?;
                     open.signal.wake();
-                    return Ok(QueryResult::affected(0, 0));
+                    return Ok(QueryResult::affected(0));
                 }
                 (Plan::ResumeSink(sink), Some(_)) => {
                     query::admin(reader, alone)?;
@@ -838,7 +838,7 @@ impl<A> Database<A> {
                         Ok(())
                     })?;
                     open.sink_changed(sink);
-                    return Ok(QueryResult::affected(0, 0));
+                    return Ok(QueryResult::affected(0));
                 }
                 (Plan::SkipEvent { sink, event, route }, Some(statement)) => {
                     query::admin(reader, alone)?;
@@ -852,7 +852,7 @@ impl<A> Database<A> {
                             maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
                         },
                     )?;
-                    return Ok(QueryResult::affected(0, 0));
+                    return Ok(QueryResult::affected(0));
                 }
                 (Plan::RegenerateStoreId, Some(statement)) => {
                     query::admin(reader, alone)?;
@@ -860,19 +860,19 @@ impl<A> Database<A> {
                     events::commit_bookkeeping(&open, None, |changes, _| {
                         changes.put_store_id(system::new_store_id())
                     })?;
-                    return Ok(QueryResult::affected(0, 0));
+                    return Ok(QueryResult::affected(0));
                 }
                 _ => {}
             }
             if let Effect::Sets(at, n) = effect {
                 let quota = open.quota.for_statement();
-                return open.recorded(form.as_deref(), generation, |counted| {
+                return open.recorded(form.as_deref(), generation, (reader, &quota), |work| {
                     let result = (|| {
                         parse.grow(sql::planning(sql))?;
-                        open.admit_statement(&plan, reader, None, counted)?;
+                        open.admit_statement(&plan, None, work)?;
                         quota.reset_peak(open.quota.used());
                         drop(parse);
-                        open.set_sql(at, n, &quota, reader)
+                        open.set_sql(at, n, &quota)
                     })();
                     (result, 0)
                 });
@@ -880,8 +880,8 @@ impl<A> Database<A> {
             if matches!(effect, Effect::Declares | Effect::WritesRows) {
                 // Checked before the writing turn and before `on_ddl`, so an unauthorized
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
-                let trial = query::Work::unlimited(open.stop(generation));
-                let admit = || open.admit_statement(&plan, reader, None, &trial);
+                let trial = query::Work::unlimited(reader, open.stop(generation));
+                let admit = || open.admit_statement(&plan, None, &trial);
                 admit()?;
                 if effect == Effect::Declares {
                     open.host(|plugin| plugin.on_ddl(sql))?;
@@ -893,7 +893,7 @@ impl<A> Database<A> {
                 let held = open.writing_turn_after_deleting_old_events(&admit)?;
                 let mut staged = held.stage_plan(&plan, reader)?;
                 staged.alone(alone.is_some());
-                let quota = &staged.quota;
+                let quota = staged.quota.clone();
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
                     Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
@@ -903,16 +903,15 @@ impl<A> Database<A> {
                     parse.grow(sql::planning(sql))?;
                     quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                     let now = system::now_millis(&*open.clock);
-                    open.recorded(form.as_deref(), generation, |counted| {
+                    open.recorded(form.as_deref(), generation, (reader, &quota), |work| {
                         let staged = &mut staged;
                         let catalog = staged.catalog.clone();
-                        let gateway = query::Gateway::new(reader, &catalog, counted);
+                        let gateway = work.gateway(&catalog);
                         let work = staged.work();
                         let result = crate::erase::stage(
                             &open, selections, mode, params, work, now, gateway,
                         )
-                        .map(|count| QueryResult::affected(count, counted.examined.get()))
-                        .map(|done| done.evaluated(counted.evaluations.get()));
+                        .map(QueryResult::affected);
                         let read = staged.changes.rows_read.get();
                         *staged.work().counted = read;
                         (result, read)
@@ -922,7 +921,6 @@ impl<A> Database<A> {
                 };
                 let (staged, result) =
                     staged.finish_staging(staging).map_err(|r| r.into_error())?;
-                let quota = staged.quota.clone();
                 let (committed, detached) = match &plan {
                     Plan::DropNamed {
                         kind: crate::types::Kind::Sink,
@@ -1058,8 +1056,8 @@ impl<A> Database<A> {
         let ((plan, parsing, _), open) = self.planned(sql)?;
         let (view, catalog) = open.newest()?;
         let now = system::now_millis(&*open.clock);
-        let work = query::Work::unlimited(open.stop(open.generation()));
-        let gateway = query::Gateway::new(&self.inner.reader, &catalog, &work);
+        let work = query::Work::unlimited(&self.inner.reader, open.stop(open.generation()));
+        let gateway = work.gateway(&catalog);
         let at = (now, parsing.bytes());
         query::explain(&plan, &HashMap::new(), gateway, &view, &open.quota, at)
     }

@@ -459,7 +459,6 @@ impl<'a> Source<'a> {
         // The statement's record names an index EXPLAIN lists as considered whose first column a
         // kept part reads, else one that gives the order not given.
         if self.gateway.is_callers(self.purpose, true) {
-            let work = self.gateway.breaker();
             let chosen = tried.first().filter(|tried| walked(tried));
             let mut others = tried.iter().skip(usize::from(chosen.is_some()));
             let lost = |other: &&Tried| self.lost(reading, other).is_some();
@@ -469,7 +468,7 @@ impl<'a> Source<'a> {
                 let why = self.why_unused(reading, other, &path, chosen);
                 (self.index_name(other.0.index).to_owned(), why)
             });
-            work.unused.set(work.unused.take().or(note));
+            self.gateway.left_unused(note);
         }
         Ok(path)
     }
@@ -916,7 +915,7 @@ impl<'a> Source<'a> {
     /// How many rows the path reaches, for an answer: each is a row the caller asked for, and
     /// past his limit of work the count is refused.
     pub(super) fn counted(&self, path: &Path) -> Result<u64> {
-        let most = self.gateway.breaker().left();
+        let most = self.gateway.left();
         self.reached(path, most, |n| self.gateway.examined(n))
     }
 

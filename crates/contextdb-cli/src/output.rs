@@ -178,7 +178,7 @@ impl Output {
         self.render("trace", json!(state))
     }
     pub fn trace(self, r: &QueryResult) {
-        let _=self.render("trace",json!({"rows_examined":r.rows_examined(),"distance_evaluations":r.distance_evaluations(),"cache_hits":r.pages().0,"cache_reads":r.pages().1,"peak_bytes":r.peak_bytes()}));
+        let _=self.render("trace",json!({"rows_examined":r.rows_examined(),"distance_evaluations":r.distance_evaluations(),"cache_hits":r.pages().map(|pages|pages.0),"cache_reads":r.pages().map(|pages|pages.1),"peak_bytes":r.peak_bytes()}));
     }
     pub fn status(self, kind: &str, value: impl serde::Serialize) -> Result<()> {
         self.render(kind, json!(value))

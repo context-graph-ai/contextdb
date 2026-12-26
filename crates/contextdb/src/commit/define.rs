@@ -202,7 +202,7 @@ impl OpenStore {
                     } else {
                         schema::stage_index_metadata(index, &staged.catalog, &staged.quota)?
                     });
-                    return Ok(QueryResult::affected(0, 0));
+                    return Ok(QueryResult::affected(0));
                 }
                 let parsing = sql::charge(text, &staged.quota)?;
                 self.run(

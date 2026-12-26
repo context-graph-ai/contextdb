@@ -144,9 +144,13 @@ impl OpenStore {
         reader: &query::Reader,
         generation: u64,
     ) -> Result<QueryResult> {
-        self.recorded(form.as_deref(), generation, |counted| {
+        let quota = match plan.effect() {
+            Effect::Reads => self.quota.for_statement(),
+            _ => staged.quota.clone(),
+        };
+        self.recorded(form.as_deref(), generation, (reader, &quota), |work| {
             let before = staged.changes.rows_read.get();
-            let result = self.statement(plan, (text, parsing), params, staged, reader, counted);
+            let result = self.statement(plan, (text, parsing), params, staged, &quota, work);
             staged.changes.end_statement();
             let delta = staged.changes.rows_read.get() - before;
             staged.counted += delta;
@@ -154,29 +158,25 @@ impl OpenStore {
         })
     }
 
-    /// Runs a statement of the writer under no read limit, and adds its run and work to the record.
+    /// Runs a statement of the writer under no read limit, its peak that of `quota`, and adds
+    /// its run and what it cost to the record.
     pub(crate) fn recorded(
         &self,
         form: Option<&str>,
         generation: u64,
+        (reader, quota): (&query::Reader, &Quota),
         run: impl FnOnce(&query::Work) -> (Result<QueryResult>, u64),
     ) -> Result<QueryResult> {
-        let connected = |sink: &crate::types::SinkDecl| self.deliveries.connected(sink);
-        let mut counted = query::Work::unlimited(self.stop(generation));
-        counted.verify = Some(self.verify);
-        counted.connected = Some(&connected);
-        let opened_without_code = self.triggers.without_code;
-        counted.status_mode = crate::types::StatusMode::Live {
-            opened_without_code,
-        };
-        counted.checkpoint(false)?;
-        counted.statements = Some(&self.statements);
-        let (result, rows_read) = run(&counted);
+        let work = query::Work::unlimited(reader, self.stop(generation));
+        work.breaker.look(None)?;
+        let (result, rows_read) = run(&work);
+        let (result, cost) = work.finish(result, quota);
+        let compared = cost.evaluations.get();
         let affected = result.as_ref().map_or(0, QueryResult::rows_affected);
-        self.statements.ran(form, &counted, affected);
-        let mut work = ordered(&self.work);
-        work.rows_read += rows_read;
-        work.vectors_compared += counted.evaluations.get();
+        self.statements.ran(form, cost, affected);
+        let mut done = ordered(&self.work);
+        done.rows_read += rows_read;
+        done.vectors_compared += compared;
         result
     }
 
@@ -186,11 +186,10 @@ impl OpenStore {
     pub(crate) fn admit_statement(
         &self,
         plan: &Plan,
-        reader: &query::Reader,
         staged: Option<&Staged>,
         work: &query::Work<'_>,
     ) -> Result<()> {
-        admin(reader, plan.admin_only())?;
+        admin(work.reader, plan.admin_only())?;
         if let Plan::DeclareNamed(decl, _) = plan {
             self.triggers.require_callback(decl)?;
         }
@@ -202,7 +201,7 @@ impl OpenStore {
                 (&newest.1, Some(&newest.0))
             }
         };
-        query::check_write_grant_table(plan, catalog, reader)?;
+        query::check_write_grant_table(plan, catalog, work.reader)?;
         if let Some(stage) = staged {
             if matches!(
                 (stage.kind, plan.effect()),
@@ -267,8 +266,8 @@ impl OpenStore {
         parsed: (&str, Lease),
         params: &HashMap<String, Value>,
         staged: &mut Staged,
-        reader: &query::Reader,
-        counted: &query::Work<'_>,
+        quota: &Quota,
+        work: &query::Work<'_>,
     ) -> Result<QueryResult> {
         if let Some(statement) = plan.runs_alone()
             && (!staged.alone || plan.effect() == Effect::Bookkeeps)
@@ -280,13 +279,13 @@ impl OpenStore {
         parsing.grow(sql::planning(text))?;
         // One time for the whole statement.
         let now = system::now_millis(&*self.clock);
-        self.admit_statement(plan, reader, Some(staged), counted)?;
+        self.admit_statement(plan, Some(staged), work)?;
         if !matches!(plan.effect(), Effect::Reads) {
             staged
                 .quota
                 .reset_peak(self.quota.used().saturating_sub(staged.quota.used()));
         }
-        let result = match plan.effect() {
+        match plan.effect() {
             Effect::Declares => {
                 // Standalone statements and definitions notified the host before taking the
                 // turn. A transaction or callback first has to admit this statement above.
@@ -299,7 +298,7 @@ impl OpenStore {
                     &plan,
                     &staged.catalog,
                     &mut staged.changes,
-                    (&staged.quota, now, counted),
+                    (&staged.quota, now, work),
                 )?;
                 let kept = Declaration {
                     plan,
@@ -310,7 +309,7 @@ impl OpenStore {
                     detached: None,
                 };
                 match staged.keep_declaration(declared.catalog, declared.dropped, kept)? {
-                    None => Ok(QueryResult::affected(0, 0).measured(&staged.quota, reader)),
+                    None => Ok(QueryResult::affected(0)),
                     Some((rows, held)) => {
                         let columns = vec!["dropped_indexes".to_owned()];
                         Ok(QueryResult::answer(columns, rows, held))
@@ -330,7 +329,7 @@ impl OpenStore {
                 let given = stage::Given {
                     part: (!self.triggers.firing_here()).then_some(part),
                     params,
-                    gateway: query::Gateway::new(reader, catalog, counted),
+                    gateway: work.gateway(catalog),
                     quota: &staged.quota,
                     kept: &kept,
                     now,
@@ -340,35 +339,41 @@ impl OpenStore {
                 if applied.is_ok() && !changes.is_empty() {
                     staged.kind = Staging::Rows;
                 }
-                applied
-                    .map(|rows| QueryResult::affected(rows, counted.examined.get()))
-                    .map(|done| done.evaluated(counted.evaluations.get()))
+                applied.map(QueryResult::affected)
             }
             Effect::Bookkeeps => unreachable!("bookkeeping runs outside a staged statement"),
             Effect::Reads => {
                 let settings = || self.settings();
+                let connected = |sink: &crate::types::SinkDecl| self.deliveries.connected(sink);
+                let reports = query::Reports {
+                    statements: Some(&self.statements),
+                    verify: self.verify,
+                    connected: Some(&connected),
+                    status_mode: crate::types::StatusMode::Live {
+                        opened_without_code: self.triggers.without_code,
+                    },
+                    settings: Some(&settings),
+                    limits: None,
+                };
                 let (catalog, changes) = (&staged.catalog, &staged.changes);
                 let charge = (parsing.bytes(), parse_bytes);
                 query::run(
                     plan,
                     params,
-                    query::Gateway::new(reader, catalog, counted),
+                    work.gateway(catalog),
                     changes,
-                    &self.quota,
-                    (now, Some(&settings), charge),
+                    quota,
+                    &reports,
+                    (now, charge),
                 )
             }
             // A setting is not part of the transaction: it takes hold once its own commit has
             // succeeded, and a rollback does not undo it. A disk limit answers with its row.
             Effect::Sets(at, n) => {
                 drop(parsing);
-                return self.set_sql(at, n, &staged.quota, reader);
+                self.set_sql(at, n, quota)
             }
-        };
-        result.map(|result| match plan.effect() {
-            Effect::Reads => result,
-            _ => result.measured(&staged.quota, reader),
-        })
+        }
     }
 
     /// Stages the schema records and binds SQL against the resulting catalog, without
@@ -384,9 +389,9 @@ impl OpenStore {
         next.fit()?;
         if let Plan::DeclareNamed(NamedDeclaration::Function(function), _) = plan {
             let function = next.function(&function.name).expect("declared above");
-            query::check_function(function, Gateway::engine(next, work), changes, quota)?;
+            query::check_function(function, work.gateway(next), changes, quota)?;
         }
-        Self::check_function_targets(plan, catalog, Gateway::engine(next, work), changes, quota)?;
+        Self::check_function_targets(plan, catalog, work.gateway(next), changes, quota)?;
         Ok(declared)
     }
 
@@ -475,7 +480,7 @@ impl OpenStore {
         }
         // What a declaration made is on its own table, which is filled.
         if let Some(table) = schema::subject(plan).and_then(|name| catalog.table(name)) {
-            let gateway = Gateway::engine(&catalog, work);
+            let gateway = work.gateway(&catalog);
             stage::fill_kept_count(&declared.counts, table, gateway, changes, quota)?;
             let mut made = declared.indexes;
             if let Plan::CreateIndex(_) = plan {
@@ -488,11 +493,11 @@ impl OpenStore {
                 && let AlterAction::AddColumn(added) = &alter.action
                 && let Some(column) = table.vector(&added.name)
             {
-                let passed = |bytes| work.passed(1, bytes);
+                let passed = |bytes| work.breaker.passed(1, bytes);
                 vector::fill_default(changes, &catalog, table, column, quota, passed)?;
             }
         }
-        work.last_look()?;
+        work.breaker.last_look()?;
         Ok(DeclarationResult {
             catalog,
             dropped: declared.dropped,
@@ -531,7 +536,7 @@ impl OpenStore {
         quota: &Quota,
     ) -> Result<Arc<Catalog>> {
         // The commit that asks for them has begun: no cancel is looked at.
-        let work = query::Work::unlimited(query::Stop::Never);
+        let work = query::Work::engine(query::Stop::Never);
         for (plan, now, effect) in declared {
             let declared = Self::declare(plan, &catalog, changes, (quota, now, &work))?;
             if let Some(effect) = effect {
@@ -580,13 +585,7 @@ impl OpenStore {
         Ok(overtaken)
     }
 
-    pub(crate) fn set_sql(
-        &self,
-        at: Setting,
-        n: Declared,
-        quota: &Quota,
-        reader: &query::Reader,
-    ) -> Result<QueryResult> {
+    pub(crate) fn set_sql(&self, at: Setting, n: Declared, quota: &Quota) -> Result<QueryResult> {
         let mut held = if at == DiskLimit {
             // Reserve the returned row's maximum possible size before committing.
             let worst = query::row_overhead(query::MEMORY_FIELDS.len())
@@ -599,7 +598,7 @@ impl OpenStore {
         } else {
             quota.lease(0, "query")?
         };
-        let result = match self.set_and_delete_old_events(at, n, true)? {
+        Ok(match self.set_and_delete_old_events(at, n, true)? {
             // The row of the limit committed, from the folder as it committed.
             Some(measured) => {
                 let fields = query::MEMORY_FIELDS.map(str::to_owned).to_vec();
@@ -613,9 +612,8 @@ impl OpenStore {
                 held.shrink(held.bytes().saturating_sub(actual));
                 QueryResult::answer(fields, vec![row], held)
             }
-            None => QueryResult::affected(0, 0),
-        };
-        Ok(result.measured(quota, reader))
+            None => QueryResult::affected(0),
+        })
     }
 
     pub(crate) fn settings(&self) -> Result<(View, Ceiling)> {

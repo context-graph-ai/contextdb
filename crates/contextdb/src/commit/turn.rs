@@ -124,8 +124,8 @@ impl Staged {
     pub(crate) fn check_rows(&self, overtaken: Option<&View>) -> Result<()> {
         let (changes, catalog, quota) = (&self.changes, &self.catalog, &self.quota);
         // A write that has come this far is saved or refused, never cancelled.
-        let work = query::Work::unlimited(query::Stop::Never);
-        let gateway = query::Gateway::engine(catalog, &work);
+        let work = query::Work::engine(query::Stop::Never);
+        let gateway = work.gateway(catalog);
         stage::check_at_commit(changes, gateway, overtaken, quota, |each| {
             if changes.streaming() {
                 stage::written(changes, catalog, quota, each)

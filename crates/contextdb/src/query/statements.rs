@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::{Push, Work};
+use super::{Measurements, Push};
 use crate::memory::{Lease, Quota};
 use crate::sql::ast::Show;
 use crate::system::locked;
@@ -57,12 +57,12 @@ impl Statements {
         evict(&mut locked(&self.lines), limit as usize);
     }
 
-    /// Adds a statement's run as its own `Work` counted it, refused part-way or not, with the
-    /// rows a write changed.
-    pub(crate) fn ran(&self, form: Option<&str>, work: &Work, affected: u64) {
-        let mut run = work.counts();
+    /// Adds a statement's run at what it cost, refused part-way or not, with the rows a write
+    /// changed.
+    pub(crate) fn ran(&self, form: Option<&str>, cost: Measurements, affected: u64) {
+        let mut run = cost.counts();
         run[0] += affected;
-        self.add(form, true, run, run, work.unused.take());
+        self.add(form, true, run, run, cost.unused.into_inner());
     }
 
     /// Adds a run of `form` that is a call when `call`; `so_far` is the call's counts so far,

@@ -39,26 +39,23 @@ impl Cursor {
         sql: &str,
         params: &HashMap<String, Value>,
     ) -> Result<Self> {
-        let mut work = query::Work::new(
+        let work = query::Work::new(
+            &session.reader,
             &session.limits,
             &*session.clock,
             query::Stop::from_now(&session.stop),
-            (
-                session.observer.as_deref(),
-                Some(crate::maintenance::verify),
-            ),
+            session.observer.as_deref(),
         );
         let sinks = WriterSinks::new(session.live.as_ref());
         let connected = sinks.connected();
-        work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
-        work.status_mode = sinks.status_mode();
+        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
         let now = system::now_millis(&*session.clock);
         let opened = system::monotonic_millis(&*session.clock);
         let mut form = None;
         let (store, quota) = (&session.store, &session.quota);
         let writer = session.writer.as_ref();
         let result = (|| {
-            work.checkpoint(false)?;
+            work.breaker.look(None)?;
             let (plan, mut parsing, formed) = session.plans.planned(sql, quota)?;
             form = formed;
             parsing.grow(crate::sql::planning(sql))?;
@@ -83,12 +80,14 @@ impl Cursor {
                 (plan, parsing),
                 params,
                 sql.len(),
-                (view, catalog, session.reader.clone(), quota.clone(), now),
-                &work,
+                (view, catalog, quota.clone(), now),
+                (&work, &reports),
             )
         })();
-        let result = work.finish(result);
-        session.statements.ran(form.as_deref(), &work, 0);
+        let result = work.completed(result);
+        let cost = work.spent();
+        let counts = cost.counts();
+        session.statements.ran(form.as_deref(), cost, 0);
         let rows = result?;
         let touched = system::monotonic_millis(&*session.clock);
         let (due, _) = Self::deadline(&session.limits, opened, touched);
@@ -100,7 +99,7 @@ impl Cursor {
             },
             writer: writer.cloned(),
             live: session.live.clone(),
-            counted: (session.statements.clone(), form, work.counts()),
+            counted: (session.statements.clone(), form, counts),
             quota: quota.for_statement(),
             reader: session.reader.clone(),
             limits: session.limits.clone(),
@@ -133,7 +132,7 @@ impl Cursor {
     pub fn fetch(&mut self, rows: Option<NonZeroUsize>) -> Result<QueryResult> {
         let writer = self.writer.as_ref();
         let State::Reading { rows: at, store } = &mut self.state else {
-            return Ok(QueryResult::affected(0, 0).measured(&self.quota, &self.reader));
+            return Ok(QueryResult::affected(0).measured(&self.quota, &self.reader));
         };
         // A page asked for without a count is never longer than an answer may be.
         let most = self.limits.result_rows.map_or(u64::MAX, |most| most.max(1));
@@ -141,17 +140,17 @@ impl Cursor {
         let rows = rows.map_or(page, |rows| rows.get() as u64);
         query::limit(OpenOption::ResultRows, rows, self.limits.result_rows)?;
         let now = system::monotonic_millis(&*self.clock);
-        let mut work = query::Work::new(
+        let work = query::Work::new(
+            &self.reader,
             &self.limits,
             &*self.clock,
             query::Stop::from_now(&self.stop),
-            (self.observer.as_deref(), Some(crate::maintenance::verify)),
+            self.observer.as_deref(),
         )
-        .paged(Some(store.pages()));
+        .paged(store.pages());
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
-        work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
-        work.status_mode = sinks.status_mode();
+        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
         let result = (|| {
             published((store, writer), &at.view)?;
             query::limit(
@@ -168,19 +167,20 @@ impl Cursor {
                 let (_, (option, value)) = Self::deadline(&self.limits, self.opened, self.touched);
                 return Err(Error::ReadLimitExceeded { option, value });
             }
-            work.checkpoint(false)?;
-            at.page(rows, self.limits.cursor_page_bytes, &work)
+            work.breaker.look(None)?;
+            at.page((rows, self.limits.cursor_page_bytes), (&work, &reports))
         })();
         // The host clock is read before the handoff, so an erasure committed meanwhile is
         // refused; then the file holds the next deadline, or none at the end.
-        let result = work.finish(result);
+        let result = work.completed(result);
+        let (result, cost) = work.finish(result, &at.quota);
         self.touched = system::monotonic_millis(&*self.clock);
         let (due, _) = Self::deadline(&self.limits, self.opened, self.touched);
         let result = handoff((store, writer), Some(&at.view), result);
         let next = (result.is_ok() && at.has_more()).then_some(Stamp::WriteDeadline(due));
         let result = at.view.stamp(next.unwrap_or(Stamp::Inspect)).and(result);
         let (statements, form, so_far) = &mut self.counted;
-        let page = work.counts();
+        let page = cost.counts();
         *so_far = std::array::from_fn(|at| so_far[at] + page[at]);
         statements.add(form.as_deref(), false, page, *so_far, None);
         if result.is_err() || !at.has_more() {

@@ -12,8 +12,7 @@ pub(crate) struct CursorRows {
     params: HashMap<String, Value>,
     catalog: Arc<Catalog>,
     pub(crate) view: View,
-    reader: Reader,
-    quota: Quota,
+    pub(crate) quota: Quota,
     now: i64,
     walk: plan::Walk,
     whole: Option<QueryResult>,
@@ -30,8 +29,8 @@ impl CursorRows {
         (plan, parsing): (Plan, Lease),
         params: &HashMap<String, Value>,
         _text_bytes: usize,
-        (view, catalog, reader, quota, now): (View, Arc<Catalog>, Reader, Quota, i64),
-        work: &Work<'_>,
+        (view, catalog, quota, now): (View, Arc<Catalog>, Quota, i64),
+        (work, reports): (&Work<'_>, &Reports<'_>),
     ) -> Result<Self> {
         let (left, offset) = match &plan {
             Plan::Select(select) => plan::limits(select, params)?,
@@ -49,9 +48,10 @@ impl CursorRows {
         let whole = if matches!(&plan, Plan::ShowSetting(at) if at.start == MemoryLimit as usize) {
             inspect::show(
                 &plan,
-                Gateway::new(&reader, &catalog, work),
+                work.gateway(&catalog),
                 &view,
-                (&quota, None, None, parsing.bytes()),
+                (reports, false),
+                (&quota, parsing.bytes()),
                 (params, now),
             )?
         } else {
@@ -69,7 +69,6 @@ impl CursorRows {
             params: params.clone(),
             catalog,
             view,
-            reader,
             quota,
             now,
             walk: plan::Walk {
@@ -93,23 +92,27 @@ impl CursorRows {
                 (None, None) => self.walk.left.get() > 0 && self.walk.more.get(),
             }
     }
-    pub(crate) fn page(&mut self, rows: u64, bytes: u64, work: &Work<'_>) -> Result<QueryResult> {
+    pub(crate) fn page(
+        &mut self,
+        (rows, bytes): (u64, u64),
+        (work, reports): (&Work<'_>, &Reports<'_>),
+    ) -> Result<QueryResult> {
         self.view.valid()?;
         // A page is never longer than an answer may be.
-        let full = bytes.min(work.limits.result_bytes.unwrap_or(u64::MAX));
-        let gateway = Gateway::new(&self.reader, &self.catalog, work);
+        let full = bytes.min(work.breaker.limits.result_bytes.unwrap_or(u64::MAX));
+        let gateway = work.gateway(&self.catalog);
         if self.whole.is_none() && self.events.is_none() && !matches!(self.plan, Plan::Select(_)) {
             self.whole = inspect::show(
                 &self.plan,
                 gateway,
                 &self.view,
-                (&self.quota, None, None, self._parsing.bytes()),
+                (reports, false),
+                (&self.quota, self._parsing.bytes()),
                 (&self.params, self.now),
             )?;
         }
         if let Some(whole) = &mut self.whole {
-            let page = whole.take_page(rows, (bytes, full), work)?;
-            return Ok(page.measured(&self.quota, &self.reader));
+            return whole.take_page(rows, (bytes, full), gateway);
         }
         if let Some((columns, answer, next)) = &mut self.answer {
             let (mut page, mut held, mut published) =
@@ -126,7 +129,7 @@ impl CursorRows {
                     return Ok((false, false));
                 }
                 limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
-                work.result_row(charge)?;
+                gateway.result_row(charge)?;
                 published += charge;
                 held.room(&mut page, usize::MAX)?;
                 page.push(std::mem::take(row));
@@ -136,10 +139,7 @@ impl CursorRows {
                 limit(OpenOption::CursorPageRows, 1, Some(rows))?;
             }
             *next += page.len();
-            let mut page = QueryResult::answer(columns.clone(), page, held);
-            page.rows_examined = work.examined.get();
-            page.distance_evaluations = work.evaluations.get();
-            return Ok(page.measured(&self.quota, &self.reader));
+            return Ok(QueryResult::answer(columns.clone(), page, held));
         }
         let kept = Kept::new(self.quota.peak_lease("cursor expression")?);
         // The room in `work/` the statement's holders and its answer share.
@@ -178,7 +178,7 @@ impl CursorRows {
             answer.told(done)?;
             drop(source);
             self.answer = Some((columns, answer.finished()?, 0));
-            return self.page(rows, bytes, work);
+            return self.page((rows, bytes), (work, reports));
         }
         let columns_bytes = columns_bytes(columns.capacity(), columns.iter().map(String::capacity));
         self.held.grow(columns_bytes)?;
@@ -196,7 +196,7 @@ impl CursorRows {
                 page.len() as u64 + 1,
                 Some(rows),
             )?;
-            work.result_row(charge)?;
+            gateway.result_row(charge)?;
             published += charge;
             held.room(&mut page, usize::MAX)?;
             page.push(row);
@@ -214,16 +214,17 @@ impl CursorRows {
             _ => {}
         }
         let moved = published + columns_bytes + (page.capacity() * size_of::<Vec<Value>>()) as u64;
-        let mut page = QueryResult::answer(columns, page, self.held.split(moved));
-        page.rows_examined = work.examined.get();
-        page.cache = work.cached();
-        page.distance_evaluations = work.evaluations.get();
-        Ok(page.measured(&self.quota, &self.reader))
+        Ok(QueryResult::answer(columns, page, self.held.split(moved)))
     }
 }
 
 impl QueryResult {
-    fn take_page(&mut self, rows: u64, (bytes, full): (u64, u64), work: &Work<'_>) -> Result<Self> {
+    fn take_page(
+        &mut self,
+        rows: u64,
+        (bytes, full): (u64, u64),
+        gateway: Gateway<'_>,
+    ) -> Result<Self> {
         let (mut count, mut published) = (0, 0);
         for row in self
             .rows
@@ -236,7 +237,7 @@ impl QueryResult {
                 break;
             }
             limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
-            work.result_row(charge)?;
+            gateway.result_row(charge)?;
             published += charge;
             count += 1;
         }
@@ -250,9 +251,6 @@ impl QueryResult {
         let moved = u64::from(held.bytes() != 0) * (published + copied);
         held.grow(moved.saturating_sub(published))?;
         let rows = self.rows.drain(..count).collect();
-        let mut page = Self::answer(self.columns.clone(), rows, held.split(moved));
-        page.rows_examined = work.examined.get();
-        page.distance_evaluations = work.evaluations.get();
-        Ok(page)
+        Ok(Self::answer(self.columns.clone(), rows, held.split(moved)))
     }
 }

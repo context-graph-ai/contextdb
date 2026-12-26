@@ -200,11 +200,17 @@ impl WriterSinks {
         Some(move |sink: &crate::types::SinkDecl| deliveries.connected(sink))
     }
 
-    /// The writer's status mode while it is open; offline otherwise.
-    pub(crate) fn status_mode(&self) -> StatusMode {
-        self.0
-            .as_ref()
-            .map_or(StatusMode::Offline, |(_, mode)| *mode)
+    /// What a `SHOW` is answered from: the status mode is the writer's while it is open, and
+    /// offline otherwise.
+    fn reports<'a>(&self, connected: Option<query::Connected<'a>>) -> query::Reports<'a> {
+        query::Reports {
+            statements: None,
+            verify: crate::maintenance::verify,
+            connected,
+            status_mode: (self.0.as_ref()).map_or(StatusMode::Offline, |(_, mode)| *mode),
+            settings: None,
+            limits: None,
+        }
     }
 }
 
@@ -324,21 +330,25 @@ impl ReadSession {
     /// `MemoryLimitExceeded`; `StatementTimeout` past the active time; `QueryCanceled` on cancellation;
     /// `StoreIo` or `StoreCorrupted` when the current view cannot be read.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let mut work = query::Work::new(
+        let work = query::Work::new(
+            &self.reader,
             &self.limits,
             &*self.clock,
             query::Stop::from_now(&self.stop),
-            (self.observer.as_deref(), Some(crate::maintenance::verify)),
+            self.observer.as_deref(),
         )
-        .paged(Some(self.store.pages()));
-        work.statements = Some(&self.statements);
+        .paged(self.store.pages());
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
-        work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
-        work.status_mode = sinks.status_mode();
+        let reports = query::Reports {
+            statements: Some(&self.statements),
+            limits: Some(&self.limits),
+            ..sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>))
+        };
+        let quota = self.quota.for_statement();
         let (mut seen, mut form) = (None, None);
         let result = (|| {
-            work.checkpoint(false)?;
+            work.breaker.look(None)?;
             let (plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
             form = formed;
             let parse_bytes = parsing.bytes();
@@ -352,14 +362,16 @@ impl ReadSession {
             query::run(
                 &plan,
                 params,
-                query::Gateway::new(&self.reader, &catalog, &work),
+                work.gateway(&catalog),
                 view,
-                &self.quota,
-                (now, None, (parsing.bytes(), parse_bytes)),
+                &quota,
+                &reports,
+                (now, (parsing.bytes(), parse_bytes)),
             )
         })();
-        let result = work.finish(result);
-        self.statements.ran(form.as_deref(), &work, 0);
+        let result = work.completed(result);
+        let (result, cost) = work.finish(result, &quota);
+        self.statements.ran(form.as_deref(), cost, 0);
         handoff((&self.store, self.writer.as_ref()), seen.as_ref(), result)
     }
     /// Copies the newest committed view through the purge-fenced exporter, giving it a new store id.
@@ -487,8 +499,8 @@ impl ReadSession {
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         self.check_tables(std::iter::once(table))?;
         let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
-        let work = query::Work::unlimited(query::Stop::from_now(&self.stop));
-        let gateway = query::Gateway::new(&self.reader, &catalog, &work);
+        let work = query::Work::unlimited(&self.reader, query::Stop::from_now(&self.stop));
+        let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &self.quota, (table, key, n));
         handoff((&self.store, self.writer.as_ref()), Some(&view), versions)
     }

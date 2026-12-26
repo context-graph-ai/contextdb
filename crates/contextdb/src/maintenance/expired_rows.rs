@@ -86,12 +86,12 @@ impl ExpiredRows {
                 continue;
             }
             keys.sort();
-            let work = query::Work::unlimited(open.closing());
+            let work = query::Work::engine(open.closing());
             let s = staged.work();
             let (done, deferred) = stage::expire_keys(
                 &table.name,
                 &keys,
-                query::Gateway::engine(s.catalog, &work),
+                work.gateway(s.catalog),
                 s.quota,
                 s.changes,
                 s.partitions,

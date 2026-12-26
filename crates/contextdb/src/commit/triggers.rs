@@ -247,14 +247,14 @@ impl OpenStore {
         };
         let params = HashMap::from([("key".to_owned(), key_value.clone())]);
         let kept = query::Kept::new(self.quota.peak_lease("expression evaluation")?);
-        let work = query::Work::unlimited(self.stop(generation));
+        let work = query::Work::unlimited(reader, self.stop(generation));
         let asked = query::Asked {
             keys: None,
             table: found,
             filter: Some(&filter),
             assigned: &[],
             needed: &needed,
-            gateway: query::Gateway::new(reader, &staged.catalog, &work),
+            gateway: work.gateway(&staged.catalog),
             ctx: query::EvalContext::new(&params, 0, &kept),
         };
         let id = found.id;

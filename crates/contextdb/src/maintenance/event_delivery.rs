@@ -253,8 +253,8 @@ impl ProgramSink {
         {
             examined(open, &delivery)?;
             let mut held = open.quota.lease(0, "delivery")?;
-            let work = query::Work::unlimited(open.closing());
-            let gateway = Gateway::new(&reader, &catalog, &work);
+            let work = query::Work::unlimited(&reader, open.closing());
+            let gateway = work.gateway(&catalog);
             let body = choose::prepare(snapshot.base(), gateway, &delivery, &mut held);
             Some(NextDelivery {
                 delivery,
@@ -305,10 +305,10 @@ impl ProgramSink {
         {
             next.body = Ok(None);
             next.held = open.quota.lease(0, "delivery")?;
-            let stop = query::Work::unlimited(open.closing());
+            let read = query::Work::unlimited(&next.reader, open.closing());
             next.body = choose::prepare(
                 changes.base(),
-                Gateway::new(&next.reader, work.catalog, &stop),
+                read.gateway(work.catalog),
                 &next.delivery,
                 &mut next.held,
             );

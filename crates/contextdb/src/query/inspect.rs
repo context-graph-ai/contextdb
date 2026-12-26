@@ -11,7 +11,7 @@ use serde_json::json;
 use super::expression::{EvalContext, Kept};
 use super::plan::{self, Given};
 use super::search::{self, Scope, Search};
-use super::{Gateway, QueryResult, Visible};
+use super::{Gateway, QueryResult, Reports, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
 use crate::schema::{
@@ -128,8 +128,7 @@ const SIZE_FIELDS: [&str; 8] = [
 
 pub(crate) struct Source<'a> {
     gateway: Gateway<'a>,
-    /// Its rows are results counted here; `None` for a cursor, whose pages count their own.
-    work: Option<&'a super::Work<'a>>,
+    reports: &'a Reports<'a>,
     params: &'a HashMap<String, Value>,
     now: i64,
     read: &'a dyn Read,
@@ -171,12 +170,9 @@ pub(super) fn show(
     plan: &Plan,
     gateway: Gateway<'_>,
     read: &dyn Read,
-    (quota, work, settings, parsing): (
-        &Quota,
-        Option<&super::Work<'_>>,
-        Option<super::Settings<'_>>,
-        u64,
-    ),
+    // Whether its rows are results counted here: the pages of a cursor count their own.
+    (reports, counted): (&Reports<'_>, bool),
+    (quota, parsing): (&Quota, u64),
     (params, now): (&HashMap<String, Value>, i64),
 ) -> Result<Option<QueryResult>> {
     // The partitions read are held until their rows are made.
@@ -189,7 +185,8 @@ pub(super) fn show(
         if let Some((held, bytes)) = charge {
             held.give(&mut assembled, bytes);
         }
-        super::result_row(&row, (!setting && !funded).then_some(&mut assembled), work)?;
+        let held = (!setting && !funded).then_some(&mut assembled);
+        super::result_row(&row, held, counted.then_some(gateway))?;
         if !setting {
             assembled.room(&mut rows, usize::MAX)?;
         }
@@ -198,7 +195,7 @@ pub(super) fn show(
     };
     let fields = match plan {
         Plan::ShowSetting(selected) => {
-            let current = settings.map(|settings| settings()).transpose()?;
+            let current = reports.settings.map(|settings| settings()).transpose()?;
             let (read, figures) = match current.as_ref() {
                 Some((view, figures)) => (view as &dyn Read, Some(*figures)),
                 None => (read, None),
@@ -272,7 +269,7 @@ pub(super) fn show(
         Plan::ShowReport(show) => {
             let from = &mut Source {
                 gateway,
-                work,
+                reports,
                 params,
                 now,
                 read,
@@ -287,10 +284,6 @@ pub(super) fn show(
     };
     let fields = fields.iter().map(|name| (*name).to_owned()).collect();
     let mut result = QueryResult::answer(fields, rows, assembled);
-    if let Some(work) = work {
-        result.rows_examined = work.examined.get();
-        result.distance_evaluations = work.evaluations.get();
-    }
     result.report = matches!(plan, Plan::ShowReport(show) if show.report != Report::ContentSize);
     Ok(Some(result))
 }
@@ -325,7 +318,7 @@ fn jobs(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
 fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;
-    let reported = ReportedJobs::read(view, from.gateway.breaker().status_mode, from.held)?;
+    let reported = ReportedJobs::read(view, from.reports.status_mode, from.held)?;
     for (declared, _) in from.gateway.policy().named_values() {
         let crate::sql::ast::NamedDeclaration::Sink(sink) = declared else {
             continue;
@@ -344,11 +337,7 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
         })?;
         let id = |id: crate::types::event::EventId| text(&id.to_string());
         // A function sink has no host connection; it reads false whenever a writer is known.
-        let connected = from
-            .gateway
-            .breaker()
-            .connected
-            .map(|connected| connected(sink));
+        let connected = (from.reports.connected).map(|connected| connected(sink));
         let state = run_state(
             position.is_some_and(|p| p.suspended),
             (connected.map(|connected| sink.can_run(connected)))
@@ -398,11 +387,9 @@ fn store_id(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
 fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     use crate::sql::ast::NamedDeclaration::{Function, Schedule};
     let reported = match show.report {
-        Report::Schedules => ReportedJobs::read(
-            from.read.committed(),
-            from.gateway.breaker().status_mode,
-            from.held,
-        )?,
+        Report::Schedules => {
+            ReportedJobs::read(from.read.committed(), from.reports.status_mode, from.held)?
+        }
         _ => ReportedJobs::default(),
     };
     for (declared, _) in from.gateway.policy().named_values() {
@@ -413,7 +400,7 @@ fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Resu
                 };
                 let state = run_state(
                     due.suspended,
-                    (from.gateway.breaker().status_mode.can_run(&s.kind))
+                    (from.reports.status_mode.can_run(&s.kind))
                         .or_else(|| reported.can_run("schedule", &s.name)),
                 );
                 push(
@@ -492,10 +479,9 @@ fn parts(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
     Ok(())
 }
 fn share(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
-    let Some(work) = from.work.filter(|work| work.pages.is_some()) else {
+    let Some(l) = from.reports.limits else {
         return push(vec![Value::Null; 5], None);
     };
-    let l = work.limits;
     use crate::types::Ceiling;
     let limit = crate::memory::reader_ceiling(l.memory);
     let share = l.cache_share;
@@ -514,17 +500,13 @@ fn share(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     push(row, None)
 }
 fn runs(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
-    from.work
-        .and_then(|work| work.statements)
+    from.reports
+        .statements
         .map_or(Ok(()), |kept| kept.rows(show, &mut |row| push(row, None)))
 }
 fn content(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
-    // Every handle's statement and cursor page gives the check.
-    let Some(verify) = from.gateway.breaker().verify else {
-        return Ok(());
-    };
     let view = from.read.committed();
-    let report = verify(view, &Catalog::load(view, from.quota)?, from.quota)?;
+    let report = (from.reports.verify)(view, &Catalog::load(view, from.quota)?, from.quota)?;
     for t in &report.tables {
         let values = [
             t.rows,
