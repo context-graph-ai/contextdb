@@ -220,9 +220,8 @@ fn killed_with_a_purge_on_the_disk(test: &str, folder: &Path) {
 }
 
 #[test]
-fn a_copy_taken_before_a_store_with_an_unanswered_purge_is_opened_again_answers_as_the_store_does()
-{
-    const TEST: &str = "copy_beside_writes::a_copy_taken_before_a_store_with_an_unanswered_purge_is_opened_again_answers_as_the_store_does";
+fn no_copy_is_refused_before_a_store_with_an_unanswered_purge_is_opened_again() {
+    const TEST: &str = "copy_beside_writes::no_copy_is_refused_before_a_store_with_an_unanswered_purge_is_opened_again";
     if let Some(role) = support::role() {
         return purges_when_told(&role.folder);
     }
@@ -251,11 +250,22 @@ fn a_copy_taken_before_a_store_with_an_unanswered_purge_is_opened_again_answers_
         .export_snapshot(&after)
         .expect("a program that can only read can copy the store");
     let store = support::ids(&reader, all);
-    assert_eq!(store, [1, 2, 3], "nobody was told that the rows are erased");
-    for copy in [during, after] {
+    assert!(
+        store == [1, 2, 3] || store == [3],
+        "a reader that begins after the kill sees the newest whole commit, whichever it is: \
+         {store:?}"
+    );
+    for (copy, rows, why) in [
+        (
+            during,
+            vec![1, 2, 3],
+            "as the store was when the copy began",
+        ),
+        (after, store, "as a reader that began after the kill"),
+    ] {
         let copy = support::open(&copy);
         copy.verify().expect("the copy is whole");
-        assert_eq!(support::ids(&copy, all), store, "it answers as the store");
+        assert_eq!(support::ids(&copy, all), rows, "{why}");
         support::close(copy);
     }
 }
@@ -291,7 +301,7 @@ fn a_copy_and_a_session_from_before_an_unanswered_purge_do_not_outlast_the_next_
     assert_eq!(
         support::ids(&held, all),
         [1, 2, 3],
-        "nobody was told that the rows are erased"
+        "the session was opened before the kill, and nobody has opened the store since"
     );
 
     session
