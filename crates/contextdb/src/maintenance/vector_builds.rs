@@ -55,14 +55,16 @@ impl EngineJob for WaitingVectors {
         let Some((_, column)) = catalog.vector(self.column) else {
             return Ok(JobState::Done);
         };
-        let Some(work) = vector::waiting_partition(&view, column)? else {
+        let vectors = ordered(&open.live).live(self.column);
+        let Some(work) = vector::waiting_partition(&view, column, vectors)? else {
             return Ok(JobState::Done);
         };
         let base = view.commit();
         drop(view);
         let mut staged = open.turn_for_job()?.begin()?;
         let s = staged.work();
-        let n = vector::write_waiting(s.changes, s.catalog, s.quota, &work)?;
+        let vectors = ordered(&open.live).live(self.column);
+        let n = vector::write_waiting(s.changes, s.catalog, s.quota, &work, vectors)?;
         if n == 0 {
             return Ok(step.go_on(Saved::Overtaken, 0));
         }
@@ -120,7 +122,11 @@ impl EngineJob for IndexBuild {
         drop((view, catalog));
         let save = match prepared {
             Ok(Some(step)) => save_step(step, open),
-            Ok(None) => return Ok(JobState::Done),
+            Ok(None) => {
+                // What waited beside the build may be due for blocks now.
+                open.signal.name(commit::VECTORS);
+                return Ok(JobState::Done);
+            }
             Err(error) => Err(error),
         };
         match save {

@@ -188,6 +188,21 @@ pub(in crate::vector) fn due(
     slots > 0 && pending < partition.live && column.effective_compaction().is_some_and(reached)
 }
 
+/// True when an IVF is [`due`] for a partition, or is once every vector that waits there is in a
+/// block.
+pub(in crate::vector) fn due_with_waiting(
+    partition: &Partition,
+    column: &VectorColumn,
+    vectors: u64,
+) -> bool {
+    let pending = u64::from(partition.pending);
+    let in_blocks = Partition {
+        ungrouped_slots: partition.ungrouped_slots + pending,
+        ..*partition
+    };
+    due(partition, pending, column, vectors) || due(&in_blocks, 0, column, vectors)
+}
+
 /// True when the slots rows have left behind are alone enough for an IVF to be due: they
 /// come to the column's `TOMBSTONE_PERCENT` of the slots of the IVF in force in a column
 /// at its size, and of every slot of the partition in any other. [`due`] asks it, and

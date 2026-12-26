@@ -415,13 +415,8 @@ fn apply_moves<S: AsRef<[u8]>>(
         result.wake |= (old_total < column.effective_indexing_threshold())
             != (total < column.effective_indexing_threshold());
         result.wake |= partition.now.building.is_none()
-            && build::due(
-                &partition.now,
-                u64::from(partition.now.pending),
-                column,
-                total,
-            )
-            && !build::due(&was, u64::from(was.pending), column, old_total);
+            && build::due_with_waiting(&partition.now, column, total)
+            && !build::due_with_waiting(&was, column, old_total);
     }
     Ok(result)
 }

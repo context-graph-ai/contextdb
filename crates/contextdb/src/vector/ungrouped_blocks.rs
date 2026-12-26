@@ -5,7 +5,7 @@ use super::calculation::binary_code::{code_len, codes_of};
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
 use super::calculation::quantized_vector::{quantized_len, valid_quantized};
 use super::ivf;
-use super::ivf::build::Work;
+use super::ivf::build::{Work, due, due_with_waiting};
 use super::ivf::grouped_blocks;
 use super::partition::{self, Partition};
 use crate::memory::{Lease, Quota};
@@ -15,21 +15,35 @@ use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result};
 
 /// Whether the vectors that wait in a partition go into blocks now: as many wait as `limit` says,
-/// or, with no limit, more than a block holds.
-fn waited_enough(p: &Partition, limit: Option<u64>) -> bool {
-    match limit {
-        Some(limit) => p.pending > 0 && u64::from(p.pending) >= limit,
+/// or, with no limit, more than a block holds; or an IVF is due with them alone. One that is due
+/// or being built without them reads the blocks there were when it began, so they wait on. Time
+/// alone brings nothing into a block.
+fn waited_enough(p: &Partition, limit: Option<u64>, column: &VectorColumn, vectors: u64) -> bool {
+    let reached = match limit {
+        Some(limit) => u64::from(p.pending) >= limit,
         None => p.pending_bytes > BLOCK_BYTES as u64 - 4,
-    }
+    };
+    let due_only_with_them = || {
+        p.building.is_none()
+            && !due(p, p.pending.into(), column, vectors)
+            && due_with_waiting(p, column, vectors)
+    };
+    p.pending > 0 && (reached || due_only_with_them())
 }
 
-/// Finds a partition of `column` whose waiting vectors go into blocks now. The scan does not need
-/// the writer's turn: [`write_waiting`] asks again.
-pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Result<Option<Work>> {
+/// Finds a partition of `column` whose waiting vectors go into blocks now. `vectors` is how many
+/// the column has. The scan does not need the writer's turn: [`write_waiting`] asks again.
+pub(crate) fn waiting_partition(
+    read: &dyn Read,
+    column: &VectorColumn,
+    vectors: u64,
+) -> Result<Option<Work>> {
     let mut due = None;
     let limit = read.setting(UnindexedVectorLimit as usize)?.number();
     partition::for_each(read, column, None, &mut |tuple, p| {
-        if waited_enough(&p, limit) && due.as_ref().is_none_or(|w: &Work| p.number < w.number) {
+        if waited_enough(&p, limit, column, vectors)
+            && due.as_ref().is_none_or(|w: &Work| p.number < w.number)
+        {
             due = Some(Work {
                 vector: column.id,
                 number: p.number,
@@ -49,6 +63,7 @@ pub(crate) fn write_waiting(
     catalog: &Catalog,
     quota: &Quota,
     work: &Work,
+    vectors: u64,
 ) -> Result<u64> {
     let Some((table, column)) = catalog.vector(work.vector) else {
         return Ok(0);
@@ -57,7 +72,7 @@ pub(crate) fn write_waiting(
         return Ok(0);
     };
     let limit = changes.setting(UnindexedVectorLimit as usize)?.number();
-    if p.number != work.number || !waited_enough(&p, limit) {
+    if p.number != work.number || !waited_enough(&p, limit, column, vectors) {
         return Ok(0);
     }
     let mut held = quota.lease(BLOCK_BYTES as u64, "maintenance")?;
