@@ -152,6 +152,7 @@ fn where_is_the_condition_a_select_takes() {
         "SHOW EVENTS FOR t.id",
         "SHOW VECTOR_PARTITIONS WHERE TRUE",
         "SHOW STATEMENT_STATISTICS WHERE TRUE",
+        "SHOW STATEMENT_STATISTICS FOR t.id",
         "SHOW VECTOR_INDEXES WHERE TRUE",
         "SHOW VECTOR_INDEXES LIMIT 1",
         "SHOW CONTENT_SIZE LIMIT 1",
