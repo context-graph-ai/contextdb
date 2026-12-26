@@ -214,6 +214,7 @@ pub(super) fn prepare_single<'a>(
     run: bool,
     keys: Option<&mut union::Agreement>,
 ) -> Result<(Vec<ColumnDef>, Box<dyn Source + 'a>)> {
+    // What FROM names: a table, a graph pattern, or the rows of a JOIN or WITH given as `from`.
     let table = match (select.from.as_slice(), &from) {
         ([], _) | (_, Some(_)) => None,
         ([FromItem::Table { name, alias }], None) => {
@@ -234,13 +235,15 @@ pub(super) fn prepare_single<'a>(
         (_, None, Some((table, qualifier))) => (None, Scope::of(qualifier, &table.meta.columns)),
         (_, None, None) => (None, Scope::default()),
     };
+    // Whether it is a search for the nearest rows, and of what.
     let mut search = None;
     if let Some(table) = table {
         search = vector_search::target(select, table, &mut scope, given)?;
     }
     let (params, ctx) = (given.params, &given.ctx);
 
-    // Everything the statement names is looked up before a row is read.
+    // Everything the statement names is looked up before a row is read: WHERE first, then LIMIT,
+    // GROUP BY and HAVING, or the window, ORDER BY and the select list.
     let width = scope.columns().count();
     let (mut filtered, mut wanted) = (vec![false; width], vec![false; width]);
     let filter = match &from {
@@ -301,7 +304,8 @@ pub(super) fn prepare_single<'a>(
         });
         union::agree(keys, types)?;
     }
-    // Planning refused every other part that no search has: here the name in FROM is one that a
+    // What only a search answers is refused in any other SELECT. Planning refused every other
+    // part that no search has: here the name in FROM is one that a
     // WITH gave, whose rows have no index.
     if search.is_none()
         && let Some(clause) = only_in_a_search(select)
@@ -321,7 +325,7 @@ pub(super) fn prepare_single<'a>(
         });
     }
 
-    // A query may be answered by one kept count or by one count per group.
+    // A count the store keeps may answer it with no row read: one count, or one per group.
     let (mut counted, kept) = match (table, &groups) {
         (Some((table, _)), Some(groups)) if groups.counts_every_row() => {
             let reader = given.gateway.identity();
@@ -356,8 +360,9 @@ pub(super) fn prepare_single<'a>(
         one.set(Some(one.get() != Some(false) && one_type));
     }
     let disk = ctx.disk.filter(|_| distinct && one_type);
-    // What FROM names, and whether its rows arrive in the order asked for: the order of the
-    // window when there is one, and none for rows that are grouped.
+    // Where the rows come from: a kept count, the nearest rows, a table, a graph pattern, a JOIN or
+    // WITH, or no FROM. `in_order` says whether they arrive in the order asked for: the order of
+    // the window when there is one, and none for rows that are grouped.
     let order = match groups {
         Some(_) => &[],
         None if unseen => &[],
@@ -418,6 +423,7 @@ pub(super) fn prepare_single<'a>(
         (None, _, None, Some(from)) => (from.rows, reached.is_empty()),
         (None, _, None, None) => (Box::new(One(Vec::new())), true),
     };
+    // WHERE: a table and a search ask it of each row themselves, any other source here.
     if let (None, Some(filter)) = (table, filter) {
         rows = Box::new(Filter {
             input: rows,
