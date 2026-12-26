@@ -1,5 +1,5 @@
-//! Kept counts: one record for each group of a count, under the count's number and the group's
-//! values as a key, holding how many rows the group has. A count that reaches zero has no
+//! Maintained counts: one record for each group of a count, under the count's number and the
+//! group's values as a key, holding how many rows the group has. A count that reaches zero has no
 //! record.
 
 use redb::{ReadableTable, Table};
@@ -10,7 +10,7 @@ use super::{ChangeSet, CountId, Key, MaintainedCountIter, Staged, Undo, overlay,
 use crate::types::{Damage, Result};
 
 impl ChangeSet {
-    /// Stages a change to one record of a kept count.
+    /// Stages a change to one record of a maintained count.
     pub(crate) fn add_to_maintained_count(
         &mut self,
         count: CountId,
@@ -25,12 +25,12 @@ impl ChangeSet {
     }
 }
 
-/// A kept count as its record holds it; `None` for a record that is not eight bytes.
+/// A maintained count as its record holds it; `None` for a record that is not eight bytes.
 pub(super) fn read(record: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(record.try_into().ok()?))
 }
 
-/// The records of a kept count inside a span with a transaction's staged changes added to
+/// The records of a maintained count inside a span with a transaction's staged changes added to
 /// them, in key order; a count the changes bring to zero is left out.
 pub(super) fn with_staged<'a>(
     changes: &'a ChangeSet,
@@ -45,7 +45,7 @@ pub(super) fn with_staged<'a>(
     Ok(overlay(stored, staged, false, laid))
 }
 
-/// Writes a commit's changes to the kept counts.
+/// Writes a commit's changes to the maintained counts.
 pub(super) fn write(
     staged: &Staged<i64>,
     counts: &mut Table<'_, &'static [u8], &'static [u8]>,
