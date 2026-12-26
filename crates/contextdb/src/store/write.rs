@@ -10,7 +10,7 @@ use super::disk::{
 use super::export::Walked::*;
 use super::failure::Stored;
 use super::keys::{self, stored};
-use super::{Beside, ChangeSet, NOTE, Row, TableId, counts, drop, locked, record};
+use super::{Beside, ChangeSet, NOTE, Row, TableId, drop, locked, maintained_count, record};
 use crate::memory::PeakLease;
 use crate::types::{Damage, Error, Result};
 
@@ -364,7 +364,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             checkpoint(write)?;
         }
 
-        counts::write(&changes.kept, &mut counts, write)?;
+        maintained_count::write(&changes.kept, &mut counts, write)?;
 
         // Last, so that a drop takes with it what the transaction staged under its number.
         let mut tables = [

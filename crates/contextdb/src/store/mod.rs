@@ -14,7 +14,6 @@
 
 mod changes;
 mod compaction;
-mod counts;
 mod data;
 mod disk;
 mod disk_usage;
@@ -22,6 +21,7 @@ mod events;
 mod export;
 mod file_lock;
 mod layers;
+mod maintained_count;
 mod old_events;
 mod sinks;
 mod spill;

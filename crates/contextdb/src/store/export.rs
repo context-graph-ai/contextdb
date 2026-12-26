@@ -15,8 +15,8 @@ use super::file_lock::Locked;
 use super::open_for_writing::{self, WriteOpenOptions};
 use super::unfinished_files::RemovedUnlessKept;
 use super::{
-    ChangeSet, CountId, IndexId, Key, Read, Store, TableId, VectorId, View, counts, drop, failure,
-    keys, record,
+    ChangeSet, CountId, IndexId, Key, Read, Store, TableId, VectorId, View, drop, failure, keys,
+    maintained_count, record,
 };
 use crate::memory::Quota;
 use crate::system::{self, Folder, Opening};
@@ -133,7 +133,7 @@ impl View {
                     self.told(record::decode_record(value, &mut cover))?,
                 ),
                 _ => {
-                    self.told(counts::read(value).ok_or(Damage::Record))?;
+                    self.told(maintained_count::read(value).ok_or(Damage::Record))?;
                     Record::Count(CountId(id))
                 }
             };

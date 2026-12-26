@@ -30,7 +30,7 @@ use super::{
     UnitIter, View,
 };
 use super::{VectorId, VectorNumber, VectorRecord};
-use super::{counts, drop, locked, record, split};
+use super::{drop, locked, maintained_count, record, split};
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::event::EventId;
 use crate::types::{Damage, Error, MemoryLimit, Result, StoreId, TxId, Value};
@@ -372,7 +372,7 @@ impl CommittedTables {
         span: &Span,
     ) -> Result<impl Iterator<Item = Result<(Key, u64)>> + use<>> {
         self.scan(&self.counts, count, span, false, move |key, record| {
-            let count = counts::read(record).ok_or(Damage::Record)?;
+            let count = maintained_count::read(record).ok_or(Damage::Record)?;
             Ok((Key(key.to_vec()), count))
         })
     }
@@ -500,7 +500,7 @@ impl Read for View {
         let found = || -> Stored<u64> {
             let record = self.tables.counts.get(stored(count.0, &key.0).as_slice())?;
             record.map_or(Ok(0), |record| {
-                counts::read(record.value()).ok_or(Damage::Record.into())
+                maintained_count::read(record.value()).ok_or(Damage::Record.into())
             })
         };
         found().map_err(|error| failed(self.folder(), "read", error))
