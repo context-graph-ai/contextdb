@@ -2385,12 +2385,15 @@ fn a_full_store_opens_after_a_kill_with_a_lower_limit() {
     }
 }
 
-/// Leave a build due on disk, then pause it in the first of nine block reads.
+/// Leave a build due on disk, every vector in one of ten blocks, then pause it in the first block
+/// it reads.
 #[cfg(target_os = "linux")]
 fn paused_build(name: &str) -> (PathBuf, Database, Sender<()>, Arc<AtomicU64>) {
     const WIDE: usize = 4096;
     let (folder, db) = held(name, DatabaseOpenOptions::default());
     declare_docs(&db, WIDE, "INDEXING_THRESHOLD 500");
+    // Nothing waits, so the first step of the build that writes is one that reads blocks.
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     load_docs(&db, 1..=600, "a", |n| vector(n, WIDE));
     db.step_background_work().unwrap();
     assert!(whole(&the_partition(&db), "durable_vector_bytes") > 0);
@@ -2475,7 +2478,7 @@ fn stop_during_build(db: Database, go: Sender<()>) {
 fn closing_stops_an_index_step_at_the_current_block() {
     let (_, db, go, blocks) = paused_build("stop-in-an-index-step");
     stop_during_build(db, go);
-    assert_eq!(blocks.load(SeqCst), 1, "blocks read of the step's nine");
+    assert_eq!(blocks.load(SeqCst), 1, "blocks read of the build's ten");
 }
 
 #[cfg(target_os = "linux")]
