@@ -128,6 +128,12 @@ impl Args {
         options.disk_limit = self.disk_limit;
         options
     }
+    /// How a store is opened for reading: with the limits that the flags give a read.
+    fn options_for_reading(&self) -> ReadSessionOptions {
+        let mut options = ReadSessionOptions::default();
+        options.limits = self.limits_for_reading();
+        options
+    }
     fn limits_for_reading(&self) -> ReadLimits {
         let mut l = ReadLimits::default();
         l.result_rows = self.read_result_rows;
@@ -336,8 +342,7 @@ fn open_and_run_shell(
     let reader = Arc::new(match &writer {
         Some(db) => db.read_session_with_progress(args.limits_for_reading(), observer)?,
         None => {
-            let mut options = ReadSessionOptions::default();
-            options.limits = args.limits_for_reading();
+            let mut options = args.options_for_reading();
             options.observer = Some(observer);
             open_for_reading(path, options, output)?
         }
