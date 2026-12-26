@@ -98,7 +98,7 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Snapshot {
-    Export { store: PathBuf, artifact: PathBuf },
+    Export { store: PathBuf, copy: PathBuf },
 }
 #[derive(Subcommand)]
 enum Inspect {
