@@ -391,7 +391,7 @@ pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
         .filter(|&op| changes.streaming() && fires(op));
     // Row writes cannot change declarations, so dispatch borrows one fixed catalog.
     let catalog = Arc::clone(&staged.catalog);
-    with_bound(open, staged, begun, |save| {
+    run_callback(open, staged, begun, |save| {
         let mut dispatch = Dispatch {
             catalog: &catalog,
             table: None,
@@ -575,7 +575,7 @@ fn set_firing(open: &OpenStore, name: Option<String>) {
 }
 
 /// Lends the write to `run`, host code, and takes it back when the code returns or panics.
-fn with_bound(
+fn run_callback(
     open: &OpenStore,
     mut staged: Staged,
     begun: u64,
