@@ -249,6 +249,11 @@ impl OpenStore {
         result
     }
 
+    /// Adds the rows the commit read to the handle's total, once.
+    pub(super) fn count_rows_read(&self, staged: &Staged) {
+        ordered(&self.work_done).rows_read += staged.changes.rows_read.get() - staged.counted;
+    }
+
     /// Checks authority and required host code for a statement before it runs or waits for the
     /// lock. Before taking the lock, check dependencies against the latest declarations. In a
     /// transaction the final declarations are checked together and its own triggers apply.

@@ -220,6 +220,22 @@ impl Staged {
         }
     }
 
+    /// Checks the staged rows against the other rows of the store. `overtaken` is the state the
+    /// transaction began on when another commit got in since.
+    pub(crate) fn check_rows(&self, overtaken: Option<&View>) -> Result<()> {
+        let (changes, catalog, quota) = (&self.changes, &self.catalog, &self.quota);
+        // A write that has come this far is saved or refused, never cancelled.
+        let work = query::Work::engine(query::Stop::Never);
+        let gateway = work.gateway(catalog);
+        stage::check_rows_against_others(changes, gateway, overtaken, quota, |each| {
+            if changes.streaming() {
+                stage::written(changes, catalog, quota, each)
+            } else {
+                changes.rows_changed().try_for_each(each)
+            }
+        })
+    }
+
     /// Keeps a declaration, with `catalog` the tables after it, once its answer, the indexes it
     /// `dropped`, is made: a refusal of the answer leaves the kind, the tables and the
     /// declarations to run again as they were.

@@ -117,6 +117,20 @@ impl OpenStore {
         Ok(guard)
     }
 
+    /// For a transaction that is to commit. With nothing staged it needs no room: only its row
+    /// guards are checked. Otherwise its declarations are checked against the last committed ones
+    /// before any old event is deleted for room. One that staged nothing can still change the
+    /// catalog when it runs again.
+    pub(super) fn acquire_commit_lock_for_staged(&self, staged: &Staged) -> Result<Guard<'_>> {
+        if staged.changes.is_empty()
+            && staged.declared.is_empty()
+            && staged.erasing != Erasure::Purge
+        {
+            return self.acquire_commit_lock();
+        }
+        self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))
+    }
+
     pub(crate) fn acquire_commit_lock_for_job(&self) -> Result<Guard<'_>> {
         let guard = Lock::acquire(self, true)?;
         self.finish_purge(&guard)?;

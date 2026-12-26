@@ -1,29 +1,10 @@
-//! The life of a transaction. A store commits one write at a time, and this file is where it does.
+//! The life of a transaction, in order.
 //!
-//! A write first takes the commit lock. Only one write holds it at a time, and the work it staged
-//! can be committed only under that lock. A transaction's work waits outside the commit lock, as
-//! a `Draft`, until it commits.
+//! A transaction comes in by one of two ways, and the program chooses by how it calls: `BEGIN ..
+//! COMMIT`, or one statement in a transaction of its own. Both go on in the common part.
 //!
-//! Committing then runs in five steps, in this order:
-//!
-//! 1. Settle the rows. If another commit got in first, the write is laid over the newest
-//!    moment and its declarations run again. Then its triggers fire.
-//! 2. Check the rows against the table rules and the plug-in.
-//! 3. Stage what the rows imply: retention stamps, vector bookkeeping, and the erasure of a
-//!    `PURGE` or a `DROP TABLE`.
-//! 4. Stage the commit's summary and events, then the deletion of one batch of the oldest saved
-//!    events past the log's retention limits.
-//! 5. Write it all to `data` in one storage commit and publish the new moment. Then let go of the
-//!    commit lock, and only after that tell the plug-in and subscribers and delete the rest of
-//!    the old events the write gives way to.
-//!
-//! When any step is refused, the write's storage transaction is ended first, since it holds the
-//! pages that deleting the oldest saved events would free; then those events are deleted when
-//! that gives the write room to run again (see `disk_control.rs`).
-//!
-//! Who the commit is for decides whether it saves events and whose name they carry. The file
-//! ends with the pieces a commit uses: ending a part of a long write, the derived passes, and a
-//! disk limit raised for the commit that saves it.
+//! One write commits at a time: the one that holds the commit lock. A transaction stages its work
+//! before it takes the lock, a statement on its own takes the lock first.
 
 use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
@@ -32,6 +13,8 @@ use crate::store::DiskMeasurement;
 use crate::types::Principal;
 use crate::types::event::{CommitCause, PrincipalRef};
 use crate::user_texts::DiskHelp;
+
+// ==== BEGIN .. COMMIT
 
 /// `BEGIN`: a transaction on the last committed state, held in memory until it commits.
 pub(crate) fn begin_transaction(
@@ -43,40 +26,18 @@ pub(crate) fn begin_transaction(
 }
 
 impl OpenTransaction {
+    /// `COMMIT`: takes the commit lock, then checks and saves the work, or rolls it back.
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
         let OpenTransaction {
             staged, _counted, ..
         } = self;
-        // An empty transaction still checks its row guards under the commit lock, without
-        // deleting old events as a writing commit would. A writing commit checks the schema and
-        // the cascade depth against the newest commit before deleting old events. A declaration
-        // that staged nothing can change the catalog when run again.
-        let guard = if staged.changes.is_empty()
-            && staged.declared.is_empty()
-            && staged.erasing != Erasure::Purge
-        {
-            open.acquire_commit_lock()?
-        } else {
-            open.acquire_commit_lock_with_room(&|| open.schema_still_valid(&staged))?
-        };
+        let guard = open.acquire_commit_lock_for_staged(&staged)?;
         StagedUnderLock { staged, guard }.commit(CommitKind::User)
     }
 }
 
-/// Begins a statement that commits on its own. The statement decides whether its changes are
-/// held in memory or written in parts. The statement of a SQL sink begins here too.
-pub(crate) fn begin_statement<'a>(
-    guard: Guard<'a>,
-    plan: &Plan,
-    reader: &query::Reader,
-) -> Result<StagedUnderLock<'a>> {
-    match plan {
-        Plan::Insert(_) => guard.begin_staging_in_memory(reader),
-        _ => guard.begin_writing_in_parts(reader),
-    }
-}
-
-impl<'a> Guard<'a> {
+impl Guard<'_> {
+    /// Commits the transaction a schedule's code ran, with the time of the next run.
     pub(crate) fn save_schedule(self, schedule: &str, transaction: OpenTransaction) -> Result<()> {
         let next = transaction.next.unwrap();
         StagedUnderLock {
@@ -87,9 +48,26 @@ impl<'a> Guard<'a> {
     }
 }
 
-impl StagedUnderLock<'_> {
-    /// Commits the work through the one commit function of the store whose commit lock it holds.
-    /// Saves the work and its events in one transaction under the commit lock.
+// ==== One statement, in its own transaction
+
+/// Begins a statement that commits on its own. The statement decides whether its changes are
+/// held in memory or written in parts. The statement of a SQL sink begins here too.
+pub(crate) fn begin_statement<'a>(
+    guard: Guard<'a>,
+    plan: &Plan,
+    reader: &query::Reader,
+) -> Result<StagedUnderLock<'a>> {
+    match plan {
+        // An upsert and a trigger read its rows again.
+        Plan::Insert(_) => guard.begin_staging_in_memory(reader),
+        // Its changes may not fit in memory.
+        _ => guard.begin_writing_in_parts(reader),
+    }
+}
+
+// ==== The common part: every way in goes on here, holding the commit lock
+
+impl<'a> StagedUnderLock<'a> {
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
         self.commit_or_roll_back(Ok(()), kind)
             .map_err(Refusal::into_error)
@@ -102,236 +80,185 @@ impl StagedUnderLock<'_> {
         staging_result: Result<T>,
         kind: CommitKind<'_>,
     ) -> std::result::Result<T, Refusal> {
-        let StagedUnderLock { staged, guard } = self;
-        let open = guard.open;
-        match staging_result {
-            Ok(value) => open
-                .commit_as(guard, staged, OpenStore::commit_to_store, kind)
-                .map(|_| value),
-            Err(error) => Err(open.roll_back_and_make_room(&guard, staged, error)),
-        }
+        let (value, saved) =
+            self.save_or_roll_back(staging_result, kind, OpenStore::commit_to_store)?;
+        saved.finish_commit()?;
+        Ok(value)
     }
 
-    /// Publish the call for the saved delivery before any seek or replacement can intervene.
+    /// Publishes the call for the saved delivery before a seek or a replacement can come between.
     pub(crate) fn commit_call<T>(
         self,
         kind: CommitKind<'_>,
         publish: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
-        let StagedUnderLock { staged, guard } = self;
-        let open = guard.open;
-        let (staged, written) = open
-            .write_settled(&guard, staged, OpenStore::commit_to_store, kind)
-            .map_err(Refusal::into_error)?;
-        if written.is_none() {
+        let saved = self.save_or_roll_back(Ok(()), kind, OpenStore::commit_to_store);
+        let ((), saved) = saved.map_err(Refusal::into_error)?;
+        if saved.written.is_none() {
             return Ok(None);
         }
         let answer = publish();
-        open.after_commit(guard, staged, written)?;
+        saved.finish_commit()?;
         Ok(Some(answer))
     }
 
     /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
     /// the commit left them. Both are measured while no reader can start.
     pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
+        let to_store = OpenStore::commit_measuring_disk;
+        let saved = self.save_or_roll_back(Ok(()), CommitKind::User, to_store);
+        saved.map_err(Refusal::into_error)?.1.finish_commit()
+    }
+
+    /// Saves the work. If anything refuses it, all of it is rolled back, and the plug-in is told
+    /// when it was the commit that was refused.
+    fn save_or_roll_back<T>(
+        mut self,
+        staging_result: Result<T>,
+        kind: CommitKind<'_>,
+        to_store: ToStore,
+    ) -> std::result::Result<(T, SavedUnderLock<'a>), Refusal> {
+        let (open, commit_had_begun) = (self.guard.open, staging_result.is_ok());
+        let staged = &mut self.staged;
+        let saved = staging_result.and_then(|value| {
+            let overtaken = settle_rows(open, staged)?;
+            let saved = save(open, staged, overtaken, kind, to_store);
+            open.count_rows_read(staged);
+            Ok((value, saved?))
+        });
         let StagedUnderLock { staged, guard } = self;
-        guard
-            .open
-            .commit_as(
-                guard,
-                staged,
-                OpenStore::commit_measuring_disk,
-                CommitKind::User,
-            )
-            .map_err(Refusal::into_error)
+        let error = match saved {
+            Ok((value, written)) => {
+                let saved = SavedUnderLock {
+                    staged,
+                    guard,
+                    written,
+                };
+                return Ok((value, saved));
+            }
+            Err(error) => error,
+        };
+        if commit_had_begun {
+            open.tell_plug_in_commit_failed(&staged, &error);
+        }
+        // First the rollback: its storage transaction holds the pages that old events would free.
+        let missing_pages =
+            roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
+        let deleted = missing_pages.map(|pages| open.delete_old_events_for_room(&guard, pages));
+        Err(Refusal::new(error, deleted))
     }
 }
 
-impl OpenStore {
-    /// Commits a write under the commit lock, in the five steps the module doc lists, writing
-    /// it to the store with `to_store`. Answers the disk `to_store` measured, if it does.
-    fn commit_as(
-        &self,
-        guard: Guard<'_>,
-        staged: Staged,
-        to_store: ToStore,
-        kind: CommitKind<'_>,
-    ) -> std::result::Result<Option<DiskMeasurement>, Refusal> {
-        let (staged, written) = self.write_settled(&guard, staged, to_store, kind)?;
-        self.after_commit(guard, staged, written)
-            .map_err(Refusal::from)
-    }
+/// Brings the rows up to the last committed state and runs the triggers. Answers the state the
+/// transaction began on when another commit got in since.
+fn settle_rows(open: &OpenStore, staged: &mut Staged) -> Result<Option<View>> {
+    let overtaken = open.move_onto_last_committed_state(staged)?;
+    // Ended twice, so that the triggers see every row, and the checks see what the triggers wrote.
+    let end_part = |staged: &mut Staged| {
+        let (changes, passes) = (&mut staged.changes, &mut staged.passes);
+        open.end_part(changes, &staged.catalog, &staged.quota, passes)
+    };
+    end_part(staged)?;
+    fire(open, staged)?;
+    end_part(staged)?;
+    Ok(overtaken)
+}
 
-    /// The first three steps of a commit: settles the write's rows and writes it under `held`.
-    /// A refusal is answered here, with old events deleted when that gives a retry room.
-    fn write_settled(
-        &self,
-        guard: &Guard<'_>,
-        staged: Staged,
-        to_store: ToStore,
-        kind: CommitKind<'_>,
-    ) -> std::result::Result<(Staged, Option<Written>), Refusal> {
-        let cause = match kind {
-            CommitKind::Reaction { cause } => Some(cause),
-            CommitKind::User => self.deliveries.cause_here(),
-            _ => None,
-        };
-        let (mut staged, overtaken) = self.settle_rows(guard, staged)?;
-        let written = self.write(&mut staged, overtaken, to_store, kind, cause);
-        if written.is_ok() && staged.erasing == Erasure::Purge {
-            self.maintenance_signal
-                .purges
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        ordered(&self.work_done).rows_read += staged.changes.rows_read.get() - staged.counted;
-        match written {
-            Ok(written) => Ok((staged, written)),
-            Err(error) => Err(self.refuse_commit(guard, staged, error)),
-        }
+/// Checks the work, stages what follows from it, and saves it all at once. Answers nothing when
+/// there was nothing to save.
+fn save(
+    open: &OpenStore,
+    staged: &mut Staged,
+    overtaken: Option<View>,
+    kind: CommitKind<'_>,
+    to_store: ToStore,
+) -> Result<Option<Written>> {
+    let purge = staged.erasing == Erasure::Purge;
+    if let CommitKind::Run { schedule, next } = kind {
+        // The catalog may have been replaced while the schedule's code ran.
+        staged.work().save_due(schedule, next)?;
     }
-
-    /// Brings the write's rows up to the newest commit and fires its triggers.
-    ///
-    /// 1. If another commit overtook the write, the write is laid over the newest moment and
-    ///    its declarations run again (`move_onto_last_committed_state`).
-    /// 2. A long write, written through in parts, ends its current part, so its triggers read
-    ///    every note it made.
-    /// 3. The triggers fire.
-    /// 4. The part is ended again, so the rows the callbacks wrote are in place before the
-    ///    rules are checked.
-    ///
-    /// Returns the staged write and, if it was rebased, its original snapshot.
-    fn settle_rows(
-        &self,
-        guard: &Guard<'_>,
-        mut staged: Staged,
-    ) -> std::result::Result<(Staged, Option<View>), Refusal> {
-        let part = |staged: &mut Staged| {
-            let (changes, passes) = (&mut staged.changes, &mut staged.passes);
-            self.end_part(changes, &staged.catalog, &staged.quota, passes)
-        };
-        let rebased = self.move_onto_last_committed_state(&mut staged);
-        let overtaken = match rebased.and_then(|overtaken| part(&mut staged).map(|()| overtaken)) {
-            Ok(overtaken) => overtaken,
-            Err(error) => return Err(self.refuse_commit(guard, staged, error)),
-        };
-        match fire(self, &mut staged).and_then(|()| part(&mut staged)) {
-            Ok(()) => Ok((staged, overtaken)),
-            Err(error) => Err(self.refuse_commit(guard, staged, error)),
-        }
+    if purge {
+        staged.clear_failures_of_sinks()?;
     }
-
-    /// Steps 2 to 5: checks the write, stages what it implies and its events, and writes it all
-    /// to `data` in one commit. Answers what the commit hands on, or nothing when there was
-    /// nothing to write.
-    fn write(
-        &self,
-        staged: &mut Staged,
-        overtaken: Option<View>,
-        to_store: ToStore,
-        kind: CommitKind<'_>,
-        cause: Option<CommitCause>,
-    ) -> Result<Option<Written>> {
-        // A rebase may have refreshed the catalog while the callback ran.
-        if let CommitKind::Run { schedule, next } = kind {
-            staged.work().save_due(schedule, next)?;
-        }
-        // A PURGE that matches no row still removes the dropped records that are left.
-        let purge = staged.erasing == Erasure::Purge;
-        if purge {
-            staged.clear_failures_of_sinks()?;
-        }
-        if staged.changes.is_empty()
-            && !(purge && self.last_committed_state()?.view.has_dropped_records()?)
-        {
-            return Ok(None);
-        }
-        self.check(staged, overtaken.as_ref())?;
-        let kind = if let CommitKind::Admission(name, generation) = kind {
-            if !self.deliveries.connected_as(name, generation) {
+    // A PURGE that matches no row still removes the dropped records that are left.
+    if staged.changes.is_empty()
+        && !(purge && open.last_committed_state()?.view.has_dropped_records()?)
+    {
+        return Ok(None);
+    }
+    if !staged.declared.is_empty() {
+        let (declared, before) = (&staged.declared, open.last_committed_catalog());
+        open.check_declarations(declared, &staged.catalog, staged.changes.base(), &before)?;
+    }
+    if !staged.plug_in_approved {
+        open.ask_plug_in_about_commit(staged)?;
+    }
+    staged.check_rows(overtaken.as_ref())?;
+    drop(overtaken);
+    let kind = match kind {
+        CommitKind::Admission(sink, generation) => {
+            if !open.deliveries.connected_as(sink, generation) {
                 return Ok(None);
             }
             CommitKind::Bookkeeping
-        } else {
-            kind
-        };
-        drop(overtaken);
-        if staged.kind == Staging::Schema {
-            self.stage_retain_start(staged)?;
         }
-        let vectors = self.stage_records_for_changed_rows(staged)?;
+        kind => kind,
+    };
+    if staged.kind == Staging::Schema {
+        open.stage_retain_start(staged)?;
+    }
+    let vectors = open.stage_records_for_changed_rows(staged)?;
+    if purge {
+        open.stage_end_of_purge(staged)?;
+    }
+    let cause = match kind {
+        CommitKind::Reaction { cause } => Some(cause),
+        CommitKind::User => open.deliveries.cause_here(),
+        _ => None,
+    };
+    let mut events = open.stage_events_of_commit(staged, kind, cause)?;
+    let scan = open.stage_deletion_of_old_events_past_retention(staged, &events)?;
+    let StoreCommit { commit, disk } = open.write_to_store(staged, to_store)?;
+    // It is on the disk. A call that is out for a sink that moved counts no more.
+    for sink in &staged.changes.void_sinks {
+        open.sink_calls.make_void(sink);
+    }
+    let before = open.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
+    *locked(&open.old_event_scan) = scan;
+    open.void_calls_of_changed_declarations(staged, &before);
+    events.event.commit = commit;
+    let wake = open.jobs_to_wake(staged, vectors.wake, events.wakes_delivery);
+    Ok(Some(Written {
+        event: events.event,
+        wake,
+        disk,
+    }))
+}
+
+impl SavedUnderLock<'_> {
+    /// Finishes a `PURGE`, wakes the jobs, lets go of the commit lock, and only then tells the
+    /// plug-in and the subscribers and deletes the old events that are left.
+    fn finish_commit(self) -> Result<Option<DiskMeasurement>> {
+        let SavedUnderLock {
+            mut staged,
+            guard,
+            written,
+        } = self;
+        let open = guard.open;
+        let purge = staged.erasing == Erasure::Purge;
         if purge {
-            self.stage_end_of_purge(staged)?;
+            (open.maintenance_signal.purges).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let saved = self.stage_events_of_commit(staged, kind, cause)?;
-        let scan = self.stage_deletion_of_old_events_past_retention(staged, &saved)?;
-        let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
-        for name in &staged.changes.void_sinks {
-            self.sink_calls.make_void(name);
-        }
-        let stored = self.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
-        *locked(&self.old_event_scan) = scan;
-        self.void_calls_of_changed_declarations(staged, &stored);
-        let mut event = saved.event;
-        event.commit = commit;
-        let wake = self.jobs_to_wake(staged, vectors.wake, saved.wakes_delivery);
-        Ok(Some(Written { event, wake, disk }))
-    }
-
-    /// After the plug-in approves the write, checks the table rules for each changed row. If
-    /// the write was rebased, its original snapshot is used to detect concurrent changes.
-    pub(super) fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
-        let (changes, catalog) = (&staged.changes, &staged.catalog);
-        if !staged.declared.is_empty() {
-            let stored = self.last_committed_catalog();
-            self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
-        }
-        if !staged.plug_in_approved {
-            self.ask_plug_in_about_commit(staged)?;
-        }
-        staged.check_rows(overtaken)
-    }
-}
-
-impl Staged {
-    pub(crate) fn check_rows(&self, overtaken: Option<&View>) -> Result<()> {
-        let (changes, catalog, quota) = (&self.changes, &self.catalog, &self.quota);
-        // A write that has come this far is saved or refused, never cancelled.
-        let work = query::Work::engine(query::Stop::Never);
-        let gateway = work.gateway(catalog);
-        stage::check_rows_against_others(changes, gateway, overtaken, quota, |each| {
-            if changes.streaming() {
-                stage::written(changes, catalog, quota, each)
-            } else {
-                changes.rows_changed().try_for_each(each)
-            }
-        })
-    }
-}
-
-impl OpenStore {
-    /// Finishes a commit once it is written to `data`:
-    ///
-    /// 1. A `PURGE` publishes the moment it erased to.
-    /// 2. Maintenance or delivery is woken when there is work for it.
-    /// 3. The commit's own memory and snapshot are given back, or after step 4 with a plug-in.
-    /// 4. The commit lock is let go, and the plug-in and subscribers hear of the commit.
-    /// 5. Old events the first batch left are deleted, each batch under the lock taken anew.
-    fn after_commit(
-        &self,
-        guard: Guard<'_>,
-        mut staged: Staged,
-        written: Option<Written>,
-    ) -> Result<Option<DiskMeasurement>> {
         let Some(Written { event, wake, disk }) = written else {
             return Ok(None);
         };
-        let published = match staged.erasing {
-            Erasure::Purge => self.finish_purge(&guard).map(drop),
-            _ => Ok(()),
+        let purged = match purge {
+            true => open.finish_purge(&guard),
+            false => Ok(()),
         };
         if wake != 0 {
-            self.maintenance_signal.name(wake);
+            open.maintenance_signal.name(wake);
         }
         let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
         // What the disconnected code of a sink holds may run code that needs a lock.
@@ -340,38 +267,30 @@ impl OpenStore {
             .collect();
         // With the commit lock let go, only the plug-in reads the write's snapshot, and counts as
         // a reader.
-        let read = self.plugin.is_some().then_some(staged);
+        let read = open.plugin.is_some().then_some(staged);
         drop(guard);
-        self.announce_commit(read.as_ref(), event);
+        open.announce_commit(read.as_ref(), event);
         drop(read);
         // The write is saved, so a failure here is not its own. The job deletes what is left.
-        let _ = self.delete_for_write(commit, left);
-        published.map(|()| disk)
-    }
-
-    /// Tells the plug-in of a refused commit, and rolls it back.
-    fn refuse_commit(&self, guard: &Guard<'_>, staged: Staged, error: Error) -> Refusal {
-        self.tell_plug_in_commit_failed(&staged, &error);
-        self.roll_back_and_make_room(guard, staged, error)
-    }
-
-    /// Rolls a write back. When the disk was full, deletes the oldest saved events, still under
-    /// the commit lock, so that the next try has room.
-    fn roll_back_and_make_room(&self, guard: &Guard<'_>, staged: Staged, error: Error) -> Refusal {
-        // The write's storage transaction holds the pages that deleting the events would free.
-        let missing_pages =
-            roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
-        let deleted = missing_pages.map(|pages| self.delete_old_events_for_room(guard, pages));
-        Refusal::new(error, deleted)
+        let _ = open.delete_for_write(commit, left);
+        purged.map(|()| disk)
     }
 }
 
-/// What a written commit hands on: its event, for the plug-in and subscribers; whether
-/// maintenance or delivery has work to wake for; and the disk measured around it, when that
-/// was asked for.
+/// Saved work, or work with nothing to save, still holding the commit lock.
+struct SavedUnderLock<'a> {
+    staged: Staged,
+    guard: Guard<'a>,
+    written: Option<Written>,
+}
+
+/// What a saved commit hands on.
 struct Written {
+    /// For the plug-in and the subscribers.
     event: CommitEvent,
+    /// The jobs that have work now.
     wake: u32,
+    /// The disk measured around it, when that was asked for.
     disk: Option<DiskMeasurement>,
 }
 
