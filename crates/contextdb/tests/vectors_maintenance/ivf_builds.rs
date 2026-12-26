@@ -179,14 +179,14 @@ fn a_ivf_keeps_a_code_of_every_slot_and_measures_its_width() {
     assert_eq!(lists_of(&partition), Some(45));
     // 2,000 slots of 24 bytes with keys of 9 are one block. The index is 45 centroids of 16
     // numbers, the record of 45 groups, the block's 2,000 binary codes of 4 bytes behind their
-    // count, and the mean.
+    // count, and the mean: a count of 8 bytes and the sum of each of the 16 numbers in 8.
     assert_eq!(
         support::whole(&partition, "durable_vector_bytes"),
         2000 * 24
     );
     assert_eq!(
         index_bytes(&db),
-        45 * 4 * 16 + (12 + 8 * 46 + 4 * 16) + (4 + 2000 * 4) + 4 * 16
+        45 * 4 * 16 + (12 + 8 * 46 + 4 * 16) + (4 + 2000 * 4) + 8 + 8 * 16
     );
 }
 
@@ -295,12 +295,17 @@ fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
         }
         assert!(ran < 100, "regrouping must drain");
     }
-    // Metadata counts the partition, IVF (with its reach of 16 levels) and mean, and
+    // Metadata counts the partition's record of 113 bytes, the IVF's (12 bytes, 8 for each place
+    // a group begins or the last ends, and its reach of 16 levels) and the mean's (a count and 16
+    // sums of 8 bytes), each under a key of 9, and
     // each of the 1,850 rows left its one slot: 12 bytes under its key of 18. Codes and
     // centroids are block bytes.
     let expected: u64 = support::shown(&db, "SHOW VECTOR_PARTITIONS")
         .iter()
-        .map(|p| 288 + 4 * 16 + 8 * lists_of(p).unwrap() as u64)
+        .map(|p| {
+            let places = lists_of(p).unwrap() as u64 + 1;
+            (9 + 113) + (9 + 12 + 8 * places + 4 * 16) + (9 + 8 + 8 * 16)
+        })
         .sum::<u64>()
         + 1850 * 30;
     assert_eq!(
