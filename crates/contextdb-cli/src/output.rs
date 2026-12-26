@@ -1,5 +1,5 @@
 //! Answers are values; only render chooses JSON or text and the destination stream.
-use crate::shell::fetched;
+use crate::shell::cursor_of_fetch;
 use crate::user_texts::{Notice, Refusal, ShellCommand};
 pub(crate) use contextdb::serde_json::{Map, Value as Json, json};
 use contextdb::{
@@ -397,7 +397,7 @@ fn detail(refusal: &Refusal, typed: Option<&str>) -> Json {
 /// What to run in place of what was typed when its answer is over a limit, and whether that was a
 /// statement and not a FETCH.
 fn remedy_command(typed: &str, option: OpenOption, limit: u64) -> Option<(bool, String)> {
-    match (fetched(typed), option) {
+    match (cursor_of_fetch(typed), option) {
         (Some(cursor), OpenOption::ResultRows) => {
             Some((false, format!("FETCH {limit} FROM {cursor}")))
         }

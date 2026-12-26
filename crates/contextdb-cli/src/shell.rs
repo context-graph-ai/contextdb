@@ -477,7 +477,7 @@ fn read_fetch(rest: &str) -> Result<Option<(Option<String>, String)>, Refusal> {
     })
 }
 /// The cursor that a FETCH reads, written so that it can be typed again.
-pub fn fetched(sql: &str) -> Option<String> {
+pub fn cursor_of_fetch(sql: &str) -> Option<String> {
     let (ShellCommand::Fetch, rest) = command_in(sql)? else {
         return None;
     };
