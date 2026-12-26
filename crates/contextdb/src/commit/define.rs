@@ -13,13 +13,15 @@ use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
 use crate::schema::{self, Precedence, Step};
+use crate::settings::{Declared, DiskLimit};
 use crate::sql::ast::{IfDeclared, NamedDeclaration};
 use crate::sql::{self, DefinitionStatement, Plan};
+use crate::system::locked;
 use crate::types::{Definition, Error, Kind, Result};
 
 /// The statements of the definitions, in the order given, and the memory lease, held under the
 /// quota they were read with, that pays for their text and plans.
-pub(super) struct ReadDefinitions<'t> {
+pub(crate) struct ReadDefinitions<'t> {
     statements: Vec<ReadStatement<'t>>,
     _lease: Lease,
 }
@@ -98,13 +100,34 @@ impl OpenStore {
         })
     }
 
+    /// Tries all of them out, then saves them in one commit. If one is refused, none is saved. If
+    /// the store already has all of them, nothing is written. `disk_limit` is saved first when it
+    /// raises the limit, so that they fit.
+    pub(crate) fn apply_definitions_at_open(
+        &self,
+        definitions: ReadDefinitions<'_>,
+        disk_limit: Option<crate::types::DiskLimit>,
+    ) -> Result<()> {
+        if !self.rehearse(&definitions)? {
+            return Ok(());
+        }
+        if let Some(limit) = disk_limit.map(Declared::from)
+            && crate::settings::disk_ceiling(limit) > *locked(&self.disk)
+        {
+            self.set_and_delete_old_events(DiskLimit, limit, false)?;
+        }
+        // The background worker is not started yet, so room is made without waiting for it.
+        let turn = self.turn()?.delete_old_events_without_waiting()?;
+        self.define(turn, definitions)
+    }
+
     /// Runs the definitions once on work that is thrown away, without the writer's turn and
     /// without writing to the disk. The plug-in hears each statement here, and every refusal a
     /// statement can meet comes here, before the turn is taken, so it deletes no old event to
     /// make room. An index on a table the store holds is compared with the store but not
     /// filled: the commit fills it, writing to the disk. Answers whether anything is to be
     /// declared.
-    pub(super) fn rehearse(&self, definitions: &ReadDefinitions<'_>) -> Result<bool> {
+    fn rehearse(&self, definitions: &ReadDefinitions<'_>) -> Result<bool> {
         let mut staged = self.begin()?;
         let changed = self.stage_definitions(definitions, &mut staged, true)?;
         self.triggers.check_callbacks(&staged.catalog)?;
@@ -119,7 +142,7 @@ impl OpenStore {
     /// Applies the definitions under the writer's `turn`, in one transaction written through to
     /// the disk and committed as a user's commit with the host as its principal. They were
     /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
-    pub(super) fn define(&self, turn: Held<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
+    fn define(&self, turn: Held<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
         let mut stage = turn.stage(true, &Reader::admin())?;
         let result = self.stage_definitions(&definitions, &mut stage.0, false);
         let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;

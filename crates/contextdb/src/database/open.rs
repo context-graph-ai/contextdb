@@ -9,9 +9,13 @@ use std::sync::{Arc, Mutex};
 use super::{Access, Database, DatabaseOpenOptions, Full, Handle, Owner, Requests};
 use crate::commit::OpenStore;
 use crate::maintenance;
+use crate::memory::Quota;
 use crate::query;
 use crate::reader::{defer, listening_here, retiring_here};
-use crate::types::{Error, Result};
+use crate::settings::{Declared, DiskLimit};
+use crate::store::{Create, Store};
+use crate::types::{Ceiling, Error, MemoryLimit, Result, excerpt};
+use crate::user_texts::OpenOption;
 
 /// Why [`Database::close`] closed nothing.
 pub enum CloseError<A = Full> {
@@ -153,15 +157,75 @@ impl Database {
         path: impl AsRef<Path>,
         mut options: DatabaseOpenOptions,
     ) -> Result<Database> {
-        let (channel_dir, given) = (options.channel_dir.take(), options.disk_limit);
-        let (open, pending) = OpenStore::start(path.as_ref(), options, maintenance::verify)?;
-        let failed = |e: Error| e.past_damage(open.store.past_damage(), path.as_ref());
-        let folder = crate::store::canonical(path.as_ref()).map_err(failed)?;
+        let path = path.as_ref();
+        // The options, before a file is touched.
+        crate::settings::sized(options.memory_limit, OpenOption::MemoryLimit)?;
+        let given = std::mem::take(&mut options.definitions);
+        let named_before = |at: usize| given[..at].iter().any(|d| d.name == given[at].name);
+        if let Some(at) = (0..given.len()).find(|at| named_before(*at)) {
+            return Err(Error::DefinitionNamedTwice {
+                name: excerpt(&given[at].name),
+            });
+        }
+        let limit_given = options.disk_limit;
+        if let Some(limit) = limit_given {
+            let unset = [Declared::Default; crate::settings::SETTINGS.len()];
+            crate::settings::check(DiskLimit, limit.into(), &unset)?;
+        }
+        // Memory: refused when it cannot hold the caches and the map of `data`.
+        // With no limit given it is unlimited until the store is open and its own limit is read.
+        let ceiling = match options.memory_limit {
+            MemoryLimit::Bytes(b) => Ceiling::Bytes(b),
+            MemoryLimit::Default | MemoryLimit::Unlimited => Ceiling::Unlimited,
+        };
+        // `Fresh` starts empty, whatever `data` holds now.
+        let file = match options.create {
+            Create::Fresh => 0,
+            _ => crate::store::data_len(path).unwrap_or(0),
+        };
+        let cache = crate::memory::writer_page_cache_bytes(options.memory_limit);
+        let baseline = crate::memory::StartupBaseline::new(
+            crate::memory::statement_plan_cache_bytes(ceiling.bytes()),
+            cache,
+            crate::store::writer_file_index_bytes(file),
+        );
+        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline)?;
+        let quota = Quota::new(ceiling)?;
+        let channel_dir = options.channel_dir.take();
+
+        // The folder and its files.
+        let opened = Store::open_for_writing(path, &quota, &options)?;
+        // From here a refusal also says when a damaged newest commit was dropped.
+        let dropped = opened.0.past_damage();
+        let failed = |e: Error| e.past_damage(dropped, path);
+        // On a refusal `unnamed` is dropped before `open`: the files of a store being made are
+        // removed while the writer's lock is still held.
+        let ready = || -> Result<_> {
+            // What is in them: the limits, the SQL files under them, the schema, the newest commit.
+            let (open, unnamed, read) =
+                OpenStore::load(opened, quota, options, path, &given, maintenance::verify)?;
+            // Taking the commit lock finishes a PURGE that a crash cut short.
+            drop(open.turn()?);
+
+            // What the SQL files say is saved, in one commit.
+            if !given.is_empty() {
+                open.apply_definitions_at_open(read, limit_given)?;
+            }
+            // A crash left free pages to find: the worker does not wait to look for them.
+            if open.store.recovery_state()?.finding.is_some() {
+                open.signal.wake();
+            }
+            Ok((open, unnamed))
+        };
+        let (open, unnamed) = ready().map_err(failed)?;
+
+        // The background worker and the handle.
+        let folder = crate::store::canonical(path).map_err(failed)?;
         let worker = maintenance::BackgroundWorker::start(&open)
             .map_err(|error| Error::StoreIo {
                 operation: "open",
-                path: path.as_ref().into(),
-                reason: crate::types::excerpt(error),
+                path: path.into(),
+                reason: excerpt(error),
             })
             .map_err(failed)?;
         let channel_dir = channel_dir.unwrap_or_else(|| folder.clone());
@@ -179,14 +243,15 @@ impl Database {
             })))),
             reader: query::Reader::admin(),
         });
-        // A raise needed for definitions is already saved. A lower limit can wait for
-        // maintenance now that the worker is running.
-        if let Some(limit) = given
+        // A higher limit the definitions needed is saved already. A lower one can wait for the
+        // worker to make room, now that it runs.
+        if let Some(limit) = limit_given
             && limit != db.disk_limit().map_err(failed)?
         {
             db.set_disk_limit(limit).map_err(failed)?;
         }
-        pending.publish_new_file(&open.store).map_err(failed)?;
+        // The end of the open: other programs find the store, and this thread may read it.
+        unnamed.publish_new_file(&open.store).map_err(failed)?;
         open.store.finish_opening();
         db.opened()?.worker().let_jobs_start();
         Ok(db)
