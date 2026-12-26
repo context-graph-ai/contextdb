@@ -247,8 +247,8 @@ pub(super) fn table_option(part: Pair<'_>, options: &mut TableOptions) -> Result
             });
         }
         Rule::maintain_count => {
-            once(options.kept_counts.is_some(), "MAINTAIN COUNT")?;
-            options.kept_counts = Some(kept_counts(part)?);
+            once(options.maintained_counts.is_some(), "MAINTAIN COUNT")?;
+            options.maintained_counts = Some(kept_counts(part)?);
         }
         Rule::delivery_manifest => {
             once(!options.delivery_manifest.is_empty(), "DELIVERY MANIFEST")?;

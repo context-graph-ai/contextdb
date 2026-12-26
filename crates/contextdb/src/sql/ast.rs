@@ -402,7 +402,7 @@ pub struct TableOptions {
     /// The tables of `DELIVERY MANIFEST OVER ...`.
     pub delivery_manifest: Vec<String>,
     pub edge_discard: Option<EdgeDiscard>,
-    pub kept_counts: Option<KeptCounts>,
+    pub maintained_counts: Option<KeptCounts>,
 }
 
 #[derive(Debug, Clone)]

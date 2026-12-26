@@ -415,7 +415,7 @@ fn altered(
             option(&|create| create.options.conflict = Some(*conflict))
         }
         AlterAction::SetMaintainedCounts(kept) => {
-            option(&|create| create.options.kept_counts.clone_from(kept))
+            option(&|create| create.options.maintained_counts.clone_from(kept))
         }
         AlterAction::SetMaxPartitions {
             column,
@@ -510,9 +510,12 @@ fn again(
     };
     let indexes = indexes.into_iter().zip(bare.index_ids);
     let (prior, mut made): (Vec<_>, Vec<_>) = indexes.partition(|(index, _)| engine(index));
-    create.options.kept_counts.clone_from(&old.meta.kept_counts);
+    create
+        .options
+        .maintained_counts
+        .clone_from(&old.meta.kept_counts);
     edit(&mut create, &mut made);
-    let kept_counts = create.options.kept_counts.take();
+    let kept_counts = create.options.maintained_counts.take();
 
     let mut table = check::new_table(&create, Some(catalog), quota)?;
     table.id = old.id;

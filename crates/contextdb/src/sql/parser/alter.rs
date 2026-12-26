@@ -65,7 +65,7 @@ pub(super) fn alter_table(pair: Pair<'_>) -> Result<AlterTable> {
             } else if let Some(conflict) = options.conflict {
                 AlterAction::SetConflict(conflict)
             } else {
-                AlterAction::SetMaintainedCounts(options.kept_counts)
+                AlterAction::SetMaintainedCounts(options.maintained_counts)
             }
         }
     };
