@@ -633,3 +633,34 @@ fn a_refused_indexed_search_and_show_give_the_same_reason() {
         support::assert_indexed_refused(refused, told, ctx);
     }
 }
+
+#[test]
+fn explain_says_exact_where_no_index_chooses_among_the_vectors() {
+    let (_, db) = support::built("explain-exact", 16, "INDEXING_THRESHOLD 1000", 0);
+    let expect = |route: &str, lists: &str, modes: &[&str]| {
+        for mode in modes {
+            let explained = db.explain(&searched(None, mode)).expect("explain");
+            assert_lines(
+                &explained,
+                &[&format!("route: {route}"), &format!("lists: {lists}")],
+            );
+        }
+    };
+    let every = ["INDEXED", "AUTO", "EXACT"];
+    support::load_docs(&db, 1..=10, "a", |n| support::gathered(n, 16));
+    // With no index a search compares every vector, whatever mode was asked for.
+    expect("exact", "none", &every);
+    // Two vectors make one group: every vector is still compared.
+    support::run(&db, "DELETE FROM docs WHERE id > 2");
+    support::run(
+        &db,
+        "ALTER TABLE docs ALTER COLUMN v SET INDEXING_THRESHOLD 1",
+    );
+    support::index_all(&db);
+    expect("exact", "1", &every);
+    // 100 vectors make ten groups, of which a search reads the nearest.
+    support::load_docs(&db, 11..=108, "a", |n| support::gathered(n, 16));
+    support::index_all(&db);
+    expect("indexed", "10", &["INDEXED", "AUTO"]);
+    expect("exact", "10", &["EXACT"]);
+}
