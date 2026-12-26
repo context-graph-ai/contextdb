@@ -14,9 +14,9 @@ pub(crate) use cursor_rows::CursorRows;
 mod expression;
 mod filter;
 mod graph;
-mod inspect;
 mod rows_for_write;
-pub(crate) use inspect::Push;
+mod show;
+pub(crate) use show::Push;
 mod join;
 mod rank;
 mod select;
@@ -40,11 +40,11 @@ use std::path::Path;
 use std::time::Duration;
 
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
-pub(crate) use inspect::{MEMORY_FIELDS, check_function, disk_row, explain};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible};
 pub(crate) use rows_for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
+pub(crate) use show::{MEMORY_FIELDS, check_function, disk_row, explain};
 pub(crate) use subquery::tables_read;
 pub(crate) use table::equal;
 pub(crate) use table::{Place, index_place, resumed};
@@ -545,7 +545,7 @@ pub(crate) fn run(
         statements.reset();
         return Ok(QueryResult::affected(0));
     }
-    if let Some(shown) = inspect::show(
+    if let Some(shown) = show::show(
         plan,
         gateway,
         read,
@@ -556,7 +556,7 @@ pub(crate) fn run(
         return Ok(shown);
     }
     if let Plan::Explain(plan) = plan {
-        let lines = inspect::explain(plan, params, gateway, read, quota, (now, parse_bytes))?;
+        let lines = show::explain(plan, params, gateway, read, quota, (now, parse_bytes))?;
         let mut held = quota.lease(0, "materialize_answer")?;
         let mut rows = Vec::new();
         for line in lines.lines() {

@@ -46,7 +46,7 @@ impl CursorRows {
             })
             .sum::<u64>();
         let whole = if matches!(&plan, Plan::ShowSetting(at) if at.start == MemoryLimit as usize) {
-            inspect::show(
+            show::show(
                 &plan,
                 work.gateway(&catalog),
                 &view,
@@ -102,7 +102,7 @@ impl CursorRows {
         let full = bytes.min(work.breaker.limits.result_bytes.unwrap_or(u64::MAX));
         let gateway = work.gateway(&self.catalog);
         if self.whole.is_none() && self.events.is_none() && !matches!(self.plan, Plan::Select(_)) {
-            self.whole = inspect::show(
+            self.whole = show::show(
                 &self.plan,
                 gateway,
                 &self.view,
