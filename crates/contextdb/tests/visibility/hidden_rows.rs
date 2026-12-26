@@ -420,6 +420,33 @@ fn an_update_or_a_delete_changes_no_row_the_handle_may_not_see() {
     }
 }
 
+/// Context 2 holds the edge A->B, and a handle of Context 1 inserts B->A.
+#[test]
+fn a_cycle_closed_through_an_edge_the_handle_may_not_see_is_refused() {
+    let db = support::open(&support::folder("cycle-through-a-hidden-edge"));
+    support::run(
+        &db,
+        "CREATE TABLE edges (id INTEGER PRIMARY KEY, c UUID CONTEXT_ID, source_id UUID NOT NULL, \
+         target_id UUID NOT NULL, edge_type TEXT NOT NULL) DAG('DEPENDS_ON')",
+    );
+    let [a, b] = [0xa, 0xb].map(|node| Value::Uuid(Uuid::from_u128(node)));
+    let insert = "INSERT INTO edges VALUES ($id, $c, $from, $to, 'DEPENDS_ON')";
+    let edge = |id: i64, of, from: &Value, to: &Value| params! { "id" => id, "c" => context(of), "from" => from.clone(), "to" => to.clone() };
+    db.execute(insert, &edge(1, 2, &a, &b)).unwrap();
+
+    let handle = in_contexts(&db, &[1]);
+    let answer = handle.execute(insert, &edge(2, 1, &b, &a));
+    assert!(
+        matches!(&answer, Err(Error::CycleDetected { table, edge_type }) if table == "edges" && edge_type == "DEPENDS_ON"),
+        "a DAG never closes a cycle, whoever may see its edges: {answer:?}"
+    );
+    assert_eq!(
+        support::rows(&db, "SELECT id FROM edges"),
+        [[Value::Int64(1)]],
+        "the refused edge is not stored"
+    );
+}
+
 #[test]
 fn a_row_guard_answers_false_for_a_row_the_handle_may_not_see() {
     for gate in Gate::ALL {
