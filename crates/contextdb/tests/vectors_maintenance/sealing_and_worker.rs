@@ -786,37 +786,46 @@ fn a_writer_at_the_disk_limit_behind_a_reader_is_refused_while_the_jobs_fail() {
     support::close(db);
 }
 
-#[test]
-fn the_poll_interval_alone_runs_a_failed_job_again_and_clears_its_failure() {
-    // Each look reads both clocks. Announce just the worker's elapsed reading.
-    struct Poll {
-        clock: support::At,
-        test: std::thread::ThreadId,
-        worker: std::sync::OnceLock<std::thread::ThreadId>,
-        looked: mpsc::Sender<u64>,
+/// A clock at the second the test sets, which announces each look the worker takes for jobs, with
+/// the second of that look.
+struct Poll {
+    clock: support::At,
+    test: std::thread::ThreadId,
+    worker: std::sync::OnceLock<std::thread::ThreadId>,
+    looked: mpsc::Sender<u64>,
+}
+impl contextdb::Clock for Poll {
+    fn now(&self) -> std::time::SystemTime {
+        self.clock.now()
     }
-    impl contextdb::Clock for Poll {
-        fn now(&self) -> std::time::SystemTime {
-            self.clock.now()
-        }
 
-        fn monotonic(&self) -> std::time::Duration {
-            let elapsed = self.clock.monotonic();
-            let asks = std::thread::current().id();
-            if asks != self.test && asks == *self.worker.get_or_init(|| asks) {
-                self.looked.send(elapsed.as_secs()).ok();
-            }
-            elapsed
+    // Each look reads both clocks. Announce just the worker's elapsed reading.
+    fn monotonic(&self) -> std::time::Duration {
+        let elapsed = self.clock.monotonic();
+        let asks = std::thread::current().id();
+        if asks != self.test && asks == *self.worker.get_or_init(|| asks) {
+            self.looked.send(elapsed.as_secs()).ok();
         }
+        elapsed
     }
-    let now = Arc::new(AtomicU64::new(1_700_000_000));
+}
+
+/// Options whose clock reads the second held in `now`, and the seconds of the worker's looks.
+fn announced_looks(now: &Arc<AtomicU64>) -> (DatabaseOpenOptions, mpsc::Receiver<u64>) {
     let (looked, looks) = mpsc::channel();
-    let mut options = support::clock_options(Arc::new(Poll {
+    let options = support::clock_options(Arc::new(Poll {
         clock: support::At(now.clone()),
         test: std::thread::current().id(),
         worker: std::sync::OnceLock::new(),
         looked,
     }));
+    (options, looks)
+}
+
+#[test]
+fn the_poll_interval_alone_runs_a_failed_job_again_and_clears_its_failure() {
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let (mut options, looks) = announced_looks(&now);
     let broken = failing_job_commits(&mut options);
     let folder = support::folder("worker-retry-interval");
     let db = Database::open_with_options(&folder, options).unwrap();
