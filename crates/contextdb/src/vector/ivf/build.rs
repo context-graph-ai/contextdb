@@ -71,325 +71,6 @@ pub(in crate::vector) enum Phase {
     Sweep { block: u32 },
 }
 
-/// How far the build of a partition's next IVF has come.
-#[derive(Debug, Clone, PartialEq)]
-pub(in crate::vector) struct Build {
-    /// The number the new IVF's records are kept under.
-    pub number: u32,
-    /// How many steps of this build have been staged. A step that was worked out for another
-    /// count is not staged.
-    pub steps: u64,
-    /// The IVF the build reads, the one in force when it began; `None` when there was
-    /// none.
-    pub from: Option<Grouped>,
-    /// The tail blocks the build reads: from this number up to, not including, the next.
-    pub tail: (u32, u32),
-    /// How many slots those blocks held when the build began.
-    pub slots: u64,
-    /// The partition's `sealed` when the build began: the tail slots it reads are the last
-    /// before that count.
-    pub upto: u64,
-    /// Whether any of them had been left behind by its row, so that every slot's key is
-    /// looked up among the partition's `Left` records. No row is read.
-    pub stale: bool,
-    /// Kept centroids, live outside assignments, and the packed members' sum.
-    pub reusing: bool,
-    pub outside: u64,
-    pub sum: Vec<f64>,
-    /// How many groups the new IVF has: one in a column that is not at its size, and
-    /// then the build finds no centroid, writes no binary code and asks no question.
-    pub groups: u32,
-    pub phase: Phase,
-    /// How many slots each group has been given so far, by group.
-    pub counts: Vec<u32>,
-    /// Where each group packed so far begins in the new blocks, and where the next begins.
-    pub starts: Vec<Place>,
-    /// The ten slots nearest each question asked so far, in the order asked: what measuring
-    /// the gap found and measuring the width reads. Empty until the first question.
-    pub tens: Vec<Place>,
-    /// For each likeness level, the most groups any question asked so far needed (`Ivf::reach`):
-    /// what measuring the gap finds and the switch writes. Zero until then.
-    pub reach: [u32; LEVELS],
-    /// The bytes the step that was last refused for memory needed; zero when the last step
-    /// was staged.
-    pub needing: u64,
-}
-
-impl Build {
-    /// The record of the build, every number low byte first. Eight numbers of eight bytes:
-    /// `steps`, `needing`, `slots`, `upto`, the `slots` and `upto` of `from`, outside assignments
-    /// and sum length. Flags (1: stale; 2: has `from`; 4: kept centroids) and one phase byte,
-    /// counted from zero in the order of [`Phase`]. Then numbers of four bytes: `number`, the
-    /// two of `tail`, `groups`, the `number`, `blocks` and `groups` of `from`, nineteen for the
-    /// fields of the phase in their order, `reach`, the count of `starts`, `counts`, and the two
-    /// numbers of every place of `starts` and `tens`, then the f64 sum. Unfilled fields are zero.
-    pub(in crate::vector) fn encode(&self) -> Vec<u8> {
-        let from = self.from.map(|from| {
-            let short = [from.number, from.blocks, from.groups];
-            ([from.slots, from.upto], short)
-        });
-        let (long, short) = from.unwrap_or_default();
-        let (phase, fields) = match self.phase {
-            Phase::Train { round } => (0, vec![round]),
-            Phase::Assign { next } => (1, vec![next]),
-            Phase::Pack { group } => (2, vec![group]),
-            Phase::Measure { done, most } => (3, vec![done, most]),
-            Phase::Width {
-                gap,
-                probes,
-                done,
-                asked,
-                kept,
-            } => (4, [&[gap, probes, done, asked], &kept[..]].concat()),
-            Phase::Switch { gap, probes, width } => (5, vec![gap, probes, width.into()]),
-            Phase::Sweep { block } => (6, vec![block]),
-        };
-        let mut carried = [0; 19];
-        carried[..fields.len()].copy_from_slice(&fields);
-        let flags = u8::from(self.stale)
-            | (u8::from(self.from.is_some()) << 1)
-            | (u8::from(self.reusing) << 2);
-        let places = self.starts.iter().chain(&self.tens);
-        let places = places.flat_map(|place| [place.block, place.slot]);
-        let head = [self.number, self.tail.0, self.tail.1, self.groups];
-        let short = head.into_iter().chain(short).chain(carried);
-        let short = short.chain(self.reach).chain([self.starts.len() as u32]);
-        let short = short.chain(self.counts.iter().copied()).chain(places);
-        let mut record = Vec::new();
-        let first = [self.steps, self.needing, self.slots, self.upto];
-        let rest = [self.outside, self.sum.len() as u64];
-        let long = first.into_iter().chain(long).chain(rest);
-        record.extend(long.flat_map(u64::to_le_bytes));
-        record.extend([flags, phase]);
-        record.extend(short.flat_map(u32::to_le_bytes));
-        record.extend(self.sum.iter().flat_map(|n| n.to_le_bytes()));
-        record
-    }
-
-    /// Reads the build's lists and verifies that its checkpoint can resume its phase.
-    /// Group boundaries start at the first slot and advance in order. The phase determines
-    /// how many boundaries and sampled answers must already be present.
-    fn decode(record: &[u8], dimension: usize) -> Option<Build> {
-        let (head, lists) = record.split_at_checked(HEAD)?;
-        let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| head[8 * at + byte]));
-        let size = usize::try_from(long(7)).ok()?;
-        if ![0, dimension].contains(&size) {
-            return None;
-        }
-        let size = size.checked_mul(8)?;
-        let (lists, sum) = lists.split_at_checked(lists.len().checked_sub(size)?)?;
-        let sum: Vec<f64> = sum
-            .chunks_exact(8)
-            .map(|n| f64::from_le_bytes(std::array::from_fn(|at| n[at])))
-            .collect();
-        let (lists, []) = lists.as_chunks::<4>() else {
-            return None;
-        };
-        let short =
-            |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| head[66 + 4 * at + byte]));
-        let listed = |at: usize| u32::from_le_bytes(lists[at]);
-        let (flags, groups, begun) = (head[64], short(3) as usize, short(26 + LEVELS) as usize);
-        if flags > 7
-            || !(1..=usize::from(u16::MAX)).contains(&groups)
-            || begun > groups + 1
-            || !(groups + 2 * begun..=groups + 2 * (begun + 10 * MEASURED as usize))
-                .contains(&lists.len())
-            || !(lists.len() - groups).is_multiple_of(2)
-        {
-            return None;
-        }
-        let phase = match head[65] {
-            0 => Phase::Train { round: short(7) },
-            1 => Phase::Assign { next: short(7) },
-            2 => Phase::Pack { group: short(7) },
-            3 => Phase::Measure {
-                done: short(7),
-                most: short(8),
-            },
-            4 => Phase::Width {
-                gap: short(7),
-                probes: short(8),
-                done: short(9),
-                asked: short(10),
-                kept: std::array::from_fn(|at| short(11 + at)),
-            },
-            5 => Phase::Switch {
-                gap: short(7),
-                probes: short(8),
-                width: u8::try_from(short(9)).ok()?,
-            },
-            6 => Phase::Sweep { block: short(7) },
-            _ => return None,
-        };
-        let mut places = (groups..lists.len()).step_by(2).map(|at| Place {
-            block: listed(at),
-            slot: listed(at + 1),
-        });
-        let build = Build {
-            number: short(0),
-            steps: long(0),
-            from: (flags & 2 != 0).then(|| Grouped {
-                number: short(4),
-                blocks: short(5),
-                groups: short(6),
-                slots: long(4),
-                upto: long(5),
-            }),
-            tail: (short(1), short(2)),
-            slots: long(2),
-            upto: long(3),
-            stale: flags & 1 != 0,
-            reusing: flags & 4 != 0,
-            outside: long(6),
-            sum,
-            groups: short(3),
-            phase,
-            counts: (0..groups).map(listed).collect(),
-            starts: places.by_ref().take(begun).collect(),
-            tens: places.collect(),
-            reach: std::array::from_fn(|at| short(26 + at)),
-            needing: long(1),
-        };
-        let (inside, grouped) = build.from.map_or((0, 0), |from| (from.blocks, from.slots));
-        let tail_blocks = build.tail.1.checked_sub(build.tail.0)?;
-        let blocks = tail_blocks.checked_add(inside)?;
-        let tail = build.slots.checked_sub(grouped)?;
-        let packed: u64 = build.counts.iter().map(|&count| u64::from(count)).sum();
-        let each = packed.min(10) as usize;
-        let questions = build.tens.len().checked_div(each).unwrap_or(0);
-        let whole = build.tens.len() == each * questions && questions <= MEASURED as usize;
-        let ended = begun == groups + 1;
-        let measuring = ended && groups > 1 && packed >= 2;
-        let agrees = match phase {
-            Phase::Train { round } => round < ROUNDS && begun == 0 && questions == 0,
-            Phase::Assign { next } => next < blocks && begun == 0 && questions == 0,
-            Phase::Pack { group } => (group as usize) < groups && begun == group as usize + 1,
-            Phase::Measure { done, .. } => measuring && done as usize == questions,
-            Phase::Width {
-                done, asked, kept, ..
-            } => {
-                measuring
-                    && questions as u64 == packed.min(u64::from(MEASURED))
-                    && done as usize <= questions
-                    && asked as usize == each * done as usize
-                    && kept.iter().all(|kept| *kept <= asked)
-            }
-            Phase::Switch { .. } => ended,
-            Phase::Sweep { .. } => ended && questions == 0,
-        };
-        let end = build.starts.last().copied().unwrap_or_default();
-        let placed = build.starts.is_sorted()
-            && build.starts.first().is_none_or(|p| *p == Place::default())
-            && build.starts.iter().all(Place::fits)
-            && u64::from(end.blocks()) <= packed;
-        let sweeping = matches!(phase, Phase::Sweep { .. });
-        // A sweep no longer reads the source. Departures can leave fewer packed slots than groups.
-        let source = sweeping
-            || (groups as u64 <= build.slots
-                && build.outside <= tail
-                && tail <= build.upto
-                && tail <= u64::from(tail_blocks) * MAX_SLOTS
-                && (!build.reusing
-                    || build
-                        .from
-                        .is_some_and(|g| g.groups == build.groups && g.groups > 1)));
-        (agrees
-            && whole
-            && placed
-            && source
-            && packed <= build.slots
-            && (!measuring || end != Place::default())
-            && build.from.is_none_or(|g| g.fits() && g.upto <= build.upto)
-            && build.steps < u64::MAX
-            && build.upto <= u64::from(u32::MAX) * MAX_SLOTS
-            && ivf::reach_holds(&build.reach, build.groups)
-            && build.sum.iter().all(|n| n.is_finite()))
-        .then_some(build)
-    }
-
-    /// The build of the partition of this number, `None` when it has none. A record that
-    /// disagrees with itself is damage.
-    pub(in crate::vector) fn read(
-        read: &dyn Read,
-        id: VectorId,
-        at: u32,
-        n: usize,
-        held: &mut Lease,
-    ) -> Result<Option<Build>> {
-        let found = kept(read, VectorRecord::Build(id, at), |v| -> Result<_> {
-            held.grow(v.len() as u64)?;
-            Ok(Build::decode(v, n))
-        })?
-        .transpose()?;
-        let damage = Damage::Build;
-        found
-            .map(|b| b.ok_or_else(|| read.damaged(damage)))
-            .transpose()
-    }
-
-    /// Every record the build has written so far, for the commit that removes them: its own
-    /// record, the groups it gave, its centroids and the blocks it packed with their binary codes.
-    /// Once its IVF is in force those are the IVF's and it has its record alone.
-    pub(in crate::vector) fn written(
-        &self,
-        vector: VectorId,
-        partition: u32,
-        dimension: usize,
-    ) -> impl Iterator<Item = VectorRecord<'static>> + use<> {
-        let number = self.number;
-        let many = u32::from(self.groups > 1);
-        let centroids = self.groups.div_ceil(centroids_per_record(dimension) as u32);
-        let packed = self.starts.last().map_or(0, |end| end.blocks());
-        let (given, centroids, packed) = match self.phase {
-            Phase::Sweep { .. } => (0, 0, 0),
-            Phase::Train { round } => (0, centroids * u32::from(round > 0), packed),
-            Phase::Assign { next } => (next, centroids * many, packed),
-            _ => (self.blocks(), centroids * many, packed),
-        };
-        let sweeping = matches!(self.phase, Phase::Sweep { .. });
-        let mean = many > 0 && self.starts.len() > self.groups as usize && !sweeping;
-        std::iter::once(VectorRecord::Build(vector, partition))
-            .chain(mean.then_some(VectorRecord::Mean(vector, number)))
-            .chain((0..given).map(move |place| VectorRecord::Assigned(vector, number, place)))
-            .chain((0..centroids).map(move |place| VectorRecord::Centroids(vector, number, place)))
-            .chain((0..packed).map(move |block| VectorRecord::Block(vector, number, block)))
-            .chain((0..packed * many).map(move |block| VectorRecord::Binary(vector, number, block)))
-    }
-
-    /// How many slots the build has still to pack: every slot it reads until each has its
-    /// group, then those of the groups it has not written.
-    pub(in crate::vector) fn unpacked(&self) -> u64 {
-        let counts = match self.phase {
-            Phase::Train { .. } | Phase::Assign { .. } => return self.slots,
-            Phase::Pack { group } => &self.counts[group as usize..],
-            _ => &[],
-        };
-        counts.iter().map(|count| u64::from(*count)).sum()
-    }
-
-    /// How many blocks the build reads: those of `from`, then its tail blocks.
-    pub(in crate::vector) fn blocks(&self) -> u32 {
-        self.from.map_or(0, |from| from.blocks) + (self.tail.1 - self.tail.0)
-    }
-
-    /// The block the build reads at this place, counted from zero: `from`'s blocks in order,
-    /// then the tail blocks of the partition.
-    pub(in crate::vector) fn block(
-        &self,
-        vector: VectorId,
-        partition: u32,
-        place: u32,
-    ) -> VectorRecord<'static> {
-        match self.from {
-            Some(from) if place < from.blocks => VectorRecord::Block(vector, from.number, place),
-            from => {
-                let after = place - from.map_or(0, |from| from.blocks);
-                VectorRecord::Block(vector, partition, self.tail.0 + after)
-            }
-        }
-    }
-}
-
 /// One partition with work for a build: one that is due, or one under way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Work {
@@ -1171,4 +852,323 @@ fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
         moved(ground, step, build);
     }
     Ok(())
+}
+
+/// How far the build of a partition's next IVF has come.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::vector) struct Build {
+    /// The number the new IVF's records are kept under.
+    pub number: u32,
+    /// How many steps of this build have been staged. A step that was worked out for another
+    /// count is not staged.
+    pub steps: u64,
+    /// The IVF the build reads, the one in force when it began; `None` when there was
+    /// none.
+    pub from: Option<Grouped>,
+    /// The tail blocks the build reads: from this number up to, not including, the next.
+    pub tail: (u32, u32),
+    /// How many slots those blocks held when the build began.
+    pub slots: u64,
+    /// The partition's `sealed` when the build began: the tail slots it reads are the last
+    /// before that count.
+    pub upto: u64,
+    /// Whether any of them had been left behind by its row, so that every slot's key is
+    /// looked up among the partition's `Left` records. No row is read.
+    pub stale: bool,
+    /// Kept centroids, live outside assignments, and the packed members' sum.
+    pub reusing: bool,
+    pub outside: u64,
+    pub sum: Vec<f64>,
+    /// How many groups the new IVF has: one in a column that is not at its size, and
+    /// then the build finds no centroid, writes no binary code and asks no question.
+    pub groups: u32,
+    pub phase: Phase,
+    /// How many slots each group has been given so far, by group.
+    pub counts: Vec<u32>,
+    /// Where each group packed so far begins in the new blocks, and where the next begins.
+    pub starts: Vec<Place>,
+    /// The ten slots nearest each question asked so far, in the order asked: what measuring
+    /// the gap found and measuring the width reads. Empty until the first question.
+    pub tens: Vec<Place>,
+    /// For each likeness level, the most groups any question asked so far needed (`Ivf::reach`):
+    /// what measuring the gap finds and the switch writes. Zero until then.
+    pub reach: [u32; LEVELS],
+    /// The bytes the step that was last refused for memory needed; zero when the last step
+    /// was staged.
+    pub needing: u64,
+}
+
+impl Build {
+    /// The record of the build, every number low byte first. Eight numbers of eight bytes:
+    /// `steps`, `needing`, `slots`, `upto`, the `slots` and `upto` of `from`, outside assignments
+    /// and sum length. Flags (1: stale; 2: has `from`; 4: kept centroids) and one phase byte,
+    /// counted from zero in the order of [`Phase`]. Then numbers of four bytes: `number`, the
+    /// two of `tail`, `groups`, the `number`, `blocks` and `groups` of `from`, nineteen for the
+    /// fields of the phase in their order, `reach`, the count of `starts`, `counts`, and the two
+    /// numbers of every place of `starts` and `tens`, then the f64 sum. Unfilled fields are zero.
+    pub(in crate::vector) fn encode(&self) -> Vec<u8> {
+        let from = self.from.map(|from| {
+            let short = [from.number, from.blocks, from.groups];
+            ([from.slots, from.upto], short)
+        });
+        let (long, short) = from.unwrap_or_default();
+        let (phase, fields) = match self.phase {
+            Phase::Train { round } => (0, vec![round]),
+            Phase::Assign { next } => (1, vec![next]),
+            Phase::Pack { group } => (2, vec![group]),
+            Phase::Measure { done, most } => (3, vec![done, most]),
+            Phase::Width {
+                gap,
+                probes,
+                done,
+                asked,
+                kept,
+            } => (4, [&[gap, probes, done, asked], &kept[..]].concat()),
+            Phase::Switch { gap, probes, width } => (5, vec![gap, probes, width.into()]),
+            Phase::Sweep { block } => (6, vec![block]),
+        };
+        let mut carried = [0; 19];
+        carried[..fields.len()].copy_from_slice(&fields);
+        let flags = u8::from(self.stale)
+            | (u8::from(self.from.is_some()) << 1)
+            | (u8::from(self.reusing) << 2);
+        let places = self.starts.iter().chain(&self.tens);
+        let places = places.flat_map(|place| [place.block, place.slot]);
+        let head = [self.number, self.tail.0, self.tail.1, self.groups];
+        let short = head.into_iter().chain(short).chain(carried);
+        let short = short.chain(self.reach).chain([self.starts.len() as u32]);
+        let short = short.chain(self.counts.iter().copied()).chain(places);
+        let mut record = Vec::new();
+        let first = [self.steps, self.needing, self.slots, self.upto];
+        let rest = [self.outside, self.sum.len() as u64];
+        let long = first.into_iter().chain(long).chain(rest);
+        record.extend(long.flat_map(u64::to_le_bytes));
+        record.extend([flags, phase]);
+        record.extend(short.flat_map(u32::to_le_bytes));
+        record.extend(self.sum.iter().flat_map(|n| n.to_le_bytes()));
+        record
+    }
+
+    /// Reads the build's lists and verifies that its checkpoint can resume its phase.
+    /// Group boundaries start at the first slot and advance in order. The phase determines
+    /// how many boundaries and sampled answers must already be present.
+    fn decode(record: &[u8], dimension: usize) -> Option<Build> {
+        let (head, lists) = record.split_at_checked(HEAD)?;
+        let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| head[8 * at + byte]));
+        let size = usize::try_from(long(7)).ok()?;
+        if ![0, dimension].contains(&size) {
+            return None;
+        }
+        let size = size.checked_mul(8)?;
+        let (lists, sum) = lists.split_at_checked(lists.len().checked_sub(size)?)?;
+        let sum: Vec<f64> = sum
+            .chunks_exact(8)
+            .map(|n| f64::from_le_bytes(std::array::from_fn(|at| n[at])))
+            .collect();
+        let (lists, []) = lists.as_chunks::<4>() else {
+            return None;
+        };
+        let short =
+            |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| head[66 + 4 * at + byte]));
+        let listed = |at: usize| u32::from_le_bytes(lists[at]);
+        let (flags, groups, begun) = (head[64], short(3) as usize, short(26 + LEVELS) as usize);
+        if flags > 7
+            || !(1..=usize::from(u16::MAX)).contains(&groups)
+            || begun > groups + 1
+            || !(groups + 2 * begun..=groups + 2 * (begun + 10 * MEASURED as usize))
+                .contains(&lists.len())
+            || !(lists.len() - groups).is_multiple_of(2)
+        {
+            return None;
+        }
+        let phase = match head[65] {
+            0 => Phase::Train { round: short(7) },
+            1 => Phase::Assign { next: short(7) },
+            2 => Phase::Pack { group: short(7) },
+            3 => Phase::Measure {
+                done: short(7),
+                most: short(8),
+            },
+            4 => Phase::Width {
+                gap: short(7),
+                probes: short(8),
+                done: short(9),
+                asked: short(10),
+                kept: std::array::from_fn(|at| short(11 + at)),
+            },
+            5 => Phase::Switch {
+                gap: short(7),
+                probes: short(8),
+                width: u8::try_from(short(9)).ok()?,
+            },
+            6 => Phase::Sweep { block: short(7) },
+            _ => return None,
+        };
+        let mut places = (groups..lists.len()).step_by(2).map(|at| Place {
+            block: listed(at),
+            slot: listed(at + 1),
+        });
+        let build = Build {
+            number: short(0),
+            steps: long(0),
+            from: (flags & 2 != 0).then(|| Grouped {
+                number: short(4),
+                blocks: short(5),
+                groups: short(6),
+                slots: long(4),
+                upto: long(5),
+            }),
+            tail: (short(1), short(2)),
+            slots: long(2),
+            upto: long(3),
+            stale: flags & 1 != 0,
+            reusing: flags & 4 != 0,
+            outside: long(6),
+            sum,
+            groups: short(3),
+            phase,
+            counts: (0..groups).map(listed).collect(),
+            starts: places.by_ref().take(begun).collect(),
+            tens: places.collect(),
+            reach: std::array::from_fn(|at| short(26 + at)),
+            needing: long(1),
+        };
+        let (inside, grouped) = build.from.map_or((0, 0), |from| (from.blocks, from.slots));
+        let tail_blocks = build.tail.1.checked_sub(build.tail.0)?;
+        let blocks = tail_blocks.checked_add(inside)?;
+        let tail = build.slots.checked_sub(grouped)?;
+        let packed: u64 = build.counts.iter().map(|&count| u64::from(count)).sum();
+        let each = packed.min(10) as usize;
+        let questions = build.tens.len().checked_div(each).unwrap_or(0);
+        let whole = build.tens.len() == each * questions && questions <= MEASURED as usize;
+        let ended = begun == groups + 1;
+        let measuring = ended && groups > 1 && packed >= 2;
+        let agrees = match phase {
+            Phase::Train { round } => round < ROUNDS && begun == 0 && questions == 0,
+            Phase::Assign { next } => next < blocks && begun == 0 && questions == 0,
+            Phase::Pack { group } => (group as usize) < groups && begun == group as usize + 1,
+            Phase::Measure { done, .. } => measuring && done as usize == questions,
+            Phase::Width {
+                done, asked, kept, ..
+            } => {
+                measuring
+                    && questions as u64 == packed.min(u64::from(MEASURED))
+                    && done as usize <= questions
+                    && asked as usize == each * done as usize
+                    && kept.iter().all(|kept| *kept <= asked)
+            }
+            Phase::Switch { .. } => ended,
+            Phase::Sweep { .. } => ended && questions == 0,
+        };
+        let end = build.starts.last().copied().unwrap_or_default();
+        let placed = build.starts.is_sorted()
+            && build.starts.first().is_none_or(|p| *p == Place::default())
+            && build.starts.iter().all(Place::fits)
+            && u64::from(end.blocks()) <= packed;
+        let sweeping = matches!(phase, Phase::Sweep { .. });
+        // A sweep no longer reads the source. Departures can leave fewer packed slots than groups.
+        let source = sweeping
+            || (groups as u64 <= build.slots
+                && build.outside <= tail
+                && tail <= build.upto
+                && tail <= u64::from(tail_blocks) * MAX_SLOTS
+                && (!build.reusing
+                    || build
+                        .from
+                        .is_some_and(|g| g.groups == build.groups && g.groups > 1)));
+        (agrees
+            && whole
+            && placed
+            && source
+            && packed <= build.slots
+            && (!measuring || end != Place::default())
+            && build.from.is_none_or(|g| g.fits() && g.upto <= build.upto)
+            && build.steps < u64::MAX
+            && build.upto <= u64::from(u32::MAX) * MAX_SLOTS
+            && ivf::reach_holds(&build.reach, build.groups)
+            && build.sum.iter().all(|n| n.is_finite()))
+        .then_some(build)
+    }
+
+    /// The build of the partition of this number, `None` when it has none. A record that
+    /// disagrees with itself is damage.
+    pub(in crate::vector) fn read(
+        read: &dyn Read,
+        id: VectorId,
+        at: u32,
+        n: usize,
+        held: &mut Lease,
+    ) -> Result<Option<Build>> {
+        let found = kept(read, VectorRecord::Build(id, at), |v| -> Result<_> {
+            held.grow(v.len() as u64)?;
+            Ok(Build::decode(v, n))
+        })?
+        .transpose()?;
+        let damage = Damage::Build;
+        found
+            .map(|b| b.ok_or_else(|| read.damaged(damage)))
+            .transpose()
+    }
+
+    /// Every record the build has written so far, for the commit that removes them: its own
+    /// record, the groups it gave, its centroids and the blocks it packed with their binary codes.
+    /// Once its IVF is in force those are the IVF's and it has its record alone.
+    pub(in crate::vector) fn written(
+        &self,
+        vector: VectorId,
+        partition: u32,
+        dimension: usize,
+    ) -> impl Iterator<Item = VectorRecord<'static>> + use<> {
+        let number = self.number;
+        let many = u32::from(self.groups > 1);
+        let centroids = self.groups.div_ceil(centroids_per_record(dimension) as u32);
+        let packed = self.starts.last().map_or(0, |end| end.blocks());
+        let (given, centroids, packed) = match self.phase {
+            Phase::Sweep { .. } => (0, 0, 0),
+            Phase::Train { round } => (0, centroids * u32::from(round > 0), packed),
+            Phase::Assign { next } => (next, centroids * many, packed),
+            _ => (self.blocks(), centroids * many, packed),
+        };
+        let sweeping = matches!(self.phase, Phase::Sweep { .. });
+        let mean = many > 0 && self.starts.len() > self.groups as usize && !sweeping;
+        std::iter::once(VectorRecord::Build(vector, partition))
+            .chain(mean.then_some(VectorRecord::Mean(vector, number)))
+            .chain((0..given).map(move |place| VectorRecord::Assigned(vector, number, place)))
+            .chain((0..centroids).map(move |place| VectorRecord::Centroids(vector, number, place)))
+            .chain((0..packed).map(move |block| VectorRecord::Block(vector, number, block)))
+            .chain((0..packed * many).map(move |block| VectorRecord::Binary(vector, number, block)))
+    }
+
+    /// How many slots the build has still to pack: every slot it reads until each has its
+    /// group, then those of the groups it has not written.
+    pub(in crate::vector) fn unpacked(&self) -> u64 {
+        let counts = match self.phase {
+            Phase::Train { .. } | Phase::Assign { .. } => return self.slots,
+            Phase::Pack { group } => &self.counts[group as usize..],
+            _ => &[],
+        };
+        counts.iter().map(|count| u64::from(*count)).sum()
+    }
+
+    /// How many blocks the build reads: those of `from`, then its tail blocks.
+    pub(in crate::vector) fn blocks(&self) -> u32 {
+        self.from.map_or(0, |from| from.blocks) + (self.tail.1 - self.tail.0)
+    }
+
+    /// The block the build reads at this place, counted from zero: `from`'s blocks in order,
+    /// then the tail blocks of the partition.
+    pub(in crate::vector) fn block(
+        &self,
+        vector: VectorId,
+        partition: u32,
+        place: u32,
+    ) -> VectorRecord<'static> {
+        match self.from {
+            Some(from) if place < from.blocks => VectorRecord::Block(vector, from.number, place),
+            from => {
+                let after = place - from.map_or(0, |from| from.blocks);
+                VectorRecord::Block(vector, partition, self.tail.0 + after)
+            }
+        }
+    }
 }
