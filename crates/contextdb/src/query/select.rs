@@ -255,40 +255,15 @@ pub(super) fn prepare_single<'a>(
     // A SELECT's values have one order on disk when every FROM item is a stored table and every
     // listed expression has a single proven storage type.
     let listed_exprs = list.map(|list| list.iter().map(|column| &column.expr));
-    let keyed = |list| on_disk(list, &scope, ctx);
     let joined = select.joins.iter().map(|join| &join.item);
     let stored_item = |item: &FromItem| match item {
         FromItem::Table { name, .. } => subquery::Named::find(given, name).is_none(),
         FromItem::Graph(_) => false,
     };
     let stored_tables = select.from.iter().chain(joined).all(stored_item);
-    let one_type = stored_tables && listed_exprs.clone().is_none_or(keyed);
-    // Inside IN/NOT IN, DISTINCT and ORDER BY are skipped only for a single stored table (or a
-    // constant SELECT with no FROM, at most one row) with no JOIN, GROUP BY, HAVING, or
-    // LIMIT/OFFSET where the WHERE filter, projected column, and sort keys are all infallible and
-    // every emitted value has one proven storage type. In that shape, no row can raise an error
-    // and order/duplicates cannot change any observable answer.
-    let safe_membership_shape = given
-        .ctx
-        .membership
-        .is_some_and(|(at, _)| at == select.at.0)
-        && one_type
-        && select.joins.is_empty()
-        && select.group_by.is_empty()
-        && select.having.is_none()
-        && select
-            .filter
-            .as_ref()
-            .is_none_or(|f| infallible_predicate(f, &scope, ctx))
-        && listed_exprs
-            .clone()
-            .is_none_or(|mut exprs| exprs.all(infallible))
-        && select.order_by.iter().all(|key| infallible(&key.expr))
-        && select.limit.is_none()
-        && select.offset.is_none()
-        && select.limit_name.is_none()
-        && select.offset_name.is_none();
-    let distinct = select.distinct && !safe_membership_shape;
+    let one_type = stored_tables && listed_exprs.is_none_or(|list| on_disk(list, &scope, ctx));
+    let unseen = one_type && safe_membership_shape(select, &scope, ctx);
+    let distinct = select.distinct && !unseen;
     let stored = table.map(|(table, _)| table);
     let groups = Groups::of(select, &scope, stored, ctx, &mut wanted)?;
     let (mut window, mut carried) = (None, None);
@@ -311,15 +286,8 @@ pub(super) fn prepare_single<'a>(
     if list.is_none() && groups.is_none() {
         wanted.fill(true);
     }
-    // A SELECT DISTINCT sorts only by what it lists, as Postgres has it.
-    let listed = list.unwrap_or_default().iter();
-    let listed: Vec<_> = listed.map(|item| spelled(&item.expr, &scope)).collect();
-    let unlisted = |key: &SortKey| match list {
-        Some(_) => !listed.contains(&spelled(&key.expr, &scope)),
-        None => !matches!(key.expr, Expr::Column(_)),
-    };
-    if select.distinct && select.order_by.iter().any(unlisted) {
-        return Err(Error::DistinctOrderByNotSelected);
+    if select.distinct {
+        check_distinct_order(select, &scope)?;
     }
     let columns = subquery::columns(&scope, list, ctx)?;
     if let Some(keys) = keys {
@@ -397,7 +365,7 @@ pub(super) fn prepare_single<'a>(
     // window when there is one, and none for rows that are grouped.
     let order = match groups {
         Some(_) => &[],
-        None if safe_membership_shape => &[],
+        None if unseen => &[],
         None => select.order_by.as_slice(),
     };
     let reached = window.as_ref().map_or(order, Window::keys);
@@ -526,6 +494,40 @@ pub(super) fn prepare_single<'a>(
         false => listed(cut(rows)),
     };
     Ok((columns, rows))
+}
+
+/// Whether `select` is the one inside IN or NOT IN whose DISTINCT and ORDER BY no answer can show:
+/// it reads a single stored table, or none and so at most one row, with no JOIN, GROUP BY, HAVING
+/// or LIMIT/OFFSET, and its WHERE filter, projected column and sort keys are all infallible, so no
+/// row can raise an error. The caller has proven that every value it gives has one storage type.
+fn safe_membership_shape(select: &SelectPlan, scope: &Scope, ctx: &EvalContext) -> bool {
+    let mut listed = list(select).into_iter().flatten();
+    ctx.membership.is_some_and(|(at, _)| at == select.at.0)
+        && select.joins.is_empty()
+        && select.group_by.is_empty()
+        && select.having.is_none()
+        && (select.filter.iter()).all(|filter| infallible_predicate(filter, scope, ctx))
+        && listed.all(|column| infallible(&column.expr))
+        && select.order_by.iter().all(|key| infallible(&key.expr))
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && select.limit_name.is_none()
+        && select.offset_name.is_none()
+}
+
+/// A SELECT DISTINCT sorts only by what it lists, as Postgres has it.
+fn check_distinct_order(select: &SelectPlan, scope: &Scope) -> Result<()> {
+    let list = list(select);
+    let listed = list.unwrap_or_default().iter();
+    let listed: Vec<_> = listed.map(|item| spelled(&item.expr, scope)).collect();
+    let unlisted = |key: &SortKey| match list {
+        Some(_) => !listed.contains(&spelled(&key.expr, scope)),
+        None => !matches!(key.expr, Expr::Column(_)),
+    };
+    match select.order_by.iter().any(unlisted) {
+        true => Err(Error::DistinctOrderByNotSelected),
+        false => Ok(()),
+    }
 }
 
 /// The select list of a SELECT unless it is `*`, which is `None`.
