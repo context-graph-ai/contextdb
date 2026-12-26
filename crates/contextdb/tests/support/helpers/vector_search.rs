@@ -448,17 +448,27 @@ pub fn assert_indexed_refused(
     }
 }
 
-/// Closed stores of 599 vectors of 512 numbers in two blocks, each in another phase of
-/// building its first index, whose build's record is gone though the partition names the build.
-/// With the phase, as the record had it. Row 8 is deleted, so the build has a stale slot to leave.
-pub fn builds_without_record(name: &str) -> Vec<(u8, PathBuf)> {
-    let folder = folder(name);
+/// The phases of building an index, by the number that the build's record has for each.
+pub const PHASES: [&str; 7] = [
+    "train",
+    "assign",
+    "write groups",
+    "measure gap",
+    "measure width",
+    "put in force",
+    "remove departed",
+];
+
+/// A closed store of 599 vectors of 512 numbers in two blocks, that was building its first index
+/// and had come to `phase` when the build's record went, though the partition names the build.
+/// Row 8 is deleted, so the build has a stale slot to leave.
+pub fn build_without_record(name: &str, phase: u8) -> PathBuf {
+    let folder = folder(&format!("{name}-{phase}"));
     let db = open(&folder);
     declare_docs(&db, 512, "INDEXING_THRESHOLD 500");
     run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     load_docs(&db, 1..=600, "a", |n| gathered(n, 512));
     run(&db, "DELETE FROM docs WHERE id = 8");
-    let mut stores: Vec<(u8, PathBuf)> = Vec::new();
     for step in 0..60 {
         cycle(&db);
         let copy = folder.join(format!("step-{step}"));
@@ -468,13 +478,10 @@ pub fn builds_without_record(name: &str) -> Vec<(u8, PathBuf)> {
             continue;
         };
         // Seven numbers of 8 bytes and the flags come before the phase in a build's record.
-        let phase = build[7 * 8 + 1];
-        if stores.iter().all(|(met, _)| *met != phase) {
+        if build[7 * 8 + 1] == phase {
             raw::remove_record(&copy, &key);
-            stores.push((phase, copy));
+            return copy;
         }
     }
-    assert_eq!(word(&the_partition(&db), "maintenance_state"), "idle");
-    assert!(stores.len() > 4, "a build is met in most of its phases");
-    stores
+    panic!("no step left the build at {}", PHASES[usize::from(phase)]);
 }

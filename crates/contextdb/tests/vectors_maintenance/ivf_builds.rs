@@ -739,37 +739,58 @@ fn a_build_takes_every_vector_that_waited_when_it_began() {
     db.verify().unwrap();
 }
 
-#[test]
-fn an_index_build_with_its_record_missing_is_damaged_and_made_again() {
-    for (phase, folder) in support::builds_without_record("missing-build-shown") {
-        let what = format!("a build in phase {phase}");
-        let db = support::open(&folder);
-        assert_eq!(
-            state(&db),
-            ("pending".to_owned(), "damaged".to_owned()),
-            "{what}: the partition names a build of which there is no record"
-        );
-        support::maintenance(&db);
-        assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()), "{what}");
-        assert_eq!(lists(&db), Some(24), "{what}: the index is built again");
-        each_found_first(&db, (1..=600).step_by(100), wide);
-        db.verify().expect("no block of the lost build is left");
-    }
+/// One test for each of the phases of building an index, which gives `$check` its number.
+macro_rules! in_phases {
+    ($check:ident: $($name:ident $phase:literal,)*) => {$(
+        #[test]
+        fn $name() { $check($phase); }
+    )*};
+}
+in_phases! {
+    lost_build_is_made_again:
+    a_build_whose_record_is_missing_when_training_is_damaged_and_made_again 0,
+    a_build_whose_record_is_missing_when_assigning_is_damaged_and_made_again 1,
+    a_build_whose_record_is_missing_when_writing_groups_is_damaged_and_made_again 2,
+    a_build_whose_record_is_missing_when_measuring_the_gap_is_damaged_and_made_again 3,
+    a_build_whose_record_is_missing_when_measuring_the_width_is_damaged_and_made_again 4,
+    a_build_whose_record_is_missing_when_put_in_force_is_damaged_and_made_again 5,
+    a_build_whose_record_is_missing_when_removing_departed_rows_is_damaged_and_made_again 6,
+}
+in_phases! {
+    lost_build_is_deleted:
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_training 0,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_assigning 1,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_writing_groups 2,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_measuring_the_gap 3,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_measuring_the_width 4,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_put_in_force 5,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_removing_departed_rows 6,
 }
 
-#[test]
-fn a_delete_of_every_row_removes_what_a_build_with_its_record_missing_wrote() {
-    for (phase, folder) in support::builds_without_record("missing-build-deleted") {
-        let db = support::open(&folder);
-        support::run(&db, "DELETE FROM docs");
-        support::close(db);
-        let left: Vec<_> = support::raw::vector_records(&folder).into_keys().collect();
-        assert!(
-            left.is_empty(),
-            "a partition with no row keeps no record, nor does its build, lost in phase {phase}: \
-             {left:?}"
-        );
-        let db = support::open(&folder);
-        db.verify().expect("an emptied store is sound");
-    }
+fn lost_build_is_made_again(phase: u8) {
+    let db = support::open(&support::build_without_record("missing-build-shown", phase));
+    assert_eq!(
+        state(&db),
+        ("pending".to_owned(), "damaged".to_owned()),
+        "the partition names a build of which there is no record"
+    );
+    support::maintenance(&db);
+    assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()));
+    assert_eq!(lists(&db), Some(24), "the index is built again");
+    each_found_first(&db, (1..=600).step_by(100), wide);
+    db.verify().expect("no block of the lost build is left");
+}
+
+fn lost_build_is_deleted(phase: u8) {
+    let folder = support::build_without_record("missing-build-deleted", phase);
+    let db = support::open(&folder);
+    support::run(&db, "DELETE FROM docs");
+    support::close(db);
+    let left: Vec<_> = support::raw::vector_records(&folder).into_keys().collect();
+    assert!(
+        left.is_empty(),
+        "a partition with no row keeps no record, nor does its lost build: {left:?}"
+    );
+    let db = support::open(&folder);
+    db.verify().expect("an emptied store is sound");
 }
