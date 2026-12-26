@@ -30,7 +30,7 @@ use user_texts::{Flag, Notice, ProgramCommand, Refusal, program_help};
 #[command(name = "contextdb", version)]
 struct Args {
     #[arg(env = "CONTEXTDB_DB_PATH")]
-    path: Option<PathBuf>,
+    store: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
     #[arg(long)]
@@ -73,7 +73,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Purge {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long)]
         table: String,
         #[arg(long, required = true)]
@@ -88,22 +88,22 @@ enum Command {
         command: Inspect,
     },
     Doctor {
-        path: PathBuf,
+        store: PathBuf,
     },
     Reset {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long, required = true)]
         force: bool,
     },
 }
 #[derive(Subcommand)]
 enum Snapshot {
-    Export { path: PathBuf, artifact: PathBuf },
+    Export { store: PathBuf, artifact: PathBuf },
 }
 #[derive(Subcommand)]
 enum Inspect {
     Key {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long)]
         table: String,
         #[arg(long)]
@@ -112,12 +112,12 @@ enum Inspect {
         column: Vec<String>,
     },
     Blob {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long)]
         hash: String,
     },
     SyncApplyState {
-        path: PathBuf,
+        store: PathBuf,
     },
 }
 impl Args {
@@ -179,7 +179,7 @@ fn main() -> ExitCode {
         },
         result: l.result_bytes.unwrap_or(u64::MAX),
     };
-    let path = args.path.as_ref();
+    let path = args.store.as_ref();
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
         return output.usage(&Refusal::NoStoreNamed);
     }

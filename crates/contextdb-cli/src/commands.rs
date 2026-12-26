@@ -41,12 +41,12 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
     };
     let printed = match command {
         Command::Snapshot {
-            command: Snapshot::Export { path, artifact },
-        } => output.status("snapshot", reader(path)?.export_snapshot(artifact)?),
+            command: Snapshot::Export { store, artifact },
+        } => output.status("snapshot", reader(store)?.export_snapshot(artifact)?),
         Command::Inspect {
             command:
                 Inspect::Key {
-                    path,
+                    store,
                     table,
                     key_json,
                     column,
@@ -71,7 +71,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
             let fields = Some(column.join(", "))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "*".into());
-            let session = reader(path)?.into_one_moment()?;
+            let session = reader(store)?.into_one_moment()?;
             let table = typed_table(table, &session.table_names()?)?;
             let rows = session.execute(
                 &format!(
@@ -99,16 +99,16 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
             };
             return Err(Refusal::InspectNotSupported { what });
         }
-        Command::Doctor { path } => {
-            let read = reader(path)?;
+        Command::Doctor { store } => {
+            let read = reader(store)?;
             let answer = output.result(&read.execute("SHOW CONTENT_SIZE", &HashMap::new())?);
             output.notice(&Notice::NothingToCorrect {
-                path: path.clone(),
+                path: store.clone(),
                 format: read.store_format()?,
             });
             answer
         }
-        Command::Purge { path, .. } | Command::Reset { path, .. } => {
+        Command::Purge { store, .. } | Command::Reset { store, .. } => {
             let mut options = DatabaseOpenOptions::default();
             options.memory_limit = args.memory_limit;
             options.disk_limit = args.disk_limit;
@@ -117,13 +117,15 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
             } else {
                 Create::Never
             };
-            let db = open(path, options, false, output)?;
+            let db = open(store, options, false, output)?;
             let answer = if let Command::Purge { table, .. } = command {
                 let table = typed_table(table, &db.table_names()?)?;
                 output
                     .result(&db.execute(&format!("PURGE FROM {}", ident(&table)), &HashMap::new())?)
             } else {
-                output.notice(&Notice::StoreReset { path: path.clone() });
+                output.notice(&Notice::StoreReset {
+                    path: store.clone(),
+                });
                 Ok(())
             };
             db.close().map_err(contextdb::CloseError::into_error)?;
