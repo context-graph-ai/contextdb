@@ -36,7 +36,7 @@ impl Output {
                     if at > 0 {
                         rows.push(',');
                     }
-                    rows.push_str(&format!("{}:{}", json!(column), cell(value)));
+                    rows.push_str(&format!("{}:{}", json!(column), to_json(value)));
                 }
                 rows.push('}');
             }
@@ -81,7 +81,7 @@ impl Output {
     pub fn schema(table: &str, ddl: &str, m: &TableMeta) -> Json {
         let columns = m.columns.iter().map(|c| {
             let default = c.default.as_ref().map(|d| match d {
-                ColumnDefault::Literal(value) => cell(value),
+                ColumnDefault::Literal(value) => to_json(value),
                 _ => json!("NOW()"),
             });
             let (immutable, expires) = (m.immutable_columns.contains(&c.name), m.expires_column.as_ref() == Some(&c.name));
@@ -422,7 +422,7 @@ fn snake_case(name: &str) -> String {
 }
 
 /// One value as JSON.
-fn cell(value: &Value) -> Json {
+fn to_json(value: &Value) -> Json {
     match value {
         Value::Null => Json::Null,
         Value::Bool(value) => json!(value),
