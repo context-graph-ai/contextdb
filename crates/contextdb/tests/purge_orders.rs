@@ -268,3 +268,48 @@ fn a_purge_clears_the_failure_text_in_a_jobs_state_too() {
     assert!(!format!("{:?}", shown(&db, "SHOW MAINTENANCE_JOBS")).contains(words));
     assert!(!report().contains(words), "{}", report());
 }
+
+/// A row erased while an index is being built stands in a block of the partition and in one the
+/// build wrote. When the build's own record is gone the PURGE erases both all the same.
+#[test]
+fn a_purge_erases_the_copies_a_build_with_its_record_missing_wrote() {
+    const GONE: [i64; 4] = [5, 300, 500, 590];
+    let keys = GONE.map(support::records::key_of);
+    let mut twice = 0;
+    for (phase, folder) in builds_without_record("missing-build-purged") {
+        // The numbers of each erased vector, as the blocks of a closed store have them.
+        let copies = |folder: &std::path::Path| -> Vec<Vec<u8>> {
+            let records = raw::vector_records(folder);
+            let blocks = records.iter().filter(|(key, _)| key[0] == 0);
+            let slots = blocks.flat_map(|(_, block)| support::records::slots_of(block, 512));
+            let gone = slots.filter(|(key, _)| keys.iter().any(|gone| gone == key));
+            gone.map(|(_, slot)| slot[8..].to_vec()).collect()
+        };
+        let before = copies(&folder);
+        assert!(before.len() >= GONE.len(), "the search finds them before");
+        twice += usize::from(before.len() == 2 * GONE.len());
+        let db = open(&folder);
+        let purged = run(&db, "PURGE FROM docs WHERE id IN (5, 300, 500, 590)");
+        assert_eq!(purged.rows_affected(), 4);
+        close(db);
+        assert_eq!(
+            copies(&folder).len(),
+            0,
+            "no block keeps a vector of an erased row, whatever a build lost in phase {phase} wrote"
+        );
+        let db = open(&folder);
+        let after = folder.join("after");
+        db.export_snapshot(&after).unwrap();
+        let file = std::fs::read(after.join("data")).unwrap();
+        assert!(
+            before.iter().all(|numbers| !has(&file, numbers)),
+            "phase {phase}: the numbers of an erased vector are nowhere in the file"
+        );
+        db.verify().expect("the PURGE leaves a sound store");
+        close(db);
+    }
+    assert!(
+        twice > 0,
+        "a build had written its own copies when its record went"
+    );
+}
