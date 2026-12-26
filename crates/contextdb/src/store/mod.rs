@@ -1029,14 +1029,6 @@ impl Store {
             for file in told {
                 gone |= alone(file)?.is_some();
             }
-            // Pages that nobody reads any more are free for a write only once a commit gave them
-            // back, and one gives back 16 MiB. Where it finds no room itself, the write is refused.
-            let left = || self.compaction(|t| Ok(t.compaction_space(&mut { 16 })?.2));
-            while gone
-                && left().is_ok_and(|pages| pages > 0)
-                && self.commit_to_reclaim_freed_pages().is_ok()
-                && deadline.is_some_and(|until| clock.now() < until)
-            {}
             Ok(gone)
         };
         ended().map_err(|e| failure::failed(&self.held.folder, "write", e))

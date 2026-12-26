@@ -285,7 +285,9 @@ impl OpenStore {
         let deleted_bytes =
             self.delete_oldest_events(guard, crate::store::events_filling(target), &mut scan)?;
         self.free_pages_target.fetch_max(target, Relaxed);
-        Ok(self.delete_old_events_until_room(guard, scan)?.deleted_any || deleted_bytes > 0)
+        let more = self.delete_old_events_until_room(guard, scan)?.deleted_any;
+        guard.reclaim_freed_pages(target);
+        Ok(more || deleted_bytes > 0)
     }
 
     /// Deletes the oldest eligible events in one commit until they fill `bytes`. The scan reads
@@ -410,18 +412,28 @@ impl Guard<'_> {
     /// Ends the reads that hold disk this work is short of, the first of `READS_GIVE` that has any,
     /// and says whether that gave room. With `wait` it waits for those at work.
     fn end_reads(&self, wait: bool) -> Result<bool> {
-        // A century is as good as no end, and a clock can hold it.
-        let most = (self.open.callback_wait).min(Duration::from_secs(u32::MAX.into()));
-        let until = || system::machine_clock().now() + most;
-        let until = wait.then(|| *self.waits_until.get_or_init(until));
+        let until = wait.then(|| *self.waits_until.get_or_init(|| self.after_callback_wait()));
         for held in READS_GIVE {
             if self.ends_reads && self.open.store.end_reads(held, until)? {
-                // The pages were given back by a commit that a view opened before it does not see.
-                ordered(&self.open.last_committed_state).view = None;
+                self.reclaim_freed_pages(u64::MAX);
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    fn after_callback_wait(&self) -> SystemTime {
+        // A century is as good as no end, and a clock can hold it.
+        let most = (self.open.callback_wait).min(Duration::from_secs(u32::MAX.into()));
+        system::machine_clock().now() + most
+    }
+
+    /// Gives back what came free until this work finds `pages`, for `callback_wait` at most.
+    fn reclaim_freed_pages(&self, pages: u64) {
+        let until = self.after_callback_wait();
+        self.open.store.reclaim_freed_pages(pages, until);
+        // The pages were given back by a commit that a view opened before it does not see.
+        ordered(&self.open.last_committed_state).view = None;
     }
 
     /// Whether `error` refused a write for want of disk and reads gave way for it now. Nothing may
