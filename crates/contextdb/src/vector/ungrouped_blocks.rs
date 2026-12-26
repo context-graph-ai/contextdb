@@ -1,10 +1,10 @@
 //! Sealing: moving the vectors on pending lists into blocks.
 
-use super::build::Work;
 use super::calculation::binary_code::{code_len, codes_of};
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
 use super::calculation::quantized_vector::slot_len;
 use super::ivf;
+use super::ivf::build::Work;
 use super::pack;
 use super::partition::{self, Partition};
 use crate::memory::{Lease, Quota};
@@ -22,7 +22,7 @@ pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Resul
     else {
         return Ok(None);
     };
-    super::build::entries(read, column, None, &mut |tuple, p| {
+    super::ivf::build::entries(read, column, None, &mut |tuple, p| {
         if p.unindexed > 0
             && u64::from(p.unindexed) >= limit
             && due.as_ref().is_none_or(|w: &Work| p.number < w.number)

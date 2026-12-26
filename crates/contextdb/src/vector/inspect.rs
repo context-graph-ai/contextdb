@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::build::{self, Build, Phase};
+use super::ivf::build::{self, Build, Phase};
 use super::ivf::{Ivf, LEVELS};
 use super::partition::Partition;
 use crate::memory::Lease as Held;

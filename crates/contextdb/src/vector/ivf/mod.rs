@@ -6,6 +6,8 @@
 //! record names the IVF in force, and one commit replaces that name. The IVF owns
 //! its packed members' mean, which supplies the reference for the partition's tail codes.
 
+pub(super) mod build;
+
 use std::cmp::Ordering;
 
 use super::calculation::block::BLOCK_BYTES;

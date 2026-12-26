@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use super::build::{self, Build};
 use super::calculation::quantized_vector::{slot_len, write_slot};
+use super::ivf::build::{self, Build};
 use super::pack;
 use super::partition::{self, Partition};
 use super::partition_limit::{position, tuples};

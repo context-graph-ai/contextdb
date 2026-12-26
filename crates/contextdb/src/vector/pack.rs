@@ -2,13 +2,13 @@
 //! IVF with a binary code of each, measuring how far a search scans and how wide it
 //! takes a binary code's estimate to be, and putting the IVF in force.
 
-use super::build::{
-    Build, Ground, MEASURED, Phase, STEP_COMPARISONS, STEP_SLOTS, Step, left_at, moved,
-};
 use super::calculation::binary_code::{Codes, WIDEST, code_len};
 use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter};
 use super::calculation::centroids;
 use super::calculation::quantized_vector::slot_len;
+use super::ivf::build::{
+    Build, Ground, MEASURED, Phase, STEP_COMPARISONS, STEP_SLOTS, Step, left_at, moved,
+};
 use super::ivf::{Ivf, Place, centroids, centroids_per_record, mean, nearest};
 use super::partition::{Grouped, Partition, kept};
 use super::search::{gap_needed, kept_by_width};

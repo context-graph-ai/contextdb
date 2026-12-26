@@ -12,9 +12,9 @@ use report::count;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::build::{Build, Phase, unindexed_work};
 use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter, takes};
+use super::ivf::build::{Build, Phase, unindexed_work};
 use super::ivf::{
     Ivf, LEVELS, MARGIN, MARGIN_FROM, Place, centroids, centroids_per_record, mean,
     nearest as nearest_groups, put_centroids, put_mean,

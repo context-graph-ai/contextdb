@@ -7,38 +7,38 @@
 //! one commit. A step is worked out from one committed moment with no lock held, and staged
 //! under the commit lock only if the build has not moved since.
 
-use super::calculation::block::{BlockReader, MAX_SLOTS};
-use super::calculation::centroids::{
-    DRAWN, Mean, ROUNDS, Round, SAMPLE_TO_A_CENTROID, first_centroids, groups_for, nearest_among,
-    sampled,
-};
-use super::ivf::{self, LEVELS, Place, centroids_per_record};
-use super::pack;
-use super::partition::{self, Grouped, Partition, kept};
-use super::ungrouped_blocks;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result, VectorSearchMode};
+use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
+use crate::vector::calculation::centroids::{
+    DRAWN, Mean, ROUNDS, Round, SAMPLE_TO_A_CENTROID, first_centroids, groups_for, nearest_among,
+    sampled,
+};
+use crate::vector::ivf::{self, LEVELS, Place, centroids_per_record};
+use crate::vector::pack;
+use crate::vector::partition::{self, Grouped, Partition, kept};
+use crate::vector::ungrouped_blocks;
 
 /// The most slots one step gives a group or packs, unless one group is larger.
-pub(super) const STEP_SLOTS: u64 = 4096;
+pub(in crate::vector) const STEP_SLOTS: u64 = 4096;
 
 /// The most comparisons of a slot with a centroid in one step that gives slots their groups or
 /// measures: 4,194,304. A round over the sample is one step whatever it compares.
-pub(super) const STEP_COMPARISONS: u64 = 1 << 22;
+pub(in crate::vector) const STEP_COMPARISONS: u64 = 1 << 22;
 
 /// How many questions a build asks of its new IVF to measure how far a search scans
 /// and how wide it takes a binary code's estimate to be. Odd questions use one stored
 /// direction. Even questions use the normalized sum of two separated directions.
-pub(super) const MEASURED: u32 = 128;
+pub(in crate::vector) const MEASURED: u32 = 128;
 
 /// Bytes of a build's record before its lists.
 const HEAD: usize = 174 + 4 * LEVELS;
 
 /// What a build does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Phase {
+pub(in crate::vector) enum Phase {
     /// The next round over the sample, counted from zero; the centroids so far are stored.
     Train { round: u32 },
     /// Giving slots their groups: the next block to read, by its place among those the build
@@ -70,7 +70,7 @@ pub(super) enum Phase {
 
 /// How far the build of a partition's next IVF has come.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Build {
+pub(in crate::vector) struct Build {
     /// The number the new IVF's records are kept under.
     pub number: u32,
     /// How many steps of this build have been staged. A step that was worked out for another
@@ -120,7 +120,7 @@ impl Build {
     /// two of `tail`, `groups`, the `number`, `blocks` and `groups` of `from`, nineteen for the
     /// fields of the phase in their order, `reach`, the count of `starts`, `counts`, and the two
     /// numbers of every place of `starts` and `tens`, then the f64 sum. Unfilled fields are zero.
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(in crate::vector) fn encode(&self) -> Vec<u8> {
         let from = self.from.map(|from| {
             let short = [from.number, from.blocks, from.groups];
             ([from.slots, from.upto], short)
@@ -306,7 +306,7 @@ impl Build {
 
     /// The build of the partition of this number, `None` when it has none. A record that
     /// disagrees with itself is damage.
-    pub(super) fn read(
+    pub(in crate::vector) fn read(
         read: &dyn Read,
         id: VectorId,
         at: u32,
@@ -327,7 +327,7 @@ impl Build {
     /// Every record the build has written so far, for the commit that removes them: its own
     /// record, the groups it gave, its centroids and the blocks it packed with their binary codes.
     /// Once its IVF is in force those are the IVF's and it has its record alone.
-    pub(super) fn written(
+    pub(in crate::vector) fn written(
         &self,
         vector: VectorId,
         partition: u32,
@@ -355,7 +355,7 @@ impl Build {
 
     /// How many slots the build has still to pack: every slot it reads until each has its
     /// group, then those of the groups it has not written.
-    pub(super) fn unpacked(&self) -> u64 {
+    pub(in crate::vector) fn unpacked(&self) -> u64 {
         let counts = match self.phase {
             Phase::Train { .. } | Phase::Assign { .. } => return self.slots,
             Phase::Pack { group } => &self.counts[group as usize..],
@@ -365,13 +365,13 @@ impl Build {
     }
 
     /// How many blocks the build reads: those of `from`, then its tail blocks.
-    pub(super) fn blocks(&self) -> u32 {
+    pub(in crate::vector) fn blocks(&self) -> u32 {
         self.from.map_or(0, |from| from.blocks) + (self.tail.1 - self.tail.0)
     }
 
     /// The block the build reads at this place, counted from zero: `from`'s blocks in order,
     /// then the tail blocks of the partition.
-    pub(super) fn block(
+    pub(in crate::vector) fn block(
         &self,
         vector: VectorId,
         partition: u32,
@@ -402,36 +402,36 @@ pub(crate) struct Step {
     pub(crate) work: Work,
     /// The column as it was declared when the step was worked out: what the step that begins
     /// a build asks [`due`] of again under the lock.
-    pub(super) column: VectorColumn,
-    pub(super) dimension: std::num::NonZeroUsize,
+    pub(in crate::vector) column: VectorColumn,
+    pub(in crate::vector) dimension: std::num::NonZeroUsize,
     /// The partition's number when the step was worked out, and the build's number and count
     /// of steps then; `None` for the step that begins a build.
-    pub(super) at: (u32, Option<(u32, u64)>),
+    pub(in crate::vector) at: (u32, Option<(u32, u64)>),
     /// The records the step writes and removes. A build's records hold no key, so they
     /// outlive what they were read from.
-    pub(super) puts: Vec<(VectorRecord<'static>, Vec<u8>)>,
-    pub(super) removes: Vec<VectorRecord<'static>>,
+    pub(in crate::vector) puts: Vec<(VectorRecord<'static>, Vec<u8>)>,
+    pub(in crate::vector) removes: Vec<VectorRecord<'static>>,
     /// The keys of the partition's `Left` records the step removes.
-    pub(super) left: Vec<(Key, u64)>,
+    pub(in crate::vector) left: Vec<(Key, u64)>,
     /// What the partition's record takes from the step: nothing, or the IVF the step
     /// puts in force.
-    pub(super) switch: Option<Grouped>,
+    pub(in crate::vector) switch: Option<Grouped>,
     /// The centroids a round made, in the order of the groups; empty for any other step.
-    pub(super) centroids: Vec<f32>,
+    pub(in crate::vector) centroids: Vec<f32>,
     /// The finished packed members' total, staged under this build's number.
-    pub(super) mean: Option<ivf::Total>,
+    pub(in crate::vector) mean: Option<ivf::Total>,
     /// The keys whose `Slot` records the step writes again, each with the slot it packed.
-    pub(super) slots: Vec<(Key, Option<[u32; 3]>)>,
+    pub(in crate::vector) slots: Vec<(Key, Option<[u32; 3]>)>,
     /// How many vectors the step finished: those it packed.
-    pub(super) done: u64,
+    pub(in crate::vector) done: u64,
     /// The comparisons assigning made, apart from `done`.
     pub(crate) compared: u64,
     /// Never read: holds what the records above take until they are staged.
-    pub(super) held: Lease,
+    pub(in crate::vector) held: Lease,
 }
 
 /// What a build is given to work on: one partition at one committed moment.
-pub(super) struct Ground<'a> {
+pub(in crate::vector) struct Ground<'a> {
     pub read: &'a dyn Read,
     pub column: &'a VectorColumn,
     pub dimension: usize,
@@ -455,7 +455,7 @@ pub(super) struct Ground<'a> {
 /// group and writes no centroid and no binary code. Under `COMPACTION NONE` only a first IVF
 /// of a column at its size is ever due. The slots left behind are the slots of the IVF
 /// and the tail less the rows with a vector that are not pending.
-pub(super) fn due(
+pub(in crate::vector) fn due(
     partition: &Partition,
     pending: u64,
     column: &VectorColumn,
@@ -485,7 +485,7 @@ pub(super) fn due(
 /// come to the column's `TOMBSTONE_PERCENT` of the slots of the IVF in force in a column
 /// at its size, and of every slot of the partition in any other. [`due`] asks it, and
 /// inspection gives it as the reason.
-pub(super) fn left_behind(
+pub(in crate::vector) fn left_behind(
     partition: &Partition,
     pending: u64,
     column: &VectorColumn,
@@ -513,7 +513,12 @@ fn sized(column: &VectorColumn, vectors: u64) -> bool {
 /// IVF due. A partition with no IVF, or with one of one group, is searched whole,
 /// and so while the vectors outside its IVF are fewer than twice the column's
 /// `index_at`. Under `COMPACTION NONE` an IVF of more groups is usable unless it is marked damaged.
-pub(super) fn usable(read: &dyn Read, p: &Partition, pending: u64, column: &VectorColumn) -> bool {
+pub(in crate::vector) fn usable(
+    read: &dyn Read,
+    p: &Partition,
+    pending: u64,
+    column: &VectorColumn,
+) -> bool {
     let out = p.slots + pending;
     match p.ivf.filter(|ivf| ivf.groups > 1) {
         Some(ivf) if read.committed().marked(column.id, ivf.number) => false,
@@ -550,7 +555,7 @@ pub(crate) fn entries(
 pub(crate) fn pending_count(read: &dyn Read, column: &VectorColumn) -> Result<u64> {
     let mut pending = 0;
     entries(read, column, None, &mut |_, partition| {
-        pending = super::unindexed::plus(read, pending, u64::from(partition.unindexed))?;
+        pending = crate::vector::unindexed::plus(read, pending, u64::from(partition.unindexed))?;
         Ok(true)
     })?;
     Ok(pending)
@@ -1036,7 +1041,7 @@ fn sample(
 
 /// Adds the build's record as a step leaves it to the step's records: one more step staged,
 /// and none refused.
-pub(super) fn moved(ground: &Ground<'_>, step: &mut Step, mut build: Build) {
+pub(in crate::vector) fn moved(ground: &Ground<'_>, step: &mut Step, mut build: Build) {
     (build.steps, build.needing) = (ground.build.steps + 1, 0);
     let own = VectorRecord::Build(ground.column.id, ground.partition.number);
     step.puts.push((own, build.encode()));
@@ -1115,7 +1120,11 @@ fn left(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
 /// A row's last departure and, while a build runs, the last through its source view: each a
 /// sealed position and commit fence, the second zero when unset. A record that is not 32
 /// bytes, or is not bounded by its partition and view, is damage.
-pub(super) fn left_at(read: &dyn Read, p: &Partition, value: &[u8]) -> Result<[(u64, u64); 2]> {
+pub(in crate::vector) fn left_at(
+    read: &dyn Read,
+    p: &Partition,
+    value: &[u8],
+) -> Result<[(u64, u64); 2]> {
     let pairs = <&[u8; 32]>::try_from(value).ok().map(|v| {
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| v[8 * at + byte]));
         [(long(0), long(1)), (long(2), long(3))]

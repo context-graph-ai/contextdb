@@ -29,7 +29,6 @@ mod calculation {
     pub(super) mod centroids;
     pub(super) mod quantized_vector;
 }
-mod build;
 mod inspect;
 mod ivf;
 mod pack;
@@ -41,11 +40,11 @@ pub(crate) mod tests;
 mod ungrouped_blocks;
 mod unindexed;
 
-pub(crate) use build::{
-    Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
-};
 pub(crate) use calculation::quantized_vector::{Reduced, distance};
 pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
+pub(crate) use ivf::build::{
+    Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
+};
 pub(crate) use partition::partition;
 pub(crate) use partition_limit::Tally;
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
