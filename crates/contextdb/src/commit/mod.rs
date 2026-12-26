@@ -301,7 +301,7 @@ pub(crate) struct OpenStore {
     free_pages_target: std::sync::atomic::AtomicU64,
     /// Committed retention scan progress. Only the holder of the commit lock exchanges it under
     /// this mutex.
-    retention: Mutex<crate::store::Retention>,
+    old_event_scan: Mutex<crate::store::Retention>,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
     /// A trigger in a save observes explicit cancellation, never shutdown.
     trigger_cancels: std::sync::atomic::AtomicU64,
@@ -554,7 +554,7 @@ impl OpenStore {
                 deliveries.access_denials_dropped.clone(),
             ),
             deliveries,
-            retention: Mutex::default(),
+            old_event_scan: Mutex::default(),
             path: path.into(),
             storage: options.storage.clone(),
             vector_totals: Ordered::new(live),

@@ -45,7 +45,7 @@ impl OpenStore {
         } else {
             false
         };
-        let mut retention = std::mem::take(&mut *locked(&self.retention));
+        let mut retention = std::mem::take(&mut *locked(&self.old_event_scan));
         let mut tables = retention.row_events;
         if routed && let Some(saved) = &mut tables {
             for table in changes.changed_tables() {
@@ -114,7 +114,7 @@ impl OpenStore {
     /// Lends the cached set of tables that may have saved row events while the writer
     /// holds the commit lock.
     pub(crate) fn row_events<T>(&self, run: impl FnOnce(&mut Option<u128>) -> T) -> T {
-        run(&mut locked(&self.retention).row_events)
+        run(&mut locked(&self.old_event_scan).row_events)
     }
 }
 

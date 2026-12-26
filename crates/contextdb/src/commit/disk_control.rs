@@ -302,7 +302,7 @@ impl OpenStore {
         if deleted {
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
-            *locked(&self.retention) = Retention::default();
+            *locked(&self.old_event_scan) = Retention::default();
         }
         Ok(deleted)
     }
@@ -318,12 +318,12 @@ impl OpenStore {
             let guard = self.acquire_commit_lock()?;
             let keep = resolve_retention_size(&self.last_committed_state()?.view)?;
             // A failed batch leaves the cache empty, so the job starts at the oldest event.
-            let mut scan = std::mem::take(&mut *locked(&self.retention));
+            let mut scan = std::mem::take(&mut *locked(&self.old_event_scan));
             // Each batch needs a sync.
             let keys = left.min(1_024);
             let deleted =
                 guard.commit_oldest_events_batch(keep, last, None, keys, holds, &mut scan)?;
-            *locked(&self.retention) = scan;
+            *locked(&self.old_event_scan) = scan;
             if deleted == 0 {
                 break;
             }
@@ -342,7 +342,7 @@ impl OpenStore {
             .effective(EventRetentionAge)?
             .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age));
         let bytes = view.saved_event_bytes()?;
-        let mut cached = locked(&self.retention);
+        let mut cached = locked(&self.old_event_scan);
         // A damaged byte count must not hide a saved row event.
         if bytes == 0 && view.newest_saved_event()?.is_none() {
             cached.row_events = Some(0);
@@ -375,7 +375,7 @@ impl OpenStore {
         if more {
             scan.earliest = Earliest::Unknown;
         }
-        *locked(&self.retention) = scan;
+        *locked(&self.old_event_scan) = scan;
         Ok(more)
     }
 }
