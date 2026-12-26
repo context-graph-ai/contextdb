@@ -183,7 +183,7 @@ fn main() -> ExitCode {
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
         return output.usage(&Refusal::NoStoreNamed);
     }
-    let definitions = match definitions(&args.definition) {
+    let definitions = match read_definition_files(&args.definition) {
         Ok(definitions) => definitions,
         Err(refusal) => return output.usage(&refusal),
     };
@@ -273,7 +273,7 @@ struct DefinitionFile {
 
 /// Each definition file, read once. A file that cannot be read is refused; two files of one
 /// name are refused by the open.
-fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refusal> {
+fn read_definition_files(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refusal> {
     let mut read: Vec<DefinitionFile> = Vec::new();
     for file in files {
         let name = file.file_name().unwrap_or(file.as_os_str());
