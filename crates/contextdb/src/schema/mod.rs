@@ -270,7 +270,7 @@ impl Table {
             .meta
             .indexes
             .iter()
-            .filter(|index| rules::is_rule(index))
+            .filter(|index| rules::is_key_or_unique(index))
         {
             let at = index.columns.iter().map(|(name, _)| self.column(name));
             let declared = at.collect::<Result<Vec<_>>>()?;
