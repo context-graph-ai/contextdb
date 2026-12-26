@@ -68,6 +68,8 @@ pub(super) fn infallible(expr: &Expr) -> bool {
         Expr::FunctionCall { name, args } if matches!(scalar(name), Some(Scalar::Coalesce)) => {
             args.iter().all(infallible)
         }
+        // Binding has read a constant that is cast.
+        Expr::Cast { expr, .. } => matches!(**expr, Expr::Literal(_) | Expr::Parameter(_)),
         _ => false,
     }
 }

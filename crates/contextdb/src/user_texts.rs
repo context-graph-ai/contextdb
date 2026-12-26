@@ -222,7 +222,18 @@ macro_rules! user_texts {
     #[error("-> and ->> take a JSON value, then a field's name or a place in an array")]
     JsonFieldOperandsInvalid,
     #[error("cannot compare {left} with {right}")]
+    #[help("{}", match (left.as_ref(), right.as_ref()) {
+        ("TEXT", "UUID") | ("UUID", "TEXT") => "cast the text, as in case_txt::uuid",
+        _ => "",
+    })]
     NotComparable { left: ColumnType, right: ColumnType },
+    /// `CAST(value AS type)` or `value::type` of a value whose type is not cast to that one.
+    #[error("cannot cast type {from} to {to}")]
+    #[help("{}", match from.as_ref() { "JSON" => "take the field as text, with ->>", _ => "" })]
+    CannotCast { from: ColumnType, to: ColumnType },
+    /// A text that is cast to UUID and spells none.
+    #[error("invalid input syntax for type uuid: \"{text}\"")]
+    InvalidUuid { text: String },
     #[error("integer out of range")]
     IntegerOutOfRange,
     #[error("division by zero")]
@@ -1695,7 +1706,8 @@ io {
                         note: None$(.or_else(|| {
                             Some(format!($note $(, $crate::GapValue::text(&$fact, name))*))
                         }))?,
-                        help: vec![$(format!($help $(, $crate::GapValue::text(&$act, name))*)),*],
+                        help: [$(format!($help $(, $crate::GapValue::text(&$act, name))*)),*]
+                            .into_iter().filter(|help: &String| !help.is_empty()).collect(),
                         usage: [$($crate::GapValue::text(&$usage, name).into_owned())?]
                             .into_iter().find(|usage: &String| !usage.is_empty()),
                     };

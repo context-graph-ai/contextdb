@@ -364,13 +364,20 @@ match_op = @{ ^"MATCH" ~ !ident_char }
 distance_expr = { additive_expr ~ (other_op ~ additive_expr)* }
 other_op = { "<=>" | "->>" | "->" }
 
-additive_expr = { unary_minus* ~ primary_expr ~ (math_op ~ unary_minus* ~ primary_expr)* }
+additive_expr = { unary_minus* ~ cast_expr ~ (math_op ~ unary_minus* ~ cast_expr)* }
 math_op = { "+" | "-" | "*" | "/" | "%" }
 unary_minus = { "-" }
+// `::` binds tighter than every other operator, a minus among them, as in Postgres.
+cast_expr = _{ primary_expr ~ ("::" ~ cast_type)* }
+cast = { ^"CAST" ~ "(" ~ expr ~ as_word ~ cast_type ~ ")" }
+as_word = @{ ^"AS" ~ !ident_char }
+// Any type's name, so that one this version does not cast to is refused by it.
+cast_type = @{ ident ~ ("(" ~ ASCII_DIGIT+ ~ ")")? }
 
 primary_expr = _{
     parameter
     | exists
+    | cast
     | function_call
     | null_lit
     | bool_lit
