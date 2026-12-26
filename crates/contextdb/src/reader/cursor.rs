@@ -1,8 +1,20 @@
 //! Cursor lifetime and admission, sharing the session's query sources and work record.
-use super::*;
-use crate::store::Stamp;
+
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+use super::ReadSession;
+use super::session::{WriterSinks, handoff, published};
+use crate::commit::Core;
+use crate::memory::Quota;
+use crate::query::{self, QueryResult, ReadLimits, ReadProgressObserver, Statements};
+use crate::store::{Health, ReadStore, Stamp, Viewing};
+use crate::system::{self, Clock, locked};
+use crate::types::{Error, Result, Value};
+use crate::user_texts::OpenOption;
 
 /// One pinned read. Fetches move complete pages out of its charged query state.
 pub struct Cursor {
