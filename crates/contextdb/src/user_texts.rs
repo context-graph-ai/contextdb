@@ -477,7 +477,7 @@ macro_rules! user_texts {
         table: String,
         column: String,
         key: String,
-        new_value: String,
+        new_value: std::sync::Arc<str>,
         help: KeyHelp,
     },
     /// An UPDATE would move a row's state to one its table's `STATE MACHINE` does not list

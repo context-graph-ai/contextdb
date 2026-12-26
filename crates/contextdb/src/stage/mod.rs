@@ -1045,7 +1045,7 @@ impl<'a> Rules<'a> {
             table: excerpt(&self.table.name),
             column: excerpt(&self.table.meta.columns[at].name),
             key: listed(&each),
-            new_value: shown(&row[at..=at]),
+            new_value: shown(&row[at..=at]).into(),
             help: if self.upsert {
                 KeyHelp::LeaveOutOfSet
             } else {
