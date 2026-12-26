@@ -587,7 +587,7 @@ fn answer(
         if stop.get() {
             break;
         }
-        found.walk(&asked, target, &mut wide, &mut held)?;
+        found.search_partition(&asked, target, &mut wide, &mut held)?;
     }
     reading(None);
     drop(held);
@@ -743,7 +743,7 @@ impl Found<'_> {
 
     /// Screens one slot, of a block or of a pending record, and keeps it with a copy of its
     /// key unless its `high` is below the floor.
-    fn look(&mut self, asked: &Asked<'_>, slot: &[u8], key: &Key) -> Result<()> {
+    fn screen_slot(&mut self, asked: &Asked<'_>, slot: &[u8], key: &Key) -> Result<()> {
         if key.as_bytes().is_empty() {
             return Ok(());
         }
@@ -761,14 +761,14 @@ impl Found<'_> {
         self.low(0, f64::from(low))?;
         // The list never holds more than one batch: a full one is asked for first.
         if self.kept.slots.len() == HELD {
-            self.verify()?;
+            self.ask_kept()?;
         }
         self.kept.keep(high, key, self.lease)
     }
 
     /// Asks for the rows of the kept slots, best `high` first, while a `high` reaches the
     /// floor, and empties the list.
-    fn verify(&mut self) -> Result<()> {
+    fn ask_kept(&mut self) -> Result<()> {
         self.ask(usize::MAX)
     }
 
@@ -802,7 +802,7 @@ impl Found<'_> {
 
     /// Screens every slot from one place up to another of the blocks kept under `number`, and
     /// asks for the rows of each block's kept slots.
-    fn between(&mut self, asked: &Asked<'_>, number: u32, places: Range<Place>) -> Result<()> {
+    fn screen_slots(&mut self, asked: &Asked<'_>, number: u32, places: Range<Place>) -> Result<()> {
         if places.start >= places.end {
             return Ok(());
         }
@@ -815,12 +815,12 @@ impl Found<'_> {
             let record = VectorRecord::Block(asked.vector, number, at);
             grouped_blocks::with_block(asked.read, record, asked.dimension, &mut |block| {
                 for slot in part(&places, at, block.len()) {
-                    self.look(asked, block.slot(slot), &block.key(slot))?;
+                    self.screen_slot(asked, block.slot(slot), &block.key(slot))?;
                 }
                 Ok(())
             })?;
             // A block's kept slots are asked for before the next block is read.
-            self.verify()?;
+            self.ask_kept()?;
             if self.stop.get() {
                 break;
             }
@@ -830,7 +830,7 @@ impl Found<'_> {
 
     /// Holds a binary code unless its high end is below the floor; a full list is screened
     /// first.
-    fn code(
+    fn hold_code(
         &mut self,
         asked: &Asked<'_>,
         at: (&Partition, u32),
@@ -869,7 +869,7 @@ impl Found<'_> {
             let mut look = |b: &BlockReader<'_>| {
                 let mut each = |(_, at): &(f32, Place)| {
                     let slot = at.slot as usize;
-                    self.look(asked, b.slot(slot), &b.key(slot))
+                    self.screen_slot(asked, b.slot(slot), &b.key(slot))
                 };
                 places.iter().try_for_each(&mut each)
             };
@@ -888,7 +888,7 @@ impl Found<'_> {
 
     /// The slots between two places of the blocks under `number`: screened by their binary
     /// codes around `base` where the IVF has a width, else each one.
-    fn span(
+    fn screen_by_code(
         &mut self,
         asked: &Asked<'_>,
         (p, number): (&Partition, u32),
@@ -897,17 +897,18 @@ impl Found<'_> {
         (wide, held): (&mut Option<Wide>, &mut Vec<(f32, Place)>),
     ) -> Result<()> {
         let Some(wide) = wide.as_mut().filter(|_| width != 0) else {
-            return self.between(asked, number, places);
+            return self.screen_slots(asked, number, places);
         };
         let stop = self.stop;
-        let each = &mut |place, low, high| self.code(asked, (p, number), held, place, (low, high));
+        let each =
+            &mut |place, low, high| self.hold_code(asked, (p, number), held, place, (low, high));
         wide.span(asked, number, places, (base, width), each, Some(stop))?;
         self.screen_held(asked, (p, number), held)
     }
 
     /// Walks one partition: its pending slots, then every slot of a partition searched whole,
     /// or, outward from its nearest centroid, its tail and its groups.
-    fn walk(
+    fn search_partition(
         &mut self,
         asked: &Asked<'_>,
         target: &Planned,
@@ -925,21 +926,21 @@ impl Found<'_> {
                 if !super::calculation::quantized_vector::valid_slot(slot, asked.dimension) {
                     return Err(asked.read.damaged(Damage::PendingSlot));
                 }
-                self.look(asked, slot, key).map(|()| true)
+                self.screen_slot(asked, slot, key).map(|()| true)
             }
             _ => Ok(false),
         })?;
         let tail = first_of(p.first)..first_of(p.blocks);
         let (Some(ivf), Some(grouped)) = (&target.ivf, p.ivf) else {
             if let Some(grouped) = p.ivf {
-                self.between(
+                self.screen_slots(
                     asked,
                     grouped.number,
                     Place::default()..first_of(grouped.blocks),
                 )?;
             }
-            self.between(asked, p.number, tail)?;
-            return self.verify();
+            self.screen_slots(asked, p.number, tail)?;
+            return self.ask_kept();
         };
         if self.stop.get() {
             return Ok(());
@@ -964,7 +965,7 @@ impl Found<'_> {
             summed(&mean, unit, |number| number)
         };
         // The tail's binary codes are held against the mean, as the build measured them.
-        self.span(asked, (p, p.number), tail, (mean, width), (wide, held))?;
+        self.screen_by_code(asked, (p, p.number), tail, (mean, width), (wide, held))?;
         let cover = self
             .declared
             .map_or_else(|| within(&ranked, f64::from(ivf.gap)), |n| n as usize);
@@ -984,7 +985,7 @@ impl Found<'_> {
             }
             let group = *group as usize;
             let places = ivf.starts[group]..ivf.starts[group + 1];
-            self.span(
+            self.screen_by_code(
                 asked,
                 (p, grouped.number),
                 places,
@@ -996,7 +997,7 @@ impl Found<'_> {
             self.ask(self.k)?;
         }
         self.lease.shrink(8 * u64::from(grouped.groups));
-        self.verify()
+        self.ask_kept()
     }
 }
 
