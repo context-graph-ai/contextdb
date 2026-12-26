@@ -12,7 +12,7 @@
 //! is looked at, so a later row is checked against the earlier ones through the change set. The
 //! caller undoes a refused statement by rewinding the change set.
 //!
-//! The values that name a row or a group (a primary key, a kept count's values, a partition
+//! The values that name a row or a group (a primary key, a maintained count's values, a partition
 //! key) are kept whole and refused past `KEY_LIMIT`. An index entry is made by `Table::entry`,
 //! which cuts a long value, so no row is refused for one.
 
@@ -548,7 +548,7 @@ impl<'a> Rules<'a> {
     /// assignments of `set`, and returns how many rows passed.
     ///
     /// A large value is read only where the statement reads it: in an assignment, in the
-    /// reader's filter, or with an index, a kept count or a partition key that an assigned
+    /// reader's filter, or with an index, a maintained count or a partition key that an assigned
     /// column belongs to. Any other is handed back to the store as the cell it came as.
     fn change(
         &self,
@@ -776,7 +776,7 @@ impl<'a> Rules<'a> {
     }
 
     /// Stages the removal of a row the reader may write, read with the columns of every index
-    /// and kept count, of its entries, and of its place in each count.
+    /// and maintained count, of its entries, and of its place in each count.
     pub(crate) fn remove(
         &self,
         changes: &mut ChangeSet,
