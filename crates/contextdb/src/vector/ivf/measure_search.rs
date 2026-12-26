@@ -54,7 +54,7 @@ fn question(
                     if block == end.block && place >= u64::from(end.slot) {
                         return Err(ground.read.damaged(Damage::BuildSlots));
                     }
-                    centroids::add(&mut sum, data.slot(place as usize));
+                    centroids::add(&mut sum, data.quantized(place as usize));
                 }
                 Ok(())
             })?;

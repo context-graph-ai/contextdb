@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use super::calculation::quantized_vector::{slot_len, write_slot};
+use super::calculation::quantized_vector::{quantized_len, write_quantized};
 use super::ivf::build::{self, Build};
 use super::ivf::grouped_blocks;
 use super::partition::{self, Partition};
@@ -94,8 +94,8 @@ struct Move<S = Vec<u8>> {
     row: Key,
     leaves: Option<Key>,
     enters: Option<Key>,
-    /// The slot of the vector that arrives, the value of its pending record.
-    slot: S,
+    /// The quantized form of the vector that arrives, the value of its pending record.
+    quantized: S,
 }
 
 /// One partition the commit's rows touch.
@@ -143,7 +143,7 @@ pub(crate) fn stage_records(
 }
 
 /// Stages the new column's default vectors for the rows its declaration inherited, holding
-/// only one batch of moves beside the change set and sharing one slot across all moves.
+/// only one batch of moves beside the change set and sharing one quantized vector across all moves.
 pub(crate) fn fill_default(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -157,10 +157,10 @@ pub(crate) fn fill_default(
     let Value::Vector(default) = &table.missing[at] else {
         return Ok(());
     };
-    let bytes = slot_len(default.len());
+    let bytes = quantized_len(default.len());
     let _slot = quota.lease(bytes as u64, "vector default slot")?;
-    let mut slot = vec![0; bytes];
-    write_slot(default, &mut slot);
+    let mut quantized = vec![0; bytes];
+    write_quantized(default, &mut quantized);
     let mut cursor_held = quota.lease(0, "vector default cursor")?;
     let mut cursor = None;
     let mut totals = Totals::default();
@@ -183,7 +183,7 @@ pub(crate) fn fill_default(
                     row: key,
                     leaves: None,
                     enters,
-                    slot: slot.as_slice(),
+                    quantized: quantized.as_slice(),
                 });
                 if moves.len() == BATCH {
                     break;
@@ -321,7 +321,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             .checked_add(1)
             .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         let waiting = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
-        changes.put_vector(waiting, moved.slot.as_ref().to_vec())?;
+        changes.put_vector(waiting, moved.quantized.as_ref().to_vec())?;
         pending = plus(changes, pending, 1)?;
         if changes
             .setting(UnindexedVectorLimit as usize)?
@@ -477,20 +477,20 @@ fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec
                 let keys = [Some(key), leaves.as_ref(), enters.as_ref()];
                 let keys = keys.into_iter().flatten();
                 let bytes: usize = keys.map(|key| key.as_bytes().len()).sum();
-                let slot = match (&enters, staged) {
+                let quantized = match (&enters, staged) {
                     (Some(_), Some((values, left))) => {
-                        slot_of(table, column, values, left, base, held)?
+                        quantized_of(table, column, values, left, base, held)?
                     }
                     _ => Vec::new(),
                 };
-                held.grow((bytes + slot.len()) as u64)?;
+                held.grow((bytes + quantized.len()) as u64)?;
                 held.room(&mut moves, usize::MAX)?;
                 moves.push(Move {
                     vector: column.id,
                     row: key.clone(),
                     leaves,
                     enters,
-                    slot,
+                    quantized,
                 });
             }
         }
@@ -498,8 +498,8 @@ fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec
     Ok(moves)
 }
 
-/// The slot of a staged row's vector, loaded first where it was left beside the row.
-fn slot_of(
+/// The quantized form of a staged row's vector, loaded first where it was left beside the row.
+fn quantized_of(
     table: &crate::schema::Table,
     column: &VectorColumn,
     values: &[Value],
@@ -516,10 +516,10 @@ fn slot_of(
     let Value::Vector(numbers) = loaded.as_ref().unwrap_or(&values[at]) else {
         return Err(base.damaged(Damage::StagedVector));
     };
-    let mut slot = vec![0; slot_len(numbers.len())];
-    write_slot(numbers, &mut slot);
+    let mut quantized = vec![0; quantized_len(numbers.len())];
+    write_quantized(numbers, &mut quantized);
     held.shrink(held.bytes() - taken);
-    Ok(slot)
+    Ok(quantized)
 }
 
 /// The partition under a key tuple as the commit has it so far: read from the committed moment

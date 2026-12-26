@@ -1,43 +1,43 @@
 //! One vector as a block keeps it, the range a search gets from it, and the distance that
 //! every answer is ordered by.
 //!
-//! A slot is eight bytes and then one signed byte for each number of the vector: the scale as
-//! an `f32`, the rounding error as an `f32`, then the codes. The codes are of the vector
+//! A quantized vector is eight bytes and then one signed byte for each number of the vector: the
+//! scale as an `f32`, the rounding error as an `f32`, then the codes. The codes are of the vector
 //! brought to length one, `u = x / |x|`: `scale = max |u_i| / 127` and `code_i = round(u_i /
 //! scale)`. The rounding error is the length of `u - scale * code`, worked out in 64 bits and
-//! rounded up, so it is never smaller than the truth. A vector of all zeros has scale and
-//! error zero.
+//! rounded up, so it is never smaller than the truth. A vector of all zeros has scale and error
+//! zero.
 
-/// Bytes of a slot before its codes.
-pub(in crate::vector) const SLOT_HEADER: usize = 8;
+/// Bytes of a quantized vector before its codes.
+pub(in crate::vector) const QUANTIZED_HEADER: usize = 8;
 
 /// What a figure worked out in 64 bits is multiplied by so that it is not below the truth: the
 /// roundings of that arithmetic come to less than a thousand millionth of the figure for any
 /// vector of fewer than ten million numbers.
 const UP: f64 = 1.0 + 1e-9;
 
-/// The scale of a slot.
-pub(in crate::vector) fn scale(slot: &[u8]) -> f32 {
-    f32::from_le_bytes(slot[..4].try_into().unwrap())
+/// The scale of a quantized vector.
+pub(in crate::vector) fn scale(quantized: &[u8]) -> f32 {
+    f32::from_le_bytes(quantized[..4].try_into().unwrap())
 }
 
-fn error(slot: &[u8]) -> f32 {
-    f32::from_le_bytes(slot[4..8].try_into().unwrap())
+fn error(quantized: &[u8]) -> f32 {
+    f32::from_le_bytes(quantized[4..8].try_into().unwrap())
 }
 
-pub(in crate::vector) fn valid_slot(slot: &[u8], dimension: usize) -> bool {
-    if slot.len() != slot_len(dimension) {
+pub(in crate::vector) fn valid_quantized(quantized: &[u8], dimension: usize) -> bool {
+    if quantized.len() != quantized_len(dimension) {
         return false;
     }
-    let (scale, error) = (scale(slot), error(slot));
+    let (scale, error) = (scale(quantized), error(quantized));
     (0.0..=1.0 / 127.0).contains(&scale)
         && (0.0..=1.0).contains(&error)
         && (scale == 0.0) == (error == 0.0)
 }
 
-/// Bytes the slot of a vector of this dimension takes.
-pub(in crate::vector) fn slot_len(dimension: usize) -> usize {
-    SLOT_HEADER + dimension
+/// Bytes a quantized vector of this dimension takes.
+pub(in crate::vector) fn quantized_len(dimension: usize) -> usize {
+    QUANTIZED_HEADER + dimension
 }
 
 /// The cosine distance between a stored vector and the vector of a search. Every answer is
@@ -70,12 +70,12 @@ pub(in crate::vector) fn length(vector: &[f32]) -> f64 {
     squares.sum::<f64>().sqrt()
 }
 
-/// Writes the slot of `vector` into `out`, which is `slot_len(vector.len())` bytes long. Every
+/// Writes `vector` quantized into `out`, which is `quantized_len(vector.len())` bytes long. Every
 /// number of the vector is finite: `write` refuses any other before it is stored.
 ///
 /// The codes are worked out with the scale as it is stored, and so is the error, which is
 /// then rounded up twice: by [`UP`] for the arithmetic, and to the next `f32`.
-pub(in crate::vector) fn write_slot(vector: &[f32], out: &mut [u8]) {
+pub(in crate::vector) fn write_quantized(vector: &[f32], out: &mut [u8]) {
     let length = length(vector);
     if length == 0.0 {
         out.fill(0);
@@ -85,7 +85,7 @@ pub(in crate::vector) fn write_slot(vector: &[f32], out: &mut [u8]) {
     let largest = vector.iter().map(|x| unit(x).abs()).fold(0.0, f64::max);
     let scale = (largest / 127.0) as f32;
     let mut off = 0.0_f64;
-    for (x, code) in vector.iter().zip(&mut out[SLOT_HEADER..]) {
+    for (x, code) in vector.iter().zip(&mut out[QUANTIZED_HEADER..]) {
         let exact = unit(x);
         let rounded = (exact / f64::from(scale)).round().clamp(-127.0, 127.0);
         *code = (rounded as i8).cast_unsigned();
@@ -94,7 +94,7 @@ pub(in crate::vector) fn write_slot(vector: &[f32], out: &mut [u8]) {
     }
     let error = ((off.sqrt() * UP) as f32).next_up();
     out[..4].copy_from_slice(&scale.to_le_bytes());
-    out[4..SLOT_HEADER].copy_from_slice(&error.to_le_bytes());
+    out[4..QUANTIZED_HEADER].copy_from_slice(&error.to_le_bytes());
 }
 
 /// The numbers `number` gives for `kept` multiplied by the numbers of `unit` and added up, in
@@ -119,7 +119,7 @@ pub(in crate::vector) fn summed<T: Copy>(
     lanes.iter().sum()
 }
 
-/// The codes of a slot multiplied by the numbers of `unit` and added up, by [`summed`].
+/// The codes of a quantized vector multiplied by the numbers of `unit` and added up, by [`summed`].
 pub(in crate::vector) fn product(codes: &[u8], unit: &[f32]) -> f32 {
     summed(codes, unit, |code| f32::from(code.cast_signed()))
 }
@@ -190,7 +190,7 @@ impl Screen {
     /// What is compared is not `u.w` and `s (c.t)` but numbers worked out from them, and
     /// each rounding between has its term:
     ///
-    /// - `|u - s c| |t|`. [`write_slot`] measured `r` against `u` as 64-bit arithmetic gives
+    /// - `|u - s c| |t|`. [`write_quantized`] measured `r` against `u` as 64-bit arithmetic gives
     ///   it, which is within `(n + 3) 2^-54` of `u`, and rounded `r` up; `length` is `|t|`
     ///   rounded up. The term is `r * length`.
     /// - `s (c.t)`. [`product`] and the multiplication by `s` round at most `ceil(n / 16) + 18`
@@ -215,10 +215,10 @@ impl Screen {
     /// are zeros, so the middle of the range is 0, and `drift` is above zero.
     ///
     /// The middle, `scale` times the product of the codes with `unit` in 32 bits, comes third.
-    pub(in crate::vector) fn range(&self, slot: &[u8]) -> (f32, f32, f32) {
-        let scale = scale(slot);
-        let error = error(slot);
-        let middle = f64::from(scale * product(&slot[SLOT_HEADER..], &self.unit));
+    pub(in crate::vector) fn range(&self, quantized: &[u8]) -> (f32, f32, f32) {
+        let scale = scale(quantized);
+        let error = error(quantized);
+        let middle = f64::from(scale * product(&quantized[QUANTIZED_HEADER..], &self.unit));
         let half = f64::from(error) * self.length + f64::from(scale) * self.slack + self.drift;
         let half = half * UP;
         (

@@ -17,7 +17,7 @@ fn live_slots(ground: &Ground<'_>, each: &mut dyn FnMut(u64, &[u8]) -> Result<()
         input(ground, place, &mut |block| {
             for at in 0..block.len() {
                 if !stale(ground, place, written + at as u64, &block.key(at))? {
-                    each(live, block.slot(at))?;
+                    each(live, block.quantized(at))?;
                     live += 1;
                 }
             }

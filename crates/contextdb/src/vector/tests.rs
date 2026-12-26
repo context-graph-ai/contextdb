@@ -24,7 +24,9 @@ use super::partition::{self, Grouped, Partition};
 use super::calculation::centroids::{
     Mean, Round, first_centroids, groups_for, nearest, product, sampled,
 };
-use super::calculation::quantized_vector::{Reduced, Screen, distance, slot_len, write_slot};
+use super::calculation::quantized_vector::{
+    Reduced, Screen, distance, quantized_len, write_quantized,
+};
 use super::write::stage_records;
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
@@ -110,7 +112,7 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
         for slot in (0..block.len()).filter(|s| !block.key(*s).as_bytes().is_empty()) {
             let erased = [7, 100].map(|n| Key::from_values(&[Value::Int64(n)], &[]).unwrap());
             assert!(!erased.contains(&block.key(slot)), "an erased key kept");
-            sum.take(block.slot(slot));
+            sum.take(block.quantized(slot));
             count += 1;
         }
     }
@@ -242,16 +244,16 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
         let reader = BlockReader::new(block, DIMENSION);
         assert_eq!(reader.len(), pushed.len());
         for (at, (key, vector)) in pushed.iter().enumerate() {
-            let mut slot = vec![0_u8; slot_len(DIMENSION)];
-            write_slot(vector, &mut slot);
-            assert_eq!(reader.slot(at), slot.as_slice(), "slot {at}");
+            let mut slot = vec![0_u8; quantized_len(DIMENSION)];
+            write_quantized(vector, &mut slot);
+            assert_eq!(reader.quantized(at), slot.as_slice(), "slot {at}");
             assert_eq!(reader.key(at), *key, "key {at}");
         }
     };
 
     // Slots are pushed for as many keys as the writer says its block takes, of more keys than
     // a block has room for.
-    let offered: Vec<Key> = (0..(BLOCK_BYTES / slot_len(DIMENSION)) as i64)
+    let offered: Vec<Key> = (0..(BLOCK_BYTES / quantized_len(DIMENSION)) as i64)
         .map(key)
         .collect();
     let (mut writer, taken) = BlockWriter::new(DIMENSION, None, &offered);
@@ -271,12 +273,12 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
     let keys: usize = pushed.iter().map(|(key, _)| key.as_bytes().len()).sum();
     assert_eq!(
         block.len(),
-        4 + pushed.len() * (slot_len(DIMENSION) + 4) + keys
+        4 + pushed.len() * (quantized_len(DIMENSION) + 4) + keys
     );
     assert_eq!(block[..4], (pushed.len() as u32).to_le_bytes());
     // It is within the most a block may be, and the slot that was refused would have passed it.
     assert!(block.len() <= BLOCK_BYTES);
-    assert!(block.len() + slot_len(DIMENSION) + 4 + refused.as_bytes().len() > BLOCK_BYTES);
+    assert!(block.len() + quantized_len(DIMENSION) + 4 + refused.as_bytes().len() > BLOCK_BYTES);
     reads_back(&block, &pushed);
 
     // A writer that starts from a block goes on where the block ends.
@@ -585,7 +587,7 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
         let mut average = |from, to| {
             let mut sum = Mean::new(BUILT, held).expect("a sum");
             for n in from..to {
-                sum.take(block.slot(n));
+                sum.take(block.quantized(n));
             }
             sum.finish()
         };

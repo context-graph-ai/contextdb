@@ -14,7 +14,7 @@
 //! every slot whose estimate, widened by it, can still reach the answer.
 
 use super::block::BlockReader;
-use super::quantized_vector::{SLOT_HEADER, length, scale};
+use super::quantized_vector::{QUANTIZED_HEADER, length, scale};
 
 /// Bytes of a binary code after its bits.
 pub(in crate::vector) const BINARY_TAIL: usize = 2;
@@ -29,12 +29,16 @@ pub(in crate::vector) const WIDEST: u8 = 16;
 
 /// Writes the binary code of the vector a slot keeps, less `reference`, into `out`, which is
 /// `code_len` bytes long. `reference` is of the slot's dimension.
-pub(in crate::vector) fn write_code(slot: &[u8], reference: &[f32], out: &mut [u8]) {
-    let scale = scale(slot);
+pub(in crate::vector) fn write_code(quantized: &[u8], reference: &[f32], out: &mut [u8]) {
+    let scale = scale(quantized);
     let (bits, factor) = out.split_at_mut(reference.len().div_ceil(8));
     bits.fill(0);
     let (mut squares, mut sizes) = (0.0_f64, 0.0_f64);
-    for (at, (code, from)) in slot[SLOT_HEADER..].iter().zip(reference).enumerate() {
+    for (at, (code, from)) in quantized[QUANTIZED_HEADER..]
+        .iter()
+        .zip(reference)
+        .enumerate()
+    {
         let off = scale * f32::from(code.cast_signed()) - from;
         bits[at / 8] |= u8::from(off >= 0.0) << (at % 8);
         squares += f64::from(off) * f64::from(off);
@@ -60,7 +64,7 @@ pub(in crate::vector) fn codes_of<'a>(
     count.copy_from_slice(&(block.len() as u32).to_le_bytes());
     let codes = codes.chunks_exact_mut(code_len(dimension));
     for (place, code) in codes.enumerate() {
-        write_code(block.slot(place), reference(place), code);
+        write_code(block.quantized(place), reference(place), code);
     }
     record
 }

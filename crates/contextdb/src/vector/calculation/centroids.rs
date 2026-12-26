@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::quantized_vector::{self, SLOT_HEADER};
+use super::quantized_vector::{self, QUANTIZED_HEADER};
 use crate::memory::Lease;
 use crate::types::Result;
 
@@ -55,21 +55,26 @@ pub(in crate::vector) fn first_centroids(sampled: u64, groups: u32) -> Vec<u64> 
 }
 
 /// The product of a centroid with the vector a slot keeps.
-pub(in crate::vector) fn product(centroid: &[f32], slot: &[u8]) -> f32 {
-    quantized_vector::scale(slot) * quantized_vector::product(&slot[SLOT_HEADER..], centroid)
+pub(in crate::vector) fn product(centroid: &[f32], quantized: &[u8]) -> f32 {
+    quantized_vector::scale(quantized)
+        * quantized_vector::product(&quantized[QUANTIZED_HEADER..], centroid)
 }
 
 /// The centroid nearest the vector a slot keeps, by [`product`], and that product: the greatest,
 /// and of equal ones the centroid with the lowest number.
-pub(in crate::vector) fn nearest(centroids: &[f32], dimension: usize, slot: &[u8]) -> (u32, f32) {
-    nearest_among(centroids, dimension, slot, None)
+pub(in crate::vector) fn nearest(
+    centroids: &[f32],
+    dimension: usize,
+    quantized: &[u8],
+) -> (u32, f32) {
+    nearest_among(centroids, dimension, quantized, None)
 }
 
 /// The nearest centroid among eligible groups; no filter while training a new IVF.
 pub(in crate::vector) fn nearest_among(
     centroids: &[f32],
     dimension: usize,
-    slot: &[u8],
+    quantized: &[u8],
     eligible: Option<&dyn Fn(usize) -> bool>,
 ) -> (u32, f32) {
     let mut best = (0, f32::NEG_INFINITY);
@@ -77,7 +82,7 @@ pub(in crate::vector) fn nearest_among(
         if eligible.is_some_and(|eligible| !eligible(number)) {
             continue;
         }
-        let product = product(centroid, slot);
+        let product = product(centroid, quantized);
         if product > best.1 {
             best = (number as u32, product);
         }
@@ -86,14 +91,14 @@ pub(in crate::vector) fn nearest_among(
 }
 
 /// Adds the vector a slot keeps, its scale times each code, to `sum`.
-pub(in crate::vector) fn add(sum: &mut [f64], slot: &[u8]) {
-    add_scaled(sum, slot, 1.0);
+pub(in crate::vector) fn add(sum: &mut [f64], quantized: &[u8]) {
+    add_scaled(sum, quantized, 1.0);
 }
 
 /// Adds `by` times the vector a slot keeps to `sum`: -1 takes it away.
-pub(in crate::vector) fn add_scaled(sum: &mut [f64], slot: &[u8], by: f64) {
-    let scale = by * f64::from(quantized_vector::scale(slot));
-    for (sum, code) in sum.iter_mut().zip(&slot[SLOT_HEADER..]) {
+pub(in crate::vector) fn add_scaled(sum: &mut [f64], quantized: &[u8], by: f64) {
+    let scale = by * f64::from(quantized_vector::scale(quantized));
+    for (sum, code) in sum.iter_mut().zip(&quantized[QUANTIZED_HEADER..]) {
         *sum += scale * f64::from(code.cast_signed());
     }
 }
@@ -119,10 +124,10 @@ impl Round {
     }
 
     /// Adds the vector a slot keeps to the sum of the centroid it is nearest.
-    pub(in crate::vector) fn take(&mut self, centroids: &[f32], slot: &[u8]) {
-        let (group, _) = nearest(centroids, self.dimension, slot);
+    pub(in crate::vector) fn take(&mut self, centroids: &[f32], quantized: &[u8]) {
+        let (group, _) = nearest(centroids, self.dimension, quantized);
         let at = group as usize * self.dimension;
-        add(&mut self.sums[at..at + self.dimension], slot);
+        add(&mut self.sums[at..at + self.dimension], quantized);
         self.counts[group as usize] += 1;
     }
 
@@ -157,8 +162,8 @@ impl Mean {
     }
 
     /// Adds the vector a slot keeps.
-    pub(in crate::vector) fn take(&mut self, slot: &[u8]) {
-        add(&mut self.sum, slot);
+    pub(in crate::vector) fn take(&mut self, quantized: &[u8]) {
+        add(&mut self.sum, quantized);
         self.count += 1;
     }
 

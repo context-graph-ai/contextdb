@@ -335,7 +335,7 @@ pub(crate) fn verify_record(
             owner(number)?;
             let at = table.column(&column.column)?;
             let row = read.row(table.id, key, cover)?;
-            super::calculation::quantized_vector::valid_slot(bytes, n)
+            super::calculation::quantized_vector::valid_quantized(bytes, n)
                 && row.is_some_and(|r| !matches!(&*table.cell(&r, at), Cell::Here(Value::Null)))
         }
         Block(_, number, block) | Binary(_, number, block) => {

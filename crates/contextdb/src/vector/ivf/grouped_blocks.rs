@@ -8,7 +8,7 @@ use crate::types::{Damage, Result};
 use crate::vector::calculation::binary_code::{Codes, code_len};
 use crate::vector::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter};
 use crate::vector::calculation::centroids;
-use crate::vector::calculation::quantized_vector::slot_len;
+use crate::vector::calculation::quantized_vector::quantized_len;
 use crate::vector::ivf::{Place, centroids, centroids_per_record};
 use crate::vector::partition::{Grouped, Partition, kept};
 use crate::vector::ungrouped_blocks::put_block;
@@ -118,7 +118,7 @@ pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) 
         total += count(end);
         end += 1;
     }
-    let len = slot_len(dimension);
+    let len = quantized_len(dimension);
     let each = len + size_of::<(u32, Key, u32)>() + size_of::<(Key, u32, u32)>();
     step.held.grow(total * each as u64 + BLOCK_BYTES as u64)?;
     let mut centroids = match build.groups {
@@ -164,7 +164,7 @@ pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) 
                 }
                 let key = block.key(at);
                 held.grow(key.as_bytes().len() as u64)?;
-                slots.extend_from_slice(block.slot(at));
+                slots.extend_from_slice(block.quantized(at));
                 found.push((to(at), key, found.len() as u32));
             }
             Ok(())
@@ -246,7 +246,7 @@ pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) 
         // The slot's group begins here if this is its first, and so does every group before
         // it that has no slot.
         build.starts.resize(*to as usize + 1, place);
-        writer.push_slot(key, &slots[*at as usize * len..][..len]);
+        writer.push_quantized(key, &slots[*at as usize * len..][..len]);
         step.held
             .grow((key.as_bytes().len() + size_of::<(Key, [u32; 3])>()) as u64)?;
         step.slot_places

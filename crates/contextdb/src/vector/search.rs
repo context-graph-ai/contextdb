@@ -11,7 +11,7 @@ use std::ops::Range;
 use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockReader};
 use super::calculation::centroids;
-use super::calculation::quantized_vector::{Screen, slot_len, summed};
+use super::calculation::quantized_vector::{Screen, quantized_len, summed, valid_quantized};
 use super::ivf::build::usable;
 use super::ivf::grouped_blocks;
 use super::ivf::{self, Ivf, LEVELS, Place, level};
@@ -261,7 +261,7 @@ impl Wide {
     /// Takes the planes of the vector, 32 bytes for every 64 numbers begun, and eight bytes
     /// for each slot the largest block can have, before either is made.
     fn new(query: &[f32], lease: &mut Lease) -> Result<Wide> {
-        let slots = (BLOCK_BYTES / slot_len(query.len())).max(1);
+        let slots = (BLOCK_BYTES / quantized_len(query.len())).max(1);
         lease.grow((32 * query.len().div_ceil(64) + 8 * slots) as u64)?;
         Ok(Wide {
             estimate: Estimate::new(query),
@@ -340,7 +340,7 @@ pub(super) fn gap_needed(
                 return Err(read.damaged(Damage::Block));
             }
             for slot in 0..slots.len() {
-                let (_, high, near) = screen.range(slots.slot(slot));
+                let (_, high, near) = screen.range(slots.quantized(slot));
                 let slot = slot as u32;
                 let place = Place { block, slot };
                 let group = ivf.starts.partition_point(|start| *start <= place) - 1;
@@ -458,7 +458,7 @@ pub(super) fn kept_by_width(
                 return Err(read.damaged(Damage::BlockSlots));
             }
             for (place, middle, quarter) in places {
-                let slot = block.slot(place.slot as usize);
+                let slot = block.quantized(place.slot as usize);
                 let own = centroids::product(screen.unit(), slot);
                 write_code(slot, mean, &mut code[4..]);
                 wide.ranges.clear();
@@ -743,7 +743,7 @@ impl Found<'_> {
 
     /// Screens one slot, of a block or of a pending record, and keeps it with a copy of its
     /// key unless its `high` is below the floor.
-    fn screen_slot(&mut self, asked: &Asked<'_>, slot: &[u8], key: &Key) -> Result<()> {
+    fn screen_slot(&mut self, asked: &Asked<'_>, quantized: &[u8], key: &Key) -> Result<()> {
         if key.as_bytes().is_empty() {
             return Ok(());
         }
@@ -754,7 +754,7 @@ impl Found<'_> {
             return Ok(());
         }
         asked.count.map(|c| c(1)).transpose()?;
-        let (low, high, _) = asked.screen.range(slot);
+        let (low, high, _) = asked.screen.range(quantized);
         if self.below(high) {
             return Ok(());
         }
@@ -815,7 +815,7 @@ impl Found<'_> {
             let record = VectorRecord::Block(asked.vector, number, at);
             grouped_blocks::with_block(asked.read, record, asked.dimension, &mut |block| {
                 for slot in part(&places, at, block.len()) {
-                    self.screen_slot(asked, block.slot(slot), &block.key(slot))?;
+                    self.screen_slot(asked, block.quantized(slot), &block.key(slot))?;
                 }
                 Ok(())
             })?;
@@ -869,7 +869,7 @@ impl Found<'_> {
             let mut look = |b: &BlockReader<'_>| {
                 let mut each = |(_, at): &(f32, Place)| {
                     let slot = at.slot as usize;
-                    self.screen_slot(asked, b.slot(slot), &b.key(slot))
+                    self.screen_slot(asked, b.quantized(slot), &b.key(slot))
                 };
                 places.iter().try_for_each(&mut each)
             };
@@ -921,15 +921,17 @@ impl Found<'_> {
             || (p.ivf.is_none() && target.live <= self.k as u64);
         let (first, run) = (Key::from_values(&[], &[])?, (asked.vector, p.number));
         let from = VectorRecord::Pending(run.0, run.1, &first);
-        asked.read.vectors(from, &mut |record, slot| match record {
-            VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
-                if !super::calculation::quantized_vector::valid_slot(slot, asked.dimension) {
-                    return Err(asked.read.damaged(Damage::PendingSlot));
+        asked
+            .read
+            .vectors(from, &mut |record, quantized| match record {
+                VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
+                    if !valid_quantized(quantized, asked.dimension) {
+                        return Err(asked.read.damaged(Damage::PendingSlot));
+                    }
+                    self.screen_slot(asked, quantized, key).map(|()| true)
                 }
-                self.screen_slot(asked, slot, key).map(|()| true)
-            }
-            _ => Ok(false),
-        })?;
+                _ => Ok(false),
+            })?;
         let ungrouped = first_of(p.ungrouped_start)..first_of(p.ungrouped_end);
         let (Some(ivf), Some(grouped)) = (&target.ivf, p.ivf) else {
             if let Some(grouped) = p.ivf {

@@ -80,7 +80,7 @@ pub(super) fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<
                         let fine = (0..centroids.len() / dimension)
                             .filter(|at| eligible.is_none_or(|e| e(*at)));
                         step.compared += fine.count() as u64;
-                        nearest_among(&centroids, dimension, block.slot(at), eligible).0 as u16
+                        nearest_among(&centroids, dimension, block.quantized(at), eligible).0 as u16
                     }
                 };
                 if !stale {

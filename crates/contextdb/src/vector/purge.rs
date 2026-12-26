@@ -4,7 +4,7 @@
 use super::calculation::binary_code::{code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockWriter};
 use super::calculation::centroids;
-use super::calculation::quantized_vector::slot_len;
+use super::calculation::quantized_vector::quantized_len;
 use super::ivf::grouped_blocks;
 use super::ivf::{self, Ivf, Place};
 use super::partition::{self, Grouped, Partition};
@@ -169,7 +169,7 @@ fn blank_slots(
         let writer = grouped_blocks::with_block(&*changes, record, dim, &mut |reader| {
             room.grow(3 * BLOCK_BYTES as u64)?;
             let (mut writer, _) = BlockWriter::new(dim, None, &[]);
-            let blank = vec![0; slot_len(dim)];
+            let blank = vec![0; quantized_len(dim)];
             let (empty, mut hit) = (Key::from_bytes(&[]), false);
             for at in 0..reader.len() {
                 let key = reader.key(at);
@@ -185,17 +185,17 @@ fn blank_slots(
                     let starts = &ivf.as_ref().expect("an IVF in force").starts;
                     changed[(starts.partition_point(|s| *s <= place) - 1).min(groups - 1)] = true;
                     if let Some((count, sum)) = &mut total {
-                        centroids::add_scaled(sum, reader.slot(at), -1.0);
+                        centroids::add_scaled(sum, reader.quantized(at), -1.0);
                         *count = count.saturating_sub(1);
                         moved = true;
                     }
                 }
-                let (key, slot) = if gone {
+                let (key, quantized) = if gone {
                     (&empty, &blank[..])
                 } else {
-                    (&key, reader.slot(at))
+                    (&key, reader.quantized(at))
                 };
-                writer.push_slot(key, slot);
+                writer.push_quantized(key, quantized);
             }
             Ok(hit.then_some(writer))
         })?;
@@ -280,7 +280,7 @@ fn recompute_centroids(
                     (lo as usize..hi as usize).filter(|at| !owned.key(*at).as_bytes().is_empty())
                 {
                     live = true;
-                    centroids::add(&mut sum, owned.slot(slot));
+                    centroids::add(&mut sum, owned.quantized(slot));
                 }
                 Ok(())
             })?;
@@ -343,7 +343,7 @@ fn recompute_centroids(
                     centroids = ivf::centroid_range(&*changes, index, range, room)?;
                 }
                 write_code(
-                    slots.slot(slot),
+                    slots.quantized(slot),
                     &centroids[(group % per) * dim..][..dim],
                     code,
                 );

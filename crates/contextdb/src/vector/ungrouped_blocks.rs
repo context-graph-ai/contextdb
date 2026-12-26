@@ -3,7 +3,7 @@
 
 use super::calculation::binary_code::{code_len, codes_of};
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
-use super::calculation::quantized_vector::slot_len;
+use super::calculation::quantized_vector::{quantized_len, valid_quantized};
 use super::ivf;
 use super::ivf::build::Work;
 use super::ivf::grouped_blocks;
@@ -72,7 +72,7 @@ pub(crate) fn write_waiting(
 
 /// Bytes one pending vector will occupy in a block, beside its four-byte count.
 pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
-    (super::calculation::quantized_vector::slot_len(dimension) + 4 + key.as_bytes().len()) as u64
+    (quantized_len(dimension) + 4 + key.as_bytes().len()) as u64
 }
 
 /// Stages the move into blocks of at most `most` of the waiting vectors of `column`'s `partition`,
@@ -90,27 +90,27 @@ pub(super) fn write_pending(
     let (mut keys, mut slots): (Vec<Key>, Vec<u8>) = (Vec::new(), Vec::new());
     changes.vectors(
         VectorRecord::Pending(vector, number, &first),
-        &mut |record, slot| {
+        &mut |record, quantized| {
             let VectorRecord::Pending(id, part, key) = record else {
                 return Ok(false);
             };
             if (id, part) != (vector, number) {
                 return Ok(false);
             }
-            if !super::calculation::quantized_vector::valid_slot(slot, dimension) {
+            if !valid_quantized(quantized, dimension) {
                 return Err(changes.damaged(Damage::PendingVector));
             }
             held.room(&mut keys, most)?;
-            held.grow((key.as_bytes().len() + slot.len()) as u64)?;
+            held.grow((key.as_bytes().len() + quantized.len()) as u64)?;
             keys.push(key.clone());
-            slots.extend_from_slice(slot);
+            slots.extend_from_slice(quantized);
             Ok(keys.len() < most)
         },
     )?;
     if keys.is_empty() {
         return Ok(0);
     }
-    let len = slot_len(dimension);
+    let len = quantized_len(dimension);
 
     // The mean is read once, and held until the partition is done.
     let mean = partition
@@ -147,7 +147,7 @@ pub(super) fn write_pending(
     } else {
         BlockWriter::new(dimension, None, &keys)
     };
-    for (done, (key, slot)) in keys.iter().zip(slots.chunks_exact(len)).enumerate() {
+    for (done, (key, quantized)) in keys.iter().zip(slots.chunks_exact(len)).enumerate() {
         if left == 0 {
             // A block that was full before this call is left as it is.
             if writer.len() > 0 {
@@ -156,7 +156,7 @@ pub(super) fn write_pending(
             block = block::next(block).ok_or_else(|| changes.damaged(Damage::Block))?;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
         }
-        writer.push_slot(key, slot);
+        writer.push_quantized(key, quantized);
         let at = [number, block, writer.len() as u32 - 1];
         partition::update_slot_places(changes, (vector, &partition), key, Some(at), held)?;
         left -= 1;

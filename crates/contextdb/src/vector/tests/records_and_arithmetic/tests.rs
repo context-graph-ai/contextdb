@@ -54,8 +54,8 @@ pub(super) fn the_range_holds(stored: &[f32], query: &[f32], what: &str) {
         written_out(stored, query).to_bits(),
         "{what}: the distance {found:e}"
     );
-    let mut slot = vec![0_u8; slot_len(stored.len())];
-    write_slot(stored, &mut slot);
+    let mut slot = vec![0_u8; quantized_len(stored.len())];
+    write_quantized(stored, &mut slot);
     let (low, high, _) = Screen::new(query).range(&slot);
     let similarity = 1.0 - found;
     assert!(
@@ -118,8 +118,8 @@ pub(super) fn unit(vector: &[f32]) -> Vec<f32> {
 }
 
 pub(super) fn slot_of(vector: &[f32]) -> Vec<u8> {
-    let mut slot = vec![0_u8; slot_len(vector.len())];
-    write_slot(vector, &mut slot);
+    let mut slot = vec![0_u8; quantized_len(vector.len())];
+    write_quantized(vector, &mut slot);
     slot
 }
 
