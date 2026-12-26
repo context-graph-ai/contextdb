@@ -328,7 +328,7 @@ impl SavedUnderLock<'_> {
         // Whatever ends this early, the work is let go before the commit lock.
         let SavedUnderLock {
             guard,
-            staged,
+            mut staged,
             written,
         } = self;
         let open = guard.open;
@@ -342,7 +342,7 @@ impl SavedUnderLock<'_> {
             return Ok(None);
         };
         let purged = match purge {
-            true => open.finish_purge(&guard),
+            true => open.finish_purge(&guard, Some(&mut staged.changes)),
             false => Ok(()),
         };
         if wake != 0 {

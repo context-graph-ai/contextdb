@@ -10,8 +10,11 @@ use super::disk::{
 use super::export::Walked::*;
 use super::failure::Stored;
 use super::keys::{self, stored};
-use super::{Beside, ChangeSet, NOTE, Row, TableId, drop, locked, maintained_count, record};
+use super::{
+    Beside, ChangeSet, Folder, Locked, NOTE, Row, TableId, drop, locked, maintained_count, record,
+};
 use crate::memory::PeakLease;
+use crate::system;
 use crate::types::{Damage, Error, Result};
 
 const NEXT_TABLE: u64 = 6 << 32;
@@ -195,7 +198,11 @@ pub(super) fn write(
     if number(&write.open_table(NUMBERS)?, PURGE_UNFINISHED)? != 0 {
         write.reserve(128)?;
     }
+    let readers = || system::open_in(&changes.base.tables.dir, "readers".as_ref(), Folder, true);
+    let no_readers = (changes.purging).then(|| Locked::exclusive(readers()?));
+    let no_readers = no_readers.transpose()?;
     write.commit()?;
+    changes.no_readers = no_readers;
     Ok(changes.commit_number().0)
 }
 

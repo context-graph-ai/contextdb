@@ -899,16 +899,22 @@ impl Store {
         self.held.view(&self.held.quota, held_read)
     }
 
-    pub(crate) fn cut_off(&self, before: Option<&View>) -> Result<()> {
-        let before = before.map_or(0, |view| view.tables.physical);
+    /// Cuts off every reader of a state from before `before`. `saved` is the PURGE when it was saved
+    /// just now: it holds `readers/` alone already.
+    pub(crate) fn cut_off(&self, before: &View, saved: Option<&mut ChangeSet>) -> Result<()> {
+        let before = before.tables.physical;
         for (_, pin) in locked(&self.pins).range(..before) {
             if let Some(pin) = pin.upgrade() {
                 pin.store(true, AtomicOrdering::Release);
             }
         }
         let failed = |e| failure::failed(&self.held.folder, "purge", e);
-        let readers = self.dir.open("readers".as_ref(), Folder);
-        let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
+        let gate = match saved.and_then(|saved| saved.no_readers.take()) {
+            Some(gate) => gate,
+            None => (self.dir.open("readers".as_ref(), Folder))
+                .and_then(Locked::exclusive)
+                .map_err(failed)?,
+        };
         let result = readers::cut_off(&gate, self.dir.1, before);
         let usage = self.disk_usage.get();
         let result =
