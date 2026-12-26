@@ -46,7 +46,7 @@ const INDEX_FIELDS: [&str; 32] = [
     "effective_compaction_mode",
     "effective_compaction_change_percent",
     "effective_compaction_tombstone_percent",
-    "pending_tuples",
+    "unindexed_vectors",
     "tombstones",
     "durable_vector_bytes",
     "durable_index_bytes",
@@ -66,7 +66,7 @@ const PART_FIELDS: [&str; 18] = [
     "column",
     "partition_key",
     "live_rows",
-    "pending_tuples",
+    "unindexed_vectors",
     "tombstones",
     "durable_vector_bytes",
     "durable_index_bytes",
@@ -682,7 +682,7 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
         State::MemoryLimit => "memory_limit",
         State::DiskLimit => "disk_limit",
         State::DiskFull => "disk_full",
-        _ if part.groups == 0 => "unindexed",
+        _ if part.groups == 0 => "not_built",
         _ if part.enough_tombstones => "tombstones",
         _ => "changes",
     };
@@ -997,7 +997,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             format!("  probes: {}", ivf(partition.probes)),
             format!("  live_rows: {}", partition.live),
             format!(
-                "  unindexed_rows: {}",
+                "  vectors_since_build: {}",
                 partition.ungrouped + partition.pending
             ),
         ]);
