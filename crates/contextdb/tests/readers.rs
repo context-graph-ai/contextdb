@@ -81,36 +81,13 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         "open",
     ] {
         let folder = support::folder(&format!("purge-held-reader-{turn}"));
-        let armed = Arc::new(AtomicBool::new(false));
         let purging = Arc::new(PurgeOnClock {
             test: std::thread::current().id(),
             db: Mutex::default(),
             armed: AtomicBool::default(),
             purged: Mutex::default(),
         });
-        let mut options = support::clock_options(purging.clone());
-        // Armed, the first sync after the purge's header write (its commit's own sync, not one a file
-        // growth makes before the commit) moves the live cursor's file aside and leaves a folder
-        // of its name, so the sweep fails at that name, whatever order it lists the files in,
-        // and never empties the file the cursor holds.
-        let fault = Arc::new(Mutex::new(std::path::PathBuf::new()));
-        options.storage = Some(support::storage({
-            let (armed, fault, aside) = (armed.clone(), fault.clone(), folder.join("aside"));
-            let header_written = AtomicBool::new(false);
-            move |call| {
-                if matches!(call, support::Call::Write(0, _)) && armed.load(Ordering::SeqCst) {
-                    header_written.store(true, Ordering::SeqCst);
-                }
-                if matches!(call, support::Call::Sync)
-                    && header_written.load(Ordering::SeqCst)
-                    && armed.swap(false, Ordering::SeqCst)
-                {
-                    let fault = fault.lock().unwrap();
-                    std::fs::rename(&*fault, &aside).unwrap();
-                    std::fs::create_dir(&*fault).unwrap();
-                }
-            }
-        }));
+        let options = support::clock_options(purging.clone());
         let mut db = support::open_with(&folder, options).unwrap();
         support::declare(&db);
         support::insert_together(&db, 1..=ROWS);
@@ -130,12 +107,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         let r2 = r2.into_one_moment().unwrap();
         drop(r.open_cursor("SELECT id FROM t", &params! {}).unwrap()); // records the form
         let idle = support::memory_used(&r);
-        let before = support::listing(&folder.join("readers"));
         let mut cursor = r.open_cursor("SELECT id FROM t", &params! {}).unwrap();
-        let mut own = support::listing(&folder.join("readers"));
-        own.retain(|name| !before.contains(name));
-        assert_eq!(own.len(), 1, "the cursor leaves one file of its own");
-        *fault.lock().unwrap() = folder.join("readers").join(&own[0]);
         let mut frozen = r2.open_cursor("SELECT id FROM t", &params! {}).unwrap();
         assert!(
             cursor.has_more(),
@@ -144,7 +116,14 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         let (_, mut reader) = support::stopped_halfway(test, "reader", &folder);
         let events = db.subscribe().unwrap();
         let primary = db.committed_watermark().unwrap().get() + 1;
-        armed.store(!turn.is_empty(), Ordering::SeqCst);
+        // A temporary file from before the purge. Where a turn is to finish the purge, a folder of
+        // its name is in the way, so the purge fails once it is saved.
+        let left = folder.join("spill/0-0-0");
+        let rows = left.join("data");
+        std::fs::create_dir_all(if turn.is_empty() { &left } else { &rows }).unwrap();
+        if turn.is_empty() {
+            std::fs::write(&rows, "erased rows").unwrap();
+        }
         *purging.db.lock().unwrap() = Some(db.clone());
         let erased = |read: contextdb::Result<()>| format!("{:?}", read.unwrap_err());
         for cursor in [&mut cursor, &mut frozen] {
@@ -182,7 +161,8 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         assert_eq!(event.row_count, ROWS as usize);
         assert_eq!(event.tables_changed(), ["t"]);
         if !turn.is_empty() {
-            std::fs::rename(&*fault.lock().unwrap(), folder.join("restored")).unwrap();
+            std::fs::remove_dir(&rows).unwrap();
+            std::fs::write(&rows, "erased rows").unwrap();
         }
         if turn == "open" {
             db = support::reopen(db, &folder);
@@ -193,6 +173,8 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
             "maintenance" => db.finish_background_work().map(drop).unwrap(),
             sql => drop(support::run(&db, sql)),
         }
+        let kept = std::fs::metadata(&rows).map_or(0, |file| file.len());
+        assert_eq!(kept, 0, "a finished purge leaves no erased row in a file");
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
         assert!(events.try_iter().all(|event| event.row_count == 0));
         reader.tell("go");
@@ -262,6 +244,50 @@ fn a_purge_that_fails_after_its_save_still_stops_the_transactions_of_its_own_pro
     );
     drop(open);
     assert_eq!(support::ids(&db, "SELECT id FROM t ORDER BY id"), [2, 3]);
+}
+
+#[test]
+fn a_purge_that_cannot_end_a_reader_is_refused_and_has_erased_nothing() {
+    let folder = support::folder("purge-cannot-end-a-reader");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    let readers = folder.join("readers");
+    let before = support::listing(&readers);
+    let frozen = support::snapshot_reader(&db);
+    let mut own = support::listing(&readers);
+    own.retain(|name| !before.contains(name));
+    assert_eq!(own.len(), 1, "the held session leaves one file of its own");
+    // A folder is where the file of the session was, so nothing can tell the session.
+    let (path, aside) = (readers.join(&own[0]), folder.join("aside"));
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let purge = "PURGE FROM t WHERE id < 3";
+    let refused = db.execute(purge, &params! {});
+    assert!(
+        matches!(refused, Err(Error::StoreIo { .. })),
+        "a reader that goes on would answer with erased rows: {refused:?}"
+    );
+    let all = "SELECT id FROM t ORDER BY id";
+    match frozen.execute(all, &params! {}) {
+        Ok(read) => assert_eq!(read.rows().len(), 3, "never too few rows"),
+        Err(ended) => assert!(matches!(ended, Error::AuthoritativeErasure), "{ended:?}"),
+    }
+    let other = support::open_reader(&folder, None);
+    for ids in [support::ids(&db, all), support::ids(&other, all)] {
+        assert_eq!(ids, [1, 2, 3], "a refused PURGE erases nothing");
+    }
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    support::run(&db, purge);
+    let status = frozen.event_bus_status().map(drop);
+    assert!(
+        matches!(status, Err(Error::AuthoritativeErasure)),
+        "{status:?}"
+    );
+    assert_eq!(support::ids(&other, all), [3]);
 }
 
 #[test]
@@ -554,6 +580,44 @@ fn a_reader_keeps_answering_when_the_writer_is_killed_and_follows_the_restarted_
     working.end();
     writer.end();
     support::assert_rows_are(&reader, ROWS / 2 + 1..=ROWS + 10);
+}
+
+#[test]
+fn opening_a_store_that_was_closed_ends_no_reader_of_another_program() {
+    if let Some(role) = support::role() {
+        return child(role);
+    }
+    let test = "opening_a_store_that_was_closed_ends_no_reader_of_another_program";
+    let folder = support::folder("open-ends-no-reader");
+    let db = support::open_with_rows(&folder, 1..=4);
+    support::run(&db, "PURGE FROM t WHERE id = 4");
+    support::close(db);
+    let held = support::open_reader(&folder, None);
+    let held = held.into_one_moment().unwrap();
+    let limits = contextdb::ReadLimits {
+        cursor_page_rows: 1,
+        ..Default::default()
+    };
+    let mut options = support::reader_options(None);
+    options.limits = limits;
+    let paging = ReadSession::open_with_options(&folder, options).unwrap();
+    let mut cursor = paging
+        .open_cursor("SELECT id FROM t ORDER BY id", &params! {})
+        .unwrap();
+    let mut seen = cursor.fetch(None).unwrap().rows().to_vec();
+
+    let mut writer = Child::start(test, "writer first=5 last=5 delete_to=1", &folder);
+    writer.expect("committed 5");
+    writer.end();
+
+    support::assert_rows_are(&held, 1..=3);
+    while cursor.has_more() {
+        let page = cursor.fetch(None);
+        let page = page.expect("the last writer left no PURGE unanswered, so no read is ended");
+        seen.extend(page.rows().to_vec());
+    }
+    let wanted: Vec<_> = (1..=3).map(|id| vec![Value::Int64(id)]).collect();
+    assert_eq!(seen, wanted, "the cursor goes on at its own moment");
 }
 
 #[test]

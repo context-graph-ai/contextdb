@@ -209,54 +209,107 @@ fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over
     assert_eq!(*restarts.heard.lock().unwrap(), [1]);
 }
 
+/// Has another program save the PURGE of the rows 1 and 2 of the store in `folder`, and kills it as
+/// soon as that is on the disk, before other programs see it.
+fn killed_with_a_purge_on_the_disk(test: &str, folder: &Path) {
+    let mut writer = Child::start(test, "writer", folder);
+    writer.expect("open");
+    writer.ask("purge", "saving");
+    writer.ask("save", "durable");
+    writer.kill();
+}
+
 #[test]
-fn a_purge_whose_writer_died_as_soon_as_it_was_on_the_disk_is_not_undone_for_a_session_or_a_copy() {
-    const TEST: &str = "copy_beside_writes::a_purge_whose_writer_died_as_soon_as_it_was_on_the_disk_is_not_undone_for_a_session_or_a_copy";
+fn a_copy_taken_before_a_store_with_an_unanswered_purge_is_opened_again_answers_as_the_store_does()
+{
+    const TEST: &str = "copy_beside_writes::a_copy_taken_before_a_store_with_an_unanswered_purge_is_opened_again_answers_as_the_store_does";
     if let Some(role) = support::role() {
         return purges_when_told(&role.folder);
     }
     let around = support::folder("purge-on-the-disk");
-    let (folder, dest) = (around.join("store"), around.join("copy"));
+    let (folder, during) = (around.join("store"), around.join("during"));
     support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
-    let held = support::open_reader(&folder, None);
-    let held = held.into_one_moment().unwrap();
-    let mut writer = Child::start(TEST, "writer", &folder);
-    writer.expect("open");
-    let writer = Mutex::new(writer);
-    let (watched, first) = (around.clone(), AtomicBool::new(true));
+    let (watched, purged) = (around.clone(), folder.clone());
+    let first = AtomicBool::new(true);
     let (session, _restarts) = copying(
         &folder,
         move || being_filled(&watched),
         move || {
             if first.swap(false, SeqCst) {
-                let mut writer = writer.lock().unwrap();
-                writer.ask("purge", "saving");
-                writer.ask("save", "durable");
-                writer.kill();
+                killed_with_a_purge_on_the_disk(TEST, &purged);
             }
         },
     );
-    let copied = session.export_snapshot(&dest).map(drop);
-    let read = held.execute("SELECT id FROM t", &params! {});
+    session
+        .export_snapshot(&during)
+        .expect("the PURGE has not answered, so it ends no copy");
+    // From here on every program only reads the store.
+    let all = "SELECT id FROM t ORDER BY id";
+    let reader = support::open_reader(&folder, None);
+    let after = around.join("after");
+    reader
+        .export_snapshot(&after)
+        .expect("a program that can only read can copy the store");
+    let store = support::ids(&reader, all);
+    assert_eq!(store, [1, 2, 3], "nobody was told that the rows are erased");
+    for copy in [during, after] {
+        let copy = support::open(&copy);
+        copy.verify().expect("the copy is whole");
+        assert_eq!(support::ids(&copy, all), store, "it answers as the store");
+        support::close(copy);
+    }
+}
+
+#[test]
+fn a_copy_and_a_session_from_before_an_unanswered_purge_do_not_outlast_the_next_open_for_writing() {
+    const TEST: &str = "copy_beside_writes::a_copy_and_a_session_from_before_an_unanswered_purge_do_not_outlast_the_next_open_for_writing";
+    if let Some(role) = support::role() {
+        return match role.name.as_str() {
+            "next" => support::close(support::open(&role.folder)),
+            _ => purges_when_told(&role.folder),
+        };
+    }
+    let around = support::folder("purge-found-by-the-next-open");
+    let (folder, dest) = (around.join("store"), around.join("copy"));
+    support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
+    let (watched, reopened) = (around.clone(), folder.clone());
+    let first = AtomicBool::new(true);
+    // The copy stands still while another program opens the store for writing and closes it.
+    let (session, _restarts) = copying(
+        &folder,
+        move || being_filled(&watched),
+        move || {
+            if first.swap(false, SeqCst) {
+                Child::start(TEST, "next", &reopened).end();
+            }
+        },
+    );
+    let held = support::open_reader(&folder, None);
+    killed_with_a_purge_on_the_disk(TEST, &folder);
+    let held = held.into_one_moment().unwrap();
+    let all = "SELECT id FROM t ORDER BY id";
+    assert_eq!(
+        support::ids(&held, all),
+        [1, 2, 3],
+        "nobody was told that the rows are erased"
+    );
+
+    session
+        .export_snapshot(&dest)
+        .expect("a PURGE does not end a copy");
+    let copy = support::open(&dest);
+    assert_eq!(
+        support::ids(&copy, all),
+        [3],
+        "the store was opened with the PURGE done before the copy ended"
+    );
+    support::close(copy);
+    let read = held.execute(all, &params! {});
     assert!(
         matches!(read, Err(Error::AuthoritativeErasure)),
-        "a session of a living program does not answer with purged rows: {read:?}"
+        "the session is told to begin again: {read:?}"
     );
-    // The next writer finds the PURGE there, so a copy published after it must not undo it.
-    let db = support::open(&folder);
-    assert_eq!(support::ids(&db, "SELECT id FROM t"), [3]);
-    support::close(db);
-    if dest.exists() {
-        let copy = support::open(&dest);
-        assert_eq!(
-            support::ids(&copy, "SELECT id FROM t"),
-            [3],
-            "the PURGE was on the disk before the copy was published ({copied:?})"
-        );
-        support::close(copy);
-    } else {
-        copied.expect_err("a copy that is not there is not reported as made");
-    }
+    assert_eq!(support::ids(&support::open_reader(&folder, None), all), [3]);
 }
 
 #[test]
