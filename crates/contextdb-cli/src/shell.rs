@@ -387,10 +387,10 @@ impl<'a> Shell<'a> {
     /// The open transaction answers all; else the read session reads, and the writer the rest.
     fn execute(&self, sql: &str) -> contextdb::Result<QueryResult> {
         let (params, reader) = (HashMap::new(), &self.store.reader);
-        let write = |db: &Database| interrupt::writing(db, || db.execute(sql, &params));
+        let write = |db: &Database| interrupt::with_writer(db, || db.execute(sql, &params));
         match (&self.state, &self.store.writer) {
             (State::Transaction(tx), Some(db)) => {
-                interrupt::writing(db, || tx.execute(sql, &params))
+                interrupt::with_writer(db, || tx.execute(sql, &params))
             }
             (_, Some(db)) if !contextdb::read_session_answers(sql) => write(db),
             _ => interrupt::reading(reader, || reader.execute(sql, &params)),
