@@ -73,7 +73,7 @@ impl Output {
     }
 
     pub fn rows_affected(self, n: u64) -> Result<()> {
-        self.render("rows_affected", json!(n))
+        self.print("rows_affected", json!(n))
     }
     pub fn tables(names: &[String]) -> Json {
         json!({"items":names})
@@ -113,7 +113,7 @@ impl Output {
     /// All that the list says of each entry: `.help` for a thing, and `contextdb --help`.
     pub fn help(self, entries: &[HelpEntry]) -> Result<()> {
         if self.json {
-            return self.render("help", json!(entries));
+            return self.print("help", json!(entries));
         }
         entries
             .iter()
@@ -147,7 +147,7 @@ impl Output {
         };
         let message = notice.to_string();
         let note = json!({"class":"io","message":message,"detail":{"kind":kind}});
-        let _ = self.render("notice", note);
+        let _ = self.print("notice", note);
     }
     /// After the row of a `SET DISK_LIMIT` or `SHOW DISK_LIMIT`: a sentence when the file is
     /// over its limit, and one when the disk has less free than the limit allows.
@@ -172,16 +172,16 @@ impl Output {
     }
     /// A statement's tag, as PostgreSQL prints it: `DECLARE CURSOR`, `CLOSE CURSOR`.
     pub fn tag(self, tag: &str) -> Result<()> {
-        self.render("command", json!(tag))
+        self.print("command", json!(tag))
     }
     pub fn trace_state(self, state: &str) -> Result<()> {
-        self.render("trace", json!(state))
+        self.print("trace", json!(state))
     }
     pub fn trace(self, r: &QueryResult) {
-        let _=self.render("trace",json!({"rows_examined":r.rows_examined(),"distance_evaluations":r.distance_evaluations(),"cache_hits":r.pages().map(|pages|pages.0),"cache_reads":r.pages().map(|pages|pages.1),"peak_bytes":r.peak_bytes()}));
+        let _=self.print("trace",json!({"rows_examined":r.rows_examined(),"distance_evaluations":r.distance_evaluations(),"cache_hits":r.pages().map(|pages|pages.0),"cache_reads":r.pages().map(|pages|pages.1),"peak_bytes":r.peak_bytes()}));
     }
     pub fn export_report(self, kind: &str, value: impl serde::Serialize) -> Result<()> {
-        self.render(kind, json!(value))
+        self.print(kind, json!(value))
     }
     /// Prints a refusal: each part of it on a line of its own, or all of them as one JSON document.
     /// `at` is the line that it stands at and what was typed there.
@@ -218,7 +218,7 @@ impl Output {
         ExitCode::from(2)
     }
 
-    fn render(self, kind: &str, value: Json) -> Result<()> {
+    fn print(self, kind: &str, value: Json) -> Result<()> {
         let mut out: Box<dyn Write> = if kind == "notice" || (kind == "trace" && value.is_object())
         {
             Box::new(stderr())
