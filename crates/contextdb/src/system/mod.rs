@@ -2,7 +2,7 @@
 //! Scheduling reads time only through `Clock`; a timer wake alone never makes a poll due.
 
 mod launch;
-pub(crate) use launch::{Threads, launch, prepare_index};
+pub(crate) use launch::{Threads, launch, run_at_low_priority};
 
 use crate::types::{Error, StoreId, Uuid, excerpt};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};

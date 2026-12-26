@@ -72,7 +72,7 @@ impl Threads {
 }
 
 /// Only this thread lowers its priority. Its caller saves at the usual priority.
-pub(crate) fn prepare_index<T: Send>(
+pub(crate) fn run_at_low_priority<T: Send>(
     stack: usize,
     run: impl FnOnce() -> Result<T> + Send,
 ) -> Result<T> {
