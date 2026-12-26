@@ -33,14 +33,14 @@ impl Drop for Restore {
         drop(displaced);
     }
 }
-pub fn running<T>(now: Target, call: impl FnOnce() -> T) -> T {
+pub fn with_target<T>(now: Target, call: impl FnOnce() -> T) -> T {
     let _restore = Restore(target().replace(now));
     call()
 }
 pub fn reading<T>(reader: &Arc<ReadSession>, call: impl FnOnce() -> T) -> T {
-    running(Target::Reader(reader.clone()), call)
+    with_target(Target::Reader(reader.clone()), call)
 }
 /// Through a clone of the handle that lives only while the statement runs.
 pub fn writing<T>(db: &Database, call: impl FnOnce() -> T) -> T {
-    running(Target::Writer(db.clone()), call)
+    with_target(Target::Writer(db.clone()), call)
 }
