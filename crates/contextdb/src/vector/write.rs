@@ -109,6 +109,8 @@ struct Move<S = Vec<u8>> {
     row: Key,
     leaves: Option<Key>,
     enters: Option<Key>,
+    /// The commit and whose the row was before it, as [`build::stale_slots`] gives them.
+    whose: Vec<Value>,
     /// The quantized form of the vector that arrives, the value of its pending record.
     quantized: S,
 }
@@ -195,6 +197,7 @@ pub(crate) fn fill_default(
                     row: key,
                     leaves: None,
                     enters,
+                    whose: Vec::new(),
                     quantized: quantized.as_slice(),
                 });
                 if moves.len() == BATCH {
@@ -267,18 +270,29 @@ fn apply_moves<S: AsRef<[u8]>>(
             pending = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         } else {
             // The row leaves a slot in a block: every slot of its key written so far is stale. A
-            // running build keeps the departure in force at its source view.
+            // running build keeps the departure in force at its source view. The slots the key
+            // still has are the newest, so what is told of older ones goes.
             let fence = changes.base().commit().0 + 1;
             let record = VectorRecord::Departed(moved.vector, left.number, &moved.row);
-            let mut through = (0, 0);
-            if let Some((_, source)) = left.building {
-                let at = |v: &[u8]| build::decode_departed(&*changes, left, v);
-                if let Some([last, before]) = partition::kept(&*changes, record, at)?.transpose()? {
+            let (mut through, mut slots, mut room) = ((0, 0), Vec::new(), held.split(0));
+            let told = partition::kept(&*changes, record, |v| {
+                let pairs = build::decode_departed(&*changes, left, v)?;
+                Ok::<_, Error>((pairs, build::stale_slots(&*changes, v, &mut room)?))
+            })?;
+            if let Some(([last, before], earlier)) = told.transpose()? {
+                if let Some((_, source)) = left.building {
                     through = if last.1 <= source { last } else { before };
                 }
+                let places = VectorRecord::SlotPlaces(moved.vector, left.number, &moved.row);
+                let count = |v: &[u8]| partition::slot_places(v).count();
+                let still = 4 * partition::kept(&*changes, places, count)?.unwrap_or(1);
+                slots = earlier;
+                slots.drain(..(slots.len() + 4).saturating_sub(still));
             }
+            slots.extend(moved.whose.iter().cloned());
             let pairs = [left.slots_written, fence, through.0, through.1].map(u64::to_le_bytes);
-            changes.put_vector(record, pairs.concat())?;
+            let slots = Key::from_values(&slots, &[])?;
+            changes.put_vector(record, [&pairs.concat(), slots.as_bytes()].concat())?;
         }
     }
     // Every vector that enters. It waits, until this commit or the worker writes it into a block.
@@ -502,6 +516,19 @@ fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec
                         continue;
                     }
                 }
+                let mut whose = Vec::new();
+                if let (Some(row), Some(_)) = (&before, &leaves) {
+                    held.grow(4 * size_of::<Value>() as u64)?;
+                    whose.push(Value::Int64(changes.commit_number().0 as i64));
+                    for at in table.sight_columns() {
+                        whose.push(match at.map(|at| table.cell(row, at).into_owned()) {
+                            None => Value::Null,
+                            Some(Cell::Here(value)) => value,
+                            Some(Cell::Beside(beside)) => base.load(&beside, held)?,
+                        });
+                    }
+                    held.grow(whose.iter().map(crate::types::heap_bytes).sum())?;
+                }
                 let keys = [Some(key), leaves.as_ref(), enters.as_ref()];
                 let keys = keys.into_iter().flatten();
                 let bytes: usize = keys.map(|key| key.as_bytes().len()).sum();
@@ -518,6 +545,7 @@ fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec
                     row: key.clone(),
                     leaves,
                     enters,
+                    whose,
                     quantized,
                 });
             }

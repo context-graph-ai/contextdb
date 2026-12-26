@@ -401,7 +401,8 @@ pub(crate) fn verify_record(
             })?
         }
         Departed(_, number, _) => {
-            return build::decode_departed(read, &owner(number)?.0, bytes).map(drop);
+            build::decode_departed(read, &owner(number)?.0, bytes)?;
+            return build::stale_slots(read, bytes, &mut cover.lease()).map(drop);
         }
         SlotPlaces(_, number, _) => {
             owner(number)?;

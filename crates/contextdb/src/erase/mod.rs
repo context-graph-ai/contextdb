@@ -3,11 +3,14 @@ use crate::commit::{Erasure, OpenStore, Work};
 use crate::memory::Lease;
 use crate::query::{self, Gateway, Visible};
 use crate::schema::{Catalog, Reference, Table};
-use crate::sql::{Expr, Plan, ast::Delete};
+use crate::sql::{
+    Expr, Plan,
+    ast::{BinOp, Delete},
+};
 use crate::stage::{self, Given, Rules};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, View};
 use crate::types::excerpt;
-use crate::types::{Error, Result, TxId, Value};
+use crate::types::{Damage, Error, Result, TxId, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -158,35 +161,25 @@ pub(crate) fn stage(
             to_visit.insert(at);
         }
         let Some(at) = to_visit.pop_first() else {
+            // The last a row leaves are the slots of its vectors. What they tell of a parent may
+            // take more of its children.
+            let mut parents = false;
+            for (at, &table) in tables.iter().enumerate() {
+                let filter = selections.get(at).map(|s| s.where_clause.as_ref());
+                let rules = &rules[&table.id].0;
+                let taken =
+                    left_in_blocks(changes, &given, &first, (&tables, table), rules, filter)?;
+                parents |= taken && followers(given.gateway.policy(), table).next().is_some();
+            }
+            if parents {
+                continue;
+            }
             break;
         };
         let filter = selections.get(at).map(|s| s.where_clause.as_ref());
         let (rules, table) = (&rules[&tables[at].id].0, tables[at]);
         let taken = rowless(open, changes, &given, &first, table, rules, filter)?;
         count.set(count.get() + taken);
-    }
-    // A search code holds no value to test, so a reader who sees every row clears, in each
-    // table reached, every one whose row is gone. Under a key in use only a kept version tells
-    // whose it was, so in a table that keeps none each goes but that of the row's vector now.
-    for &table in tables.iter().filter(|t| !t.vectors.is_empty()) {
-        // Every named or reached table has already passed this check in walk. A follower
-        // never reached may require a principal, so this reader cannot clear all its codes.
-        let visible = match rules.remove(&table.id).unwrap().1.unwrap() {
-            Err(Error::PrincipalRequired { .. }) => continue,
-            visible => visible?,
-        };
-        let mut limited = vec![false; table.meta.columns.len()];
-        visible.reads(&mut limited);
-        if limited.contains(&true) {
-            continue;
-        }
-        crate::vector::for_each_departed_key(&first, table, &mut |key| {
-            given.gateway.breaker().passed(1, 0)?;
-            if table.keeps_deleted() && first.contains(table.id, key)? {
-                return Ok(());
-            }
-            changes.note(b'V', table.id, key)
-        })?;
     }
     given.gateway.breaker().last_look()?;
     Ok(count.get())
@@ -333,6 +326,126 @@ fn rowless(
             |changes, row| follow(changes, given, table, row),
         )
     })?;
+    Ok(taken)
+}
+
+/// Takes the vectors that rows deleted or changed earlier left in blocks, by what is told there of
+/// the row that left each: its key, its partition key and whose it was. A slot whose row left a
+/// version was judged with that version. The rest go when this reader may see and write such a row
+/// and it may be meant: by `filter`, when no part of it that reads told columns alone is untrue,
+/// or by a reference that follows its parent's erase, when it names no parent that is there now.
+/// So what cannot be told apart goes too; no query answers with any of it. One slot of a key taken
+/// takes all but that of the vector its row has now. Returns whether it took any.
+fn left_in_blocks(
+    changes: &mut ChangeSet,
+    given: &Given,
+    first: &View,
+    (tables, table): (&[&Table], &Table),
+    rules: &Rules,
+    filter: Option<Option<&Expr>>,
+) -> Result<bool> {
+    let (quota, width, id) = (given.quota, table.meta.columns.len(), table.id);
+    let mut seeing = quota.lease(0, "visibility")?;
+    let mut visible = match Visible::new(table, given.gateway, &mut seeing) {
+        // A table that no row was reached in may ask for a principal this reader has not.
+        Err(Error::PrincipalRequired { .. }) => return Ok(false),
+        visible => visible?,
+    };
+    let (asked, scope) = (
+        rules.asked(filter.flatten(), given.params, &[], &[]),
+        query::scope(table),
+    );
+    let mut parts = Vec::new();
+    if let Some(f) = filter.flatten() {
+        query::split_into_terms(f, BinOp::And, &mut parts);
+    }
+    let _parts = quota.lease((parts.len() * (width + 64)) as u64, "purge columns")?;
+    let reads = |part| {
+        let mut reads = vec![false; width];
+        query::reads(part, &scope, given.params, &mut reads).map(|()| (part, reads))
+    };
+    let parts = parts.into_iter().map(reads).collect::<Result<Vec<_>>>()?;
+    let parent = |r: &Reference| tables.iter().copied().find(|t| t.name == r.parent);
+    let references = table
+        .rules
+        .references
+        .iter()
+        .filter(|r| r.follows_parent_purge);
+    let references: Vec<_> = references.filter_map(|r| Some((r, parent(r)?))).collect();
+    let (mut held, mut taken) = (quota.lease(0, "purge vectors")?, false);
+    let _row = quota.lease((width * (size_of::<Value>() + 1)) as u64, "purge vectors")?;
+    crate::vector::for_each_departed_key(
+        first,
+        table,
+        &mut held,
+        &mut |column, [tuple, key], slots| {
+            given.gateway.breaker().passed(1, 0)?;
+            if changes.noted(b'N', id, key, quota)? || changes.noted(b'V', id, key, quota)? {
+                return Ok(());
+            }
+            let partition = column.partition_key.iter().map(|name| table.column(name));
+            let partition = partition.collect::<Result<Vec<_>>>()?;
+            let damaged = || first.damaged(Damage::LeftSlot);
+            let (tuple, own) = (
+                tuple.values().ok_or_else(damaged)?,
+                key.values().ok_or_else(damaged)?,
+            );
+            let fixed = partition
+                .into_iter()
+                .zip(tuple)
+                .chain(table.key.iter().copied().zip(own));
+            let mut row = vec![(Value::Null, false); width];
+            fixed.for_each(|(at, value)| row[at] = (value, true));
+            let (mut row, mut told): (Vec<_>, Vec<_>) = row.into_iter().unzip();
+            for slot in slots.chunks_exact(4) {
+                let Value::Int64(commit) = slot[0] else {
+                    return Err(damaged());
+                };
+                let version = key.version_key(TxId(commit as u64));
+                if first.next_version(id, key, TxId(commit as u64))? == Some(version) {
+                    continue;
+                }
+                for (at, value) in table.sight_columns().into_iter().zip(&slot[1..]) {
+                    if let Some(at) = at {
+                        (row[at], told[at]) = (value.clone(), true);
+                    }
+                }
+                if visible.hidden(&row, first)?.is_some() {
+                    continue;
+                }
+                match visible.may_write(&row, first) {
+                    Err(refused) if !refused.is_engine_error() => continue,
+                    checked => checked?,
+                }
+                let tells =
+                    |reads: &[bool]| reads.iter().zip(&told).all(|(reads, told)| *told || !reads);
+                let mut meant = filter.is_some();
+                for (part, _) in parts.iter().filter(|(_, reads)| tells(reads)) {
+                    meant =
+                        meant && *query::eval(part, &scope, &row, &asked.ctx)? == Value::Bool(true);
+                }
+                for (r, parent) in &references {
+                    let values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
+                    meant = meant
+                        || !r.columns.iter().all(|&c| told[c])
+                        || !values.contains(&Value::Null)
+                            && !stage::parent(
+                                parent,
+                                &r.parent_columns,
+                                &values,
+                                &*changes,
+                                given,
+                            )?;
+                }
+                if meant {
+                    taken = true;
+                    take(changes, given, table, key, &row, b'V')?;
+                    return Ok(());
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(taken)
 }
 

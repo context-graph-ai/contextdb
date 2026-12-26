@@ -11,7 +11,7 @@ use crate::store::{
     ChangeSet, EventRecord, EventScratch, Key, Read as _, RowHeader, StoredEvent, View,
 };
 use crate::types::event::{Change, EventId, EventType, SchemaObject};
-use crate::types::{Damage, Result, TxId, Value};
+use crate::types::{Damage, History, Result, TxId, Value};
 
 /// A single walk covers every table dropped by this transaction. Both walks remember the
 /// tables of every row header, including old purge notices, only after a complete walk.
@@ -118,7 +118,8 @@ pub(crate) fn erase_taken(
     let mut names: Vec<_> = columns.iter().map(|c| Some(c.name.clone())).collect();
     let first = changes.first().clone();
     let mut seen = 0;
-    let mut versions_kept = table.keeps_deleted();
+    let meta = &table.meta;
+    let mut versions_kept = meta.retain.is_none() && meta.history != Some(History::CurrentOnly);
     first.walk_events_newest_first(None, &mut held.split(0), passed, &mut |event| {
         let (id, record) = (event.id, event.record);
         let Some(header) = record.row_header() else {

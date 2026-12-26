@@ -33,7 +33,7 @@ use super::{assign, grouped_blocks, measure_search, train};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
-use crate::types::{Damage, Result, VectorSearchMode};
+use crate::types::{Damage, Result, Value, VectorSearchMode};
 use crate::user_texts::AvailabilityReason;
 use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
 use crate::vector::calculation::centroids::{ROUNDS, groups_for};
@@ -570,8 +570,8 @@ pub(crate) fn stage_step(
     Ok(step.done)
 }
 
-/// Stages the removal of a build [`Build::of`] finds damaged: the record and every record
-/// numbered for the build, found by scanning; the partition then builds none, and the notes
+/// Stages the removal of a build [`Build::of`] finds damaged, or of one a PURGE stops whose IVF is
+/// in force: the record and every record numbered for the build, found by scanning; the partition then builds none, and the notes
 /// of slots in the build's blocks are let go of as the next build writes their rows. A build
 /// whose IVF is in force has departed records to remove yet: it is answered with their removal
 /// begun again, from the IVF's first block, and the rest of its records are the IVF's.
@@ -587,7 +587,8 @@ pub(in crate::vector) fn discard_damaged_build(
     if let Some(ivf) = partition.ivf.filter(|ivf| ivf.number == n) {
         let build = Build {
             number: n,
-            steps: 0,
+            // More than any step staged so far, so that none worked out before goes on.
+            steps: changes.commit_number().0,
             from: None,
             ungrouped: (0, 0),
             slots: ivf.slots,
@@ -725,14 +726,14 @@ fn departed_at(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
 }
 
 /// A row's last departure and, while a build runs, the last through its source view: each a
-/// count of slots written and commit fence, the second zero when unset. A record that is not 32
-/// bytes, or is not bounded by its partition and view, is damage.
+/// count of slots written and commit fence, the second zero when unset. [`stale_slots`] reads what
+/// follows them. A shorter record, or one not bounded by its partition and view, is damage.
 pub(in crate::vector) fn decode_departed(
     read: &dyn Read,
     p: &Partition,
     value: &[u8],
 ) -> Result<[(u64, u64); 2]> {
-    let pairs = <&[u8; 32]>::try_from(value).ok().map(|v| {
+    let pairs = value.first_chunk::<32>().map(|v| {
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| v[8 * at + byte]));
         [(long(0), long(1)), (long(2), long(3))]
     });
@@ -740,6 +741,28 @@ pub(in crate::vector) fn decode_departed(
     let sound = |pairs: &[(u64, u64); 2]| pairs[0].1 > 0 && pairs.iter().all(sound);
     let damage = Damage::LeftSlot;
     pairs.filter(sound).ok_or_else(|| read.damaged(damage))
+}
+
+/// What a `Departed` record tells of the slots that rows left under its key, the oldest first,
+/// four values each: the commit that left the slot, and the context, scope label and access id of
+/// the row that left it, NULL for one the table does not have. A record that tells of no slot, or
+/// not in fours, is damage.
+pub(in crate::vector) fn stale_slots(
+    read: &dyn Read,
+    value: &[u8],
+    held: &mut Lease,
+) -> Result<Vec<Value>> {
+    held.grow((value.len() * (1 + size_of::<Value>())) as u64)?;
+    let slots = value.get(32..).and_then(|v| Key::from_bytes(v).values());
+    let sound = |slots: &Vec<Value>| {
+        let commits = slots
+            .chunks(4)
+            .all(|slot| matches!(slot, [Value::Int64(_), _, _, _]));
+        commits && !slots.is_empty()
+    };
+    slots
+        .filter(sound)
+        .ok_or_else(|| read.damaged(Damage::LeftSlot))
 }
 
 /// A copy of the build for a step to move on. What its lists can come to (a count and a
