@@ -137,7 +137,7 @@ pub(crate) fn plan(
     lease.grow((partitions.len() * size_of::<Planned>()) as u64)?;
     let live = partitions
         .iter()
-        .try_fold(0, |sum, (_, p)| super::unindexed::plus(read, sum, p.live))?;
+        .try_fold(0, |sum, (_, p)| super::write::plus(read, sum, p.live))?;
     let mode = match nearest.mode {
         VectorSearchMode::Auto if live < nearest.column.index_at() => VectorSearchMode::Exact,
         mode => mode,

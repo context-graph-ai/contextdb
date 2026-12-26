@@ -25,7 +25,7 @@ use super::calculation::centroids::{
     Mean, Round, first_centroids, groups_for, nearest, product, sampled,
 };
 use super::calculation::quantized_vector::{Reduced, Screen, distance, slot_len, write_slot};
-use super::unindexed::track_unindexed;
+use super::write::track_unindexed;
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::store::{Cell, ChangeSet, Key, Read, Store, VectorId, VectorRecord, View};

@@ -555,7 +555,7 @@ pub(crate) fn entries(
 pub(crate) fn pending_count(read: &dyn Read, column: &VectorColumn) -> Result<u64> {
     let mut pending = 0;
     entries(read, column, None, &mut |_, partition| {
-        pending = crate::vector::unindexed::plus(read, pending, u64::from(partition.unindexed))?;
+        pending = crate::vector::write::plus(read, pending, u64::from(partition.unindexed))?;
         Ok(true)
     })?;
     Ok(pending)
