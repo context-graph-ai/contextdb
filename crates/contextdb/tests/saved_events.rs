@@ -251,7 +251,7 @@ fn a_refused_sink_clause_is_neither_repeated_nor_saved() {
 fn denied_ddl_and_empty_transactions_do_not_retire_saved_events() {
     let folder = store_with_saved_events("no-retire-on-denied-or-empty");
     let db = support::open(&folder);
-    // Tighten DISK_LIMIT to current file size so any `writing_turn()` would attempt reclamation.
+    // Tighten DISK_LIMIT to current file size so a write would have to make room first.
     db.set_disk_limit(support::data_file(&folder))
         .expect("set tight disk limit");
     let before = support::run(&db, SAVED).rows().to_vec();
