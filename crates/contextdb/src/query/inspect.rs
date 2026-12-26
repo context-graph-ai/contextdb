@@ -982,8 +982,8 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let refused = search::refusal(mode, &planned, &decided, table.vector_ref(vector));
     for (partition, decided) in planned.iter().zip(&decided) {
         let route = match partition.route {
-            Route::Exact => "exact",
-            Route::Indexed => "indexed",
+            Route::Indexed if partition.groups > 1 => "indexed",
+            _ => "exact",
         };
         let ivf = |number: u32| match partition.groups {
             0 => "none".to_owned(),
