@@ -587,9 +587,7 @@ impl OpenStore {
                 open.set_and_delete_old_events(DiskLimit, limit, false)?;
             }
             // Jobs start only after the definitions are committed.
-            let guard = open
-                .acquire_commit_lock()?
-                .delete_old_events_without_waiting()?;
+            let guard = open.acquire_commit_lock()?.make_room_without_waiting()?;
             open.define(guard, listed)?;
         }
         if open.store.recovery_state()?.finding.is_some() {

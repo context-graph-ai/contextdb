@@ -68,7 +68,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);
     let now = open.clock.monotonic();
-    let held = open.acquire_commit_lock_for_job()?;
+    let guard = open.acquire_commit_lock_for_job()?;
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.
@@ -157,7 +157,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
                     return Ok(JobState::MoreToDo);
                 }
                 RefusalAction::Stop { terminal } => {
-                    drop(held);
+                    drop(guard);
                     let terminal = terminal || k == u32::MAX;
                     open.store
                         .remember(|space| space.retry = (mark, k.saturating_add(1), terminal));
@@ -187,7 +187,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     }
     // Asked before the lock is given back: the next write's own snapshot is no reader.
     let readers = open.store.readers_hold()?;
-    drop(held);
+    drop(guard);
     open.store
         .remember(|space| space.retry = Default::default());
     if packed.moved > 0 {

@@ -893,8 +893,8 @@ impl<A> Database<A> {
                     events::outside_sink(&open, statement)?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
-                let held = open.writing_turn_after_deleting_old_events(&admit)?;
-                let mut staged = held.stage_plan(&plan, reader)?;
+                let guard = open.acquire_commit_lock_with_room(&admit)?;
+                let mut staged = guard.stage_plan(&plan, reader)?;
                 staged.alone(alone.is_some());
                 let quota = staged.quota.clone();
                 let selection = match &plan {

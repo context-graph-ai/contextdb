@@ -49,7 +49,7 @@ impl OpenStore {
         n: Declared,
         answers: bool,
     ) -> Result<Option<DiskMeasurement>> {
-        let (guard, (memory_limit, raise)) = self.checked_writing_turn(&|| {
+        let (guard, (memory_limit, raise)) = self.acquire_commit_lock_after_check(&|| {
             let current = self.last_committed_state()?.view;
             crate::settings::check(at, n, &current.settings()?)?;
             let memory_limit = if at == MemoryLimit {

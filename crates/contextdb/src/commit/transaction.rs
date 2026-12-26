@@ -48,7 +48,7 @@ impl OpenTransaction {
         {
             open.acquire_commit_lock()?
         } else {
-            open.writing_turn_after_deleting_old_events(&|| open.schema_still_valid(&staged))?
+            open.acquire_commit_lock_with_room(&|| open.schema_still_valid(&staged))?
         };
         StagedUnderLock { staged, guard }.commit(CommitKind::User)
     }
