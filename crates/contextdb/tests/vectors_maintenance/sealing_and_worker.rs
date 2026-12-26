@@ -387,20 +387,19 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     };
     let (db, syncs) = open_with_worker(&support::folder("the-worker"), false, None);
     support::run(&db, "CREATE TABLE marks (id INTEGER PRIMARY KEY)");
-    // 336 wide vectors fill one block and leave fewer than 20% pending. Their commit makes
-    // the first IVF due and wakes the worker; the test calls no cycle.
+    // 336 wide vectors fill one block and leave a few waiting. Their commit makes the first IVF
+    // due and wakes the worker; the test calls no cycle.
     support::declare_docs(&db, 768, "INDEXING_THRESHOLD 300");
     support::load_docs(&db, 1..=336, "a", |n| support::gathered(n, 768));
     until_rested(&db, &syncs, grouped);
-    // No poll or step seals the four left in the partial block.
     let report = support::cycle(&db);
     assert_eq!(
         (
             count(report.maintenance_vectors_remaining),
             count(report.remaining_partitions)
         ),
-        (4, 0),
-        "partial block after the worker came to rest"
+        (0, 0),
+        "the build took the vectors that waited beside the full block too"
     );
     // `close` stops the worker and joins it, so once it returns nothing holds the store, and
     // the door with the worker's end of the channel is let go.
