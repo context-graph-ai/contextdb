@@ -20,27 +20,21 @@ use crate::types::{
 };
 use crate::user_texts::{OpenOption, Quantity};
 
-/// The one way a session's answer reaches its caller. Once the call acquired `view`, an
-/// erasure since then refuses whatever it built, an error included: a newer commit still owed
-/// its purge's publication (a sweep that failed), or `view`'s own protection emptied (a sweep
-/// that finished). With no view acquired, `result` is returned as it is. A session opened
-/// through a writer whose store has failed refuses as that writer does.
-pub(super) fn handoff<T>(
+/// Whether an answer built from `view` may still go out: not after the writer that the session was
+/// opened through has failed, nor after a `PURGE` that was saved since the view was made. The
+/// refusal takes the place of an error of the statement's own.
+pub(super) fn check_still_readable(
     (store, writer): (&ReadStore, Option<&Health>),
-    view: Option<&View>,
-    result: Result<T>,
-) -> Result<T> {
-    if let Some(view) = view {
-        published((store, writer), view)?;
-    }
-    query::handed(result, view)
+    view: &View,
+) -> Result<()> {
+    writer.map_or(Ok(()), Health::valid)?;
+    check_purge_finished(store, view)?;
+    view.valid()
 }
 
-/// `StoreIo` when the writer a session was opened through has failed, and
-/// `AuthoritativeErasure` when a commit after `view`'s still owes its purge's publication.
-/// Only a later commit is read, so a store nobody wrote to since costs no second moment.
-pub(super) fn published((store, writer): (&ReadStore, Option<&Health>), view: &View) -> Result<()> {
-    writer.map_or(Ok(()), Health::valid)?;
+/// `AuthoritativeErasure` when a `PURGE` was saved after `view` and has not cut off every reader
+/// yet. Only a later commit is read, so a store that nobody wrote to since costs no second view.
+pub(super) fn check_purge_finished(store: &ReadStore, view: &View) -> Result<()> {
     if !store.past(view)? {
         return Ok(());
     }
@@ -286,7 +280,11 @@ impl ReadSession {
         let result = work.completed(result);
         let (result, cost) = work.finish(result, &quota);
         self.statements.ran(form.as_deref(), cost, 0);
-        handoff((&self.store, self.writer.as_ref()), seen.as_ref(), result)
+        // The rows are read. A `PURGE` or a failed writer meanwhile: that error, and not the answer.
+        if let Some(view) = &seen {
+            check_still_readable((&self.store, self.writer.as_ref()), view)?;
+        }
+        result
     }
     /// Copies the newest committed view through the purge-fenced exporter, giving it a new store id.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
@@ -305,11 +303,9 @@ impl ReadSession {
     /// The store id at this session's current view, including a pinned view.
     pub fn store_id(&self) -> Result<crate::StoreId> {
         let (view, _) = self.committed_state()?.newest(&*self.store, &self.quota)?;
-        handoff(
-            (&self.store, self.writer.as_ref()),
-            Some(&view),
-            view.store_id(),
-        )
+        let id = view.store_id();
+        check_still_readable((&self.store, self.writer.as_ref()), &view)?;
+        id
     }
     /// Whether a writer currently holds this store, independent of reader admission.
     pub fn writer_running(&self) -> Result<bool> {
@@ -339,7 +335,8 @@ impl ReadSession {
                 self.fits(all.text_bytes())?;
                 Ok(all)
             });
-        handoff((&self.store, self.writer.as_ref()), Some(&view), result)
+        check_still_readable((&self.store, self.writer.as_ref()), &view)?;
+        result
     }
     /// Opens a cursor at one commit; its first fetch returns the first page.
     pub fn open_cursor(&self, sql: &str, params: &HashMap<String, Value>) -> Result<Cursor> {
@@ -419,7 +416,8 @@ impl ReadSession {
         let work = query::Work::unlimited(&self.reader, query::Stop::from_now(&self.stop));
         let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &self.quota, (table, key, n));
-        handoff((&self.store, self.writer.as_ref()), Some(&view), versions)
+        check_still_readable((&self.store, self.writer.as_ref()), &view)?;
+        versions
     }
     /// The newest declaration, as executable SQL.
     ///

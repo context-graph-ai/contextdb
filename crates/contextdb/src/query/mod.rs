@@ -510,12 +510,6 @@ impl QueryResult {
     }
 }
 
-/// What a read hands out once all its work is done, unless an erasure cut its view off first.
-pub(crate) fn handed<T>(result: Result<T>, view: Option<&crate::store::View>) -> Result<T> {
-    view.map_or(Ok(()), Read::valid)?;
-    result
-}
-
 /// Answers one planned SELECT from one store, for the reader of `gateway`.
 ///
 /// The statement is answered by the row sources `plan::select` puts one above the other. At
