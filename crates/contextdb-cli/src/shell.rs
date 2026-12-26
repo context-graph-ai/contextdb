@@ -218,7 +218,10 @@ impl<'a> Shell<'a> {
             (Verify, None, _) => return self.run_statement("SHOW CONTENT_SIZE"),
             (EventsStatus, None, _) => {
                 let status = self.store.reader.event_bus_status();
-                self.print_within_result_bytes("events", status.map(|v| json!(&*v)))
+                self.print_within_result_bytes(
+                    "events",
+                    status.map(|v| json!(&*v)).map(Output::events_status),
+                )
             }
             (Trace, Some(state @ ("on" | "off")), None) => {
                 self.trace = state == "on";

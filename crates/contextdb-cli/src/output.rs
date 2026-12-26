@@ -251,7 +251,6 @@ impl Output {
     }
     /// Writes one answer, as JSON or text, to `out`.
     pub fn draw(self, kind: &str, value: Json, mut out: impl Write) -> Result<()> {
-        let value = Output::events_status(value);
         if self.json {
             return writeln!(out, "{}", json!({kind:value}));
         }
