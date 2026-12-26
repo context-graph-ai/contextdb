@@ -1032,7 +1032,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             let missing = PlanLine::IndexMissing {
                 index: render::name(&format!("{}_{}_idx", table.name, named.join("_"))),
                 table: render::name(&table.name),
-                columns: super::counts::names(table, wanted.into_iter()),
+                columns: super::maintained_count::names(table, wanted.into_iter()),
             };
             lines.push(missing.to_string());
         }

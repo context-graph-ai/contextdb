@@ -16,7 +16,7 @@ use super::spill::Keyed;
 use super::table::{self, Path};
 use super::vector_search::{self, Search};
 use super::window::{Numbered, Window};
-use super::{counts, join, row_overhead, subquery, union};
+use super::{join, maintained_count, row_overhead, subquery, union};
 use crate::memory::{Lease, Quota};
 use crate::schema::Table;
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
@@ -313,7 +313,9 @@ pub(super) fn one<'a>(
     let (mut counted, kept) = match (table, &groups) {
         (Some((table, _)), Some(groups)) if groups.counts_every_row() => {
             let reader = given.gateway.identity();
-            let count = counts::count_without_rows(table, &scope, filter, reader, ctx, given.read)?;
+            let count = maintained_count::count_without_rows(
+                table, &scope, filter, reader, ctx, given.read,
+            )?;
             (count, None)
         }
         (Some((table, _)), Some(groups)) => (

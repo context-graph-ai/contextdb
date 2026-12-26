@@ -8,8 +8,8 @@
 
 mod aggregate;
 mod bind;
-mod counts;
 mod cursor;
+mod maintained_count;
 pub(crate) use cursor::CursorRows;
 mod expression;
 mod filter;
