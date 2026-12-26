@@ -266,6 +266,7 @@ pub(super) fn from<'a, 'c: 'a>(
         // The columns of the right side that ON says equal a column of the left row, and each
         // value of the left row ON says equals one of the right side's, of the same type.
         let (mut pins, mut casts, mut equal) = (Vec::new(), Vec::new(), Vec::new());
+        let mut before = [Vec::new(), Vec::new()];
         if let Some(on) = &join.on {
             reads(on, &scope, &given.ctx, &mut vec![false; start + width])?;
             let mut parts = Vec::new();
@@ -280,6 +281,14 @@ pub(super) fn from<'a, 'c: 'a>(
                 let (left, right) = (read[..start].contains(&true), read[start..].contains(&true));
                 Ok::<_, Error>((left != right).then_some(right))
             };
+            for part in parts
+                .iter()
+                .take_while(|part| refusing > 0 && !refuses(part))
+            {
+                if let Some(right) = side(part)? {
+                    before[usize::from(right)].push(*part);
+                }
+            }
             for part in parts {
                 let Expr::BinaryOp {
                     left,
@@ -348,6 +357,7 @@ pub(super) fn from<'a, 'c: 'a>(
             pins,
             casts,
             equal,
+            before,
             right_scope: Scope::of(relation.qualifier, relation.columns),
             ctx: &given.ctx,
             swapped,
@@ -414,10 +424,31 @@ struct Join<'a> {
     casts: Vec<(usize, &'a Expr)>,
     /// Each value of a left row ON says equals one of the right side's, and that one.
     equal: Vec<(&'a Expr, &'a Expr)>,
+    /// The parts of ON that stand before a cast and read the left side alone, and those that
+    /// read the right side alone.
+    before: [Vec<&'a Expr>; 2],
     /// The right side's own columns, which the right of each equality reads.
     right_scope: Scope<'a>,
     ctx: &'a EvalContext<'a>,
     swapped: bool,
+}
+
+impl Join<'_> {
+    /// Whether a part of ON is FALSE for this row of one side before a cast is reached, so that
+    /// no pair of the row can hold or be refused.
+    fn left_out(&self, right: bool, row: &[Value]) -> Result<bool> {
+        let scope = if right {
+            &self.right_scope
+        } else {
+            &self.scope
+        };
+        for part in &self.before[usize::from(right)] {
+            if *eval(part, scope, row, self.ctx)? == Value::Bool(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl<'a> Source for Join<'a> {
@@ -475,7 +506,9 @@ impl<'a> Source for Join<'a> {
                 None => Vec::new(),
             };
             // Nothing equals NULL: such a left row has no partner, and reads none.
-            if given.iter().all(|(_, value)| *value != Some(&Value::Null)) {
+            if given.iter().all(|(_, value)| *value != Some(&Value::Null))
+                && !self.left_out(false, &left)?
+            {
                 if let Some((table, own)) = served {
                     let mut paired = |right: Vec<Value>, bytes, lease: &mut Lease| {
                         more = pair(&right, self.on, lease)?;
@@ -533,6 +566,10 @@ impl<'a> Source for Join<'a> {
                     if kept.is_none() {
                         let mut rows = Kept::new(lease, self.ctx.disk, (&[], "join"));
                         let done = (self.right).rows(lease, &mut |row, bytes, lease| {
+                            if self.left_out(true, &row)? {
+                                lease.shrink(bytes);
+                                return Ok(true);
+                            }
                             // The number of its arrival makes each key one no other row has.
                             let (key, heap) = values(&row, true, lease)?;
                             refused.set(refused.get() || key.is_none());
