@@ -69,16 +69,17 @@ jobs:
             echo "No source lines changed; nothing to mutate."
           fi
           touch "$RUNNER_TEMP/mutants/finished"
-          # cargo mutants ends with 2 when no test noticed a mistake, and with 3 when only time ran out.
+          # cargo mutants ends with 3 when time ran out for a mistake, also when no test noticed another.
           test "$code" -eq 0 || test "$code" -eq 3
+          test ! -s "$RUNNER_TEMP/mutants/mutants.out/missed.txt"
       - name: Name the mistakes that no test noticed or that ran out of time
         if: always()
         run: |
           cd "$RUNNER_TEMP/mutants"
           for outcome in missed timeout; do
-            if test -s "mutants.out/$outcome.txt"; then printf '%s:\n\n' "$outcome"; sed 's/^/- /' "mutants.out/$outcome.txt"; fi
+            if test -s "mutants.out/$outcome.txt"; then printf '\n%s:\n\n' "$outcome"; sed 's/^/- /' "mutants.out/$outcome.txt"; fi
           done >> "$GITHUB_STEP_SUMMARY"
-          test -e finished || echo "This part was stopped before its end; what it had not tried yet is not listed." >> "$GITHUB_STEP_SUMMARY"
+          test -e finished || printf '\nThis part was stopped before its end; what it had not tried yet is not listed.\n' >> "$GITHUB_STEP_SUMMARY"
       - name: Keep caught, missed and timed-out outcomes separately
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
