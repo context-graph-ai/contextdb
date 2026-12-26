@@ -29,9 +29,6 @@ pub(crate) struct Staged {
     pub(crate) memory_limit: Option<Ceiling>,
     /// The higher disk limit a `SET DISK_LIMIT` raises to, in force for its own commit.
     pub(crate) raised_disk_limit: Option<Ceiling>,
-    /// Set only for a statement run alone with delivery held, the one place a statement that
-    /// [`crate::sql::Plan::runs_alone`] names may run.
-    pub(crate) alone: bool,
 }
 
 /// What a transaction's statements have staged so far: nothing yet, declarations (even ones
@@ -112,11 +109,6 @@ impl OpenTransaction {
             next: None,
         })
     }
-
-    /// The parts a statement changes.
-    pub(crate) fn work(&mut self) -> Work<'_> {
-        self.staged.work()
-    }
 }
 
 /// Work staged under the commit lock, to be committed under that lock alone. It lends out its
@@ -135,11 +127,6 @@ impl std::ops::Deref for StagedUnderLock<'_> {
 }
 
 impl StagedUnderLock<'_> {
-    /// Marks the work as a statement run alone with delivery held.
-    pub(crate) fn alone(&mut self, alone: bool) {
-        self.staged.alone = alone;
-    }
-
     /// The parts a statement or a maintenance step changes.
     pub(crate) fn work(&mut self) -> Work<'_> {
         self.staged.work()
@@ -203,7 +190,6 @@ impl Staged {
             reader: query::Reader::admin(),
             memory_limit: None,
             raised_disk_limit: None,
-            alone: false,
         })
     }
 

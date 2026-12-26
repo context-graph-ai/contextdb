@@ -204,19 +204,13 @@ impl OpenStore {
                     return Ok(QueryResult::affected(0));
                 }
                 let parsing = sql::charge(text, &staged.quota)?;
-                self.run(
-                    &plan,
-                    (text, parsing, None),
-                    &HashMap::new(),
-                    staged,
-                    &reader,
-                    generation,
-                )
+                let (text, none) = ((text, parsing, None), HashMap::new());
+                self.run_without_undo(&plan, text, &none, staged, (&reader, generation))
             };
             let result = match rehearsal {
                 false => run(),
                 true => self.run_with_query_hooks(text, || {
-                    self.call_plug_in(|plugin| plugin.on_ddl(text))?;
+                    self.ask_plug_in_about_declaration(text)?;
                     run()
                 }),
             };

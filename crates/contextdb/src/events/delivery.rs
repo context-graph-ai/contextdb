@@ -496,6 +496,15 @@ impl Deliveries {
         Ok(crate::Owned::charged(status, held))
     }
 
+    /// Refuses a statement that runs alone when a sink's own code asks for it.
+    pub(crate) fn check_not_in_sink_call(&self, statement: &str) -> Result<()> {
+        if self.in_sink_call() {
+            let statement = statement.to_owned();
+            return Err(Error::StatementInSink { statement });
+        }
+        Ok(())
+    }
+
     pub(crate) fn in_sink_call(&self) -> bool {
         self.cause_here().is_some()
     }

@@ -72,8 +72,19 @@ impl OpenStore {
         }));
         result
     }
+    pub(super) fn ask_plug_in_about_declaration(&self, sql: &str) -> Result<()> {
+        self.call_plug_in(|plugin| plugin.on_ddl(sql))
+    }
+
     pub(super) fn ask_plug_in_about_commit(&self, staged: &Staged) -> Result<()> {
         self.call_plug_in(|plugin| plugin.before_commit(&staged.changes, staged.source))
+    }
+
+    /// Counts a refused write under the principal a successful commit would record.
+    pub(crate) fn note_denial(&self, reader: &query::Reader, error: &Error) {
+        let principal = CommitKind::User.principal(reader);
+        self.access_denials.note(&self.quota, principal, error);
+        self.maintenance_signal.name(REFUSED);
     }
 
     /// Tells the plug-in, then the subscribers, of a saved commit.

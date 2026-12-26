@@ -67,7 +67,7 @@ impl EngineJob for SqlSink {
             let text = function.declared.text.as_str();
             let parsing = crate::sql::charge(text, &staged.quota)?;
             open.run_with_query_hooks(text, || {
-                staged.run(&function.plan, (text, parsing, None), &params, generation)
+                staged.run_without_undo(&function.plan, (text, parsing, None), &params, generation)
             })?;
             delivered = true;
             first.done(

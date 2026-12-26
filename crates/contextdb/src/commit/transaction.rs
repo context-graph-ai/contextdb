@@ -50,6 +50,40 @@ impl Guard<'_> {
 
 // ==== One statement, in its own transaction
 
+/// Checks the statement, takes the commit lock before the statement reads anything, so that no
+/// other commit gets in between, and commits what `stage` staged, or rolls it back.
+pub(super) fn run_in_own_transaction(
+    open: &OpenStore,
+    plan: &Plan,
+    sql: &str,
+    (reader, generation): (&query::Reader, u64),
+    stage: impl FnOnce(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
+    after_purge: impl FnOnce() -> Result<()>,
+) -> Result<QueryResult> {
+    // An unauthorized statement never waits for the lock, deletes old events, or reaches the
+    // plug-in.
+    let work = query::Work::unlimited(reader, open.stop(generation));
+    open.check_may_run_on_its_own(plan, &work)?;
+    if plan.effect() == Effect::Declares {
+        open.ask_plug_in_about_declaration(sql)?;
+    }
+    if let Some(statement) = plan.runs_alone() {
+        open.deliveries.check_not_in_sink_call(statement)?;
+    }
+    let guard =
+        open.acquire_commit_lock_with_room(&|| open.check_may_run_on_its_own(plan, &work))?;
+    let mut staged = begin_statement(guard, plan, reader)?;
+    let staging_result = stage(&mut staged);
+    let quota = staged.quota.clone();
+    let result = staged
+        .commit_or_roll_back(staging_result, CommitKind::User)
+        .map_err(Refusal::into_error)?;
+    if matches!(plan, Plan::Purge(_)) {
+        after_purge()?;
+    }
+    Ok(result.measured(&quota, reader))
+}
+
 /// Begins a statement that commits on its own. The statement decides whether its changes are
 /// held in memory or written in parts. The statement of a SQL sink begins here too.
 pub(crate) fn begin_statement<'a>(

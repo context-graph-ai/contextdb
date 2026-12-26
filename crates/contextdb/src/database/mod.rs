@@ -23,7 +23,8 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{CommitKind, CommittedState, Erasure, OpenStore, Sent};
+use crate::commit::{CommitKind, CommittedState, Erasure, OpenStore, Sent, StagedUnderLock, Text};
+use crate::commit::{execute_in_own_transaction, execute_in_transaction};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
@@ -55,7 +56,7 @@ use crate::reader::{ReadLimits, ReadProgressObserver, ReadSession, ReadSessionOp
 use crate::reader::{RowVersions, row_versions};
 use crate::reader::{defer, listening_here, retiring_here};
 use crate::schema;
-use crate::sql::{self, Effect, Plan};
+use crate::sql::{self, Plan};
 use crate::system::{self, ordered};
 use crate::types::{Error, Result, StoreId, TableMeta, TxId, Value};
 
@@ -554,13 +555,6 @@ impl Database {
 }
 
 impl Handle {
-    /// Count a refused write under the same principal a successful commit would record.
-    fn note_denial(&self, open: &OpenStore, error: &Error) {
-        let principal = CommitKind::User.principal(&self.reader);
-        open.access_denials.note(&open.quota, principal, error);
-        open.maintenance_signal.name(crate::commit::REFUSED);
-    }
-
     /// The open store, refused on the firing thread during dispatch and after a failed write.
     fn opened(&self) -> Result<Statement<'_>> {
         let open = self.writer.enter()?;
@@ -786,19 +780,42 @@ impl<A> Database<A> {
     /// function refusals. See [`Database::maintenance_jobs`] for background failures.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let open = self.opened()?;
-        let generation = open.generation();
-        let (mut seen, mut writes) = (None, false);
-        let reader = &self.inner.reader;
-        let attempt = || {
-            let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
-            let effect = plan.effect();
-            writes = effect != Effect::Reads;
-            let alone = plan.runs_alone();
-            match (&plan, alone) {
-                (Plan::Vacuum, Some(statement)) => {
-                    query::admin(reader, Some(statement))?;
+        let by = (&self.inner.reader, open.generation());
+        // A DELETE or a PURGE: the rows it selects, and all that follows them, are staged for
+        // removal.
+        let erase = |staged: &mut StagedUnderLock<'_>, plan: &Plan, text: Text<'_>| {
+            let (selections, mode) = match plan {
+                Plan::Purge(selections) => (selections.as_slice(), Erasure::Purge),
+                Plan::Delete(delete) => (std::slice::from_ref(delete), Erasure::Delete),
+                _ => unreachable!("only these two are handed here"),
+            };
+            let ((_, mut parsing, form), quota) = (text, staged.quota.clone());
+            parsing.grow(sql::planning(sql))?;
+            quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
+            let now = system::now_millis(&*open.clock);
+            open.with_work_recorded(form.as_deref(), by.1, (by.0, &quota), |work| {
+                let catalog = staged.catalog.clone();
+                let gateway = work.gateway(&catalog);
+                let work = staged.work();
+                let result =
+                    crate::erase::stage(&open, selections, mode, params, work, now, gateway)
+                        .map(QueryResult::affected);
+                let read = staged.changes.rows_read.get();
+                *staged.work().counted = read;
+                (result, read)
+            })
+        };
+        let after_purge = || open.jobs().purge(&open);
+        // Each in a commit of its own.
+        let change_admin = |plan: &Plan| {
+            let alone = plan
+                .runs_alone()
+                .expect("an administrator's change runs alone");
+            query::admin(by.0, Some(alone))?;
+            match plan {
+                Plan::Vacuum => {
                     let (bytes, readers) = open.jobs().vacuum(&open)?;
-                    return Ok(QueryResult::answer(
+                    Ok(QueryResult::answer(
                         vec!["given_back_bytes".into(), "waits_for".into()],
                         vec![vec![
                             Value::Int64(bytes as i64),
@@ -809,10 +826,9 @@ impl<A> Database<A> {
                             },
                         ]],
                         open.quota.lease(256, "VACUUM")?,
-                    ));
+                    ))
                 }
-                (Plan::ResumeSchedule(name), Some(statement)) => {
-                    query::admin(reader, Some(statement))?;
+                Plan::ResumeSchedule(name) => {
                     let mut stage = open.acquire_commit_lock()?.begin()?;
                     let mut due = stage.catalog.schedules.get(name).copied().ok_or_else(|| {
                         Error::DeclarationNotFound {
@@ -825,10 +841,9 @@ impl<A> Database<A> {
                     stage.work().save_due(name, due)?;
                     stage.commit(CommitKind::Bookkeeping)?;
                     open.maintenance_signal.wake();
-                    return Ok(QueryResult::affected(0));
+                    Ok(QueryResult::affected(0))
                 }
-                (Plan::ResumeSink(sink), Some(_)) => {
-                    query::admin(reader, alone)?;
+                Plan::ResumeSink(sink) => {
                     events::commit_bookkeeping(&open, None, |changes, catalog| {
                         catalog.require_sink(sink)?;
                         if let Some(mut position) = changes.staged_position(sink)? {
@@ -839,11 +854,10 @@ impl<A> Database<A> {
                         Ok(())
                     })?;
                     open.sink_changed(sink);
-                    return Ok(QueryResult::affected(0));
+                    Ok(QueryResult::affected(0))
                 }
-                (Plan::SkipEvent { sink, event, route }, Some(statement)) => {
-                    query::admin(reader, alone)?;
-                    events::outside_sink(&open, statement)?;
+                Plan::SkipEvent { sink, event, route } => {
+                    open.deliveries.check_not_in_sink_call(alone)?;
                     events::commit_bookkeeping(
                         &open,
                         Some((sink, crate::events::SinkMovement::Skip)),
@@ -853,99 +867,19 @@ impl<A> Database<A> {
                             maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
                         },
                     )?;
-                    return Ok(QueryResult::affected(0));
+                    Ok(QueryResult::affected(0))
                 }
-                (Plan::RegenerateStoreId, Some(statement)) => {
-                    query::admin(reader, alone)?;
-                    events::outside_sink(&open, statement)?;
+                Plan::RegenerateStoreId => {
+                    open.deliveries.check_not_in_sink_call(alone)?;
                     events::commit_bookkeeping(&open, None, |changes, _| {
                         changes.put_store_id(system::new_store_id())
                     })?;
-                    return Ok(QueryResult::affected(0));
+                    Ok(QueryResult::affected(0))
                 }
-                _ => {}
-            }
-            if let Effect::Sets(at, n) = effect {
-                let quota = open.quota.for_statement();
-                return open.with_work_recorded(
-                    form.as_deref(),
-                    generation,
-                    (reader, &quota),
-                    |work| {
-                        let result = (|| {
-                            parse.grow(sql::planning(sql))?;
-                            open.admit_statement(&plan, None, work)?;
-                            quota.reset_peak(open.quota.used());
-                            drop(parse);
-                            open.set_sql(at, n, &quota)
-                        })();
-                        (result, 0)
-                    },
-                );
-            }
-            if matches!(effect, Effect::Declares | Effect::WritesRows) {
-                // Checked before the commit lock and before `on_ddl`, so an unauthorized
-                // statement never waits for the lock, deletes old events, or reaches the plug-in.
-                let trial = query::Work::unlimited(reader, open.stop(generation));
-                let admit = || open.admit_statement(&plan, None, &trial);
-                admit()?;
-                if effect == Effect::Declares {
-                    open.call_plug_in(|plugin| plugin.on_ddl(sql))?;
-                }
-                if let Some(statement) = alone {
-                    events::outside_sink(&open, statement)?;
-                }
-                // Taken before the statement reads anything, so no other commit can overtake it.
-                let guard = open.acquire_commit_lock_with_room(&admit)?;
-                let mut staged = crate::commit::begin_statement(guard, &plan, reader)?;
-                staged.alone(alone.is_some());
-                let quota = staged.quota.clone();
-                let selection = match &plan {
-                    Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
-                    Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
-                    _ => None,
-                };
-                let staging = if let Some((selections, mode)) = selection {
-                    parse.grow(sql::planning(sql))?;
-                    quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
-                    let now = system::now_millis(&*open.clock);
-                    open.with_work_recorded(form.as_deref(), generation, (reader, &quota), |work| {
-                        let staged = &mut staged;
-                        let catalog = staged.catalog.clone();
-                        let gateway = work.gateway(&catalog);
-                        let work = staged.work();
-                        let result = crate::erase::stage(
-                            &open, selections, mode, params, work, now, gateway,
-                        )
-                        .map(QueryResult::affected);
-                        let read = staged.changes.rows_read.get();
-                        *staged.work().counted = read;
-                        (result, read)
-                    })
-                } else {
-                    staged.run(&plan, (sql, parse, form), params, generation)
-                };
-                let result = staged
-                    .commit_or_roll_back(staging, CommitKind::User)
-                    .map_err(|r| r.into_error())?;
-                if matches!(plan, Plan::Purge(_)) {
-                    open.jobs().purge(&open)?;
-                }
-                Ok(result.measured(&quota, reader))
-            } else {
-                // Check the answer against the view the statement read.
-                let mut staged = crate::commit::Staged::on_last_committed_state(&open)?;
-                seen = (!writes).then(|| staged.changes.base().clone());
-                let text = (sql, parse, form);
-                open.run(&plan, text, params, &mut staged, reader, generation)
+                _ => unreachable!("not an administrator's change"),
             }
         };
-        let result = open.run_with_query_hooks(sql, attempt);
-        query::handed(result, seen.as_ref()).inspect_err(|error| {
-            if writes {
-                self.inner.note_denial(&open, error);
-            }
-        })
+        execute_in_own_transaction(&open, sql, params, by, erase, after_purge, change_admin)
     }
 
     /// Begins a transaction over the newest commit. Nothing it does is visible to anyone else
@@ -1131,30 +1065,9 @@ impl Transaction<'_> {
     /// `SET MEMORY_LIMIT` is not part of the transaction. It takes hold at once, and a rollback
     /// does not undo it.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let (open, mut effect) = (self.db.opened()?, None);
-        let result = open.run_with_query_hooks(sql, || {
-            let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-            effect = Some(plan.effect());
-            let _stage = crate::memory::Place::<0>::take();
-            let transaction = &mut *self.staged.borrow_mut();
-            let mark = transaction.changes.mark();
-            let generation = open.generation();
-            let result = transaction.run(&open, &plan, (sql, parsing, form), params, generation);
-            if result.is_err() {
-                let work = transaction.work();
-                work.changes.rewind(mark);
-                work.partitions.forget();
-            }
-            result
-        });
-        match effect {
-            Some(Effect::Reads) => {
-                let _stage = crate::memory::Place::<0>::take();
-                query::handed(result, Some(self.staged.borrow().changes.base()))
-            }
-            Some(_) => result.inspect_err(|error| self.db.note_denial(&open, error)),
-            None => result,
-        }
+        let open = self.db.opened()?;
+        let by = (&self.db.reader, open.generation());
+        execute_in_transaction(&open, &self.staged, sql, params, by)
     }
 
     /// Commits and consumes this transaction. Success is on disk; refused growth writes nothing
@@ -1190,7 +1103,7 @@ impl Transaction<'_> {
         self.staged
             .into_inner()
             .commit(&open)
-            .inspect_err(|error| self.db.note_denial(&open, error))
+            .inspect_err(|error| open.note_denial(&self.db.reader, error))
     }
 
     /// The transaction's number, taken when it began: above every commit there was then and

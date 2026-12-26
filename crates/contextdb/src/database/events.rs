@@ -147,7 +147,7 @@ pub(super) fn seek_declared(
     asked: Option<&Weak<Owned<Named>>>,
     to: Option<EventId>,
 ) -> Result<()> {
-    outside_sink(open, "seek_sink")?;
+    open.deliveries.check_not_in_sink_call("seek_sink")?;
     commit_bookkeeping(
         open,
         Some((sink, SinkMovement::Seek)),
@@ -172,14 +172,6 @@ pub(super) fn seek_declared(
             changes.put_sink_position(sink, &position)
         },
     )
-}
-
-pub(super) fn outside_sink(open: &super::OpenStore, statement: &str) -> Result<()> {
-    if open.deliveries.in_sink_call() {
-        let statement = statement.to_owned();
-        return Err(Error::StatementInSink { statement });
-    }
-    Ok(())
 }
 
 /// Stages administrative bookkeeping and commits it while the

@@ -15,7 +15,7 @@ use crate::memory::{Lease, Quota};
 use crate::query::Reader;
 use crate::schema::{Catalog, Function, Table};
 use crate::settings::{CascadeDepthLimit, Setting};
-use crate::sql::ast::NamedDeclaration;
+use crate::sql::{Plan, ast::NamedDeclaration};
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
 use crate::system::{locked, ordered};
 use crate::types::{
@@ -96,11 +96,12 @@ impl Triggers {
         }
     }
 
-    /// Refuses a write to `table`, as the statement is admitted, while one of its triggers
+    /// Refuses a write to a table, as the statement is admitted, while one of its triggers
     /// that run Rust code has no code in this open. A trigger that runs a function needs no
     /// code given at open and is not asked.
-    pub(crate) fn admit(&self, catalog: &Catalog, table: &str) -> Result<()> {
-        let Some(table) = catalog.table(table) else {
+    pub(crate) fn admit(&self, catalog: &Catalog, plan: &Plan) -> Result<()> {
+        let written = plan.written_table().filter(|_| self.without_code);
+        let Some(table) = written.and_then(|name| catalog.table(name)) else {
             return Ok(());
         };
         catalog
@@ -575,8 +576,6 @@ fn run_callback(
     if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
         staged.kind = super::Staging::Rows;
     }
-    // A callback's statements are nested even if the firing statement ran alone.
-    staged.alone = false;
     let reader = staged.reader.clone();
     let staged = RefCell::new(staged);
     let _firing = Firing(open);
