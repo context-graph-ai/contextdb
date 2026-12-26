@@ -20,6 +20,7 @@ mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
+mod settings;
 mod save;
 mod saved_events;
 mod purge;
@@ -57,29 +58,6 @@ pub use crate::types::CommitSource;
 use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Value};
 use crate::vector::{self, Tally};
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
-
-/// The ceiling a declared memory limit puts in force for a writer; the file's bytes are read
-/// for the default alone, which they size.
-fn memory_ceiling(declared: Declared, file_bytes: impl FnOnce() -> Result<u64>) -> Result<Ceiling> {
-    let limit = declared.into();
-    let least = match limit {
-        crate::types::MemoryLimit::Default => minimum_writer_memory_bytes(file_bytes()?),
-        _ => 0,
-    };
-    Ok(crate::memory::writer_ceiling(limit, || {
-        crate::system::default_memory_limit(least)
-    }))
-}
-
-/// The least memory a writer on a file of `file_bytes` can open with, and commit one setting.
-fn minimum_writer_memory_bytes(file_bytes: u64) -> u64 {
-    let least = crate::memory::StartupBaseline::new(
-        crate::memory::statement_plan_cache_bytes(Some(0)),
-        crate::memory::writer_page_cache_bytes(crate::types::MemoryLimit::Bytes(0)),
-        crate::store::writer_file_index_bytes(file_bytes),
-    );
-    least.total_bytes() + crate::store::SETTING_COMMIT_BYTES
-}
 
 /// What a host may say when it opens a store for writing.
 ///

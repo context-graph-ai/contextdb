@@ -649,19 +649,3 @@ fn changed_sink<'a>(
     (function(before) != function(after)).then_some(after)
 }
 
-/// A disk limit raised for this writer alone, under its turn, while the commit that saves the
-/// raise runs. When it is dropped, the raise is taken away, whether the commit went in or not.
-struct Raised<'s>(&'s Store);
-
-impl<'s> Raised<'s> {
-    fn new(store: &'s Store, next: Ceiling) -> Self {
-        store.raise_disk_ceiling_for_commit(Some(next));
-        Raised(store)
-    }
-}
-
-impl Drop for Raised<'_> {
-    fn drop(&mut self) {
-        self.0.raise_disk_ceiling_for_commit(None);
-    }
-}
