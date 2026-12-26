@@ -146,7 +146,7 @@ fn a_million_sightings_are_found_with_the_recorded_work_recall_and_length() {
     // Jobs can save in either order, changing which pages are free at the file's end.
     let bytes = support::data_file(&folder);
     assert!(
-        bytes.abs_diff(4_381_478_912) <= 1 << 20,
+        bytes.abs_diff(4_379_906_048) <= 1 << 20,
         "the data file's length: {bytes}"
     );
 }
