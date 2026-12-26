@@ -414,18 +414,33 @@ pub fn assert_sound(
     answer
 }
 
-/// How the refusal of an INDEXED search over an index behind its writes goes on after the
-/// column's name: a maintenance cycle cures it.
-pub const INDEXED_REFUSED: &str = " cannot be searched INDEXED for this statement now: its index \
-    is behind its writes; try again when it is built, or use EXACT or AUTO";
+/// What a refused INDEXED search says of an index that no build has made yet.
+pub const NOT_BUILT: &str = "is not built yet";
 
-/// Asserts that a search of `docs.v` was refused as one whose index is behind its writes.
-pub fn assert_indexed_refused(outcome: contextdb::Result<QueryResult>, what: &str) {
+/// What it says of an index with more vectors outside it than a search may compare.
+pub const BEHIND_WRITES: &str = "is behind its writes";
+
+/// The two sentences that refuse an INDEXED search of this column: what is wrong with its index,
+/// which `reason` says, and what helps.
+pub fn indexed_refused(column: &str, reason: &str) -> [String; 2] {
+    let refusal = "cannot be searched INDEXED for this statement now";
+    [
+        format!("{column} {refusal}: its index {reason}"),
+        "try again when it is built, or use EXACT or AUTO".to_owned(),
+    ]
+}
+
+/// Asserts that a search of `docs.v` was refused, and that it says `reason` of the index.
+pub fn assert_indexed_refused(
+    outcome: contextdb::Result<QueryResult>,
+    reason: &str,
+    what: &str,
+) {
     match outcome {
         Err(error @ Error::VectorIndexedRouteUnavailable { .. }) => {
             assert_eq!(
                 error.to_string(),
-                format!("docs.v{INDEXED_REFUSED}"),
+                indexed_refused("docs.v", reason).join("; "),
                 "{what}"
             );
         }

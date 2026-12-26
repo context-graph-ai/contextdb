@@ -408,10 +408,10 @@ fn explain_names_how_each_partition_is_searched() {
     assert!(explained.contains("\n  route: indexed\n"), "{explained}");
     assert!(lines.contains(&"partitions: 1") && lines.contains(&"refusal: none"));
 
-    // Both under INDEXED: the partition that is behind refuses the search, in its sentence.
+    // Both under INDEXED: the partition with no index refuses the search, in its sentence.
     let explained = explain(&searched(None, "INDEXED"));
-    let (message, advice) = support::INDEXED_REFUSED.split_once("; ").unwrap();
-    let refusal = format!("refusal: docs.v{message}");
+    let [message, advice] = support::indexed_refused("docs.v", support::NOT_BUILT);
+    let refusal = format!("refusal: {message}");
     let help = format!("help: {advice}");
     assert!(
         lines_of(&explained).ends_with(&[refusal.as_str(), help.as_str()]),
@@ -424,7 +424,11 @@ fn explain_names_how_each_partition_is_searched() {
     let column = &support::shown(&db, "SHOW VECTOR_INDEXES")[0];
     assert_eq!(support::whole(column, "unavailable_partitions"), 1);
     assert!(support::field(column, "indexed_available") == &Value::Bool(false));
-    assert!(parts[1]["availability_reason"] == support::text("behind_writes"));
+    assert_eq!(
+        parts[1]["availability_reason"],
+        support::text("not_built"),
+        "SHOW gives the reason the refusal gives"
+    );
 
     // Under AUTO each partition goes its own way and nothing is refused.
     let explained = explain(&searched(None, "AUTO"));

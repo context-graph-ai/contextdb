@@ -182,7 +182,8 @@ fn refused_whole_while_one_partition_is_behind(name: &str, clauses: &str, indexe
     let query = question(1);
     let both = support::by_mode(None, indexed, 10);
     let before = support::watermark(&db);
-    support::assert_indexed_refused(support::search(&db, &both, &query), name);
+    let refused = support::search(&db, &both, &query);
+    support::assert_indexed_refused(refused, support::NOT_BUILT, name);
     assert_eq!(support::watermark(&db), before, "{name}: a refused search");
 
     let stored = support::stored(&db, support::DOCS);
@@ -473,7 +474,8 @@ fn auto_answers_exactly_where_a_ivf_is_behind_or_damaged() {
     let query = question(4);
     let wanted = support::stored(&db, support::DOCS).nearest(all, &query, 10);
     let sql = support::by_mode(None, "INDEXED", 10);
-    support::assert_indexed_refused(support::search(&db, &sql, &query), "a ivf behind");
+    let refused = support::search(&db, &sql, &query);
+    support::assert_indexed_refused(refused, support::BEHIND_WRITES, "a ivf behind");
     let partition = support::the_partition(&db);
     assert_eq!(
         support::word(&partition, "availability_reason"),
