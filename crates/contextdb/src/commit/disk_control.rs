@@ -239,33 +239,21 @@ impl OpenStore {
     /// bytes fill that target, and the target stays set until its pages are free, so the next
     /// write's own deletion keeps deleting toward it.
     ///
-    /// Only a refusal with missing pages sets a target. The store leaves them unset for a
-    /// refusal caused by an open reader and for a write that would not fit even with every event
-    /// deleted, and a refused raise of the disk limit clears them; a hook's refusal has none.
-    ///
-    /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/old_events.rs`)
-    /// counted. The callers are a refused commit (`commit/transaction.rs`), a statement refused
-    /// while it stages a part (`Database::execute` in `database/mod.rs`) and a function sink's
-    /// delivery refused for room (`maintenance/event_delivery/sql.rs`).
-    pub(crate) fn delete_old_events_for_room(
+    /// `missing_pages` is what the store counted at the refusal. It counts none for a refusal
+    /// caused by an open reader and for a write that would not fit even with every event
+    /// deleted, and a refused raise of the disk limit clears them. Answers whether any event was
+    /// deleted.
+    pub(super) fn delete_old_events_for_room(
         &self,
         guard: &Guard<'_>,
-        missing_pages: Option<NonZeroU64>,
-        error: &mut Error,
-    ) -> Result<()> {
-        if let Some(pages) = missing_pages
-            && let Error::DiskLimitExceeded { help, .. } = error
-        {
-            let target = ROOM_PAGES + pages.get();
-            let mut scan = Retention::default();
-            let deleted_bytes =
-                self.delete_oldest_events(guard, crate::store::events_filling(target), &mut scan)?;
-            self.free_pages_target.fetch_max(target, Relaxed);
-            if self.delete_old_events_until_room(guard, scan)?.deleted_any || deleted_bytes > 0 {
-                *help = DiskHelp::RunAgain;
-            }
-        }
-        Ok(())
+        missing_pages: NonZeroU64,
+    ) -> Result<bool> {
+        let target = ROOM_PAGES + missing_pages.get();
+        let mut scan = Retention::default();
+        let deleted_bytes =
+            self.delete_oldest_events(guard, crate::store::events_filling(target), &mut scan)?;
+        self.free_pages_target.fetch_max(target, Relaxed);
+        Ok(self.delete_old_events_until_room(guard, scan)?.deleted_any || deleted_bytes > 0)
     }
 
     /// Deletes the oldest eligible events in one commit until they fill `bytes`. The scan reads

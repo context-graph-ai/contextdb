@@ -26,12 +26,13 @@
 //! disk limit raised for the commit that saves it.
 
 use super::save::StoreCommit;
-use super::staged::Detached;
+use super::staged::{Detached, roll_back};
 use super::*;
 use crate::sql::ast::NamedDeclaration::Sink;
 use crate::store::DiskMeasurement;
 use crate::types::Principal;
 use crate::types::event::{CommitCause, PrincipalRef};
+use crate::user_texts::DiskHelp;
 
 /// `BEGIN`: a transaction on the last committed state, held in memory until it commits.
 pub(crate) fn begin_transaction(
@@ -91,16 +92,25 @@ impl StagedUnderLock<'_> {
     /// Commits the work through the one commit function of the store whose commit lock it holds.
     /// Saves the work and its events in one transaction under the commit lock.
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
-        self.commit_delivery(kind).map_err(Refusal::into_error)
+        self.commit_or_roll_back(Ok(()), kind)
+            .map_err(Refusal::into_error)
     }
 
-    /// Commits the work as [`Self::commit`] does, answering a refusal with the write's own error
-    /// kept apart from any error of cleaning up after it.
-    pub(crate) fn commit_delivery(self, kind: CommitKind<'_>) -> std::result::Result<(), Refusal> {
+    /// Commits what the caller's code staged, or rolls it back when that code or the commit
+    /// refused.
+    pub(crate) fn commit_or_roll_back<T>(
+        self,
+        staging_result: Result<T>,
+        kind: CommitKind<'_>,
+    ) -> std::result::Result<T, Refusal> {
         let StagedUnderLock { staged, guard } = self;
         let open = guard.open;
-        open.commit_as(guard, staged, OpenStore::commit_to_store, kind)
-            .map(drop)
+        match staging_result {
+            Ok(value) => open
+                .commit_as(guard, staged, OpenStore::commit_to_store, kind)
+                .map(|_| value),
+            Err(error) => Err(open.roll_back_and_make_room(&guard, staged, error)),
+        }
     }
 
     /// Publish the call for the saved delivery before any seek or replacement can intervene.
@@ -135,25 +145,6 @@ impl StagedUnderLock<'_> {
                 CommitKind::User,
             )
             .map_err(Refusal::into_error)
-    }
-
-    /// Keeps successful work for commit. On a write-through shortfall, releases the
-    /// staged work and, still holding the commit lock, deletes the
-    /// oldest saved events to make the room it missed, before another writer can commit or
-    /// change the disk limit.
-    pub(crate) fn finish_staging<T>(
-        self,
-        result: Result<T>,
-    ) -> std::result::Result<(Self, T), Refusal> {
-        let error = match result {
-            Ok(value) => return Ok((self, value)),
-            Err(error) if self.changes.missing_pages.is_none() => return Err(error.into()),
-            Err(error) => error,
-        };
-        let StagedUnderLock { staged, guard } = self;
-        Err(guard
-            .open
-            .delete_old_events_after_refusal(&guard, staged.release(), error))
     }
 }
 
@@ -196,7 +187,7 @@ impl OpenStore {
         ordered(&self.work_done).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
             Ok(written) => Ok((staged, written)),
-            Err(error) => Err(self.refuse_write_and_delete_old_events(guard, staged, error)),
+            Err(error) => Err(self.refuse_commit(guard, staged, error)),
         }
     }
 
@@ -223,11 +214,11 @@ impl OpenStore {
         let rebased = self.move_onto_last_committed_state(&mut staged);
         let overtaken = match rebased.and_then(|overtaken| part(&mut staged).map(|()| overtaken)) {
             Ok(overtaken) => overtaken,
-            Err(error) => return Err(self.refuse_write_and_delete_old_events(guard, staged, error)),
+            Err(error) => return Err(self.refuse_commit(guard, staged, error)),
         };
         match fire(self, &mut staged).and_then(|()| part(&mut staged)) {
             Ok(()) => Ok((staged, overtaken)),
-            Err(error) => Err(self.refuse_write_and_delete_old_events(guard, staged, error)),
+            Err(error) => Err(self.refuse_commit(guard, staged, error)),
         }
     }
 
@@ -452,31 +443,20 @@ impl OpenStore {
         published.map(|()| disk)
     }
 
-    /// Tells the plug-in of a refused write, then releases its transaction and deletes the
-    /// oldest saved events when that makes the room the write missed.
-    fn refuse_write_and_delete_old_events(
-        &self,
-        guard: &Guard<'_>,
-        staged: Staged,
-        error: Error,
-    ) -> Refusal {
+    /// Tells the plug-in of a refused commit, and rolls it back.
+    fn refuse_commit(&self, guard: &Guard<'_>, staged: Staged, error: Error) -> Refusal {
         self.tell_plug_in_commit_failed(&staged.changes, staged.source, &error);
-        self.delete_old_events_after_refusal(guard, staged.release(), error)
+        self.roll_back_and_make_room(guard, staged, error)
     }
 
-    /// Deletes the oldest saved events when that makes the room a refused write missed, keeping
-    /// any error of doing so apart from the write's own.
-    fn delete_old_events_after_refusal(
-        &self,
-        guard: &Guard<'_>,
-        missing_pages: Option<std::num::NonZeroU64>,
-        mut error: Error,
-    ) -> Refusal {
-        let deleted = self.delete_old_events_for_room(guard, missing_pages, &mut error);
-        Refusal {
-            error,
-            deleting_old_events: deleted.err().map(Box::new),
-        }
+    /// Rolls a write back. When the disk was full, deletes the oldest saved events, still under
+    /// the commit lock, so that the next try has room.
+    fn roll_back_and_make_room(&self, guard: &Guard<'_>, staged: Staged, error: Error) -> Refusal {
+        // The write's storage transaction holds the pages that deleting the events would free.
+        let missing_pages =
+            roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
+        let deleted = missing_pages.map(|pages| self.delete_old_events_for_room(guard, pages));
+        Refusal::new(error, deleted)
     }
 }
 
@@ -542,6 +522,17 @@ impl From<Error> for Refusal {
 }
 
 impl Refusal {
+    /// `deleted` says whether old events were deleted for room, so that a second try can work.
+    fn new(mut error: Error, deleted: Option<Result<bool>>) -> Self {
+        if let (Some(Ok(true)), Error::DiskLimitExceeded { help, .. }) = (&deleted, &mut error) {
+            *help = DiskHelp::RunAgain;
+        }
+        Refusal {
+            error,
+            deleting_old_events: deleted.and_then(Result::err).map(Box::new),
+        }
+    }
+
     /// The error returned to the caller. If cleaning up after the refused write failed, that
     /// failure is returned, because the store may now be in a worse state than the write's own
     /// error suggests. Otherwise the write's own error is returned.

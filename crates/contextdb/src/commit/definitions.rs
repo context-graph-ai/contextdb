@@ -121,10 +121,11 @@ impl OpenStore {
     /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
     pub(super) fn define(&self, guard: Guard<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
         let mut stage = guard.begin_writing_in_parts(&Reader::admin())?;
-        let result = self.stage_definitions(&definitions, &mut stage.staged, false);
-        let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
         stage.staged.plug_in_approved = true;
-        stage.commit(CommitKind::User)
+        let result = self.stage_definitions(&definitions, &mut stage.staged, false);
+        stage
+            .commit_or_roll_back(result.map(drop), CommitKind::User)
+            .map_err(|r| r.into_error())
     }
 
     /// Declares into `staged` each statement that differs from the catalog as staged so far, as

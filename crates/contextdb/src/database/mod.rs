@@ -925,9 +925,9 @@ impl<A> Database<A> {
                 } else {
                     staged.run(&plan, (sql, parse, form), params, generation)
                 };
-                let (staged, result) =
-                    staged.finish_staging(staging).map_err(|r| r.into_error())?;
-                staged.commit(CommitKind::User)?;
+                let result = staged
+                    .commit_or_roll_back(staging, CommitKind::User)
+                    .map_err(|r| r.into_error())?;
                 if matches!(plan, Plan::Purge(_)) {
                     open.jobs().purge(&open)?;
                 }

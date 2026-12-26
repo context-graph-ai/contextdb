@@ -241,11 +241,12 @@ impl Staged {
         self.declared.push(kept);
         Ok((!rows.is_empty()).then_some((rows, held)))
     }
+}
 
-    /// Lets the refused write's storage transaction and memory go, returning the pages it missed.
-    pub(super) fn release(self) -> Option<std::num::NonZeroU64> {
-        self.changes.missing_pages
-    }
+/// Rolls back: everything staged goes, with its storage transaction. Returns the pages a write
+/// lacked when the disk was full.
+pub(super) fn roll_back(staged: Staged) -> Option<std::num::NonZeroU64> {
+    staged.changes.missing_pages
 }
 
 /// The parts of staged work that a statement, an erasure or a maintenance step changes, lent by a

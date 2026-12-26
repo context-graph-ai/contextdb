@@ -83,9 +83,7 @@ impl EngineJob for SqlSink {
         } else {
             Bookkeeping
         };
-        let committed = staged
-            .finish_staging(attempt)
-            .and_then(|(stage, ())| stage.commit_delivery(kind));
+        let committed = staged.commit_or_roll_back(attempt, kind);
         let retried = || {
             if first.pending.is_some_and(PendingDelivery::failed) {
                 open.deliveries
