@@ -162,12 +162,9 @@ pub(super) fn oldest_held_commit(gate: &File, own: bool, now: u64) -> io::Result
     let Ok(gate) = Locked::try_exclusive(gate)? else {
         return Ok(Some(0));
     };
-    let mut oldest = None;
-    let walked = remove_stale_readers(&gate, own, now, |commit| {
-        oldest = oldest.into_iter().chain([commit]).min();
-    });
+    let oldest = remove_stale_readers(&gate, own, now);
     gate.release()?;
-    walked.map(|()| oldest)
+    oldest
 }
 
 /// A reader file's text, the commit it names, 0 when unreadable, and an idle cursor's deadline.
@@ -179,66 +176,69 @@ fn read_file(mut file: &File) -> io::Result<(String, u64, Option<u64>)> {
     Ok((text, commit, deadline))
 }
 
-/// Hands `done` every file in `readers/` and removes those it answers true for. Starts again after
-/// a walk that removed one, since a listing may then pass over a name.
-fn remove_if(
+/// One walk over the files in `readers/`: hands `visit` each, with what removes it. Answers whether
+/// one was removed. Then a listing may have passed over a name, so the caller walks again.
+fn each_reader_file(
     readers: &File,
     own: bool,
-    mut done: impl FnMut(&File) -> io::Result<bool>,
-) -> io::Result<()> {
-    let mut removed = true;
-    while std::mem::take(&mut removed) {
-        system::each_name_in(readers, |name| {
-            match system::open_in(readers, name, Opening::Write, own) {
-                Ok(file) => removed |= done(&file)? && system::unlink_in(readers, name).is_ok(),
-                // Its reader let go and removed it since the folder was listed.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+    mut visit: impl FnMut(&File, &mut dyn FnMut()) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut removed = false;
+    system::each_name_in(readers, |name| {
+        let mut remove = || removed |= system::unlink_in(readers, name).is_ok();
+        match system::open_in(readers, name, Opening::Write, own) {
+            Ok(file) => visit(&file, &mut remove),
+            // Its reader let go and removed it since the folder was listed.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    })?;
+    Ok(removed)
 }
 
 /// Removes the files of readers that are gone, and lets go of idle cursors past their deadline at
-/// `now`. `living` gets the commit of each reader that stays.
-pub(super) fn remove_stale_readers(
-    readers: &File,
-    own: bool,
-    now: u64,
-    mut living: impl FnMut(u64),
-) -> io::Result<()> {
-    remove_if(readers, own, |file| {
-        // Nobody holds it: its reader is gone, and may have removed it already.
-        if let Ok(locked) = Locked::try_exclusive(file)? {
-            return locked.release().map(|()| true);
+/// `now`. Answers the oldest commit that the file of a living reader names in the last walk.
+pub(super) fn remove_stale_readers(readers: &File, own: bool, now: u64) -> io::Result<Option<u64>> {
+    loop {
+        let mut oldest = None;
+        let removed = each_reader_file(readers, own, |file, remove| {
+            // Nobody holds it: its reader is gone, and may have removed it already.
+            if let Ok(locked) = Locked::try_exclusive(file)? {
+                remove();
+                return locked.release();
+            }
+            let (text, commit, deadline) = read_file(file)?;
+            // A `!` left by a writer that stopped before removing it holds nothing.
+            if text == "!" || deadline.is_some_and(|at| now > at) {
+                file.write_all_at(b"!", 0)?;
+                file.set_len(1)?;
+                remove();
+            } else {
+                oldest = oldest.into_iter().chain([commit]).min();
+            }
+            Ok(())
+        })?;
+        if !removed {
+            return Ok(oldest);
         }
-        let (text, commit, deadline) = read_file(file)?;
-        // A `!` left by a writer that stopped before removing it holds nothing.
-        let let_go = text == "!" || deadline.is_some_and(|at| now > at);
-        if let_go {
-            file.write_all_at(b"!", 0)?;
-            file.set_len(1)?;
-        } else {
-            living(commit);
-        }
-        Ok(let_go)
-    })
+    }
 }
 
 /// Empties the file of every reader of a commit before `before`: its next read is refused, and its
 /// pages stay until it lets go. An idle cursor needs no page kept, so its file goes.
 pub(super) fn cut_off(readers: &File, own: bool, before: u64) -> io::Result<()> {
-    remove_if(readers, own, |file| {
+    while each_reader_file(readers, own, |file, remove| {
         let (text, commit, deadline) = read_file(file)?;
         // A cursor that the writer let go is told that it expired, not that rows were erased.
-        let older = text != "!" && commit < before;
-        if older {
+        if text != "!" && commit < before {
             file.set_len(0)?;
+            if deadline.is_some() {
+                remove();
+            }
         }
-        Ok(older && deadline.is_some())
-    })
+        Ok(())
+    })? {}
+    Ok(())
 }
 
 impl View {
