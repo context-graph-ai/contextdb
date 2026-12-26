@@ -664,3 +664,36 @@ fn explain_says_exact_where_no_index_chooses_among_the_vectors() {
     expect("indexed", "10", &["INDEXED", "AUTO"]);
     expect("exact", "10", &["EXACT"]);
 }
+
+#[test]
+fn durable_index_bytes_is_the_length_of_every_record_of_an_index() {
+    // The kinds of record an index has, by the first byte of their key: where its groups begin,
+    // its centroids, the binary codes of its blocks and of those written since, and its mean.
+    const INDEX: [u8; 4] = [3, 4, 7, 8];
+    // An index of one group, then one of 45 with 300 vectors in blocks since.
+    for (rows, since, lists, kinds) in [(2, 0, 1, &[3][..]), (2000, 300, 45, &INDEX)] {
+        let name = format!("index-bytes-{lists}");
+        let clauses = format!("INDEXING_THRESHOLD {rows}");
+        let (folder, db) = support::built(&name, 16, &clauses, rows);
+        support::load_docs(&db, rows + 1..=rows + since, "a", |n| {
+            support::gathered(n, 16)
+        });
+        support::seal_all(&db);
+        let partition = support::the_partition(&db);
+        assert_fields(&partition, &[("lists", int(lists))], &name);
+        let shown = support::whole(&partition, "durable_index_bytes");
+        support::close(db);
+        let records = support::raw::vector_records(&folder);
+        let of_index = || records.iter().filter(|(key, _)| INDEX.contains(&key[0]));
+        let found: BTreeSet<u8> = of_index().map(|(key, _)| key[0]).collect();
+        assert!(
+            found.iter().eq(kinds),
+            "{name} has records of kinds {found:?}"
+        );
+        let bytes: usize = of_index().map(|(_, value)| value.len()).sum();
+        assert_eq!(
+            shown, bytes as i64,
+            "{name}: durable_index_bytes counts every byte of the index's records and no other"
+        );
+    }
+}
