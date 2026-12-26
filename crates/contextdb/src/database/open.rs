@@ -193,6 +193,10 @@ impl Database {
         let quota = Quota::new(ceiling)?;
         let channel_dir = options.channel_dir.take();
 
+        // The SQL files, before a file of the store is touched.
+        let read = (!given.is_empty()).then(|| OpenStore::read_definitions(&given, &quota));
+        let read = read.transpose()?;
+
         // The folder and its files.
         let opened = Store::open_for_writing(path, &quota, &options)?;
         // From here a refusal also says when a damaged newest commit was dropped.
@@ -201,14 +205,14 @@ impl Database {
         // On a refusal `unnamed` is dropped before `open`: the files of a store being made are
         // removed while the writer's lock is still held.
         let ready = || -> Result<_> {
-            // What is in them: the limits, the SQL files under them, the schema, the newest commit.
-            let (open, unnamed, read) =
-                OpenStore::load(opened, quota, options, path, &given, maintenance::verify)?;
+            // What is in them: the limits, the schema, the newest commit.
+            let (open, unnamed) =
+                OpenStore::load(opened, quota, options, path, &read, maintenance::verify)?;
             // Taking the commit lock finishes a PURGE that a crash cut short.
             drop(open.turn()?);
 
             // What the SQL files say is saved, in one commit.
-            if !given.is_empty() {
+            if let Some(read) = read {
                 open.apply_definitions_at_open(read, limit_given)?;
             }
             // A crash left free pages to find: the worker does not wait to look for them.

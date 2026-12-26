@@ -604,16 +604,15 @@ impl OpenStore {
     }
 
     /// Reads the state of the store just opened: its limits, its schema, its newest commit.
-    /// `quota` is unlimited until the limit the store remembers is read here. The SQL files of
-    /// `definitions` are read under that limit.
-    pub(crate) fn load<'d>(
+    /// `quota` is unlimited until the limit the store remembers is read here.
+    pub(crate) fn load(
         (store, unnamed): (Store, Unnamed),
         quota: Quota,
         mut options: DatabaseOpenOptions,
         path: &Path,
-        definitions: &'d [Definition],
+        definitions: &Option<define::ReadDefinitions<'_>>,
         verify: query::Verify,
-    ) -> Result<(Arc<OpenStore>, Unnamed, define::ReadDefinitions<'d>)> {
+    ) -> Result<(Arc<OpenStore>, Unnamed)> {
         let ceiling = quota.ceiling().bytes();
         let mut cache_limit = ceiling;
         let view = crate::store::Viewing::view_on(&store, quota.standing(), false)?;
@@ -626,13 +625,11 @@ impl OpenStore {
         }
         let disk_started_under = crate::settings::disk_ceiling(settings[DiskLimit as usize]);
         store.put_disk_limit_in_force(disk_started_under);
-        // Before the schema: a text that does not parse is told before damage is.
-        let read = Self::read_definitions(definitions, &quota)?;
         let catalog = Arc::new(Catalog::load(&view, &quota)?);
         let triggers = Triggers::new(&quota, std::mem::take(&mut options.code))?;
         // Definitions may drop a trigger. So with definitions, missing code is looked for when they
         // are rehearsed, for the triggers that are left.
-        if definitions.is_empty() {
+        if definitions.is_none() {
             triggers.check_callbacks(&catalog)?;
         }
         let live = vector::Totals::load(&view, &catalog)?;
@@ -704,6 +701,6 @@ impl OpenStore {
             newest: Ordered::new(newest),
             store,
         });
-        Ok((open, unnamed, read))
+        Ok((open, unnamed))
     }
 }

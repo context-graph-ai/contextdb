@@ -70,10 +70,9 @@ impl ReadStatement<'_> {
 }
 
 impl OpenStore {
-    /// Reads every definition into its statements, and finds for each whether a later
-    /// definition declares the same thing. The text and plans are held under `quota`, the limit
-    /// the store remembers, before the writer's turn is taken.
-    pub(super) fn read_definitions<'t>(
+    /// Reads the SQL files. A syntax error stops here, before anything is touched. The text and
+    /// plans are held under `quota`; the limit a store remembers is put on it later, in `load`.
+    pub(crate) fn read_definitions<'t>(
         definitions: &'t [Definition],
         quota: &Quota,
     ) -> Result<ReadDefinitions<'t>> {
