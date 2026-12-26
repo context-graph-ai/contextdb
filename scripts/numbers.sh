@@ -46,7 +46,7 @@ shipped=$(find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o 
 echo "shipped_lines $shipped lines"
 test_lines=$(find crates/*/tests crates/*/src -type f \( -name '*.rs' -o -name '*.sql' \) \( -path '*/tests/*' -o -name tests.rs \) -exec cat {} + | grep -cvE '^[[:space:]]*(//|--|$)')
 echo "test_lines $test_lines lines"
-if listed=$(cargo nextest list --workspace --locked -T oneline 2>/dev/null); then
+if listed=$(cargo nextest list --workspace --locked --ignore-default-filter -T oneline 2>/dev/null); then
   # A test is one the runner lists, or one script file.
   echo "tests_listed $(($(printf '%s\n' "$listed" | grep -c .) + $(find crates/contextdb/tests/sql -name '*.sql' | wc -l))) tests"
 else
