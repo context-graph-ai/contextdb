@@ -202,7 +202,7 @@ pub(crate) struct Measurements {
     /// Every other row read for the statement.
     others: Cell<u64>,
     /// The distances worked out for a vector search.
-    pub(crate) evaluations: Cell<u64>,
+    evaluations: Cell<u64>,
     /// The pages of a session's cache, with their counts when the statement began.
     pages: Option<((u64, u64), crate::store::Pages)>,
     /// The index the statement's path left unused, with why, for the record of statements.

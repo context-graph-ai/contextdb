@@ -171,7 +171,7 @@ impl OpenStore {
         work.breaker.look(None)?;
         let (result, rows_read) = run(&work);
         let (result, cost) = work.finish(result, quota);
-        let compared = cost.evaluations.get();
+        let [.., compared] = cost.counts();
         let affected = result.as_ref().map_or(0, QueryResult::rows_affected);
         self.statements.ran(form, cost, affected);
         let mut done = ordered(&self.work);
