@@ -21,14 +21,17 @@ pub struct Shell<'a> {
     pub interrupted: bool,
     output: Output,
     state: State<'a>,
-    pending: String,
+    /// The lines typed since no statement was open.
+    typed: String,
+    /// Where in them the open statement begins, and the text that the library reads of it.
+    began: usize,
+    read_from: usize,
     refused: bool,
     failed: bool,
     stop_at_first_refusal: bool,
     line_number: u64,
-    statement_line_number: u64,
-    /// The characters before the statement in its first line.
-    statement_column: usize,
+    /// The line number of the first of `typed`.
+    typed_line_number: u64,
     trace: bool,
     writer_was_running: Option<bool>,
 }
@@ -74,13 +77,14 @@ impl<'a> Shell<'a> {
             interrupted: false,
             output,
             state: State::Idle,
-            pending: String::new(),
+            typed: String::new(),
+            began: 0,
+            read_from: 0,
             refused: false,
             failed: false,
             stop_at_first_refusal: stop && !terminal,
             line_number: 0,
-            statement_line_number: 1,
-            statement_column: 0,
+            typed_line_number: 1,
             trace: false,
             writer_was_running: None,
         }
@@ -93,14 +97,14 @@ impl<'a> Shell<'a> {
         };
         self.output.notice(&banner(writer));
         loop {
-            match editor.readline(prompt(writer, !self.pending.is_empty())) {
+            match editor.readline(prompt(writer, !self.typed.is_empty())) {
                 Ok(line) => {
                     let _ = editor.add_history_entry(line.trim());
                     if self.accept_line(&line).is_break() {
                         break;
                     }
                 }
-                Err(ReadlineError::Interrupted) => self.pending.clear(),
+                Err(ReadlineError::Interrupted) => self.clear_typed(),
                 Err(ReadlineError::Eof) => break,
                 Err(e) => {
                     self.fail(&e);
@@ -108,7 +112,7 @@ impl<'a> Shell<'a> {
                 }
             }
         }
-        if !self.pending.is_empty() {
+        if !self.typed.is_empty() {
             self.output.notice(&Notice::StatementNotEnded);
         }
     }
@@ -149,49 +153,52 @@ impl<'a> Shell<'a> {
                 }
             }
             // The last statement of a script needs no `;`.
-            let rest = std::mem::take(&mut self.pending);
+            let rest = self.typed[self.began..].to_owned();
             let _ = self.run_statement(&rest);
             succeeded(false, self.refused, self.failed)
         })
+    }
+    fn clear_typed(&mut self) {
+        self.typed.clear();
+        self.began = 0;
     }
     /// One line of input. A command that begins with a dot runs at once where no statement is open;
     /// a statement runs when its `;` has come.
     pub fn accept_line(&mut self, line: &str) -> ControlFlow<()> {
         self.line_number += 1;
-        if self.pending.is_empty() {
-            self.statement_line_number = self.line_number;
-            self.statement_column = 0;
+        let open = !self.typed.is_empty();
+        self.typed.push_str(line);
+        self.typed.push('\n');
+        if !open {
+            self.typed_line_number = self.line_number;
             if line.trim().starts_with(['.', '\\']) {
+                self.read_from = line.len() - line.trim_start().len();
                 let line = line.trim();
-                return match ShellCommand::read(line) {
+                let flow = match ShellCommand::read(line) {
                     Some((command, rest)) => self.command(command, rest, line),
                     None => {
                         let refusal = Refusal::UnknownCommand { line: line.into() };
                         self.print_error_and_go_on_or_end(Err(refusal), line)
                     }
                 };
+                self.clear_typed();
+                return flow;
             }
         }
-        self.pending.push_str(line);
-        self.pending.push('\n');
         loop {
             // As often as a whole statement stands there. ONE of these three
-            match scan(&self.pending) {
+            match scan(&self.typed[self.began..]) {
                 Scan::Ends(end) => {
-                    let text: String = self.pending.drain(..end).collect();
-                    let lines = text.bytes().filter(|b| *b == b'\n').count() as u64;
+                    let end = self.began + end;
+                    let text = self.typed[self.began..end].to_owned();
                     if self.run_statement(&text).is_break() {
                         return ControlFlow::Break(());
                     }
-                    self.statement_line_number += lines;
-                    self.statement_column = match text.rsplit_once('\n') {
-                        Some((_, last)) => last.chars().count(),
-                        None => self.statement_column + text.trim_start().chars().count(),
-                    };
+                    self.began = end;
                 }
                 Scan::Open => break,
                 Scan::Blank => {
-                    self.pending.clear();
+                    self.clear_typed();
                     break;
                 }
             }
@@ -203,7 +210,7 @@ impl<'a> Shell<'a> {
         if sql.is_empty() {
             return ControlFlow::Continue(());
         }
-        self.statement_column += text.len() - text.trim_start().len();
+        self.read_from = self.began + text.len() - text.trim_start().len();
         if let Err(error) = self.announce_writer_stopped_or_back() {
             return self.print_error_and_go_on_or_end(Err(error.into()), sql);
         }
@@ -251,10 +258,13 @@ impl<'a> Shell<'a> {
             Ok(Ok(())) => {}
             Err(mut e) => {
                 self.refused = true;
-                let line = self.statement_line_number;
-                // The library counts from where the statement begins, a user in his script.
-                let named = move_place(&mut e, line as usize - 1, self.statement_column);
-                let at = named.map_or(line, |named| named as u64);
+                let first = self.typed_line_number;
+                let lines = |before: &str| first + before.matches('\n').count() as u64;
+                // The library counts from where the text it reads begins, a user in his script.
+                let before = &self.typed[..self.read_from];
+                let column = before.chars().rev().take_while(|c| *c != '\n').count();
+                let named = move_place(&mut e, lines(before) as usize - 1, column);
+                let at = named.map_or_else(|| lines(&self.typed[..self.began]), |at| at as u64);
                 self.output.error(&e, Some((at, sql)), named.is_some());
             }
             Ok(Err(e)) => {
@@ -307,11 +317,10 @@ impl<'a> Shell<'a> {
                 None => Err(wrong(command, line)),
             },
             (Explain, Some(_), _) => {
-                let sql = rest.trim().trim_end_matches(';');
-                let lines = self.store.reader.explain(sql);
+                let sql = rest.trim();
+                self.read_from += line.len() - sql.len();
+                let lines = self.store.reader.explain(sql.trim_end_matches(';'));
                 self.print_within_result_bytes("explain", lines.map(|v| Output::explain(&v)))
-                    // The library puts `EXPLAIN ` before what it reads, and counts it.
-                    .map_err(|refusal| within(&line["EXPLAIN ".len()..], sql, refusal))
             }
             (Help, ..) => match &find_help(rest)[..] {
                 [] => Err(Refusal::HelpNotFound {
@@ -435,8 +444,8 @@ impl<'a> Shell<'a> {
             State::Cursor { .. } | State::Idle => {}
         }
         let reader = &self.store.reader;
-        let cursor = interrupt::with_reader(reader, || reader.open_cursor(query, &HashMap::new()));
-        let cursor = cursor.map_err(|error| within(line, query, error.into()))?;
+        self.read_from += line.len() - query.len();
+        let cursor = interrupt::with_reader(reader, || reader.open_cursor(query, &HashMap::new()))?;
         self.state = State::Cursor {
             name: without_quotes(&name).to_owned(),
             cursor: Box::new(cursor),
@@ -489,17 +498,6 @@ fn move_place(refusal: &mut Refusal, lines: usize, columns: usize) -> Option<usi
     *column += if *line == 1 { columns } else { 0 };
     *line += lines;
     Some(*line)
-}
-/// `refusal` of the `read` part at the end of `typed`, its place counted from where `typed` begins.
-fn within(typed: &str, read: &str, mut refusal: Refusal) -> Refusal {
-    let before = typed.rfind(read).map_or("", |at| &typed[..at]);
-    let last = before.rsplit('\n').next().unwrap_or_default();
-    move_place(
-        &mut refusal,
-        before.matches('\n').count(),
-        last.chars().count(),
-    );
-    refusal
 }
 fn wrong(command: ShellCommand, line: &str) -> Refusal {
     Refusal::WrongCommand {
