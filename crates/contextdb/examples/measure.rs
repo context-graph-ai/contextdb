@@ -731,6 +731,18 @@ fn statement_store(folder: &Path) -> Fallible<()> {
         db.finish_background_work()?;
         db.close().map_err(CloseError::into_error)?;
     }
+    let db =
+        Database::open_with_options(folder.join("insert_with_trigger"), statement_options(true))?;
+    for sql in [
+        "CREATE TABLE passages (id INTEGER PRIMARY KEY, body TEXT, embedding VECTOR(768))",
+        "CREATE TABLE written (id INTEGER PRIMARY KEY)",
+        "CREATE FUNCTION record AS 'INSERT INTO written VALUES ($passages.id)'",
+        "CREATE TRIGGER recorded AFTER INSERT ON passages FOR EACH ROW EXECUTE FUNCTION record()",
+    ] {
+        db.execute(sql, &params! {})?;
+    }
+    db.finish_background_work()?;
+    db.close().map_err(CloseError::into_error)?;
     for (name, rows) in [
         ("vector_purge_small", 2_048),
         ("vector_purge_large", 4_096),
@@ -803,7 +815,10 @@ fn connect(db: &Database, n: usize, each: impl Fn() + Send + Sync + 'static) -> 
 /// Open once: a destructive workload runs zero or once, other statements zero or 200 times.
 fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
     let removal = which.starts_with("vector_purge") || which.starts_with("parent_expiry");
-    let writes = matches!(which, "insert_one" | "event_delivered");
+    let writes = matches!(
+        which,
+        "insert_one" | "event_delivered" | "insert_with_trigger"
+    );
     let folder = folder.join(if removal || writes { which } else { "." });
     // Under a fixed clock no job comes due by time in the middle of a count.
     let fixed_clock = writes || which.starts_with("parent_expiry");
@@ -843,6 +858,17 @@ fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
                 }
             }
             return Ok(());
+        }
+        "insert_with_trigger" => {
+            let tx = db.transaction()?;
+            for id in 0..count as i64 {
+                let values = params! { "id" => id, "body" => "x".repeat(512), "embedding" => vec![0.5_f32; 768] };
+                tx.execute(
+                    "INSERT INTO passages VALUES ($id, $body, $embedding)",
+                    &values,
+                )?;
+            }
+            return Ok(tx.commit()?);
         }
         "keyed_find" | "narrowed_find" => {
             "SELECT id FROM event_anchors WHERE context_id=$c AND key='command' AND value=$v"
