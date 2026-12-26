@@ -160,7 +160,7 @@ fn main() -> ExitCode {
                 result: u64::MAX,
             };
             if error.kind() != ErrorKind::DisplayHelp {
-                return output.usage(&command_line(&error));
+                return output.usage(&refusal_from_clap(&error));
             }
             let printed = output.help(&program_help(&command_in_usage(&error.to_string())));
             return ExitCode::from(u8::from(printed.is_err()));
@@ -214,7 +214,7 @@ fn memory_limit(text: &str) -> contextdb::Result<MemoryLimit> {
     Ok(limit)
 }
 /// What clap refuses on the command line, as the diagnostic that every other refusal is.
-fn command_line(error: &clap::Error) -> Refusal {
+fn refusal_from_clap(error: &clap::Error) -> Refusal {
     let part = |kind| error.get(kind).map(ToString::to_string).unwrap_or_default();
     let [value, flag] = [ContextKind::InvalidValue, ContextKind::InvalidArg].map(part);
     let entry = Flag::help_entries().find(|entry| flag.split(' ').next() == Some(entry.name));
