@@ -30,7 +30,7 @@ pub struct Shell<'a> {
     line_number: u64,
     statement_line_number: u64,
     trace: bool,
-    writer: Option<bool>,
+    writer_was_running: Option<bool>,
 }
 /// A shell holds a transaction or a cursor, never both: a cursor reads committed data only.
 enum State<'a> {
@@ -116,7 +116,7 @@ impl<'a> Shell<'a> {
             line_number: 0,
             statement_line_number: 1,
             trace: false,
-            writer: None,
+            writer_was_running: None,
         }
     }
     fn run_at_terminal(&mut self) {
@@ -340,14 +340,14 @@ impl<'a> Shell<'a> {
     /// Says when the program that writes the store has ended or begun since the last statement.
     fn announce_writer_stopped_or_back(&mut self) -> contextdb::Result<()> {
         let current = self.store.reader.writer_running()?;
-        if self.writer.is_some_and(|old| old != current) {
+        if self.writer_was_running.is_some_and(|old| old != current) {
             let commit = self.store.reader.committed_watermark()?;
             self.output.notice(&match current {
                 true => Notice::WriterBack { commit },
                 false => Notice::WriterStopped { commit },
             });
         }
-        self.writer = Some(current);
+        self.writer_was_running = Some(current);
         Ok(())
     }
     fn answered(&mut self, answer: Answer, sql: &str) -> ControlFlow<()> {
