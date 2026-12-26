@@ -23,7 +23,7 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{CommitKind, CommittedState, Erasure, OpenStore, Sent, StagedUnderLock, Text};
+use crate::commit::{CommitKind, CommittedState, Erasure, OpenStore, Sent, StagedUnderLock};
 use crate::commit::{execute_in_own_transaction, execute_in_transaction};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
@@ -781,28 +781,31 @@ impl<A> Database<A> {
         let by = (&self.inner.reader, open.generation());
         // A DELETE or a PURGE: the rows it selects, and all that follows them, are staged for
         // removal.
-        let erase = |staged: &mut StagedUnderLock<'_>, plan: &Plan, text: Text<'_>| {
-            let (selections, mode) = match plan {
-                Plan::Purge(selections) => (selections.as_slice(), Erasure::Purge),
-                Plan::Delete(delete) => (std::slice::from_ref(delete), Erasure::Delete),
-                _ => unreachable!("only these two are handed here"),
+        let erase =
+            |staged: &mut StagedUnderLock<'_>,
+             plan: &Plan,
+             (parsing, form): (&mut crate::memory::Lease, Option<&str>)| {
+                let (selections, mode) = match plan {
+                    Plan::Purge(selections) => (selections.as_slice(), Erasure::Purge),
+                    Plan::Delete(delete) => (std::slice::from_ref(delete), Erasure::Delete),
+                    _ => unreachable!("only these two are handed here"),
+                };
+                let quota = staged.quota.clone();
+                parsing.grow(sql::planning(sql))?;
+                quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
+                let now = system::now_millis(&*open.clock);
+                open.with_work_recorded(form, by.1, (by.0, &quota), |work| {
+                    let catalog = staged.catalog.clone();
+                    let gateway = work.gateway(&catalog);
+                    let work = staged.work();
+                    let result =
+                        crate::erase::stage(&open, selections, mode, params, work, now, gateway)
+                            .map(QueryResult::affected);
+                    let read = staged.changes.rows_read.get();
+                    *staged.work().counted = read;
+                    (result, read)
+                })
             };
-            let ((_, mut parsing, form), quota) = (text, staged.quota.clone());
-            parsing.grow(sql::planning(sql))?;
-            quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
-            let now = system::now_millis(&*open.clock);
-            open.with_work_recorded(form.as_deref(), by.1, (by.0, &quota), |work| {
-                let catalog = staged.catalog.clone();
-                let gateway = work.gateway(&catalog);
-                let work = staged.work();
-                let result =
-                    crate::erase::stage(&open, selections, mode, params, work, now, gateway)
-                        .map(QueryResult::affected);
-                let read = staged.changes.rows_read.get();
-                *staged.work().counted = read;
-                (result, read)
-            })
-        };
         let after_purge = || open.jobs().purge(&open);
         // Each in a commit of its own.
         let change_admin = |plan: &Plan| {

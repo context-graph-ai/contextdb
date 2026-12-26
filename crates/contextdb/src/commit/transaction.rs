@@ -8,7 +8,7 @@
 
 use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
-use super::statement::Params;
+use super::statement::{Params, Text};
 use super::*;
 use crate::store::DiskMeasurement;
 use crate::types::Principal;
