@@ -1,7 +1,9 @@
 //! The two steps that ask a new IVF questions: how many groups a search must read, and how wide
 //! the estimate of a binary code is to be taken.
 
-use super::build::{Ground, MEASURED, Phase, STEP_COMPARISONS, Step, copy, ivf_of, moved, packed};
+use super::build::{
+    Ground, MEASURED, Phase, STEP_COMPARISONS, Step, copy, ivf_of, packed, put_build,
+};
 use super::grouped_blocks::with_block;
 use super::{Place, mean, nearest};
 use crate::store::{VectorId, VectorRecord};
@@ -67,7 +69,7 @@ fn question(
 /// keeps the largest gap any of them needed for its ten nearest: how far the centroid of the
 /// furthest group holding one of them falls short of the best centroid's product; and, in the
 /// same pass, at each likeness level the most groups any of them needed (`Build::reach`).
-pub(super) fn measure(
+pub(super) fn gap(
     ground: &Ground<'_>,
     step: &mut Step,
     [mut done, mut most]: [u32; 2],
@@ -94,9 +96,9 @@ pub(super) fn measure(
         done += 1;
     }
     build.phase = if u64::from(done) < questions {
-        Phase::Measure { done, most }
+        Phase::MeasureGap { done, most }
     } else {
-        Phase::Width {
+        Phase::MeasureWidth {
             gap: most,
             probes: 1,
             done: 0,
@@ -104,7 +106,7 @@ pub(super) fn measure(
             kept: [0; 15],
         }
     };
-    moved(ground, step, build);
+    put_build(ground, step, build);
     Ok(())
 }
 
@@ -161,7 +163,7 @@ pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 1
     }
     let mut build = build;
     build.phase = if done < questions {
-        Phase::Width {
+        Phase::MeasureWidth {
             gap,
             probes,
             done,
@@ -172,8 +174,8 @@ pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 1
         let enough =
             |width: &u8| u64::from(keeps[usize::from(*width) - 2]) * 100 >= u64::from(asked) * 99;
         let width = (2..=WIDEST).find(enough).unwrap_or(0);
-        Phase::Switch { gap, probes, width }
+        Phase::PutInForce { gap, probes, width }
     };
-    moved(ground, step, build);
+    put_build(ground, step, build);
     Ok(())
 }

@@ -51,12 +51,12 @@ pub(in crate::vector) enum Phase {
     Pack { group: u32 },
     /// Measuring the gap: how many questions have been asked, and the largest gap any of them
     /// needed for its ten nearest, in ten-thousandths.
-    Measure { done: u32, most: u32 },
+    MeasureGap { done: u32, most: u32 },
     /// Measuring the width, with the gap settled: how many questions have been asked again,
     /// the most groups any of them had inside the gap, and for each width from 2 to 16
     /// quarters how many of their neighbours the binary codes of those groups kept, of `asked`
     /// neighbours in all.
-    Width {
+    MeasureWidth {
         gap: u32,
         probes: u32,
         done: u32,
@@ -64,11 +64,11 @@ pub(in crate::vector) enum Phase {
         kept: [u32; 15],
     },
     /// Everything is written: the next step makes the IVF the one in force.
-    Switch { gap: u32, probes: u32, width: u8 },
+    PutInForce { gap: u32, probes: u32, width: u8 },
     /// The IVF is in force. The next steps remove the `Departed` records the build applied, then
     /// let go of the slots its rows held in what it replaced, from the IVF's block `block` on,
     /// and the last removes the build's record.
-    Sweep { block: u32 },
+    RemoveDeparted { block: u32 },
 }
 
 /// One partition with work for a build: one that is due, or one under way.
@@ -99,7 +99,7 @@ pub(crate) struct Step {
     pub(in crate::vector) departed: Vec<(Key, u64)>,
     /// What the partition's record takes from the step: nothing, or the IVF the step
     /// puts in force.
-    pub(in crate::vector) switch: Option<Grouped>,
+    pub(in crate::vector) in_force: Option<Grouped>,
     /// The centroids a round made, in the order of the groups; empty for any other step.
     pub(in crate::vector) centroids: Vec<f32>,
     /// The finished packed members' total, staged under this build's number.
@@ -311,7 +311,7 @@ pub(crate) fn prepare(
         puts: Vec::new(),
         removes: Vec::new(),
         departed: Vec::new(),
-        switch: None,
+        in_force: None,
         centroids: Vec::new(),
         mean: None,
         slot_places: Vec::new(),
@@ -343,16 +343,18 @@ pub(crate) fn prepare(
         Phase::Train { round } => train::train(&ground, &mut step, round)?,
         Phase::Assign { next } => assign::assign(&ground, &mut step, next)?,
         Phase::Pack { group } => grouped_blocks::pack(&ground, &mut step, group)?,
-        Phase::Measure { done, most } => measure_search::measure(&ground, &mut step, [done, most])?,
-        Phase::Width {
+        Phase::MeasureGap { done, most } => measure_search::gap(&ground, &mut step, [done, most])?,
+        Phase::MeasureWidth {
             gap,
             probes,
             done,
             asked,
             kept,
         } => measure_search::width(&ground, &mut step, ([gap, probes, done, asked], kept))?,
-        Phase::Switch { gap, probes, width } => switch(&ground, &mut step, (gap, probes, width))?,
-        Phase::Sweep { block } => sweep(&ground, &mut step, block)?,
+        Phase::PutInForce { gap, probes, width } => {
+            put_in_force(&ground, &mut step, (gap, probes, width))?
+        }
+        Phase::RemoveDeparted { block } => remove_departed(&ground, &mut step, block)?,
     }
     Ok(Some(step))
 }
@@ -378,9 +380,9 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     let mut held = step.held;
     let build = match Build::read(&*changes, vector, partition.number, dimension, &mut held) {
         Err(crate::types::Error::StoreCorrupted { .. }) if step.at.1.is_none() => {
-            let sweep = discard_damaged_build(changes, vector, &mut partition)?;
+            let removing = discard_damaged_build(changes, vector, &mut partition)?;
             changes.put_vector(entry, partition.encode())?;
-            sweep
+            removing
         }
         build => build?,
     };
@@ -478,7 +480,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         .is_some_and(|[(_, now), _]| now == *fence)
         {
             changes.delete_vector(record)?;
-            // Its stale slots went with the switch: only those still in a block stay noted.
+            // Its stale slots went with the old IVF: only those still in a block stay noted.
             partition::update_slot_places(changes, (vector, &partition), key, None, &mut held)?;
         }
     }
@@ -488,7 +490,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     if let Some(mean) = &step.mean {
         ivf::put_mean(changes, vector, number, mean)?;
     }
-    if step.switch.is_some() {
+    if step.in_force.is_some() {
         let mean = (build.groups > 1)
             .then(|| ivf::mean(&*changes, vector, number, dimension, &mut held))
             .transpose()?;
@@ -497,8 +499,8 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             ungrouped_blocks::recode(changes, block, dimension, mean.as_deref(), &mut held)?;
         }
     }
-    if let Some(grouped) = step.switch {
-        // The tail blocks the build read go with the switch, and their slots with them.
+    if let Some(grouped) = step.in_force {
+        // The tail blocks the build read go with the old IVF, and their slots with them.
         let read = build.slots - build.from.map_or(0, |from| from.slots);
         let slots = partition.slots.checked_sub(read);
         partition.slots = slots.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
@@ -512,7 +514,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     if step.removes.contains(&own) {
         partition.building = None;
     }
-    // After the switch, so that the slots of what it replaced are let go of.
+    // After that, so that the slots of what it replaced are let go of.
     for (key, at) in &step.slot_places {
         partition::update_slot_places(changes, (vector, &partition), key, *at, &mut held)?;
     }
@@ -525,8 +527,8 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
 /// Stages the removal of a build whose record does not decode: the record and every record
 /// numbered for the build, found by scanning; the partition then builds none, and the notes
 /// of slots in the build's blocks are let go of as the next build packs their rows. A build
-/// that has switched in its IVF owes its sweep: it is answered with the sweep begun again,
-/// from the IVF's first block, and the rest of its records are the IVF's.
+/// whose IVF is in force has departed records to remove yet: it is answered with their removal
+/// begun again, from the IVF's first block, and the rest of its records are the IVF's.
 fn discard_damaged_build(
     changes: &mut ChangeSet,
     vector: VectorId,
@@ -549,7 +551,7 @@ fn discard_damaged_build(
             outside: 0,
             sum: Vec::new(),
             groups: ivf.groups,
-            phase: Phase::Sweep { block: 0 },
+            phase: Phase::RemoveDeparted { block: 0 },
             counts: vec![0; ivf.groups as usize],
             starts: vec![Place::default(); ivf.groups as usize + 1],
             tens: Vec::new(),
@@ -666,7 +668,7 @@ pub(super) fn stale(ground: &Ground<'_>, place: u32, sealed: u64, key: &Key) -> 
 
 /// Adds the build's record as a step leaves it to the step's records: one more step staged,
 /// and none refused.
-pub(in crate::vector) fn moved(ground: &Ground<'_>, step: &mut Step, mut build: Build) {
+pub(in crate::vector) fn put_build(ground: &Ground<'_>, step: &mut Step, mut build: Build) {
     (build.steps, build.needing) = (ground.build.steps + 1, 0);
     let own = VectorRecord::Build(ground.column.id, ground.partition.number);
     step.puts.push((own, build.encode()));
@@ -743,8 +745,8 @@ pub(super) fn ivf_of(
 /// The last step: writes the IVF's record and has the partition's record name it, and
 /// removes what it replaces: the IVF the build read, the tail blocks it read with their
 /// binary codes, and the records of the build: all of them, or all but its own when some slot
-/// it read was stale, and its own, which stays for [`sweep`].
-fn switch(
+/// it read was stale, and its own, which stays for [`remove_departed`].
+fn put_in_force(
     ground: &Ground<'_>,
     step: &mut Step,
     (gap, probes, width): (u32, u32, u8),
@@ -762,7 +764,7 @@ fn switch(
         .grow(12 + 8 * build.starts.len() as u64 + listed)?;
     let record = VectorRecord::Ivf(vector, build.number);
     step.puts.push((record, ivf.encode()));
-    step.switch = Some(packed(&build));
+    step.in_force = Some(packed(&build));
     if let Some(from) = build.from {
         step.removes
             .extend(grouped_blocks::records_of(vector, from, dimension));
@@ -776,23 +778,23 @@ fn switch(
     let written = build.written(vector, number, dimension);
     let blocks = packed(&build).blocks;
     let next = release(ground, step, (build.number, blocks), 0)?;
-    let sweeping = build.stale || next < blocks;
+    let removing = build.stale || next < blocks;
     step.removes.extend(written.filter(|record| match record {
         VectorRecord::Assigned(..) => true,
-        VectorRecord::Build(..) => !sweeping,
+        VectorRecord::Build(..) => !removing,
         _ => false,
     }));
-    if sweeping {
+    if removing {
         build.from = None;
         build.tens.clear();
-        build.phase = Phase::Sweep { block: next };
-        moved(ground, step, build);
+        build.phase = Phase::RemoveDeparted { block: next };
+        put_build(ground, step, build);
     }
     Ok(())
 }
 
 /// Has each row of the IVF `number`'s blocks, from `block` on, let go of the slots it held in
-/// the blocks the switch removed, [`SWEPT`] rows a step at most; answers the block after the
+/// the blocks the new IVF replaced, [`SWEPT`] rows a step at most; answers the block after the
 /// last it read.
 fn release(
     ground: &Ground<'_>,
@@ -815,9 +817,9 @@ fn release(
     Ok(block)
 }
 
-/// After the switch, removes up to 4,096 deletions through the source commit, inclusive.
+/// With the IVF in force, removes up to 4,096 deletions through the source commit, inclusive.
 /// Newer deletions stay for the next build. When none is left, removes the build record.
-fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
+fn remove_departed(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
     let (vector, number) = (step.work.vector, ground.partition.number);
     let cutoff = ground.partition.building.map_or(0, |(_, source)| source);
     let first = Key::from_values(&[], &[])?;
@@ -850,8 +852,8 @@ fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
         step.removes.push(VectorRecord::Build(vector, number));
     } else {
         let mut build = copy(ground, step)?;
-        build.phase = Phase::Sweep { block };
-        moved(ground, step, build);
+        build.phase = Phase::RemoveDeparted { block };
+        put_build(ground, step, build);
     }
     Ok(())
 }
@@ -893,7 +895,7 @@ pub(in crate::vector) struct Build {
     /// the gap found and measuring the width reads. Empty until the first question.
     pub tens: Vec<Place>,
     /// For each likeness level, the most groups any question asked so far needed (`Ivf::reach`):
-    /// what measuring the gap finds and the switch writes. Zero until then.
+    /// what measuring the gap finds and [`put_in_force`] writes. Zero until then.
     pub reach: [u32; LEVELS],
     /// The bytes the step that was last refused for memory needed; zero when the last step
     /// was staged.
@@ -918,16 +920,16 @@ impl Build {
             Phase::Train { round } => (0, vec![round]),
             Phase::Assign { next } => (1, vec![next]),
             Phase::Pack { group } => (2, vec![group]),
-            Phase::Measure { done, most } => (3, vec![done, most]),
-            Phase::Width {
+            Phase::MeasureGap { done, most } => (3, vec![done, most]),
+            Phase::MeasureWidth {
                 gap,
                 probes,
                 done,
                 asked,
                 kept,
             } => (4, [&[gap, probes, done, asked], &kept[..]].concat()),
-            Phase::Switch { gap, probes, width } => (5, vec![gap, probes, width.into()]),
-            Phase::Sweep { block } => (6, vec![block]),
+            Phase::PutInForce { gap, probes, width } => (5, vec![gap, probes, width.into()]),
+            Phase::RemoveDeparted { block } => (6, vec![block]),
         };
         let mut carried = [0; 19];
         carried[..fields.len()].copy_from_slice(&fields);
@@ -987,23 +989,23 @@ impl Build {
             0 => Phase::Train { round: short(7) },
             1 => Phase::Assign { next: short(7) },
             2 => Phase::Pack { group: short(7) },
-            3 => Phase::Measure {
+            3 => Phase::MeasureGap {
                 done: short(7),
                 most: short(8),
             },
-            4 => Phase::Width {
+            4 => Phase::MeasureWidth {
                 gap: short(7),
                 probes: short(8),
                 done: short(9),
                 asked: short(10),
                 kept: std::array::from_fn(|at| short(11 + at)),
             },
-            5 => Phase::Switch {
+            5 => Phase::PutInForce {
                 gap: short(7),
                 probes: short(8),
                 width: u8::try_from(short(9)).ok()?,
             },
-            6 => Phase::Sweep { block: short(7) },
+            6 => Phase::RemoveDeparted { block: short(7) },
             _ => return None,
         };
         let mut places = (groups..lists.len()).step_by(2).map(|at| Place {
@@ -1049,8 +1051,8 @@ impl Build {
             Phase::Train { round } => round < ROUNDS && begun == 0 && questions == 0,
             Phase::Assign { next } => next < blocks && begun == 0 && questions == 0,
             Phase::Pack { group } => (group as usize) < groups && begun == group as usize + 1,
-            Phase::Measure { done, .. } => measuring && done as usize == questions,
-            Phase::Width {
+            Phase::MeasureGap { done, .. } => measuring && done as usize == questions,
+            Phase::MeasureWidth {
                 done, asked, kept, ..
             } => {
                 measuring
@@ -1059,17 +1061,17 @@ impl Build {
                     && asked as usize == each * done as usize
                     && kept.iter().all(|kept| *kept <= asked)
             }
-            Phase::Switch { .. } => ended,
-            Phase::Sweep { .. } => ended && questions == 0,
+            Phase::PutInForce { .. } => ended,
+            Phase::RemoveDeparted { .. } => ended && questions == 0,
         };
         let end = build.starts.last().copied().unwrap_or_default();
         let placed = build.starts.is_sorted()
             && build.starts.first().is_none_or(|p| *p == Place::default())
             && build.starts.iter().all(Place::fits)
             && u64::from(end.blocks()) <= packed;
-        let sweeping = matches!(phase, Phase::Sweep { .. });
-        // A sweep no longer reads the source. Departures can leave fewer packed slots than groups.
-        let source = sweeping
+        let removing = matches!(phase, Phase::RemoveDeparted { .. });
+        // Removing departed records no longer reads the source. Departures can leave fewer packed slots than groups.
+        let source = removing
             || (groups as u64 <= build.slots
                 && build.outside <= tail
                 && tail <= build.upto
@@ -1126,13 +1128,13 @@ impl Build {
         let centroids = self.groups.div_ceil(centroids_per_record(dimension) as u32);
         let packed = self.starts.last().map_or(0, |end| end.blocks());
         let (given, centroids, packed) = match self.phase {
-            Phase::Sweep { .. } => (0, 0, 0),
+            Phase::RemoveDeparted { .. } => (0, 0, 0),
             Phase::Train { round } => (0, centroids * u32::from(round > 0), packed),
             Phase::Assign { next } => (next, centroids * many, packed),
             _ => (self.blocks(), centroids * many, packed),
         };
-        let sweeping = matches!(self.phase, Phase::Sweep { .. });
-        let mean = many > 0 && self.starts.len() > self.groups as usize && !sweeping;
+        let removing = matches!(self.phase, Phase::RemoveDeparted { .. });
+        let mean = many > 0 && self.starts.len() > self.groups as usize && !removing;
         std::iter::once(VectorRecord::Build(vector, partition))
             .chain(mean.then_some(VectorRecord::Mean(vector, number)))
             .chain((0..given).map(move |place| VectorRecord::Assigned(vector, number, place)))

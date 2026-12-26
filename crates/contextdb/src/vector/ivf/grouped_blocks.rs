@@ -1,7 +1,7 @@
 //! The step that writes the vectors again, ordered by group, with a binary code of each, and
 //! the one way a block and its codes are read and checked.
 
-use super::build::{Build, Ground, Phase, STEP_SLOTS, Step, copy, moved, packed};
+use super::build::{Build, Ground, Phase, STEP_SLOTS, Step, copy, packed, put_build};
 use crate::memory::Lease;
 use crate::store::{Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Result};
@@ -65,7 +65,7 @@ pub(in crate::vector) fn companions<T>(
     let groups = [
         p.ivf,
         b.and_then(|b| b.from),
-        b.filter(|b| !matches!(b.phase, Phase::Sweep { .. }))
+        b.filter(|b| !matches!(b.phase, Phase::RemoveDeparted { .. }))
             .map(packed),
     ];
     let (span, many) = if n == p.number {
@@ -262,12 +262,12 @@ pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) 
         Phase::Pack { group: end }
     } else if build.groups == 1 || packed(&build).slots < 2 {
         let (gap, probes, width) = (0, 1, 0);
-        Phase::Switch { gap, probes, width }
+        Phase::PutInForce { gap, probes, width }
     } else {
-        Phase::Measure { done: 0, most: 0 }
+        Phase::MeasureGap { done: 0, most: 0 }
     };
     step.centroids = centroids;
-    moved(ground, step, build);
+    put_build(ground, step, build);
     Ok(())
 }
 

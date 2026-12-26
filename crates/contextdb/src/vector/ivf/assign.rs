@@ -1,6 +1,6 @@
 //! The step that gives each vector the group whose centroid is nearest.
 
-use super::build::{Ground, HEAD, Phase, STEP_COMPARISONS, Step, input, moved, stale};
+use super::build::{Ground, HEAD, Phase, STEP_COMPARISONS, Step, input, put_build, stale};
 use super::{Ivf, Place};
 use crate::store::VectorRecord;
 use crate::types::{Damage, Result};
@@ -124,6 +124,6 @@ pub(super) fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<
             after.phase = Phase::Train { round: 0 };
         }
     }
-    moved(ground, step, after);
+    put_build(ground, step, after);
     Ok(())
 }

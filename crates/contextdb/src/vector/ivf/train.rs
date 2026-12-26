@@ -1,6 +1,6 @@
 //! The step that finds centroids, by rounds over a sample of the partition's vectors.
 
-use super::build::{Build, Ground, HEAD, Phase, Step, input, moved, stale};
+use super::build::{Build, Ground, HEAD, Phase, Step, input, put_build, stale};
 use super::centroids;
 use crate::types::Result;
 use crate::vector::calculation::centroids::{
@@ -92,7 +92,7 @@ pub(super) fn train(ground: &Ground<'_>, step: &mut Step, round: u32) -> Result<
         ROUNDS => Phase::Assign { next: 0 },
         round => Phase::Train { round },
     };
-    moved(
+    put_build(
         ground,
         step,
         Build {
