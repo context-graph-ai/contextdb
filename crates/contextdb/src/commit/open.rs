@@ -588,9 +588,9 @@ impl OpenStore {
     pub(crate) fn set_sql(&self, at: Setting, n: Declared, quota: &Quota) -> Result<QueryResult> {
         let mut held = if at == DiskLimit {
             // Reserve the returned row's maximum possible size before committing.
-            let worst = query::row_overhead(query::MEMORY_FIELDS.len())
-                + (query::MEMORY_FIELDS.len() as u64) * MAX_U64_DECIMAL_DIGITS
-                + query::MEMORY_FIELDS
+            let worst = query::row_overhead(query::LIMIT_FIELDS.len())
+                + (query::LIMIT_FIELDS.len() as u64) * MAX_U64_DECIMAL_DIGITS
+                + query::LIMIT_FIELDS
                     .iter()
                     .map(|f| (size_of::<String>() + f.len()) as u64)
                     .sum::<u64>();
@@ -601,7 +601,7 @@ impl OpenStore {
         Ok(match self.set_and_delete_old_events(at, n, true)? {
             // The row of the limit committed, from the folder as it committed.
             Some(measured) => {
-                let fields = query::MEMORY_FIELDS.map(str::to_owned).to_vec();
+                let fields = query::LIMIT_FIELDS.map(str::to_owned).to_vec();
                 let row = query::disk_row(crate::settings::disk_ceiling(n).bytes(), measured);
                 let actual = query::row_overhead(row.len())
                     + row.iter().map(crate::types::heap_bytes).sum::<u64>()

@@ -75,7 +75,7 @@ const PART_FIELDS: [&str; 18] = [
     "recovery_action",
 ];
 
-pub(crate) const MEMORY_FIELDS: [&str; 3] = ["limit", "used", "available"];
+pub(crate) const LIMIT_FIELDS: [&str; 3] = ["limit", "used", "available"];
 
 /// The row `SHOW DISK_LIMIT` gives under the disk limit `limit`, with `used` bytes in the folder
 /// and `free` on its disk: what the store can still grow is the room under the limit and on the
@@ -223,7 +223,7 @@ pub(super) fn show(
                         )
                     };
                     push(row, None)?;
-                    &MEMORY_FIELDS
+                    &LIMIT_FIELDS
                 }
                 Quantity::Ratio => {
                     for i in selected.clone() {
