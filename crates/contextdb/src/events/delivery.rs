@@ -7,10 +7,10 @@ use crate::memory::{Lease, Quota};
 use crate::query::Reader;
 use crate::schema::Catalog;
 use crate::sql::ast::NamedDeclaration;
-use crate::store::{PendingState, Read as _, View};
+use crate::store::{PendingState, Read as _, ReportedJobs, View};
 use crate::system::{Ordered, locked, ordered};
 use crate::types::event::{CommitCause, EventId};
-use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TxId};
+use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TxId, run_state};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -296,8 +296,8 @@ impl Deliveries {
     }
 
     /// Disconnects the sink's code if it is still the connection of `generation`; what it is
-    /// owed stays in the store. The code is let go with no lock held.
-    pub(crate) fn disconnect(&self, name: &str, generation: u64) {
+    /// owed stays in the store. The code is let go with no lock held. Answers whether it was.
+    pub(crate) fn disconnect(&self, name: &str, generation: u64) -> bool {
         let mut callbacks = ordered(&self.callbacks);
         let current = callbacks
             .get(name)
@@ -305,6 +305,7 @@ impl Deliveries {
         let removed = current.then(|| callbacks.remove(name));
         drop(callbacks);
         drop(removed);
+        current
     }
 
     /// Forgets a dropped sink after publication and under the writer's turn. Registration
@@ -424,7 +425,8 @@ impl Deliveries {
     }
 
     /// Lists the catalog's sources and destinations. A live writer opened
-    /// without code pauses only callback schedules. Offline counts come from storage.
+    /// without code pauses only callback schedules. Offline, counts come from storage and a
+    /// schedule's state from the report of the program that writes the store.
     pub(crate) fn status(
         &self,
         view: &View,
@@ -435,6 +437,8 @@ impl Deliveries {
         let live = matches!(mode, StatusMode::Live { .. });
         // A view a PURGE erased answers nothing, sinks declared or not.
         view.valid()?;
+        let mut read = quota.lease(0, "event_bus_status")?;
+        let reported = ReportedJobs::read(view, mode, &mut read)?;
         let mut held = catalog.answering(quota, 1)?;
         let mut status = EventBusStatus {
             access_denials_dropped: if live {
@@ -464,7 +468,7 @@ impl Deliveries {
                     status.sinks.push(SinkStatus {
                         name: sink.name.clone(),
                         sink_type: sink.sink_type.as_str().into(),
-                        callback_registered: live && self.connected(sink),
+                        connected: live.then(|| self.connected(sink)),
                         metrics: metrics?,
                     });
                 }
@@ -475,7 +479,11 @@ impl Deliveries {
                 }),
                 NamedDeclaration::Schedule(d) => status.schedules.push(ScheduleStatus {
                     name: d.name.clone(),
-                    state: mode.schedule_state(&d.kind, catalog.schedules[&d.name].suspended),
+                    state: run_state(
+                        catalog.schedules[&d.name].suspended,
+                        mode.can_run(&d.kind)
+                            .or_else(|| reported.can_run("schedule", &d.name)),
+                    ),
                 }),
                 _ => {}
             }

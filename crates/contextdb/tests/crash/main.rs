@@ -34,3 +34,54 @@ include!("recovery/rows_and_definitions.rs");
 include!("recovery/builds_and_failures.rs");
 
 include!("recovery/sinks_and_compaction.rs");
+
+#[test]
+fn a_kill_between_catch_up_runs_leaves_the_next_tick_due() {
+    let role = support::role();
+    let path = role
+        .as_ref()
+        .map_or_else(|| support::folder("kill-catch-up"), |r| r.folder.clone());
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
+    let child = role.is_some();
+    let called = AtomicBool::new(false);
+    options.schedule("advance", move |save| {
+        if child && called.swap(true, Ordering::SeqCst) {
+            support::wait_to_be_killed("first saved");
+        }
+        save.execute("UPDATE ticks SET calls = calls + 1", &params! {})?;
+        Ok(())
+    });
+    if role.is_some() {
+        let db = support::open_with(&path, options).unwrap();
+        support::run(&db, "CREATE TABLE ticks (calls INT)");
+        support::run(&db, "INSERT INTO ticks VALUES (0)");
+        support::run(
+            &db,
+            "CREATE SCHEDULE timer EVERY 10 SECONDS EXECUTE CALLBACK advance MISSED_TICK_POLICY 'catch-up' ALL",
+        );
+        now.store(135, Ordering::SeqCst);
+        db.finish_background_work().unwrap();
+        panic!("second callback never ran");
+    }
+    let mut child = Child::start(
+        "a_kill_between_catch_up_runs_leaves_the_next_tick_due",
+        "writer",
+        &path,
+    );
+    child.expect("first saved");
+    child.kill();
+    now.store(135, Ordering::SeqCst);
+    let db = support::open_with(&path, options).unwrap();
+    assert_eq!(support::int(&db, "SELECT calls FROM ticks"), 1);
+    assert_eq!(
+        support::rows(&db, "SHOW SCHEDULES")[0][2],
+        Value::Int64(120_000)
+    );
+    db.finish_background_work().unwrap();
+    assert_eq!(support::int(&db, "SELECT calls FROM ticks"), 3);
+    assert_eq!(
+        support::rows(&db, "SHOW SCHEDULES")[0][2],
+        Value::Int64(140_000)
+    );
+}

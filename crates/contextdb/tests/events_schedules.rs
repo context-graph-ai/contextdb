@@ -10,7 +10,6 @@ fn a_schedule_runs_its_callback_on_any_handle() {
     for (kind, (policy, within, missed)) in [
         ("", "", 1),
         ("skip", "", 1),
-        ("catch-up", "", 0),
         ("catch-up", " WITHIN 120 SECONDS", 3),
         ("catch-up", " WITHIN 10 SECONDS", 1),
         ("fail-and-audit", "", 0),
@@ -440,4 +439,222 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     assert_eq!(int(&db, "SELECT COUNT(*) FROM blocked"), 0);
     assert_eq!(expiry.events.lock().unwrap()[0].route, "routed_expiry");
     assert_eq!(ticks(&db).len(), 1);
+}
+
+/// Record the due time saved by the preceding commit, before each callback and after the last.
+fn catch_up(range: &str, advance_to: Option<u64>, reopen: bool, expected: &[i64]) {
+    let path = folder(&format!("timer-{range}-{advance_to:?}-{reopen}"));
+    let now = Arc::new(AtomicU64::new(100));
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let options = || {
+        let mut options = clock_options(Arc::new(At(now.clone())));
+        let (path, times, now) = (path.clone(), times.clone(), now.clone());
+        options.schedule("advance", move |save| {
+            let due = rows(&open_reader(&path, None), "SHOW SCHEDULES")[0][2].clone();
+            times.lock().unwrap().push(due);
+            if let Some(second) = advance_to {
+                now.store(second, SeqCst);
+            }
+            save.execute("UPDATE ticks SET calls = calls + 1", &params! {})?;
+            Ok(())
+        });
+        options
+    };
+    let db = open_with(&path, options()).unwrap();
+    run(&db, "CREATE TABLE ticks (calls INT)");
+    run(&db, "INSERT INTO ticks VALUES (0)");
+    run(
+        &db,
+        &format!(
+            "CREATE SCHEDULE timer EVERY 10 SECONDS EXECUTE CALLBACK advance MISSED_TICK_POLICY 'catch-up' {range}"
+        ),
+    );
+    now.store(145, SeqCst);
+    let db = if reopen {
+        close(db);
+        open_with(&path, options()).unwrap()
+    } else {
+        db
+    };
+    let report = db.finish_background_work().unwrap();
+    assert!(report.failure.is_none(), "{report:?}");
+    times
+        .lock()
+        .unwrap()
+        .push(rows(&db, "SHOW SCHEDULES")[0][2].clone());
+    assert_eq!(
+        *times.lock().unwrap(),
+        expected
+            .iter()
+            .map(|s| contextdb::Value::Int64(s * 1000))
+            .collect::<Vec<_>>(),
+        "{range}"
+    );
+    assert_eq!(
+        int(&db, "SELECT calls FROM ticks"),
+        expected.len() as i64 - 1
+    );
+    assert!(rows(&db, "SHOW EVENTS WHERE type = 'schedule.missed'").is_empty());
+}
+
+#[test]
+fn all_runs_every_missed_tick_oldest_first() {
+    catch_up("ALL", None, false, &[110, 120, 130, 140, 150]);
+}
+
+#[test]
+fn last_runs_only_the_newest_ticks() {
+    catch_up("LAST 2", None, false, &[110, 140, 150]);
+}
+
+#[test]
+fn within_includes_the_tick_exactly_at_the_age_limit() {
+    catch_up("WITHIN 25 SECONDS", None, false, &[110, 130, 140, 150]);
+}
+
+#[test]
+fn last_within_requires_both_limits() {
+    for range in ["LAST 2 WITHIN 25 SECONDS", "LAST 3 WITHIN 15 SECONDS"] {
+        catch_up(range, None, false, &[110, 140, 150]);
+    }
+}
+
+#[test]
+fn a_tick_that_ages_out_between_runs_is_skipped_without_a_missed_event() {
+    for range in ["LAST 3", "WITHIN 25 SECONDS"] {
+        catch_up(range, Some(165), false, &[110, 130, 150, 160, 170]);
+    }
+}
+
+#[test]
+fn reopening_keeps_the_due_tick_and_both_limits() {
+    for range in ["LAST 2 WITHIN 26 SECONDS", "LAST 3 WITHIN 21 SECONDS"] {
+        catch_up(range, None, true, &[110, 140, 150]);
+    }
+}
+
+#[test]
+fn last_larger_than_the_backlog_runs_only_the_ticks_due() {
+    catch_up("LAST 4294967295", None, false, &[110, 120, 130, 140, 150]);
+}
+
+#[test]
+fn when_every_tick_is_too_old_the_next_tick_stays_on_schedule() {
+    catch_up("WITHIN 4 SECONDS", None, false, &[150]);
+}
+
+#[test]
+fn a_failed_run_can_age_out_before_the_next_open() {
+    let path = folder("failed-run-ages-out");
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = clock_options(Arc::new(At(now.clone())));
+    options.schedule("advance", |_| Err(Error::PlanError("cannot run".into())));
+    let db = open_with(&path, options).unwrap();
+    run(
+        &db,
+        "CREATE SCHEDULE timer EVERY 10 SECONDS EXECUTE CALLBACK advance MISSED_TICK_POLICY 'catch-up' WITHIN 5 SECONDS",
+    );
+    now.store(115, SeqCst);
+    assert!(db.finish_background_work().unwrap().failure.is_some());
+    assert_eq!(
+        rows(&db, "SHOW SCHEDULES")[0][2],
+        contextdb::Value::Int64(110_000)
+    );
+    close(db);
+    now.store(116, SeqCst);
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = calls.clone();
+    let mut options = clock_options(Arc::new(At(now.clone())));
+    options.schedule("advance", move |_| {
+        count.fetch_add(1, SeqCst);
+        Ok(())
+    });
+    let db = open_with(&path, options).unwrap();
+    assert!(db.finish_background_work().unwrap().failure.is_none());
+    assert_eq!(calls.load(SeqCst), 0);
+    assert_eq!(
+        rows(&db, "SHOW SCHEDULES")[0][2],
+        contextdb::Value::Int64(120_000)
+    );
+    assert!(rows(&db, "SHOW EVENTS WHERE type = 'schedule.missed'").is_empty());
+}
+
+fn after_clock_rollback(label: &str, reopen: bool, steps: &[(u64, i64, i64)]) {
+    for range in [
+        "ALL",
+        "LAST 5",
+        "WITHIN 60 SECONDS",
+        "LAST 5 WITHIN 60 SECONDS",
+    ] {
+        let path = folder(&format!("{label}-{range}"));
+        let now = Arc::new(AtomicU64::new(100));
+        let open = || {
+            let mut options = clock_options(Arc::new(At(now.clone())));
+            options.schedule("advance", |save| {
+                save.execute("UPDATE ticks SET calls = calls + 1", &params! {})?;
+                Ok(())
+            });
+            open_with(&path, options).unwrap()
+        };
+        let db = open();
+        run(&db, "CREATE TABLE ticks (calls INT)");
+        run(&db, "INSERT INTO ticks VALUES (0)");
+        run(
+            &db,
+            &format!(
+                "CREATE SCHEDULE timer EVERY 10 SECONDS EXECUTE CALLBACK advance MISSED_TICK_POLICY 'catch-up' {range}"
+            ),
+        );
+        let at = |db: &contextdb::Database, second, calls, next: i64| {
+            now.store(second, SeqCst);
+            let work = db.finish_background_work().unwrap();
+            assert!(work.failure.is_none(), "{range} at {second}: {work:?}");
+            assert_eq!(
+                int(db, "SELECT calls FROM ticks"),
+                calls,
+                "{range} at {second}"
+            );
+            assert_eq!(
+                rows(db, "SHOW SCHEDULES")[0][2],
+                contextdb::Value::Int64(next * 1000),
+                "{range} at {second}"
+            );
+        };
+        at(&db, 140, 4, 150);
+        at(&db, 110, 4, 120);
+        let db = if reopen {
+            close(db);
+            open()
+        } else {
+            db
+        };
+        for &(second, calls, next) in steps {
+            at(&db, second, calls, next);
+        }
+    }
+}
+
+#[test]
+fn catch_up_never_repeats_a_run_when_the_clock_returns_to_the_last_due_time() {
+    after_clock_rollback("clock-returns", false, &[(140, 4, 150), (150, 5, 160)]);
+}
+
+#[test]
+fn reopening_while_the_clock_is_behind_preserves_the_newest_run() {
+    after_clock_rollback("clock-reopen", true, &[(140, 4, 150), (150, 5, 160)]);
+}
+
+#[test]
+fn catch_up_keeps_its_interval_while_the_clock_is_behind() {
+    after_clock_rollback(
+        "clock-behind",
+        false,
+        &[
+            (119, 4, 120),
+            (120, 5, 130),
+            (130, 6, 140),
+            (140, 6, 150),
+            (150, 7, 160),
+        ],
+    );
 }

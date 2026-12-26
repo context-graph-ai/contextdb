@@ -36,7 +36,7 @@ fn offline_event_status_keeps_saved_sink_metrics() {
     assert_eq!(sinks.len(), 1, "{event_status}");
     let sink = &sinks[0];
     assert_eq!(sink["name"], "runner");
-    assert_eq!(sink.get("callback_registered"), Some(&Json::Null));
+    assert_eq!(sink.get("connected"), Some(&Json::Null));
     let metrics = &sink["metrics"];
     assert!(metrics.get("permanent_failures").is_none());
     let expected = json!(saved);
@@ -371,7 +371,7 @@ fn write_creates_a_missing_store() {
     let pages = format!("{open}FETCH c;\nFETCH c;\nFETCH c;\n");
     let trace = ".trace on\nSELECT 1;\n.trace off\n";
     let jobs = "SHOW MAINTENANCE_JOBS;\n";
-    let callback = "\"callback_registered\":null";
+    let callback = "\"connected\":null";
     let count = "SELECT COUNT(*) AS n FROM notes;\n";
     let row_limit = "store --json --read-result-rows 1";
     let statement = "\"statement\":\"SELECT id, body FROM notes ORDER BY id\"";
@@ -1476,4 +1476,196 @@ fn write_help_explains_which_readers_can_delay_the_open() {
     let help = shell(&dir, &["--help"], "").ok().stdout;
     let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(text.contains("a reader keeps it from opening"), "{help}");
+}
+
+enum Writer {
+    Running,
+    WithoutCode,
+    Suspended,
+    Closed,
+}
+
+fn reports(label: &str, mode: Writer) -> Vec<Json> {
+    let (dir, store) = folder_with_store(label);
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.hold_background_work();
+    options.schedule("advance", |_| Ok(()));
+    let writer = Database::open_with_options(&store, options).unwrap();
+    run_sql(
+        &writer,
+        "CREATE SCHEDULE beat EVERY '1 hour' EXECUTE CALLBACK advance",
+    );
+    run_sql(&writer, "CREATE SINK audit TYPE callback");
+    run_sql(&writer, "CREATE TABLE scratch (id INT PRIMARY KEY)");
+    run_sql(&writer, "INSERT INTO scratch VALUES (1)");
+    let writer = match mode {
+        Writer::Running => {
+            writer
+                .connect_sink("audit", None, |_, _, reply| reply.success())
+                .unwrap();
+            Some(writer)
+        }
+        Writer::Suspended => {
+            run_sql(
+                &writer,
+                "CREATE OR REPLACE SINK audit SUSPEND_AFTER_FAILURES 1",
+            );
+            run_sql(&writer, "CREATE EVENT TYPE added WHEN INSERT ON scratch");
+            run_sql(&writer, "CREATE ROUTE send EVENT added TO audit");
+            writer
+                .connect_sink("audit", None, |_, _, reply| {
+                    reply.failure(contextdb::SinkError::Transient("down".into()))
+                })
+                .unwrap();
+            run_sql(&writer, "INSERT INTO scratch VALUES (2)");
+            Some(writer)
+        }
+        Writer::Closed => {
+            writer.close().unwrap();
+            None
+        }
+        Writer::WithoutCode => {
+            writer.close().unwrap();
+            let mut options = contextdb::DatabaseOpenOptions::default();
+            options.hold_background_work().without_code();
+            let writer = Database::open_with_options(&store, options).unwrap();
+            Some(writer)
+        }
+    };
+    if let Some(writer) = &writer {
+        writer.finish_background_work().unwrap();
+        // PURGE rewrites the job report before returning. The ordinary publication
+        // can still be showing the state from before the worker ran.
+        run_sql(writer, "PURGE FROM scratch");
+    }
+    let run = run_json(
+        &dir,
+        &store,
+        "SHOW SCHEDULES;\nSHOW SINKS;\n.events status\n",
+    )
+    .ok();
+    documents(&run.stdout)
+}
+
+#[test]
+fn events_status_says_what_show_schedules_says() {
+    for (mode, state) in [
+        (Writer::Running, "running"),
+        (Writer::WithoutCode, "waiting_for_code"),
+    ] {
+        let printed = reports(state, mode);
+        assert_eq!(
+            printed[0]["result"]["rows"][0]["state"], state,
+            "{printed:?}"
+        );
+        assert_eq!(printed[2]["events"]["schedules"][0]["state"], state);
+    }
+}
+
+#[test]
+fn another_program_sees_null_for_connected_in_both_reports() {
+    let printed = reports("live-connected", Writer::Running);
+    for sink in [
+        &printed[1]["result"]["rows"][0],
+        &printed[2]["events"]["sinks"][0],
+    ] {
+        assert_eq!(sink.get("connected"), Some(&Json::Null), "{sink}");
+    }
+}
+
+#[test]
+fn without_a_writer_the_schedule_state_is_unknown() {
+    let printed = reports("unknown-schedule", Writer::Closed);
+    assert_eq!(printed[0]["result"]["rows"][0]["state"], "unknown");
+    assert_eq!(printed[2]["events"]["schedules"][0]["state"], "unknown");
+}
+
+#[test]
+fn without_a_writer_the_sink_state_is_unknown() {
+    let printed = reports("unknown-sink", Writer::Closed);
+    assert_eq!(printed[1]["result"]["rows"][0]["state"], "unknown");
+}
+
+#[test]
+fn another_program_sees_a_running_sink() {
+    let printed = reports("running-sink", Writer::Running);
+    assert_eq!(printed[1]["result"]["rows"][0]["state"], "running");
+}
+
+#[test]
+fn another_program_sees_a_sink_waiting_for_code() {
+    let printed = reports("waiting-sink", Writer::WithoutCode);
+    assert_eq!(printed[1]["result"]["rows"][0]["state"], "waiting_for_code");
+}
+
+#[test]
+fn another_program_sees_a_suspended_sink() {
+    let printed = reports("suspended-sink", Writer::Suspended);
+    assert_eq!(printed[1]["result"]["rows"][0]["state"], "suspended");
+}
+
+fn check_disconnect(outstanding: bool) {
+    let (dir, store) = folder_with_store(&format!("disconnect-{outstanding}"));
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.hold_background_work();
+    let writer = Database::open_with_options(&store, options).unwrap();
+    for sql in [
+        "CREATE TABLE scratch (id INT PRIMARY KEY)",
+        "INSERT INTO scratch VALUES (1)",
+        "CREATE TABLE jobs (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE added WHEN INSERT ON jobs",
+        "CREATE SINK audit TYPE callback",
+        "CREATE ROUTE send EVENT added TO audit",
+    ] {
+        run_sql(&writer, sql);
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let connection = writer
+        .connect_sink("audit", None, move |_, _, reply| {
+            send.send(reply).unwrap();
+        })
+        .unwrap();
+    if outstanding {
+        run_sql(&writer, "INSERT INTO jobs VALUES (1)");
+    }
+    writer.finish_background_work().unwrap();
+    let _reply = outstanding.then(|| receive.try_recv().unwrap());
+    let job_state = || {
+        writer
+            .maintenance_jobs()
+            .unwrap()
+            .iter()
+            .find(|job| matches!(&job.job, contextdb::JobName::Sink { sink } if sink == "audit"))
+            .unwrap()
+            .state
+            .clone()
+    };
+    if !outstanding {
+        assert!(matches!(job_state(), contextdb::JobState::Done));
+    }
+    connection.disconnect();
+    writer.finish_background_work().unwrap();
+    if !outstanding {
+        // Check the idle job now waits for code before publishing its state.
+        assert!(
+            matches!(job_state(), contextdb::JobState::Waits(on) if on == [contextdb::WaitsFor::Code])
+        );
+    }
+    run_sql(&writer, "PURGE FROM scratch");
+    let run = run_json(&dir, &store, "SHOW SINKS;\n").ok();
+    let printed = documents(&run.stdout);
+    assert_eq!(
+        printed[0]["result"]["rows"][0]["state"], "waiting_for_code",
+        "outstanding={outstanding}"
+    );
+}
+
+#[test]
+fn another_program_sees_a_sink_disconnect() {
+    check_disconnect(false);
+}
+
+#[test]
+fn another_program_sees_a_disconnect_with_a_response_outstanding() {
+    check_disconnect(true);
 }

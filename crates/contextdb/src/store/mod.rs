@@ -38,7 +38,7 @@ mod record;
 mod recovery;
 pub(crate) use recovery::{DiskMeasurement, DiskUsage};
 mod jobs_file;
-pub(crate) use jobs_file::JobRow;
+pub(crate) use jobs_file::{JobRow, ReportedJobs};
 mod space;
 #[cfg(test)]
 mod tests;

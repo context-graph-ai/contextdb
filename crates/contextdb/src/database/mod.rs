@@ -845,8 +845,7 @@ impl<A> Database<A> {
                         }
                         Ok(())
                     })?;
-                    locked(&open.routed).changed.insert(sink.clone());
-                    open.signal.name(crate::commit::ROUTED);
+                    open.sink_changed(sink);
                     return Ok(QueryResult::affected(0, 0));
                 }
                 (Plan::SkipEvent { sink, event, route }, Some(statement)) => {

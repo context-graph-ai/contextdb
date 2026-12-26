@@ -28,7 +28,7 @@ use crate::sql::ast::Report;
 use crate::sql::ast::Show;
 use crate::sql::plan::EVENT_FIELDS;
 use crate::store::{EventScratch, Read as _, Saved, View};
-use crate::types::event::{AccessDenialRule, Change, EventId, SettingValue};
+use crate::types::event::{AccessDenialRule, Change, EventId, EventType, SettingValue};
 use crate::types::{ColumnDef, ColumnType, JSON_MEMBER, JSON_OBJECT, Result, Value};
 
 /// The rows `SHOW EVENTS` gives without `LIMIT`.
@@ -38,8 +38,8 @@ const DEFAULT_LIMIT: u64 = 100;
 const COLUMN_NAME_BYTES: u64 = 64;
 /// Where `body` is among the columns, the one column not read from the header.
 const BODY: usize = EVENT_FIELDS.len() - 1;
-/// The longest event type's name, `schema.create`.
-const TYPE_NAME_BYTES: u64 = 13;
+/// The longest event type's name.
+const TYPE_NAME_BYTES: u64 = EventType::LONGEST_NAME as u64;
 /// An event id in decimal: 20 digits for the commit, a dot and 10 digits for the index.
 const EVENT_ID_BYTES: u64 = 31;
 /// The longest word a setting prints, `unlimited`.

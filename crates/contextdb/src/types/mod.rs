@@ -3,6 +3,7 @@
 //! It never holds behaviour: nothing here reads a store, checks a rule or decides an answer.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -878,10 +879,15 @@ pub struct SinkDecl {
     /// What to do when a commit would take the sink past its limit.
     pub overflow_policy: SinkOverflowPolicy,
     /// Suspend delivery after this many consecutive failures.
-    pub suspend_after_failures: Option<std::num::NonZeroU32>,
+    pub suspend_after_failures: Option<NonZeroU32>,
 }
 
 impl SinkDecl {
+    /// Whether the sink can run: a function sink always, any other when its code is connected.
+    pub(crate) fn can_run(&self, connected: bool) -> bool {
+        connected || self.sink_type.function().is_some()
+    }
+
     /// Whether the sink keeps the events it is still owed once the log is past its retention
     /// limits: any sink that declares a backlog limit does.
     #[must_use]
@@ -916,7 +922,7 @@ pub(crate) struct ScheduleDecl {
     pub(crate) name: String,
     /// Positive milliseconds between ticks, in whole seconds for an event.
     pub(crate) every_ms: u64,
-    pub(crate) suspend_after_failures: Option<std::num::NonZeroU32>,
+    pub(crate) suspend_after_failures: Option<NonZeroU32>,
     /// The work due at each tick.
     pub(crate) kind: ScheduleKind,
 }
@@ -932,12 +938,18 @@ pub(crate) enum ScheduleKind {
         name: String,
         /// How to handle ticks missed while the callback could not run.
         missed_tick_policy: MissedTickPolicy,
-        /// Seconds of catch-up history to include. None includes only the current instant.
-        catch_up_within_seconds: Option<u32>,
     },
 }
 
-/// Whether a writer can run a schedule.
+impl ScheduleKind {
+    /// Whether the schedule can run: one that saves ticks always, any other in a program that
+    /// opened `with_code`.
+    pub(crate) fn can_run(&self, with_code: bool) -> bool {
+        with_code || *self == Self::SaveTick
+    }
+}
+
+/// Whether a schedule or a sink runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -948,7 +960,7 @@ pub enum ScheduleState {
     Suspended,
     /// This writer was opened without code; Rust-callback ticks stay due until a writer opens with code.
     WaitingForCode,
-    /// No live writer was available to report this schedule's state.
+    /// No program runs the store, or its report says nothing of this.
     Unknown,
 }
 impl ScheduleState {
@@ -960,6 +972,17 @@ impl ScheduleState {
             Self::WaitingForCode => "waiting_for_code",
             Self::Unknown => "unknown",
         }
+    }
+}
+
+/// Whether a schedule or a sink runs. `can_run` is known in the program that writes the store,
+/// and any other program has it from that one's report.
+pub(crate) fn run_state(suspended: bool, can_run: Option<bool>) -> ScheduleState {
+    match can_run {
+        _ if suspended => ScheduleState::Suspended,
+        Some(true) => ScheduleState::Running,
+        Some(false) => ScheduleState::WaitingForCode,
+        None => ScheduleState::Unknown,
     }
 }
 
@@ -978,18 +1001,13 @@ pub(crate) enum StatusMode {
 }
 
 impl StatusMode {
-    /// Reports whether this source can run the schedule.
-    pub(crate) fn schedule_state(self, kind: &ScheduleKind, suspended: bool) -> ScheduleState {
-        match (self, kind) {
-            _ if suspended => ScheduleState::Suspended,
-            (Self::Offline, _) => ScheduleState::Unknown,
-            (
-                Self::Live {
-                    opened_without_code: true,
-                },
-                ScheduleKind::Callback { .. },
-            ) => ScheduleState::WaitingForCode,
-            (Self::Live { .. }, _) => ScheduleState::Running,
+    /// Whether this writer can run the schedule; `None` when no writer is asked.
+    pub(crate) fn can_run(self, kind: &ScheduleKind) -> Option<bool> {
+        match self {
+            Self::Offline => None,
+            Self::Live {
+                opened_without_code,
+            } => Some(kind.can_run(!opened_without_code)),
         }
     }
 }
@@ -1008,10 +1026,27 @@ pub enum Quantization {
 pub enum MissedTickPolicy {
     /// Runs once for all the runs that are due.
     Skip,
-    /// Runs for each due time within the window.
-    CatchUp,
+    /// Runs once for each missed run in the range, the oldest first.
+    CatchUp(CatchUpRange),
     /// Skips the runs and records how many were missed.
     FailAndAudit,
+}
+
+/// How far back `'catch-up'` goes. The user says it: there is no default. It is judged anew
+/// before each run, and a run outside it is left out and not recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchUpRange {
+    /// Every missed run.
+    All,
+    /// The newest so many.
+    Last { runs: NonZeroU32 },
+    /// Those due at most so long ago.
+    Within { seconds: NonZeroU32 },
+    /// Those inside both.
+    LastWithin {
+        runs: NonZeroU32,
+        seconds: NonZeroU32,
+    },
 }
 
 /// One definition: SQL text of declarations (tables, indexes, functions, triggers, event

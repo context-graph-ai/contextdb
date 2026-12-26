@@ -775,3 +775,45 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
     support::run(&db, "PURGE FROM t WHERE id = 1, child WHERE id = 999");
     assert!(saved().is_empty(), "the deleted child follows its parent");
 }
+
+#[test]
+fn show_events_counts_the_longest_type_name() {
+    let path = support::folder("event-name");
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
+    options.schedule("advance", |_| Err(Error::PlanError("cannot run".into())));
+    let db = support::open_with(&path, options).unwrap();
+    support::run(
+        &db,
+        "CREATE SCHEDULE beat EVERY 10 SECONDS EXECUTE CALLBACK advance SUSPEND_AFTER_FAILURES 1",
+    );
+    now.store(110, SeqCst);
+    db.finish_background_work().unwrap();
+    let read = support::open_reader(&path, None);
+    let suspended = support::rows(&read, "SHOW EVENTS WHERE type = 'schedule.suspended'");
+    assert_eq!(suspended.len(), 1);
+    let row = &suspended[0];
+    let header = size_of::<Vec<Value>>()
+        + row.len() * size_of::<Value>()
+        + row
+            .iter()
+            .filter_map(|cell| match cell {
+                Value::Text(text) => Some(text.len()),
+                _ => None,
+            })
+            .sum::<usize>();
+
+    // Reject every header, so the peak includes no body. Leave one byte too little
+    // and check that the request which was refused covers all the text we saw.
+    let sql = "SHOW EVENTS WHERE type = 'absent'";
+    let peak = support::run(&read, sql).peak_bytes().unwrap() as usize;
+    let limit = support::opening::reader_charge(&path, None) + peak - 1;
+    let tight = support::open_reader(&path, Some(limit));
+    drop(tight.table_names().unwrap());
+    let error = support::refusal(&tight, sql);
+    assert!(
+        matches!(error, Error::MemoryLimitExceeded { operation:"event",requested_bytes,available_bytes,.. }
+        if requested_bytes >= header as u64 && requested_bytes == available_bytes + 1),
+        "{error:?}, header needs {header} bytes"
+    );
+}

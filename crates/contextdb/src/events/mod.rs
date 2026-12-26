@@ -60,7 +60,8 @@ pub struct EventTypeStatus {
 pub struct SinkStatus {
     pub name: String,
     pub sink_type: String,
-    pub callback_registered: bool,
+    /// Whether its code is connected, false for a function sink; `None` seen from another program.
+    pub connected: Option<bool>,
     pub metrics: SinkMetrics,
 }
 #[derive(Debug, Clone, serde::Serialize)]
@@ -70,13 +71,14 @@ pub struct RouteStatus {
     pub event_type: String,
     pub sink: String,
 }
-/// What the reporting writer can run for this schedule.
+/// Whether a schedule runs.
 #[derive(Debug, Clone, serde::Serialize)]
 #[non_exhaustive]
 pub struct ScheduleStatus {
     /// The schedule name, which can differ from the callback name.
     pub name: String,
-    /// Whether this writer can run it. Offline readers report Unknown.
+    /// The state that `SHOW SCHEDULES` gives. A reader in another program goes by the report of
+    /// the program that writes the store.
     pub state: crate::types::ScheduleState,
 }
 

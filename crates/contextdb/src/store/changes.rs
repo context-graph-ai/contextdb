@@ -622,11 +622,13 @@ impl ChangeSet {
     }
 
     /// A named runtime cursor uses the same charged record journal as a sink's position.
-    pub(crate) fn put_schedule(&mut self, name: &str, due: Option<[u8; 13]>) -> Result<()> {
-        let bytes = STAGED_BYTES + 2 * (name.len() + 1) as u64 + 13;
+    pub(crate) fn put_schedule(&mut self, name: &str, due: Option<impl AsRef<[u8]>>) -> Result<()> {
+        let due = due.as_ref().map(AsRef::as_ref);
+        let value = due.map_or(0, <[u8]>::len);
+        let bytes = STAGED_BYTES + (2 * (name.len() + 1) + value) as u64;
         self.write_room(bytes)?;
         let key = Key([&[SCHEDULE][..], name.as_bytes()].concat());
-        self.stage_record(key, due.map(|n| n.to_vec()), bytes)?;
+        self.stage_record(key, due.map(<[u8]>::to_vec), bytes)?;
         Ok(())
     }
 

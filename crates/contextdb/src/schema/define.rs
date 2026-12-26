@@ -436,7 +436,7 @@ pub(crate) fn declare(
             next.take_named(&key, quota)?;
             if *kind == Kind::Schedule {
                 next.schedules.remove(name);
-                changes.put_schedule(name, None)?;
+                changes.put_schedule(name, None::<&[u8]>)?;
             }
             if *kind == Kind::Sink {
                 changes.remove_sink_position(name)?;

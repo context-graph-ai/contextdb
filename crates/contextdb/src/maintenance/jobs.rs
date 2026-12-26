@@ -575,6 +575,7 @@ impl Jobs {
                     if let Some(routed) = &routed {
                         s.named |= routed.events.contains(name);
                         if routed.changed.contains(name) {
+                            self.dirty.store(true, SeqCst);
                             s.named = true;
                             s.retry_at = Duration::ZERO;
                         }
@@ -1032,7 +1033,7 @@ impl WaitsFor {
 }
 
 impl MaintenanceJob {
-    fn row(self) -> JobRow {
+    fn row(self, can_run: Option<bool>) -> JobRow {
         use JobName::*;
         let name = match self.job {
             FreePageRecovery => "free page recovery".into(),
@@ -1069,6 +1070,7 @@ impl MaintenanceJob {
             overtaken: self.overtaken,
             failure: self.last_failure,
             finished: self.finished,
+            can_run,
         }
     }
 }
@@ -1096,10 +1098,25 @@ impl Jobs {
         let open = self.store.upgrade().ok_or(Error::MaintenanceFailed {
             reason: "store closed".into(),
         })?;
-        Ok(self
-            .report(&open, held)?
+        let rows = self.report(&open, held)?;
+        let catalog = ordered(&open.newest).catalog.clone();
+        let can_run = |job: &JobName| match job {
+            JobName::Sink { sink } => {
+                let (_, sink) = catalog.sink(sink)?;
+                Some(sink.can_run(open.deliveries.connected(sink)))
+            }
+            JobName::Schedule { schedule } => {
+                let (schedule, _) = super::schedules::schedule(&catalog, schedule)?;
+                Some(schedule.kind.can_run(!open.triggers.without_code))
+            }
+            _ => None,
+        };
+        Ok(rows
             .into_iter()
-            .map(MaintenanceJob::row)
+            .map(|row| {
+                let can_run = can_run(&row.job);
+                row.row(can_run)
+            })
             .collect())
     }
 }

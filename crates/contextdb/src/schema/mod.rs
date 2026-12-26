@@ -425,6 +425,9 @@ const SCHEDULE_NODE: u64 = memory::node::<(String, NextDue)>();
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct NextDue {
     pub(crate) at_ms: u64,
+    /// The next due time from before the clock went back, zero when it never did: every due time
+    /// before it has had its turn.
+    pub(crate) before_clock_went_back_ms: u64,
     pub(crate) failures_in_a_row: u32,
     pub(crate) suspended: bool,
     pub(crate) last_failure: Option<&'static str>,
@@ -436,6 +439,20 @@ const WORDS: [Option<&str>; 4] = [
     Some("runs missed"),
 ];
 impl NextDue {
+    /// The next due time under a clock that reads `now`. A clock that went back cannot put the
+    /// next run more than one interval away. Once it is where it was, the schedule goes on
+    /// where it was too, so that no due time runs twice.
+    pub(crate) fn by_clock(mut self, every_ms: u64, now: u64) -> Self {
+        let latest = now.saturating_add(every_ms);
+        if self.at_ms > latest {
+            self.before_clock_went_back_ms = self.before_clock_went_back_ms.max(self.at_ms);
+            self.at_ms = latest;
+        }
+        if self.before_clock_went_back_ms <= latest {
+            self.at_ms = self.at_ms.max(self.before_clock_went_back_ms);
+        }
+        self
+    }
     pub(crate) fn after(self, schedule: &crate::types::ScheduleDecl, ticks: u64) -> Result<Self> {
         let at_ms = schedule
             .every_ms
@@ -449,8 +466,8 @@ impl NextDue {
             })?;
         Ok(Self { at_ms, ..self })
     }
-    fn record(self) -> [u8; 13] {
-        let mut bytes = [0; 13];
+    fn record(self) -> [u8; 21] {
+        let mut bytes = [0; 21];
         bytes[..8].copy_from_slice(&self.at_ms.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.failures_in_a_row.to_le_bytes());
         bytes[12] = WORDS
@@ -458,13 +475,16 @@ impl NextDue {
             .position(|word| *word == self.last_failure)
             .unwrap() as u8
             | (u8::from(self.suspended) << 7);
+        bytes[13..].copy_from_slice(&self.before_clock_went_back_ms.to_le_bytes());
         bytes
     }
-    fn read(bytes: &[u8; 13]) -> Option<Self> {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; 21] = bytes.try_into().ok()?;
         Some(Self {
             at_ms: u64::from_le_bytes(bytes[..8].try_into().ok()?),
             failures_in_a_row: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
             suspended: bytes[12] & 128 != 0,
+            before_clock_went_back_ms: u64::from_le_bytes(bytes[13..].try_into().ok()?),
             last_failure: *WORDS.get(usize::from(bytes[12] & 127))?,
         })
     }

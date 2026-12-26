@@ -656,7 +656,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             let status = db.event_bus_status().unwrap();
             assert_eq!(status.event_types[0].name, "added");
             assert_eq!(status.sinks[0].metrics, metrics);
-            assert_eq!(status.sinks[0].callback_registered, case != "pending");
+            assert_eq!(status.sinks[0].connected, Some(case != "pending"));
             assert_eq!(status.routes[0].sink, "outgoing");
         }
         // K9: delivered disappears, skipped is terminal, other cases stay pending.
@@ -771,7 +771,10 @@ fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
     first.disconnect();
     assert_eq!(deliver(2), Some(0));
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 1);
-    assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
+    assert_eq!(
+        db.event_bus_status().unwrap().sinks[0].connected,
+        Some(false)
+    );
     let stale = connect("stale");
     let _ = connect("replacing");
     stale.disconnect();
@@ -1128,7 +1131,10 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     tx.commit().unwrap();
     let db = reopen(db, &path);
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 600);
-    assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
+    assert_eq!(
+        db.event_bus_status().unwrap().sinks[0].connected,
+        Some(false)
+    );
     let saved = insert_events(&db);
     let limit = support::opening::open_floor() + (2 << 20);
     db.set_memory_limit(limit as u64).unwrap();

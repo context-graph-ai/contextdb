@@ -1,7 +1,7 @@
 //! The sinks a handle connects, what an operator does about a sink — see how far it has got,
 //! and send it back or forward.
 
-use super::{Database, locked};
+use super::Database;
 use crate::commit::CommitKind::Bookkeeping;
 use crate::events::{Deliveries, SinkMovement};
 use crate::memory::Owned;
@@ -48,9 +48,9 @@ impl<A> Database<A> {
         let (generation, replaced) =
             (open.deliveries).register(given, name, &self.inner.reader, principal, deliver)?;
         drop(replaced);
-        locked(&open.routed).changed.insert(name.to_owned());
-        open.signal.name(crate::commit::ROUTED);
+        open.sink_changed(name);
         Ok(SinkConnection {
+            gate: open.gate.clone(),
             deliveries: Arc::downgrade(&open.deliveries),
             sink: name.into(),
             generation,
@@ -82,6 +82,7 @@ fn start_at(view: &View, to: Option<EventId>) -> Result<EventId> {
 /// A sink's connected code, as [`Database::connect_sink`] connected it. It holds nothing of the
 /// store, so it never keeps the store open.
 pub struct SinkConnection {
+    gate: Arc<crate::commit::Gate>,
     deliveries: Weak<Deliveries>,
     sink: String,
     generation: u64,
@@ -91,8 +92,11 @@ impl SinkConnection {
     /// Disconnects the code, unless a later connection has replaced it or the store has closed.
     /// What the sink is owed stays, for the next code connected to it.
     pub fn disconnect(self) {
-        if let Some(deliveries) = self.deliveries.upgrade() {
-            deliveries.disconnect(&self.sink, self.generation);
+        if let Some(deliveries) = self.deliveries.upgrade()
+            && deliveries.disconnect(&self.sink, self.generation)
+            && let Ok(open) = self.gate.enter(false)
+        {
+            open.open.sink_changed(&self.sink);
         }
     }
 }
@@ -195,8 +199,7 @@ pub(super) fn commit_bookkeeping(
     staged.commit(Bookkeeping)?;
     if let Some((sink, movement)) = moved {
         open.deliveries.sink_moved(sink, movement);
-        locked(&open.routed).changed.insert(sink.into());
-        open.signal.name(crate::commit::ROUTED);
+        open.sink_changed(sink);
     }
     Ok(())
 }

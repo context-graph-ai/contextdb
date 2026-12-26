@@ -188,6 +188,19 @@ impl EventType {
         name == "commit" || families.iter().any(|family| name.starts_with(family))
     }
 
+    /// The bytes of the longest name `SHOW EVENTS` prints.
+    pub(crate) const LONGEST_NAME: usize = {
+        let (mut longest, mut at) = (0, 0);
+        while at < Self::ALL.len() {
+            let bytes = Self::ALL[at].entry().1.len();
+            if bytes > longest {
+                longest = bytes;
+            }
+            at += 1;
+        }
+        longest
+    };
+
     /// The code the log stores for this type.
     pub(crate) fn code(self) -> u8 {
         self.entry().0

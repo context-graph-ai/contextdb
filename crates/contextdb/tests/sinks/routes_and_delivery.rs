@@ -410,7 +410,10 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     let shown = sink_row(&db, "runner");
     assert_eq!(shown.len(), 19);
     assert_eq!(shown["type"], text("function"));
-    assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
+    assert_eq!(
+        db.event_bus_status().unwrap().sinks[0].connected,
+        Some(false)
+    );
     assert_eq!(shown["connected"], Value::Bool(false));
     assert_eq!(shown["waiting"], Value::Int64(2));
     assert_eq!(shown["attempts"], Value::Int64(1));

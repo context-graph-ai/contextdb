@@ -19,9 +19,9 @@ use crate::memory::{Lease, PeakLease};
 use crate::sql::ast;
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
-    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Error, EventSource, EventTypeDecl,
-    FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain, RetainUnit,
-    RouteDecl, RouteWhereIn, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl,
+    CatchUpRange, ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Error, EventSource,
+    EventTypeDecl, FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain,
+    RetainUnit, RouteDecl, RouteWhereIn, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl,
     SinkOverflowPolicy, SinkType, SortDirection, StateMachine, SyncDirection, TableMeta,
     TriggerDecl, TriggerType, Value, VectorSearchMode,
 };
@@ -585,19 +585,17 @@ impl Stored for SinkType {
 
 /// Stores only the fields that apply to this schedule.
 impl Stored for ScheduleKind {
-    /// Writes the SaveTick tag alone or the Callback tag, name, policy and window.
+    /// Writes the SaveTick tag alone or the Callback tag, name and policy.
     fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
             ScheduleKind::SaveTick => 0u8.put(out),
             ScheduleKind::Callback {
                 name,
                 missed_tick_policy,
-                catch_up_within_seconds,
             } => {
                 1u8.put(out);
                 name.put(out);
                 missed_tick_policy.put(out);
-                catch_up_within_seconds.put(out);
             }
         }
     }
@@ -606,15 +604,57 @@ impl Stored for ScheduleKind {
     fn get(read: &mut Reader) -> Option<Self> {
         match u8::get(read)? {
             0 => Some(ScheduleKind::SaveTick),
-            1 => Stored::get(read).map(|(name, missed_tick_policy, catch_up_within_seconds)| {
-                ScheduleKind::Callback {
-                    name,
-                    missed_tick_policy,
-                    catch_up_within_seconds,
-                }
+            1 => Stored::get(read).map(|(name, missed_tick_policy)| ScheduleKind::Callback {
+                name,
+                missed_tick_policy,
             }),
             _ => None,
         }
+    }
+}
+
+/// Stores the policy's tag, and the range behind `'catch-up'`.
+impl Stored for MissedTickPolicy {
+    fn put(&self, out: &mut Encoded<impl Write>) {
+        match self {
+            Self::Skip => 0u8.put(out),
+            Self::CatchUp(range) => {
+                1u8.put(out);
+                range.put(out);
+            }
+            Self::FailAndAudit => 2u8.put(out),
+        }
+    }
+
+    fn get(read: &mut Reader) -> Option<Self> {
+        match u8::get(read)? {
+            0 => Some(Self::Skip),
+            1 => Stored::get(read).map(Self::CatchUp),
+            2 => Some(Self::FailAndAudit),
+            _ => None,
+        }
+    }
+}
+
+/// Stores the two numbers of the range, each of them only when the range has it.
+impl Stored for CatchUpRange {
+    fn put(&self, out: &mut Encoded<impl Write>) {
+        match *self {
+            Self::All => (None, None),
+            Self::Last { runs } => (Some(runs), None),
+            Self::Within { seconds } => (None, Some(seconds)),
+            Self::LastWithin { runs, seconds } => (Some(runs), Some(seconds)),
+        }
+        .put(out);
+    }
+
+    fn get(read: &mut Reader) -> Option<Self> {
+        Some(match Stored::get(read)? {
+            (None, None) => Self::All,
+            (Some(runs), None) => Self::Last { runs },
+            (None, Some(seconds)) => Self::Within { seconds },
+            (Some(runs), Some(seconds)) => Self::LastWithin { runs, seconds },
+        })
     }
 }
 
@@ -629,7 +669,6 @@ fields! {
 }
 kinds! {
     Kind { Table, Trigger, EventType, Sink, Route, Schedule, Function }
-    MissedTickPolicy { Skip, CatchUp, FailAndAudit }
     RowOperation { Insert, Update, Delete }
     SinkOverflowPolicy { DropOldest, RefuseWrites }
 }

@@ -15,9 +15,10 @@ use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn};
 use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan, not_supported};
-use crate::store::{Key, Read, VectorNumber};
+use crate::store::{Key, Read, ReportedJobs, VectorNumber};
 use crate::types::{
     ColumnType, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode,
+    run_state,
 };
 use crate::vector::{self, Inspected, Nearest, Route, State};
 
@@ -318,6 +319,7 @@ fn jobs(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
         overtaken,
         failure,
         finished,
+        can_run: _,
     } in from.read.committed().jobs(from.held)?
     {
         push(
@@ -334,27 +336,12 @@ fn jobs(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     }
     Ok(())
 }
-impl Source<'_> {
-    fn offline(&mut self) -> Vec<crate::store::JobRow> {
-        if matches!(self.status_mode, crate::types::StatusMode::Offline) {
-            return self.read.committed().jobs(self.held).unwrap_or_default();
-        }
-        vec![]
-    }
-}
-fn standing(rows: &[crate::store::JobRow], name: &str) -> &'static str {
-    match rows.iter().find(|r| r.name == name) {
-        Some(r) if r.waits.as_deref() == Some("code") => "waiting_for_code",
-        Some(_) => "running",
-        None => "unknown",
-    }
-}
 /// One row for each declared sink, by name: whether its code is connected, where it is in the
 /// saved events, and what it is owed. A function sink reads as not connected.
 fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;
-    let rows = from.offline();
+    let reported = ReportedJobs::read(view, from.status_mode, from.held)?;
     for (declared, _) in from.catalog.named_values() {
         let crate::sql::ast::NamedDeclaration::Sink(sink) = declared else {
             continue;
@@ -374,15 +361,11 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
         let id = |id: crate::types::event::EventId| text(&id.to_string());
         // A function sink has no host connection; it reads false whenever a writer is known.
         let connected = from.connected.map(|connected| connected(sink));
-        let state = if position.is_some_and(|p| p.suspended) {
-            "suspended"
-        } else {
-            match connected {
-                Some(false) if sink.sink_type.function().is_none() => "waiting_for_code",
-                Some(_) => "running",
-                None => standing(&rows, &format!("sink {}", sink.name)),
-            }
-        };
+        let state = run_state(
+            position.is_some_and(|p| p.suspended),
+            (connected.map(|connected| sink.can_run(connected)))
+                .or_else(|| reported.can_run("sink", &sink.name)),
+        );
         let row = vec![
             text(&sink.name),
             text(sink.sink_type.as_str()),
@@ -405,7 +388,7 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
                 SinkOverflowPolicy::RefuseWrites => "refuse-writes",
             }),
             whole(position.map_or(0, |position| position.missed_deliveries)),
-            text(state),
+            text(state.as_str()),
             whole(position.map_or(0, |p| p.failures_in_a_row.into())),
             whole(position.map_or(0, |p| p.skipped)),
             position
@@ -426,10 +409,11 @@ fn store_id(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
 /// A schedule's name and state, or a function's name and text, charged before copying either.
 fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     use crate::sql::ast::NamedDeclaration::{Function, Schedule};
-    let rows = if show.report == Report::Schedules {
-        from.offline()
-    } else {
-        vec![]
+    let reported = match show.report {
+        Report::Schedules => {
+            ReportedJobs::read(from.read.committed(), from.status_mode, from.held)?
+        }
+        _ => ReportedJobs::default(),
     };
     for (declared, _) in from.catalog.named_values() {
         let (name, detail) = match (show.report, declared) {
@@ -437,16 +421,15 @@ fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Resu
                 let Some(due) = from.catalog.schedules.get(&s.name) else {
                     continue;
                 };
-                let state = match from.status_mode.schedule_state(&s.kind, due.suspended) {
-                    crate::types::ScheduleState::Unknown => {
-                        standing(&rows, &format!("schedule {}", s.name))
-                    }
-                    state => state.as_str(),
-                };
+                let state = run_state(
+                    due.suspended,
+                    (from.status_mode.can_run(&s.kind))
+                        .or_else(|| reported.can_run("schedule", &s.name)),
+                );
                 push(
                     vec![
                         text(&s.name),
-                        text(state),
+                        text(state.as_str()),
                         whole(due.at_ms),
                         s.suspend_after_failures
                             .map_or(Value::Null, |n| whole(n.get().into())),

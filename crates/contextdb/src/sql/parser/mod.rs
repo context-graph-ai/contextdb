@@ -287,16 +287,22 @@ fn syntax_error(text: &str, error: &pest::error::Error<Rule>) -> Error {
     }
     let rest = &text[at..];
     let segment = rest.find(';').map_or(rest, |end| &rest[..=end]);
-    let word = crate::types::excerpt(segment.split_whitespace().next().unwrap_or_default());
+    let word = segment.split_whitespace().next().unwrap_or_default();
     if word.is_empty() {
         refuse(format!(
             "syntax error at line {line}, column {column}: the statement ends too soon"
         ))
     } else {
-        refuse(format!(
-            "syntax error at line {line}, column {column}: unexpected '{word}'"
-        ))
+        unexpected((line, column), word)
     }
+}
+
+/// The refusal of a word that cannot stand where it stands.
+fn unexpected((line, column): (usize, usize), word: &str) -> Error {
+    let word = crate::types::excerpt(word);
+    refuse(format!(
+        "syntax error at line {line}, column {column}: unexpected '{word}'"
+    ))
 }
 
 /// Whether the statement `text` begins with is a CREATE SINK, after any number of EXPLAIN, or

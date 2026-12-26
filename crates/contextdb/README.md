@@ -156,9 +156,14 @@ Failure text can contain row values. Protect the store folder, including the fil
 that the shell reads. `PURGE` clears the text both there and in memory. A clean close
 removes the file. With no writer, `SHOW MAINTENANCE_JOBS` returns `JobsUnknown`.
 It also returns `JobsUnknown` with `program_running` true if the program is running
-but the shell cannot read its report. The shell waits about a second for a missing
-file, for example when the drive is full. Use `SHOW SINKS` and `SHOW SCHEDULES` for the saved positions and failure counts.
-<!-- enforced by: no_wake_is_lost, a_panic_is_the_state_of_one_job, letting_go_waits_for_saves_and_for_no_code, a_shell_beside_the_program_sees_its_jobs -->
+but the shell cannot read its report. Use `SHOW SINKS` and `SHOW SCHEDULES` for the saved
+positions and failure counts: with no report they give the `state` as `unknown`.
+
+From another program `SHOW SINKS`, `SHOW SCHEDULES` and `.events status` read the same report.
+Each of the four waits about a second for a missing file, for example when the drive is
+full, and is refused with `MemoryLimitExceeded` when the report does not fit the reader's
+memory limit.
+<!-- enforced by: no_wake_is_lost, a_panic_is_the_state_of_one_job, letting_go_waits_for_saves_and_for_no_code, a_shell_beside_the_program_sees_its_jobs, show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit, without_a_writer_the_sink_state_is_unknown -->
 
 This page is also the crate's documentation. The documentation tests compile its Rust examples.
 Rust 1.90 or newer; Linux and macOS. Licence: Apache-2.0. It is developed in the open at
@@ -268,7 +273,8 @@ ALTER SINK name RESUME;
 CREATE ROUTE name EVENT event_type TO sink [WHERE column IN (value, ...)];
 CREATE SCHEDULE name EVERY n SECONDS | 'duration';
 CREATE SCHEDULE name EVERY n SECONDS | 'duration' EXECUTE CALLBACK callback
-  [MISSED_TICK_POLICY 'skip' | 'catch-up' [WITHIN n SECONDS] | 'fail-and-audit'] [SUSPEND_AFTER_FAILURES n];
+  [MISSED_TICK_POLICY 'skip' | 'catch-up' ALL | 'catch-up' LAST n | 'catch-up' WITHIN n SECONDS
+   | 'catch-up' LAST n WITHIN n SECONDS | 'fail-and-audit'] [SUSPEND_AFTER_FAILURES n];
 ALTER SCHEDULE name RESUME;
 DROP TRIGGER [IF EXISTS] name [ON table];
 DROP ROUTE [IF EXISTS] name;
@@ -943,10 +949,22 @@ has been recorded. `SHOW MAINTENANCE_JOBS` gives the full text in this open.
 When several runs are due, `MISSED_TICK_POLICY` decides what happens.
 
 - `'skip'` (the default) runs the callback once for all of them.
-- `'catch-up' WITHIN n SECONDS` runs it for each due time within the window.
-  The window defaults to zero seconds.
+- `'catch-up'` runs it once for each missed run, the oldest first, as far back as you say:
+  `ALL` of them, the newest with `LAST n`, those due in the last `n` seconds with
+  `WITHIN n SECONDS`, or with `LAST n WITHIN n SECONDS` those inside both. There is no
+  default, so `'catch-up'` alone is refused. How far back is judged anew when each run's
+  turn comes: with `WITHIN` no run older than that is ever made, and with `LAST n` a
+  schedule is never more than `n` runs behind. A run that is left out is not recorded.
 - `'fail-and-audit'` skips the runs and records `runs missed` and a `schedule.missed`
   event with their count.
+
+When the clock is set back, a schedule goes on at its interval, one run at a time. When the
+clock is again at the newest due time that ran, only later due times are run, whatever the
+policy: no due time runs twice, even if the store was reopened in between. Until then,
+however long that is, missed runs are not made up, also after a reopen. The same holds for
+a clock that stood ahead and was corrected. `DROP SCHEDULE` and `CREATE SCHEDULE` start the
+schedule anew.
+<!-- enforced by: catch_up_never_repeats_a_run_when_the_clock_returns_to_the_last_due_time, reopening_while_the_clock_is_behind_preserves_the_newest_run, catch_up_keeps_its_interval_while_the_clock_is_behind -->
 
 Use `WHEN SCHEDULE timer MISSED`, `WHEN SCHEDULE timer SUSPENDED` or
 `WHEN SINK name SUSPENDED` in an event type to route these reports.
@@ -983,16 +1001,16 @@ confirmed commit number. Use it to wake and re-query under that handle's permiss
 notification carries no row or table information and writes nothing to disk.
 
 `event_bus_status()?` lists declared event types, routes and sinks, whether each sink has
-connected code (`callback_registered`), and its counters. Its `live` is true when the counts are the running
-writer's: on a writer handle, or on a session opened through a writer that is still open; it is
+connected code (`connected`, `None` seen from another program), and its counters. Its `live`
+is true when the counts are the running writer's: on a writer handle, or on a session opened through a writer that is still open; it is
 false when they are read from the store. `sink_metrics(name)?` returns that sink's confirmed
 outcome counters for this open and, in `queued`, the deliveries it is still owed, read from its
 saved place, so they remain visible after reopen. The full handle has these reports and the
 subscriptions carrying `CommitEvent`. `event_bus_status()` also reports
 `access_denials_dropped`, the number of refusals the engine had no memory to count.
-Each event type names its `source`. The live writer also reports each schedule's
-`state`. A separate reader can see the writer's job report through `SHOW SCHEDULES`.
-<!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see, scoped_commit_wakeups_coalesce_and_report_only_commit_numbers -->
+Each event type names its `source`, and each schedule the `state` that `SHOW SCHEDULES`
+gives. A reader in another program goes by what the writer has reported of its jobs.
+<!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see, scoped_commit_wakeups_coalesce_and_report_only_commit_numbers, events_status_says_what_show_schedules_says, another_program_sees_null_for_connected_in_both_reports, another_program_sees_a_suspended_schedule_in_both_reports, another_program_sees_a_sink_disconnect, another_program_sees_a_disconnect_with_a_response_outstanding -->
 
 ### Writing a program sink
 A program sink is Rust code of yours that contextdb calls with each event saved for it. Say a program keeps an embedding model in memory, and an agent

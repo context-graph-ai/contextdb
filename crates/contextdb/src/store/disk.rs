@@ -580,7 +580,7 @@ pub(crate) enum Record<'a> {
     Count(CountId),
     Version(TableId, Row),
     Sink(&'a [u8], &'a [u8]),
-    Schedule(&'a str, &'a [u8; 13]),
+    Schedule(&'a str, &'a [u8]),
     Event(EventId, &'a [u8]),
     Vector(VectorId, bool, VectorRecord<'a>, &'a [u8]),
 }
@@ -808,8 +808,7 @@ impl View {
             .and_then(|b| std::str::from_utf8(b).ok())
             .filter(|n| !n.is_empty())
             .ok_or_else(bad)?;
-        let due = value.try_into().map_err(|_| bad())?;
-        Ok(Record::Schedule(name, due))
+        Ok(Record::Schedule(name, value))
     }
 
     /// Whether an owed range still has its mark.

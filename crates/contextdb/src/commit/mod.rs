@@ -548,6 +548,12 @@ impl Gate {
     }
 }
 impl OpenStore {
+    /// Has the sink's job look again after its code, its place or its suspension changed.
+    pub(crate) fn sink_changed(&self, sink: &str) {
+        locked(&self.routed).changed.insert(sink.to_owned());
+        self.signal.name(ROUTED);
+    }
+
     pub(crate) fn finish(&self) {
         let mut active = locked(&self.gate.active);
         self.cancelled.fetch_add(1, Relaxed);

@@ -1300,6 +1300,40 @@ fn a_reported_failure_waits_until_someone_acts() {
     assert_eq!(id_of(&event), 1, "with the event that failed");
 }
 
+#[test]
+fn disconnect_wakes_a_failed_sink_before_its_retry_is_due() {
+    let (_, options) = still_clock();
+    let (_, db) = held("disconnect-wakes", options);
+    feed(&db, &["asked"]);
+    let (send, responses) = channel();
+    let connection = db
+        .connect_sink("asked", None, move |_, _, response| {
+            send.send(response).unwrap();
+        })
+        .unwrap();
+    insert_row(&db, "fed", 1);
+    db.step_background_work().unwrap();
+    responses
+        .recv()
+        .unwrap()
+        .failure(SinkError::Transient("down".into()));
+    db.step_background_work().unwrap();
+    let failed = || {
+        let state = job(&db, &sink("asked")).state;
+        assert!(
+            matches!(state, JobState::Failed(contextdb::Failure::Reported(_))),
+            "{state:?}"
+        );
+    };
+    failed();
+    // A general request to take a step leaves a reported failure alone.
+    db.step_background_work().unwrap();
+    failed();
+    connection.disconnect();
+    db.step_background_work().unwrap();
+    assert_eq!(waits_for(&db, &sink("asked")), [WaitsFor::Code]);
+}
+
 /// Holds a reader that keeps every page freed from now on, at a disk limit that leaves no room
 /// for the smallest save. To save the limit makes the file grow once more: one-letter rows use
 /// up what that leaves.
@@ -2668,6 +2702,82 @@ fn a_look_that_finds_nothing_is_no_work() {
     });
 }
 
+#[test]
+fn show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit() {
+    if let Some(role) = role() {
+        let db = open(&role.folder);
+        run(&db, "CREATE SCHEDULE beat EVERY 60 SECONDS");
+        run(&db, "CREATE SINK audit TYPE callback");
+        // Expiry jobs enlarge the report without adding rows to either SHOW.
+        for n in 0..32 {
+            let table = format!("archive_{n}_{}", "a".repeat(48));
+            run(
+                &db,
+                &format!("CREATE TABLE {table} (id INT PRIMARY KEY) RETAIN 1 SECONDS"),
+            );
+        }
+        run(&db, "CREATE TABLE scratch (id INT PRIMARY KEY)");
+        run(&db, "INSERT INTO scratch VALUES (1)");
+        finish(&db);
+        // PURGE publishes the current job report before returning.
+        run(&db, "PURGE FROM scratch");
+        say("published");
+        hear();
+        close(db);
+        return;
+    }
+    let path = folder("job-report-memory");
+    let mut writer = Child::start(
+        "show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit",
+        "writer",
+        &path,
+    );
+    writer.expect("published");
+    let limit = opening::reader_charge(&path, None) + (20 << 10);
+    let tight = open_reader(&path, Some(limit));
+    let roomy = open_reader(&path, None);
+    let Error::MemoryLimitExceeded {
+        requested_bytes: report_bytes,
+        ..
+    } = refusal(&tight, "SHOW MAINTENANCE_JOBS")
+    else {
+        panic!("expected a memory refusal reading the job report");
+    };
+    let reports = [
+        ("SHOW SCHEDULES", "running"),
+        ("SHOW SINKS", "waiting_for_code"),
+    ];
+    for (sql, state) in reports {
+        assert_eq!(shown(&roomy, sql)[0]["state"], text(state), "{sql}");
+        let error = refusal(&tight, sql);
+        let Error::MemoryLimitExceeded {
+            subsystem: "memory",
+            limit_bytes,
+            requested_bytes,
+            available_bytes,
+            hint,
+            ..
+        } = &error
+        else {
+            panic!("{sql}: {error:?}");
+        };
+        assert_eq!(*requested_bytes, report_bytes, "{sql}: {error}");
+        assert_eq!(*limit_bytes, limit as u64, "{sql}");
+        assert!(requested_bytes > available_bytes, "{sql}: {error}");
+        assert!(hint.contains("SET MEMORY_LIMIT"), "{sql}: {error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&limit.to_string()) && message.contains(hint),
+            "{sql}: {message}"
+        );
+    }
+    writer.end();
+    // The same reader has room for both answers without the writer's report.
+    for (sql, _) in reports {
+        assert_eq!(shown(&tight, sql)[0]["state"], text("unknown"), "{sql}");
+    }
+}
+
 /// The program beside the shell: one sink waits for an answer, and the code of another has said
 /// what must not outlive a PURGE.
 fn watched_program(folder: &std::path::Path) {
@@ -3028,4 +3138,36 @@ fn calls_that_never_return_take_no_places_from_ready_sinks() {
     drop(go);
     finish(&db);
     assert_eq!(delivered, [1, 2]);
+}
+
+#[test]
+fn another_program_sees_a_suspended_schedule_in_both_reports() {
+    if let Some(role) = role() {
+        let reader = open_reader(&role.folder, None);
+        assert_eq!(
+            shown(&reader, "SHOW SCHEDULES")[0]["state"],
+            text("suspended")
+        );
+        assert_eq!(
+            reader.event_bus_status().unwrap().schedules[0].state,
+            contextdb::ScheduleState::Suspended
+        );
+        return;
+    }
+    let (now, mut options) = still_clock();
+    options.schedule("advance", |_| Err(Error::PlanError("down".into())));
+    let (path, db) = held("suspended-schedule", options);
+    run(
+        &db,
+        "CREATE SCHEDULE beat EVERY 10 SECONDS EXECUTE CALLBACK advance SUSPEND_AFTER_FAILURES 1",
+    );
+    now.fetch_add(10, SeqCst);
+    finish(&db);
+    assert_eq!(waits_for(&db, &schedule("beat")), [WaitsFor::Resume]);
+    Child::start(
+        "another_program_sees_a_suspended_schedule_in_both_reports",
+        "reader",
+        &path,
+    )
+    .end();
 }

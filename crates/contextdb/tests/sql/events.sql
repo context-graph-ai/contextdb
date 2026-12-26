@@ -85,7 +85,52 @@ error: PlanError
 
 CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'sometimes';
 ----
-error: PlanError
+error: PlanError | plan error: invalid value for MISSED_TICK_POLICY: 'sometimes'; give 'skip' or 'catch-up' ALL or 'catch-up' LAST n or 'catch-up' WITHIN n SECONDS or 'catch-up' LAST n WITHIN n SECONDS or 'fail-and-audit'
+
+# Catch-up needs an explicit range.
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'catch-up';
+----
+error: PlanError | plan error: invalid value for MISSED_TICK_POLICY: 'catch-up'; give 'catch-up' ALL or 'catch-up' LAST n or 'catch-up' WITHIN n SECONDS or 'catch-up' LAST n WITHIN n SECONDS
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'catch-up' LAST 0;
+----
+error: PlanError | plan error: invalid value for LAST: '0'; give a whole number from 1 to 4294967295
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'catch-up' LAST 4294967296;
+----
+error: PlanError | plan error: invalid value for LAST: '4294967296'; give a whole number from 1 to 4294967295
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'catch-up' WITHIN 0 SECONDS;
+----
+error: PlanError | plan error: invalid value for WITHIN: '0'; give a whole number from 1 to 4294967295
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'catch-up' WITHIN 4294967296 SECONDS;
+----
+error: PlanError | plan error: invalid value for WITHIN: '4294967296'; give a whole number from 1 to 4294967295
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'skip' ALL;
+----
+error: ParseError | parse error: syntax error at line 1, column 90: unexpected 'ALL'
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'skip' LAST 1;
+----
+error: ParseError | parse error: syntax error at line 1, column 90: unexpected 'LAST'
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'skip' WITHIN 1 SECONDS;
+----
+error: ParseError | parse error: syntax error at line 1, column 90: unexpected 'WITHIN'
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'fail-and-audit' ALL;
+----
+error: ParseError | parse error: syntax error at line 1, column 100: unexpected 'ALL'
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'fail-and-audit' LAST 1;
+----
+error: ParseError | parse error: syntax error at line 1, column 100: unexpected 'LAST'
+
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'fail-and-audit' WITHIN 1 SECONDS;
+----
+error: ParseError | parse error: syntax error at line 1, column 100: unexpected 'WITHIN'
 
 # A trigger, a route and a schedule are dropped by name; the trigger's and route's names take
 # another definition. An event type also goes with its table; a sink stays until it is dropped.

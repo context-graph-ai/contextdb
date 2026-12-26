@@ -289,7 +289,6 @@ impl Output {
     pub fn draw(self, kind: &str, mut value: Json, mut out: impl Write) -> Result<()> {
         if value["live"] == false {
             for sink in value["sinks"].as_array_mut().into_iter().flatten() {
-                sink["callback_registered"] = Json::Null;
                 for (key, v) in sink["metrics"].as_object_mut().into_iter().flatten() {
                     if !matches!(
                         key.as_str(),

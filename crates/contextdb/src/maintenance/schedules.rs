@@ -14,9 +14,12 @@ use crate::{
     sql::ast::NamedDeclaration,
     store::Read,
     system,
-    types::{Error, Kind, MissedTickPolicy, Result, ScheduleDecl, ScheduleKind, event::EventType},
+    types::{
+        CatchUpRange::*, Error, Kind, MissedTickPolicy::*, Result, ScheduleDecl, ScheduleKind,
+        event::EventType,
+    },
 };
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScheduleTick {
@@ -28,7 +31,10 @@ pub(crate) struct ScheduleCallback {
     pub(crate) name: String,
 }
 
-fn schedule<'a>(catalog: &'a Catalog, name: &str) -> Option<(&'a ScheduleDecl, NextDue)> {
+pub(super) fn schedule<'a>(
+    catalog: &'a Catalog,
+    name: &str,
+) -> Option<(&'a ScheduleDecl, NextDue)> {
     let (NamedDeclaration::Schedule(decl), _) =
         catalog.named_entry(&(Kind::Schedule, name.into()))?
     else {
@@ -37,17 +43,9 @@ fn schedule<'a>(catalog: &'a Catalog, name: &str) -> Option<(&'a ScheduleDecl, N
     Some((decl, catalog.schedules[name]))
 }
 
-fn waiting(
-    mut stage: crate::commit::Stage<'_>,
-    decl: &ScheduleDecl,
-    mut due: NextDue,
-    now: u64,
-) -> Result<JobState> {
-    // A backward clock change cannot put the next run more than one interval away.
-    let latest = now.saturating_add(decl.every_ms);
-    if due.at_ms > latest {
-        due.at_ms = latest;
-        stage.work().save_due(&decl.name, due)?;
+fn waiting(mut stage: crate::commit::Stage<'_>, name: &str, due: NextDue) -> Result<JobState> {
+    if stage.catalog.schedules[name] != due {
+        stage.work().save_due(name, due)?;
         stage.commit(Bookkeeping)?;
     }
     Ok(JobState::Waits(vec![WaitsFor::Time {
@@ -67,8 +65,9 @@ impl EngineJob for ScheduleTick {
             return Ok(JobState::Done);
         }
         let now = system::now_millis(&*open.clock).max(0) as u64;
+        let due = due.by_clock(decl.every_ms, now);
         if now < due.at_ms {
-            return waiting(stage, decl, due, now);
+            return waiting(stage, &self.name, due);
         }
         let next = due.after(decl, (now - due.at_ms) / decl.every_ms + 1)?;
         stage.work().save_due(&self.name, next)?;
@@ -90,7 +89,6 @@ impl CallbackJob for ScheduleCallback {
         let ScheduleKind::Callback {
             name: code,
             missed_tick_policy: policy,
-            catch_up_within_seconds: span,
         } = &decl.kind
         else {
             return Ok(JobState::Done);
@@ -98,25 +96,36 @@ impl CallbackJob for ScheduleCallback {
         if due.suspended {
             return Ok(JobState::Waits(vec![WaitsFor::Resume]));
         }
-        if open.triggers.without_code {
+        if !decl.kind.can_run(!open.triggers.without_code) {
             return Ok(JobState::Waits(vec![WaitsFor::Code]));
         }
         let now = system::now_millis(&*open.clock).max(0) as u64;
+        let due = due.by_clock(decl.every_ms, now);
         if now < due.at_ms {
-            return waiting(turn.begin()?, decl, due, now);
+            return waiting(turn.begin()?, name, due);
         }
         let ticks = (now - due.at_ms) / decl.every_ms + 1;
-        let first = if *policy == MissedTickPolicy::CatchUp {
-            let cutoff = now.saturating_sub(u64::from(span.unwrap_or(0)) * 1000);
+        let last = |runs: NonZeroU32| ticks.saturating_sub(runs.get().into());
+        let within = |seconds: NonZeroU32| {
+            let cutoff = now.saturating_sub(u64::from(seconds.get()) * 1000);
             cutoff
                 .saturating_sub(due.at_ms)
                 .div_ceil(decl.every_ms)
                 .min(ticks)
-        } else {
-            ticks - 1
+        };
+        // With the clock behind there is nothing missed: only the newest run is made.
+        let behind = due.at_ms < due.before_clock_went_back_ms;
+        // Of the runs that are due, the one made now, counted from the oldest.
+        let first = match *policy {
+            Skip | FailAndAudit => ticks - 1,
+            CatchUp(_) if behind => ticks - 1,
+            CatchUp(All) => 0,
+            CatchUp(Last { runs }) => last(runs),
+            CatchUp(Within { seconds }) => within(seconds),
+            CatchUp(LastWithin { runs, seconds }) => last(runs).max(within(seconds)),
         };
         let mut next = due.after(decl, (first + 1).min(ticks))?;
-        let missed = *policy == MissedTickPolicy::FailAndAudit && ticks > 1;
+        let missed = *policy == FailAndAudit && ticks > 1;
         if missed || first == ticks {
             let mut stage = turn.begin()?;
             if missed {

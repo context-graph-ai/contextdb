@@ -2,12 +2,14 @@
 //! and the declarations kept under a name: triggers, event types, sinks, routes, schedules and
 //! functions.
 
+use std::num::NonZeroU32;
+
 use super::{
     Pair, Rule, child, direction, expr, first_ident, has, ident, idents, number, refuse,
-    search_mode, signed, string, two_idents,
+    search_mode, signed, string, two_idents, unexpected,
 };
 use crate::sql::ast::*;
-use crate::types::{Error, MissedTickPolicy, Result, RowOperation, ScheduleKind};
+use crate::types::{CatchUpRange, Error, MissedTickPolicy, Result, RowOperation};
 
 /// A clause written twice is refused.
 fn once(written: bool, clause: &str) -> Result<()> {
@@ -496,34 +498,55 @@ fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
     }
 }
 
-/// `EXECUTE CALLBACK code [MISSED_TICK_POLICY '<policy>' [WITHIN <n> SECONDS]]`: the Rust code a schedule runs
-/// and what it does with ticks it missed.
-fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<ScheduleKind> {
-    let policy = child(pair.clone(), Rule::missed_tick_clause);
-    let missed_tick_policy = policy
-        .clone()
-        .map(|p| string(&first(p)).trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "skip".into());
-    let missed_tick_policy = match missed_tick_policy.as_str() {
-        "skip" => MissedTickPolicy::Skip,
-        "catch-up" => MissedTickPolicy::CatchUp,
-        "fail-and-audit" => MissedTickPolicy::FailAndAudit,
-        _ => {
-            let policy = crate::types::excerpt(&missed_tick_policy);
-            return Err(Error::PlanError(format!(
-                "invalid missed tick policy: {policy}"
-            )));
-        }
+/// `MISSED_TICK_POLICY '<policy>' [<range>]`: what a schedule does with runs it missed. Only
+/// `'catch-up'` takes a range, and it has to have one.
+fn missed_tick_policy(clause: Pair<'_>) -> Result<MissedTickPolicy> {
+    const CATCH_UP: &str = "'catch-up' ALL or 'catch-up' LAST n or 'catch-up' WITHIN n SECONDS \
+                            or 'catch-up' LAST n WITHIN n SECONDS";
+    let policy = string(&first(clause.clone())).trim().to_ascii_lowercase();
+    let refused = |forms: &str| invalid_value("MISSED_TICK_POLICY", &policy, forms);
+    match (policy.as_str(), child(clause, Rule::catch_up_range)) {
+        ("skip", None) => Ok(MissedTickPolicy::Skip),
+        ("catch-up", Some(range)) => Ok(MissedTickPolicy::CatchUp(catch_up_range(&range)?)),
+        ("catch-up", None) => Err(refused(CATCH_UP)),
+        ("fail-and-audit", None) => Ok(MissedTickPolicy::FailAndAudit),
+        ("skip" | "fail-and-audit", Some(range)) => Err(unexpected(
+            range.line_col(),
+            range.as_str().split_whitespace().next().unwrap_or_default(),
+        )),
+        _ => Err(refused(&format!(
+            "'skip' or {CATCH_UP} or 'fail-and-audit'"
+        ))),
+    }
+}
+
+/// `ALL`, `LAST <n>`, `WITHIN <n> SECONDS`, or the last two together.
+fn catch_up_range(range: &Pair<'_>) -> Result<CatchUpRange> {
+    let above_zero = |rule, word| {
+        child(range.clone(), rule)
+            .map(|clause| {
+                let given = first(clause);
+                given.as_str().parse::<NonZeroU32>().map_err(|_| {
+                    let numbers = format!("a whole number from 1 to {}", u32::MAX);
+                    invalid_value(word, given.as_str(), &numbers)
+                })
+            })
+            .transpose()
     };
-    let catch_up_within_seconds = policy
-        .and_then(|p| child(p, Rule::integer))
-        .map(|p| number(&p, "catch-up seconds"))
-        .transpose()?;
-    Ok(ScheduleKind::Callback {
-        name: code,
-        missed_tick_policy,
-        catch_up_within_seconds,
+    let runs = above_zero(Rule::catch_up_last, "LAST")?;
+    let seconds = above_zero(Rule::catch_up_within, "WITHIN")?;
+    Ok(match (runs, seconds) {
+        (None, None) => CatchUpRange::All,
+        (Some(runs), None) => CatchUpRange::Last { runs },
+        (None, Some(seconds)) => CatchUpRange::Within { seconds },
+        (Some(runs), Some(seconds)) => CatchUpRange::LastWithin { runs, seconds },
     })
+}
+
+/// The refusal of a value that `of` does not take, with the ones it does.
+fn invalid_value(of: &str, given: &str, takes: &str) -> Error {
+    let given = crate::types::excerpt(given);
+    Error::PlanError(format!("invalid value for {of}: '{given}'; give {takes}"))
 }
 
 /// Reads the sink's action and policies. Each policy can be declared once.
@@ -643,7 +666,11 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
         }),
         Rule::create_schedule_stmt => {
             let kind = match names.next() {
-                Some(code) => callback_schedule(&pair, code)?,
+                Some(name) => ScheduleKind::Callback {
+                    name,
+                    missed_tick_policy: child(pair.clone(), Rule::missed_tick_clause)
+                        .map_or(Ok(MissedTickPolicy::Skip), missed_tick_policy)?,
+                },
                 None => ScheduleKind::SaveTick,
             };
             let every_ms = schedule_interval(&pair, kind == ScheduleKind::SaveTick)?;

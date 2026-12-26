@@ -465,7 +465,10 @@ create_schedule_stmt = {
     ~ (^"EXECUTE" ~ ^"CALLBACK" ~ identifier ~ missed_tick_clause? ~ suspend_after_failures?)?
 }
 schedule_seconds = { integer ~ ^"SECONDS" }
-missed_tick_clause = { ^"MISSED_TICK_POLICY" ~ string ~ (^"WITHIN" ~ integer ~ ^"SECONDS")? }
+missed_tick_clause = { ^"MISSED_TICK_POLICY" ~ string ~ catch_up_range? }
+catch_up_range = { ^"ALL" | catch_up_last ~ catch_up_within? | catch_up_within }
+catch_up_last = { ^"LAST" ~ integer }
+catch_up_within = { ^"WITHIN" ~ integer ~ ^"SECONDS" }
 drop_schedule_stmt = { ^"DROP" ~ ^"SCHEDULE" ~ if_exists? ~ identifier }
 create_function_stmt = { ^"CREATE" ~ or_replace? ~ ^"FUNCTION" ~ identifier ~ function_arguments? ~ ^"AS" ~ string }
 or_replace = { ^"OR" ~ ^"REPLACE" }
