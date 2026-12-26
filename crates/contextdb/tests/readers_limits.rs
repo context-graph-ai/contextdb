@@ -219,6 +219,17 @@ fn each_read_limit_refuses_by_name() {
         let explained = default.explain(sql).unwrap();
         let text: Vec<_> = explained.lines().map(|line| vec![line.into()]).collect();
         assert_eq!(support::rows(&default, &format!("EXPLAIN {sql}")), text);
+        // A syntax error is at the `)` of the text it was handed, as for `Database::explain`.
+        for (wrong, line, column) in [
+            ("SELECT id FROM )", 1, 16),
+            ("  SELECT 'é' FROM )", 1, 19),
+            ("SELECT id\n  FROM )", 2, 8),
+        ] {
+            let place = format!("syntax error at line {line}, column {column}, at or near ')'");
+            let said = [db.explain(wrong), default.explain(wrong)];
+            let said = said.map(|answer| answer.unwrap_err().to_string());
+            assert_eq!(said, [&*place, &*place], "file {file}: {wrong}");
+        }
         for &(field, sql, at) in &rules {
             let reference = db.execute(sql, &q).unwrap();
             for over in [false, true] {
