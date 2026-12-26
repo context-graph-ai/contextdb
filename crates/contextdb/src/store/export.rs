@@ -357,7 +357,7 @@ impl Store {
             // The copy's page is counted and holds its limit before a reader can find it.
             Ok(records) => view
                 .setting(crate::settings::DiskLimit as usize)
-                .map(|limit| store.set_disk_ceiling(crate::settings::disk_ceiling(limit)))
+                .map(|limit| store.put_disk_limit_in_force(crate::settings::disk_ceiling(limit)))
                 .and_then(|()| store.publish(temp, dest))
                 .map(|bytes| (records, bytes)),
             Err(error) => Err(error),

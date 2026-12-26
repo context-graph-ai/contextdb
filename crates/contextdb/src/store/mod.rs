@@ -854,7 +854,7 @@ impl Store {
     /// Refuses a ceiling below cache, transactions and answers plus the room to commit one
     /// setting, naming the smallest limit. It changes nothing: the caller commits the limit,
     /// which is in force once committed. Cache size changes at next open; UNLIMITED is accepted.
-    pub(crate) fn count_cache_under(&self, limit: Option<u64>) -> Result<()> {
+    pub(crate) fn check_memory_limit_covers_use(&self, limit: Option<u64>) -> Result<()> {
         let smallest = self.held.quota.used() + SETTING_COMMIT_BYTES;
         match limit {
             Some(limit) if limit < smallest => Err(Error::MemoryLimitExceeded {
@@ -914,7 +914,7 @@ impl Store {
                 self.0.store(true, AtomicOrdering::Release);
             }
         }
-        self.fit();
+        self.refresh_data_size_limit();
         let unfinished = Unfinished(&self.held.maps.2.broken);
         let written = write::write(self.data(), changes.borrow_mut(), &self.surplus);
         std::mem::forget(unfinished);

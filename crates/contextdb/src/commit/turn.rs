@@ -959,13 +959,13 @@ impl OpenStore {
     /// free bytes around it, while no reader can start.
     fn commit_measuring_disk(&self, changes: &mut ChangeSet) -> Result<StoreCommit> {
         let base = changes.base();
-        let (before, gate) = match self.store.reconcile_room()? {
+        let (before, gate) = match self.store.recount_bytes_on_disk()? {
             Some((used, gate)) => (used, Some(gate)),
             None => (base.folder_bytes()?, None),
         };
         let free = base.free_bytes()?;
         let mut written = self.commit_to_store(changes)?;
-        let used_bytes = self.store.room_atomic().unwrap_or(before);
+        let used_bytes = self.store.used_bytes_counted().unwrap_or(before);
         drop(gate);
         let free_bytes = free.saturating_sub(used_bytes.saturating_sub(before));
         written.disk = Some(DiskMeasurement {

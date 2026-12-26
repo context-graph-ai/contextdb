@@ -1052,7 +1052,7 @@ fn a_space_file_that_failed_to_be_written_is_written_at_the_next_chance() {
 
     store.disk_usage.get().unwrap().set_used_bytes(0);
     let limit = Ceiling::Bytes(u64::MAX - 2);
-    store.set_disk_ceiling(limit);
+    store.put_disk_limit_in_force(limit);
     assert_eq!(store.recovery_state().unwrap().limit, limit);
 }
 
@@ -1326,7 +1326,7 @@ fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary
 fn a_damaged_row_in_a_temporary_file_names_the_store_folder() {
     let folder = fresh_folder("damaged-temporary-row");
     let (store, quota) = opened(&folder);
-    store.set_disk_ceiling(Ceiling::Unlimited);
+    store.put_disk_limit_in_force(Ceiling::Unlimited);
     let view = store.view().unwrap();
     let mut lease = quota.lease(0, "sort").unwrap();
     let mut rows = super::StatementSpill::new(&view)

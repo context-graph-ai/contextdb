@@ -189,11 +189,11 @@ impl SharedDiskUsage {
 impl Store {
     /// Puts a disk limit in force: on the folder's page, for every program that grows the
     /// folder, and in the storage library.
-    pub(crate) fn set_disk_ceiling(&self, ceiling: crate::types::Ceiling) {
+    pub(crate) fn put_disk_limit_in_force(&self, ceiling: crate::types::Ceiling) {
         if let Some(usage) = self.disk_usage.get() {
             usage.set_limit(ceiling.bytes());
         }
-        self.fit();
+        self.refresh_data_size_limit();
     }
 
     /// Puts a higher disk limit in force for this writer's growth of `data` alone, never on the
@@ -203,13 +203,13 @@ impl Store {
         if let Some(usage) = self.disk_usage.get() {
             usage.raise_limit(ceiling);
         }
-        self.fit();
+        self.refresh_data_size_limit();
     }
 
     /// With no step of any sort running, removes what dead sorts left and counts `used` again
     /// from the files, so a growth a dead sort asked for and never made is let go. A count it
     /// cannot make leaves the one there.
-    pub(super) fn recount(&self) {
+    pub(super) fn recount_if_data_length_differs(&self) {
         let Some((usage, backend)) = self.disk_usage.get().zip(self.held.backend.upgrade()) else {
             return;
         };
@@ -228,9 +228,9 @@ impl Store {
         }
     }
 
-    /// Puts in the storage library, as each write begins, the length of `data` and the room the
-    /// folder has left, never above the limit: bytes a sort in `spill/` gave back are usable again.
-    pub(super) fn fit(&self) {
+    /// Tells the storage library how long `data` may be now: its length and what the store has
+    /// left. Also as each write begins, for what a sort in `spill/` gave back can be used again.
+    pub(super) fn refresh_data_size_limit(&self) {
         let Some((used, limit)) = self.disk_usage.get().map(SharedDiskUsage::numbers) else {
             return;
         };
@@ -246,16 +246,14 @@ impl Store {
         self.data().set_file_size_limit(left);
     }
 
-    /// The folder's live atomic `used` counter from `disk_usage`, or `None` for an in-memory store.
-    pub(crate) fn room_atomic(&self) -> Option<u64> {
+    /// The bytes counted in `disk_usage` now, or `None` before the open has counted them.
+    pub(crate) fn used_bytes_counted(&self) -> Option<u64> {
         self.disk_usage.get().map(|usage| usage.numbers().0)
     }
 
-    /// Under the readers gate held alone, removes dead `spill/` folders, measures active backend
-    /// `data` plus live `spill/`, publishes that exact count into `disk_usage`, and returns the
-    /// count with the held gate so no spill can reserve or release bytes while `SET DISK_LIMIT`
-    /// commits.
-    pub(crate) fn reconcile_room(&self) -> Result<Option<(u64, impl Drop)>> {
+    /// For the row of `SET DISK_LIMIT`: the bytes of `data` and `spill/`, and what keeps readers
+    /// from starting. While that is held the number is exact. Waits for a reader that is starting.
+    pub(crate) fn recount_bytes_on_disk(&self) -> Result<Option<(u64, impl Drop)>> {
         let (Some(usage), Some(backend)) = (self.disk_usage.get(), self.held.backend.upgrade())
         else {
             return Ok(None);

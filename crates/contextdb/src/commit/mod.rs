@@ -671,7 +671,7 @@ impl OpenStore {
             quota.set_ceiling(memory_ceiling(remembered, || view.file_bytes())?)?;
         }
         let disk_started_under = crate::settings::disk_ceiling(settings[DiskLimit as usize]);
-        store.set_disk_ceiling(disk_started_under);
+        store.put_disk_limit_in_force(disk_started_under);
         let definitions = std::mem::take(&mut options.definitions);
         let listed = Self::read_definitions(&definitions, &quota)?;
         let catalog = Arc::new(Catalog::load(&view, &quota)?);
