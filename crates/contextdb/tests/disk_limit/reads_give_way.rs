@@ -5,6 +5,7 @@ use crate::support::{self, Child, Run};
 use contextdb::{
     Clock, Database, DatabaseOpenOptions, Error, HeldByRead, MemoryLimit, ReadLimits, params,
 };
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::ThreadId;
@@ -121,30 +122,53 @@ fn a_write_at_the_disk_limit_ends_the_held_session_of_another_program_and_goes_i
     support::close(db);
 }
 
-#[test]
-fn a_write_takes_the_temporary_files_of_a_sort_and_deletes_no_saved_event() {
-    let folder = support::folder("write-takes-temporary-files");
-    let db = support::open(&folder);
-    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+/// Fills `t` with 96 rows, and answers a session with a query that sorts them in `spill/`.
+fn sorted_on_disk(db: &Database, folder: &Path) -> (contextdb::ReadSession, &'static str) {
     let tx = db.transaction().unwrap();
     // 24 MiB of rows, half as much again as the session may keep in memory.
     for id in 1..=96 {
         insert_letters(&tx, id, 256 << 10).unwrap();
     }
     tx.commit().unwrap();
-    let reader = support::open_reader(&folder, Some(16 << 20));
     let sorted = "SELECT id, body FROM t ORDER BY id + 1 DESC";
+    (support::open_reader(folder, Some(16 << 20)), sorted)
+}
+
+/// More letters than the free pages of the store of `t` can take. The store counts the bytes its
+/// values take, and no more than the rest of its file can be free.
+fn more_than_is_free(db: &Database, folder: &Path) -> usize {
+    let held = db.verify().unwrap().tables[0].large_values;
+    (support::data_file(folder) - held) as usize
+}
+
+fn assert_ended_for_temporary_files(fetched: contextdb::Result<()>) {
+    assert!(
+        matches!(
+            fetched,
+            Err(Error::ReadEndedForWrite {
+                held: HeldByRead::TemporaryFiles
+            })
+        ),
+        "the cursor says what took its rows, and gives no page as if it were at its end: \
+         {fetched:?}"
+    );
+}
+
+#[test]
+fn a_write_takes_the_temporary_files_of_a_sort_and_deletes_no_saved_event() {
+    let folder = support::folder("write-takes-temporary-files");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    let (reader, sorted) = sorted_on_disk(&db, &folder);
     let mut cursor = reader.open_cursor(sorted, &params! {}).unwrap();
     cursor.fetch(None).unwrap();
     let spilled = support::listing(&folder.join("spill"));
     assert_eq!(spilled.len(), 1, "the sort keeps its rows in spill/");
-    // The store counts the bytes its values take; no more than the rest of its file can be free.
-    let held = db.verify().unwrap().tables[0].large_values;
-    let more_than_is_free = (support::data_file(&folder) - held) as usize;
     db.set_disk_limit(support::used_bytes(&db)).unwrap();
     let before = support::saved_events(&db);
 
-    insert_letters(&db, 97, more_than_is_free).expect("the write takes the room of the sort");
+    insert_letters(&db, 97, more_than_is_free(&db, &folder))
+        .expect("the write takes the room of the sort");
 
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 97);
     let after = support::saved_events(&db);
@@ -153,16 +177,7 @@ fn a_write_takes_the_temporary_files_of_a_sort_and_deletes_no_saved_event() {
         before,
         "a read can be run again and a saved event cannot be made again"
     );
-    let ended = cursor.fetch(None).map(drop);
-    assert!(
-        matches!(
-            ended,
-            Err(Error::ReadEndedForWrite {
-                held: HeldByRead::TemporaryFiles
-            })
-        ),
-        "the cursor says what took its rows, and gives no page as if it were at its end: {ended:?}"
-    );
+    assert_ended_for_temporary_files(cursor.fetch(None).map(drop));
     support::close(db);
 }
 
@@ -546,25 +561,25 @@ fn an_insert_whose_trigger_ran_code_goes_in_beside_a_held_session_and_the_code_r
     support::close(db);
 }
 
-#[test]
-fn code_registered_for_another_table_does_not_keep_an_update_from_running_again() {
-    // With more room each time, a later part of the UPDATE is the first to find none.
+/// Updates all of `big` beside a held session, in one store after another. Each has more room than
+/// the one before, so a later part of the UPDATE is the first to find none, until all of it has
+/// room. `prepare` runs before the store is full, and `check` after the UPDATE.
+fn update_with_ever_more_room(
+    name: &str,
+    options: impl Fn() -> DatabaseOpenOptions,
+    prepare: impl Fn(&Database),
+    check: impl Fn(&Database),
+) {
     for spare_pages in (0..).step_by(40) {
-        let folder = support::folder(&format!("code-of-another-table-{spare_pages}"));
-        let (options, calls) = copying_trigger("copies");
-        let db = support::open_with(&folder, options).unwrap();
+        let folder = support::folder(&format!("{name}-{spare_pages}"));
+        let db = support::open_with(&folder, options()).unwrap();
         declare_big(&db);
-        db.run_all(&[
-            "CREATE TABLE watched (id INTEGER PRIMARY KEY)",
-            "CREATE TRIGGER copies ON watched WHEN UPDATE",
-        ]);
+        prepare(&db);
         let session = support::full_beside_a_session(&db, &folder, spare_pages);
         let body = params! { "body" => support::letters(7, 3500) };
         db.execute(UPDATE_BIG, &body)
-            .expect("no code ran for this UPDATE, so nothing is done twice when it runs again");
-        assert_eq!(calls.load(SeqCst), 0, "no row of its table was updated");
-        let once = "SELECT COUNT(*) FROM big WHERE n = 1";
-        assert_eq!(support::int(&db, once), 320, "each row is updated once");
+            .expect("an UPDATE that ran no code of the program runs again by itself");
+        check(&db);
         let read = session.execute("SELECT id FROM t", &params! {});
         let had_room = read.is_ok();
         support::close(db);
@@ -574,6 +589,101 @@ fn code_registered_for_another_table_does_not_keep_an_update_from_running_again(
         }
         support::assert_ended_for_old_rows(read);
     }
+}
+
+#[test]
+fn code_registered_for_another_table_does_not_keep_an_update_from_running_again() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let options = || {
+        let (called, mut options) = (calls.clone(), DatabaseOpenOptions::default());
+        options.trigger("copies", move |_, _| {
+            called.fetch_add(1, SeqCst);
+            Ok(())
+        });
+        options
+    };
+    let prepare = |db: &Database| {
+        db.run_all(&[
+            "CREATE TABLE watched (id INTEGER PRIMARY KEY)",
+            "CREATE TRIGGER copies ON watched WHEN UPDATE",
+        ])
+    };
+    update_with_ever_more_room("code-of-another-table", options, prepare, |db| {
+        assert_eq!(calls.load(SeqCst), 0, "no row of its table was updated");
+        let once = "SELECT COUNT(*) FROM big WHERE n = 1";
+        assert_eq!(support::int(db, once), 320, "each row is updated once");
+    });
+}
+
+#[test]
+fn an_update_that_ran_again_counts_the_rows_it_changed_once() {
+    update_with_ever_more_room(
+        "statistics-of-an-update",
+        Default::default,
+        |_| (),
+        |db| {
+            let lines = support::shown(db, "SHOW STATEMENT_STATISTICS");
+            let of_update =
+                |line: &&support::Shown| support::word(line, "statement").starts_with("UPDATE big");
+            let line = lines.iter().find(of_update).expect("the UPDATE's line");
+            assert_eq!(
+                support::whole(line, "rows"),
+                320,
+                "the first run was rolled back, so it changed no row"
+            );
+        },
+    );
+}
+
+/// A store at its limit but for a page. A held session alone keeps the 18,000 rows that were
+/// deleted, each of 3,000 letters.
+fn many_old_rows_held(name: &str) -> (Database, contextdb::ReadSession) {
+    let folder = support::folder(name);
+    let db = support::open(&folder);
+    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)";
+    support::run(&db, &format!("{table} {}", support::NO_VERSIONS));
+    let tx = db.transaction().unwrap();
+    for id in 1..=18_000 {
+        insert_letters(&tx, id, 3000).unwrap();
+    }
+    tx.commit().unwrap();
+    let session = db.read_session(ReadLimits::default()).unwrap();
+    let session = session.into_one_moment().unwrap();
+    support::run(&db, "DELETE FROM t");
+    insert_letters(&db, 2, 750).unwrap();
+    db.set_disk_limit(support::data_file(&folder) + 4096)
+        .unwrap();
+    (db, session)
+}
+
+#[test]
+fn a_write_that_needs_more_than_one_batch_of_old_pages_goes_in_at_once() {
+    let small = "UPDATE t SET body = 'small' WHERE id = 2";
+    let read =
+        |session: &contextdb::ReadSession| session.execute("SELECT id FROM t LIMIT 1", &params! {});
+    // How many small writes go in before one ends the session to begin at all.
+    let (twin, session) = many_old_rows_held("batches-counted");
+    let mut before = 0;
+    loop {
+        support::run(&twin, small);
+        if read(&session).is_err() {
+            break;
+        }
+        before += 1;
+    }
+    support::close(twin);
+
+    let (db, session) = many_old_rows_held("batches-needed");
+    for _ in 0..before {
+        support::run(&db, small);
+    }
+    read(&session).expect("nothing was short of room yet");
+    // One batch gives back 16 MiB. The rows the session kept were of 54 million letters.
+    insert_letters(&db, 1, 48_000_000)
+        .expect("the room of the ended session is there, so the write does not come a second time");
+    support::assert_ended_for_old_rows(read(&session));
+    assert_eq!(support::ids(&db, "SELECT id FROM t ORDER BY id"), [1, 2]);
+    support::close(db);
 }
 
 #[test]
@@ -627,6 +737,28 @@ fn a_write_does_not_wait_past_its_time_for_a_reader_stopped_as_it_takes_its_mome
     stopped.unlock().unwrap();
     insert_letters(&db, 1, 256 << 10).expect("the reader has gone on");
     support::assert_ended_for_old_rows(session.execute("SELECT id FROM t", &params! {}));
+    support::close(db);
+}
+
+#[test]
+fn a_reader_that_was_stopped_when_a_write_gave_up_on_it_is_told_so_when_it_goes_on() {
+    let folder = support::folder("told-after-a-timeout");
+    let mut options = DatabaseOpenOptions::default();
+    options.callback_wait = Some(Duration::ZERO);
+    let db = support::open_with(&folder, options).unwrap();
+    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    let (reader, sorted) = sorted_on_disk(&db, &folder);
+    let mut cursor = reader.open_cursor(sorted, &params! {}).unwrap();
+    cursor.fetch(None).unwrap();
+    db.set_disk_limit(support::used_bytes(&db)).unwrap();
+    // The sort holds this lock during each step on its temporary files.
+    let stopped = std::fs::File::open(folder.join("readers")).unwrap();
+    stopped.lock_shared().unwrap();
+    let len = more_than_is_free(&db, &folder);
+    support::assert_disk_refusal(insert_letters(&db, 97, len));
+    stopped.unlock().unwrap();
+    assert_ended_for_temporary_files(cursor.fetch(None).map(drop));
+    insert_letters(&db, 97, len).expect("the room of the ended sort is there");
     support::close(db);
 }
 
@@ -875,6 +1007,37 @@ fn a_write_refused_by_a_full_disk_says_so_when_old_events_were_deleted_for_it() 
         }
     }
     assert!(told, "old events were deleted for a write the disk refused");
+    support::close(db);
+}
+
+#[test]
+fn the_error_of_a_full_disk_names_the_limit_of_a_store_whose_folder_was_renamed() {
+    let folder = support::folder("renamed-full");
+    let moved = support::folder("renamed-full-moved");
+    let (door, full) = support::full_disk(&moved);
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(door);
+    let db = support::open_with(&folder, options).unwrap();
+    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    db.set_disk_limit(1 << 30).unwrap();
+    std::fs::rename(&folder, &moved).unwrap();
+    full.store(true, SeqCst);
+    let names_its_own = |when: &str| {
+        let refused = insert_letters(&db, 1, 4 << 20).unwrap_err();
+        // Only the door refuses growth here: the disk itself has room.
+        assert!(
+            matches!(
+                refused,
+                Error::DiskFull { limit_bytes: Some(limit), free_bytes: 1.., .. } if limit == 1 << 30
+            ),
+            "{when}, the numbers are those of the open store and its disk: {refused:?}"
+        );
+    };
+    names_its_own("with nothing at the old path");
+    let other = support::open(&folder);
+    other.set_disk_limit(64 << 20).unwrap();
+    names_its_own("with another store at the old path");
+    support::close(other);
     support::close(db);
 }
 
