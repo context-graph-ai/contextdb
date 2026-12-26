@@ -81,6 +81,12 @@ impl<F: Borrow<File>> Locked<F> {
         Ok(waited.map(|()| Locked(Some(file))))
     }
 
+    /// Lets the lock go and hands the file back, still open.
+    pub(super) fn unlocked(mut self) -> io::Result<F> {
+        let file = self.0.take().expect("held until released");
+        file.borrow().unlock().map(|()| file)
+    }
+
     pub(super) fn release(mut self) -> io::Result<()> {
         self.0.take().map_or(Ok(()), |file| file.borrow().unlock())
     }

@@ -240,8 +240,8 @@ pub(super) fn remove_stale_readers(readers: &File, own: bool, now: u64) -> io::R
     }
 }
 
-/// Empties the file of every reader of a commit before `before`: its next read is refused, and its pages stay until it lets go.
-/// An idle cursor needs no page kept, so its file goes.
+/// Empties the file of every reader of a commit before `before`: its next read is refused, and its
+/// pages stay until it lets go. An idle cursor needs no page kept, so its file goes.
 pub(super) fn cut_off(readers: &File, own: bool, before: u64) -> io::Result<()> {
     while each_reader_file(readers, own, |file, remove| {
         let (text, commit, deadline) = read_file(file)?;
