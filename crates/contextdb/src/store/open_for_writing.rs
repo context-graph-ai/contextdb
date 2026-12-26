@@ -71,33 +71,25 @@ impl Store {
         options: impl Into<WriteOpenOptions<'a>>,
     ) -> Result<(Store, Unnamed)> {
         let options = options.into();
+        let failed = |e| failure::failed(folder, "open", e);
+        if options.create != Create::IfMissing
+            && !folder.join("data").try_exists().map_err(failed)?
+        {
+            return Err(Error::StoreMissing {
+                path: folder.into(),
+            });
+        }
+        let dir = fs::create_dir_all(folder).and_then(|()| File::open(folder));
+        let dir = Folder(dir.map_err(failed)?, false);
         let cache = writer_page_cache_bytes(quota.ceiling().into());
-        writing(folder, quota, &options, cache)
+        open(folder, dir, quota, &options, cache)
     }
-}
-
-/// Opens `folder` for writing, making it when the open may create the store.
-fn writing(
-    folder: &Path,
-    quota: &Quota,
-    options: &WriteOpenOptions,
-    bytes: u64,
-) -> Result<(Store, Unnamed)> {
-    let failed = |e| failure::failed(folder, "open", e);
-    if options.create != Create::IfMissing && !folder.join("data").try_exists().map_err(failed)? {
-        return Err(Error::StoreMissing {
-            path: folder.into(),
-        });
-    }
-    let dir = fs::create_dir_all(folder).and_then(|()| File::open(folder));
-    let dir = dir.map(|dir| Folder(dir, false));
-    writing_in(folder, dir.map_err(failed)?, quota, options, bytes)
 }
 
 /// Takes writer ownership of the folder open as `dir`, named `folder`, within the caller's
 /// deadline, and prepares the data file. The cache follows the explicit limit, or the stored
 /// limit unless copying with zero cache.
-pub(super) fn writing_in(
+pub(super) fn open(
     folder: &Path,
     dir: Folder,
     quota: &Quota,

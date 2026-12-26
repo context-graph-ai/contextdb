@@ -12,7 +12,7 @@ use super::disk::{
     STORE_ID_LOW, check_key, checked_entry, entry_of,
 };
 use super::file_lock::Locked;
-use super::open_for_writing::{WriteOpenOptions, writing_in};
+use super::open_for_writing::{self, WriteOpenOptions};
 use super::unfinished_files::RemovedUnlessKept;
 use super::{
     ChangeSet, CountId, IndexId, Key, Read, Store, TableId, VectorId, View, counts, drop, failure,
@@ -303,7 +303,7 @@ impl Export {
     pub(super) fn writer(&self, quota: &Quota, options: &WriteOpenOptions) -> Result<Store> {
         let dir = self.made.0.try_clone().map(|made| Folder(made, true));
         let dir = dir.map_err(|e| failure::failed(&self.path, "export", e))?;
-        writing_in(&self.path, dir, quota, options, 0).and_then(Store::publish_new_file)
+        open_for_writing::open(&self.path, dir, quota, options, 0).and_then(Store::publish_new_file)
     }
 
     /// The bytes of the data file in the export's folder, wherever that has moved.
