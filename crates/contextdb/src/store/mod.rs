@@ -490,7 +490,12 @@ pub(crate) trait Read {
     ) -> Result<EntryIter<'_>>;
 
     /// The records of a kept count between two keys, in key order.
-    fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>>;
+    fn maintained_count_groups(
+        &self,
+        count: CountId,
+        from: Bound<&Key>,
+        to: Bound<&Key>,
+    ) -> Result<KeptIter<'_>>;
 
     /// The rows of the one group of a kept count whose key, a value for each of the count's
     /// columns, is `key`: one lookup; 0 for a group with no record.

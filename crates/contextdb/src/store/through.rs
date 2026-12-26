@@ -406,7 +406,12 @@ impl Read for ChangeSet {
         ))
     }
 
-    fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>> {
+    fn maintained_count_groups(
+        &self,
+        count: CountId,
+        from: Bound<&Key>,
+        to: Bound<&Key>,
+    ) -> Result<KeptIter<'_>> {
         maintained_count::with_staged(self, count, &keys::span(from, to))
     }
 

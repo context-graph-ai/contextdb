@@ -286,7 +286,7 @@ pub(super) const INDEX: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinit
 
 /// Every record of a kept count, in key order, or the refusal of the read.
 pub(super) fn kept(read: &dyn Read, count: CountId) -> Result<Vec<(Key, u64)>> {
-    read.kept(count, Bound::Unbounded, Bound::Unbounded)
+    read.maintained_count_groups(count, Bound::Unbounded, Bound::Unbounded)
         .and_then(|counts| counts.collect())
 }
 

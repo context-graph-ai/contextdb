@@ -545,7 +545,7 @@ impl EventsMet {
 
 /// Checks that the kept count `id` keeps the group `key` with `rows` rows.
 fn check_group_count(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
-    let mut found = view.kept(id, Included(key), Included(key))?;
+    let mut found = view.maintained_count_groups(id, Included(key), Included(key))?;
     if found.next().transpose()?.is_none_or(|(_, n)| n != rows) {
         return Err(view.damaged(Damage::KeptCountRows { count: id.0 }));
     }

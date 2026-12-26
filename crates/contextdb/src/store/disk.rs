@@ -491,7 +491,12 @@ impl Read for View {
         Ok(Box::new(joined.map(split)))
     }
 
-    fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>> {
+    fn maintained_count_groups(
+        &self,
+        count: CountId,
+        from: Bound<&Key>,
+        to: Bound<&Key>,
+    ) -> Result<KeptIter<'_>> {
         let kept = self.tables.kept(count.0, &keys::span(from, to))?;
         Ok(Box::new(kept))
     }
