@@ -231,36 +231,8 @@ impl OpenStore {
                 .reset_peak(self.quota.used().saturating_sub(staged.quota.used()));
         }
         match plan.effect() {
-            Effect::Declares => {
-                // Standalone statements and definitions notified the host before taking the
-                // commit lock. A transaction or callback first has to admit this statement above.
-                if staged.source == CommitSource::User || self.triggers.firing_here() {
-                    self.call_plug_in(|plugin| plugin.on_ddl(text))?;
-                }
-                let mut plan = plan.clone();
-                schema::fill_in_table_of_drop_index(&mut plan, &staged.catalog)?;
-                let declared = Self::stage_declaration(
-                    &plan,
-                    &staged.catalog,
-                    &mut staged.changes,
-                    (&staged.quota, now, work),
-                )?;
-                let kept = Declaration {
-                    plan,
-                    text: text.into(),
-                    _parsing: parsing,
-                    now,
-                    effect: declared.effect,
-                    detached: None,
-                };
-                match staged.keep_declaration(declared.catalog, declared.dropped, kept)? {
-                    None => Ok(QueryResult::affected(0)),
-                    Some((rows, held)) => {
-                        let columns = vec!["dropped_indexes".to_owned()];
-                        Ok(QueryResult::answer(columns, rows, held))
-                    }
-                }
-            }
+            // A CREATE, ALTER or DROP: staged and filled, in declarations.rs.
+            Effect::Declares => self.run_declaration(plan, (text, parsing), staged, now, work),
             Effect::WritesRows => {
                 let (catalog, changes) = (&staged.catalog, &mut staged.changes);
                 let partitions = &mut staged.partitions;

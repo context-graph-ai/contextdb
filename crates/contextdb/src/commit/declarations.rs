@@ -1,4 +1,6 @@
-//! The life of a CREATE, ALTER or DROP.
+//! The life of a CREATE, ALTER or DROP: tried out, then staged and filled, then checked with all
+//! the declarations of its transaction. When another commit got in before that, all of them run
+//! again over the tables as it left them.
 
 use super::*;
 use crate::query::Gateway;
@@ -15,8 +17,8 @@ pub(super) struct DeclarationResult {
 }
 
 impl OpenStore {
-    /// Rehearse the catalog change before the write takes the commit lock and deletes old events.
-    /// Only execution fills indexes and kept counts from the existing rows.
+    /// Tries the declaration out before the commit lock is taken, so that a wrong one holds nobody
+    /// up. Nothing of it is kept.
     pub(super) fn rehearse_declaration(
         &self,
         plan: &Plan,
@@ -51,8 +53,45 @@ impl OpenStore {
         schema::check_declared(&resolved, &declared.catalog)
     }
 
-    /// Judge a write's declarations together against the catalog they make, but check what
-    /// waits for each sink against the latest committed view, even if the schema didn't change.
+    /// Stages the declaration and fills what it needs from the rows that are there, such as a new
+    /// index.
+    pub(super) fn run_declaration(
+        &self,
+        plan: &Plan,
+        (text, parsing): (&str, Lease),
+        staged: &mut Staged,
+        now: i64,
+        work: &query::Work<'_>,
+    ) -> Result<QueryResult> {
+        // A declaration in its own transaction, and a definition given at open, were put to the
+        // plug-in before the commit lock was taken.
+        if staged.source == CommitSource::User || self.triggers.firing_here() {
+            self.ask_plug_in_about_declaration(text)?;
+        }
+        let mut plan = plan.clone();
+        schema::fill_in_table_of_drop_index(&mut plan, &staged.catalog)?;
+        let (catalog, changes) = (&staged.catalog, &mut staged.changes);
+        let declared =
+            Self::stage_declaration(&plan, catalog, changes, (&staged.quota, now, work))?;
+        let kept = Declaration {
+            plan,
+            text: text.into(),
+            _parsing: parsing,
+            now,
+            effect: declared.effect,
+            detached: None,
+        };
+        match staged.keep_declaration(declared.catalog, declared.dropped, kept)? {
+            None => Ok(QueryResult::affected(0)),
+            Some((rows, held)) => {
+                let columns = vec!["dropped_indexes".to_owned()];
+                Ok(QueryResult::answer(columns, rows, held))
+            }
+        }
+    }
+
+    /// At the commit: do all the declarations of this transaction fit together? What waits for a
+    /// sink is looked at even if the declarations changed nothing.
     pub(super) fn check_declarations(
         &self,
         declared: &[Declaration],
@@ -69,49 +108,18 @@ impl OpenStore {
         Ok(())
     }
 
-    /// Refuses a sink switched between a callback and a SQL function while deliveries wait for
-    /// it: waiting work keeps the kind it was routed to.
-    pub(super) fn check_sink_kind_may_change(
-        &self,
-        view: &View,
-        stored: &Catalog,
-        plan: &Plan,
-        catalog: Option<&Catalog>,
-    ) -> Result<()> {
-        if let Some(sink) = sink_with_changed_kind(stored, plan, catalog)
-            && view
-                .sink_position(&sink.name, &mut self.quota.lease(0, "sink position")?)?
-                .is_some_and(|position| position.waiting > 0)
-        {
-            return Err(Error::SinkKindInUse {
-                sink: excerpt(&sink.name),
-            });
+    /// Starts each `RETAIN` this write declared, in a catalog of its own.
+    pub(super) fn stage_retain_start(&self, staged: &mut Staged) -> Result<()> {
+        let (changes, quota) = (&mut staged.changes, &staged.quota);
+        let catalog = &mut staged.catalog;
+        if Arc::get_mut(catalog).is_none() {
+            *catalog = Arc::new(catalog.next(quota)?);
         }
-        Ok(())
+        let own = Arc::get_mut(catalog).expect("the transaction's own catalog");
+        let plans = staged.declared.iter().map(|declaration| &declaration.plan);
+        own.stamp_retention(plans, changes, self.now_seconds(), quota)
     }
-}
 
-/// The new sink when this write changes its delivery kind. Use the final declaration of
-/// the whole write, or the replacement itself when admitting a single statement.
-pub(super) fn sink_with_changed_kind<'a>(
-    stored: &Catalog,
-    plan: &'a Plan,
-    catalog: Option<&'a Catalog>,
-) -> Option<&'a SinkDecl> {
-    let Plan::DeclareNamed(Sink(sink), action) = plan else {
-        return None;
-    };
-    let (_, before) = stored.sink(&sink.name)?;
-    let after = match catalog {
-        Some(catalog) => catalog.sink(&sink.name)?.1,
-        None if *action == sql::ast::IfDeclared::Replace => sink,
-        None => return None,
-    };
-    let function = |sink: &SinkDecl| sink.sink_type.function().is_some();
-    (function(before) != function(after)).then_some(after)
-}
-
-impl OpenStore {
     /// Calls that are out for a schedule or a sink that was dropped or declared anew count no
     /// more, and a sink that is gone, or runs SQL from now on, lets its code go. `before` is the
     /// catalog the commit replaced.
@@ -166,18 +174,6 @@ impl OpenStore {
         }
     }
 
-    /// Starts each `RETAIN` this write declared, in a catalog of its own.
-    pub(super) fn stage_retain_start(&self, staged: &mut Staged) -> Result<()> {
-        let (changes, quota) = (&mut staged.changes, &staged.quota);
-        let catalog = &mut staged.catalog;
-        if Arc::get_mut(catalog).is_none() {
-            *catalog = Arc::new(catalog.next(quota)?);
-        }
-        let own = Arc::get_mut(catalog).expect("the transaction's own catalog");
-        let plans = staged.declared.iter().map(|declaration| &declaration.plan);
-        own.stamp_retention(plans, changes, self.now_seconds(), quota)
-    }
-
     /// Runs declarations again, in order, over `catalog`, staging what they stage in `changes`,
     /// and answers the catalog they make. Each declaration's effect on the catalog is written
     /// where one is named. A refusal of any one refuses them all.
@@ -197,6 +193,27 @@ impl OpenStore {
             catalog = Arc::new(declared.catalog);
         }
         Ok(catalog)
+    }
+
+    /// Refuses a sink switched between a callback and a SQL function while deliveries wait for
+    /// it: waiting work keeps the kind it was routed to.
+    pub(super) fn check_sink_kind_may_change(
+        &self,
+        view: &View,
+        stored: &Catalog,
+        plan: &Plan,
+        catalog: Option<&Catalog>,
+    ) -> Result<()> {
+        if let Some(sink) = sink_with_changed_kind(stored, plan, catalog)
+            && view
+                .sink_position(&sink.name, &mut self.quota.lease(0, "sink position")?)?
+                .is_some_and(|position| position.waiting > 0)
+        {
+            return Err(Error::SinkKindInUse {
+                sink: excerpt(&sink.name),
+            });
+        }
+        Ok(())
     }
 
     /// Stages one declaration, with the entries of each index and the records of each kept
@@ -327,4 +344,24 @@ impl OpenStore {
         next.named_values()
             .try_for_each(|(decl, _)| check(decl, Some(table)))
     }
+}
+
+/// The new sink when this write changes its delivery kind. Use the final declaration of
+/// the whole write, or the replacement itself when admitting a single statement.
+pub(super) fn sink_with_changed_kind<'a>(
+    stored: &Catalog,
+    plan: &'a Plan,
+    catalog: Option<&'a Catalog>,
+) -> Option<&'a SinkDecl> {
+    let Plan::DeclareNamed(Sink(sink), action) = plan else {
+        return None;
+    };
+    let (_, before) = stored.sink(&sink.name)?;
+    let after = match catalog {
+        Some(catalog) => catalog.sink(&sink.name)?.1,
+        None if *action == sql::ast::IfDeclared::Replace => sink,
+        None => return None,
+    };
+    let function = |sink: &SinkDecl| sink.sink_type.function().is_some();
+    (function(before) != function(after)).then_some(after)
 }
