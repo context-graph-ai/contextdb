@@ -14,7 +14,7 @@
 //! every slot whose estimate, widened by it, can still reach the answer.
 
 use super::calculation::block::BlockReader;
-use super::slot::{SLOT_HEADER, length, scale};
+use super::calculation::quantized_vector::{SLOT_HEADER, length, scale};
 
 /// Bytes of a binary code after its bits.
 pub(super) const BINARY_TAIL: usize = 2;

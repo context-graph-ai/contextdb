@@ -7,10 +7,10 @@ use std::collections::btree_map::Entry;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::build::{self, Build};
+use super::calculation::quantized_vector::{slot_len, write_slot};
 use super::directory::{self, Partition};
 use super::pack;
 use super::seal;
-use super::slot::{slot_len, write_slot};
 use super::tally::{position, tuples};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
@@ -769,7 +769,7 @@ fn repair(
         let writer = pack::with_block(&*changes, record, dim, &mut |reader| {
             room.grow(3 * BLOCK_BYTES as u64)?;
             let (mut writer, _) = BlockWriter::new(dim, None, &[]);
-            let blank = vec![0; super::slot::slot_len(dim)];
+            let blank = vec![0; super::calculation::quantized_vector::slot_len(dim)];
             let (empty, mut hit) = (Key::from_bytes(&[]), false);
             for at in 0..reader.len() {
                 let key = reader.key(at);

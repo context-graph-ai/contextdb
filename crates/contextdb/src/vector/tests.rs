@@ -21,7 +21,7 @@ use super::ivf::{
     nearest as nearest_groups, put_centroids, put_mean,
 };
 
-use super::slot::{Reduced, Screen, distance, slot_len, write_slot};
+use super::calculation::quantized_vector::{Reduced, Screen, distance, slot_len, write_slot};
 use super::train::{Mean, Round, first_centroids, groups_for, nearest, product, sampled};
 use super::unindexed::track_unindexed;
 use crate::memory::{Lease, Quota};

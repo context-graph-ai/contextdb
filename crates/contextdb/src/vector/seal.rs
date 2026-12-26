@@ -3,10 +3,10 @@
 use super::binary::{code_len, codes_of};
 use super::build::Work;
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
+use super::calculation::quantized_vector::slot_len;
 use super::directory::{self, Partition};
 use super::ivf;
 use super::pack;
-use super::slot::slot_len;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -74,7 +74,7 @@ pub(crate) fn seal(
 
 /// Bytes one pending vector will occupy in a block, beside its four-byte count.
 pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
-    (super::slot::slot_len(dimension) + 4 + key.as_bytes().len()) as u64
+    (super::calculation::quantized_vector::slot_len(dimension) + 4 + key.as_bytes().len()) as u64
 }
 
 /// Stages the sealing of at most `most` of the waiting vectors of `column`'s `partition`, which
@@ -99,7 +99,7 @@ pub(super) fn seal_partition(
             if (id, part) != (vector, number) {
                 return Ok(false);
             }
-            if !super::slot::valid_slot(slot, dimension) {
+            if !super::calculation::quantized_vector::valid_slot(slot, dimension) {
                 return Err(changes.damaged(Damage::PendingVector));
             }
             held.room(&mut keys, most)?;

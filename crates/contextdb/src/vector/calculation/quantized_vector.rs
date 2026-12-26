@@ -9,7 +9,7 @@
 //! error zero.
 
 /// Bytes of a slot before its codes.
-pub(super) const SLOT_HEADER: usize = 8;
+pub(in crate::vector) const SLOT_HEADER: usize = 8;
 
 /// What a figure worked out in 64 bits is multiplied by so that it is not below the truth: the
 /// roundings of that arithmetic come to less than a thousand millionth of the figure for any
@@ -17,7 +17,7 @@ pub(super) const SLOT_HEADER: usize = 8;
 const UP: f64 = 1.0 + 1e-9;
 
 /// The scale of a slot.
-pub(super) fn scale(slot: &[u8]) -> f32 {
+pub(in crate::vector) fn scale(slot: &[u8]) -> f32 {
     f32::from_le_bytes(slot[..4].try_into().unwrap())
 }
 
@@ -25,7 +25,7 @@ fn error(slot: &[u8]) -> f32 {
     f32::from_le_bytes(slot[4..8].try_into().unwrap())
 }
 
-pub(super) fn valid_slot(slot: &[u8], dimension: usize) -> bool {
+pub(in crate::vector) fn valid_slot(slot: &[u8], dimension: usize) -> bool {
     if slot.len() != slot_len(dimension) {
         return false;
     }
@@ -36,7 +36,7 @@ pub(super) fn valid_slot(slot: &[u8], dimension: usize) -> bool {
 }
 
 /// Bytes the slot of a vector of this dimension takes.
-pub(super) fn slot_len(dimension: usize) -> usize {
+pub(in crate::vector) fn slot_len(dimension: usize) -> usize {
     SLOT_HEADER + dimension
 }
 
@@ -65,7 +65,7 @@ pub(crate) fn distance<X: std::borrow::Borrow<f32>, Y: std::borrow::Borrow<f32>>
 }
 
 /// The length of a vector, in 64 bits: the square of the largest `f32` does not fit in 32.
-pub(super) fn length(vector: &[f32]) -> f64 {
+pub(in crate::vector) fn length(vector: &[f32]) -> f64 {
     let squares = vector.iter().map(|x| f64::from(*x) * f64::from(*x));
     squares.sum::<f64>().sqrt()
 }
@@ -75,7 +75,7 @@ pub(super) fn length(vector: &[f32]) -> f64 {
 ///
 /// The codes are worked out with the scale as it is stored, and so is the error, which is
 /// then rounded up twice: by [`UP`] for the arithmetic, and to the next `f32`.
-pub(super) fn write_slot(vector: &[f32], out: &mut [u8]) {
+pub(in crate::vector) fn write_slot(vector: &[f32], out: &mut [u8]) {
     let length = length(vector);
     if length == 0.0 {
         out.fill(0);
@@ -100,7 +100,11 @@ pub(super) fn write_slot(vector: &[f32], out: &mut [u8]) {
 /// The numbers `number` gives for `kept` multiplied by the numbers of `unit` and added up, in
 /// 32 bits. Sixteen sums run side by side, so the compiler turns the loop into the widest
 /// instructions of the machine the library is built for.
-pub(super) fn summed<T: Copy>(kept: &[T], unit: &[f32], number: impl Fn(T) -> f32) -> f32 {
+pub(in crate::vector) fn summed<T: Copy>(
+    kept: &[T],
+    unit: &[f32],
+    number: impl Fn(T) -> f32,
+) -> f32 {
     let mut lanes = [0.0_f32; 16];
     let (kept_runs, kept_rest) = kept.as_chunks::<16>();
     let (unit_runs, unit_rest) = unit.as_chunks::<16>();
@@ -116,12 +120,12 @@ pub(super) fn summed<T: Copy>(kept: &[T], unit: &[f32], number: impl Fn(T) -> f3
 }
 
 /// The codes of a slot multiplied by the numbers of `unit` and added up, by [`summed`].
-pub(super) fn product(codes: &[u8], unit: &[f32]) -> f32 {
+pub(in crate::vector) fn product(codes: &[u8], unit: &[f32]) -> f32 {
     summed(codes, unit, |code| f32::from(code.cast_signed()))
 }
 
 /// What a search works out once from its vector and then uses for every slot it screens.
-pub(super) struct Screen {
+pub(in crate::vector) struct Screen {
     /// The vector of the search brought to length one, in 32 bits.
     unit: Vec<f32>,
     /// The length of `unit`, rounded up.
@@ -136,7 +140,7 @@ pub(super) struct Screen {
 
 impl Screen {
     /// `query` is of the column's dimension and every number of it is finite.
-    pub(super) fn new(query: &[f32]) -> Screen {
+    pub(in crate::vector) fn new(query: &[f32]) -> Screen {
         let n = query.len();
         let length = length(query);
         let mut unit = Vec::with_capacity(n);
@@ -168,7 +172,7 @@ impl Screen {
     }
 
     /// The vector of the search at length one.
-    pub(super) fn unit(&self) -> &[f32] {
+    pub(in crate::vector) fn unit(&self) -> &[f32] {
         &self.unit
     }
 
@@ -211,7 +215,7 @@ impl Screen {
     /// are zeros, so the middle of the range is 0, and `drift` is above zero.
     ///
     /// The middle, `scale` times the product of the codes with `unit` in 32 bits, comes third.
-    pub(super) fn range(&self, slot: &[u8]) -> (f32, f32, f32) {
+    pub(in crate::vector) fn range(&self, slot: &[u8]) -> (f32, f32, f32) {
         let scale = scale(slot);
         let error = error(slot);
         let middle = f64::from(scale * product(&slot[SLOT_HEADER..], &self.unit));

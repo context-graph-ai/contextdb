@@ -25,6 +25,7 @@
 /// Numbers and bytes in, numbers and bytes out: nothing here reads or writes the store.
 mod calculation {
     pub(super) mod block;
+    pub(super) mod quantized_vector;
 }
 mod binary;
 mod build;
@@ -34,7 +35,6 @@ mod ivf;
 mod pack;
 mod seal;
 mod search;
-mod slot;
 mod tally;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -44,10 +44,10 @@ mod unindexed;
 pub(crate) use build::{
     Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
 };
+pub(crate) use calculation::quantized_vector::{Reduced, distance};
 pub(crate) use directory::partition;
 pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
 pub(crate) use seal::{seal, waiting_partition};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
-pub(crate) use slot::{Reduced, distance};
 pub(crate) use tally::Tally;
 pub(crate) use unindexed::{Committed, Totals, erase, fill_default, left_behind, track_unindexed};

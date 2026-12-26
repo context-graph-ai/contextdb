@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::slot::{self, SLOT_HEADER};
+use super::calculation::quantized_vector::{self, SLOT_HEADER};
 use crate::memory::Lease;
 use crate::types::Result;
 
@@ -56,7 +56,7 @@ pub(super) fn first_centroids(sampled: u64, groups: u32) -> Vec<u64> {
 
 /// The product of a centroid with the vector a slot keeps.
 pub(super) fn product(centroid: &[f32], slot: &[u8]) -> f32 {
-    slot::scale(slot) * slot::product(&slot[SLOT_HEADER..], centroid)
+    quantized_vector::scale(slot) * quantized_vector::product(&slot[SLOT_HEADER..], centroid)
 }
 
 /// The centroid nearest the vector a slot keeps, by [`product`], and that product: the greatest,
@@ -92,7 +92,7 @@ pub(super) fn add(sum: &mut [f64], slot: &[u8]) {
 
 /// Adds `by` times the vector a slot keeps to `sum`: -1 takes it away.
 pub(super) fn scaled(sum: &mut [f64], slot: &[u8], by: f64) {
-    let scale = by * f64::from(slot::scale(slot));
+    let scale = by * f64::from(quantized_vector::scale(slot));
     for (sum, code) in sum.iter_mut().zip(&slot[SLOT_HEADER..]) {
         *sum += scale * f64::from(code.cast_signed());
     }

@@ -7,11 +7,11 @@ use super::build::{
     Build, Ground, MEASURED, Phase, STEP_COMPARISONS, STEP_SLOTS, Step, left_at, moved,
 };
 use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter};
+use super::calculation::quantized_vector::slot_len;
 use super::directory::{Grouped, Partition, kept};
 use super::ivf::{Ivf, Place, centroids, centroids_per_record, mean, nearest};
 use super::seal::put_block;
 use super::search::{gap_needed, kept_by_width};
-use super::slot::slot_len;
 use super::train;
 use crate::memory::Lease;
 use crate::store::{Key, Read, VectorId, VectorRecord};

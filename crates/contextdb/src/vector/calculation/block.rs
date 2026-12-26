@@ -6,8 +6,8 @@
 //! another. Every number is low byte first. The slots come first and are of one length, so a
 //! search strides over them without reading a key.
 
+use super::quantized_vector::{slot_len, valid_slot};
 use crate::store::Key;
-use crate::vector::slot::{slot_len, valid_slot};
 
 /// The most bytes a block is written with: 64 less than 256 KiB. The storage library keeps a
 /// record in a run of pages whose length is a power of two, so a block of this size fills its
@@ -19,7 +19,7 @@ const NUMBER: usize = 4;
 
 /// Each slot needs a header, at least one code byte, and a key end.
 pub(in crate::vector) const MIN_SLOT_BYTES: u64 =
-    (crate::vector::slot::SLOT_HEADER + 1 + NUMBER) as u64;
+    (super::quantized_vector::SLOT_HEADER + 1 + NUMBER) as u64;
 pub(in crate::vector) const MAX_SLOTS: u64 = (BLOCK_BYTES - NUMBER) as u64 / MIN_SLOT_BYTES;
 
 /// The block after `last`. Its number must leave room for the partition's block count.
@@ -80,7 +80,7 @@ impl BlockWriter {
     #[cfg(test)]
     pub(in crate::vector) fn push(&mut self, key: &Key, vector: &[f32]) {
         let mut slot = vec![0; slot_len(vector.len())];
-        crate::vector::slot::write_slot(vector, &mut slot);
+        super::quantized_vector::write_slot(vector, &mut slot);
         self.push_slot(key, &slot);
     }
 

@@ -11,10 +11,10 @@ use std::ops::Range;
 use super::binary::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::build::usable;
 use super::calculation::block::{BLOCK_BYTES, BlockReader};
+use super::calculation::quantized_vector::{Screen, slot_len, summed};
 use super::directory::{self, Grouped, Partition};
 use super::ivf::{self, Ivf, LEVELS, Place, level};
 use super::pack;
-use super::slot::{Screen, slot_len, summed};
 use super::train;
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
@@ -922,7 +922,7 @@ impl Found<'_> {
         let from = VectorRecord::Pending(run.0, run.1, &first);
         asked.read.vectors(from, &mut |record, slot| match record {
             VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
-                if !super::slot::valid_slot(slot, asked.dimension) {
+                if !super::calculation::quantized_vector::valid_slot(slot, asked.dimension) {
                     return Err(asked.read.damaged(Damage::PendingSlot));
                 }
                 self.look(asked, slot, key).map(|()| true)
