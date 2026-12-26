@@ -20,6 +20,7 @@ mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
+mod write_parts;
 mod conflicts;
 mod staged;
 mod state;
