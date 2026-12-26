@@ -220,7 +220,7 @@ impl OpenStore {
     ) -> std::result::Result<(Staged, Option<View>), Refusal> {
         let part = |staged: &mut Staged| {
             let (changes, passes) = (&mut staged.changes, &mut staged.passes);
-            self.part(changes, &staged.catalog, &staged.quota, passes)
+            self.end_part(changes, &staged.catalog, &staged.quota, passes)
         };
         let rebased = self.move_onto_last_committed_state(&mut staged);
         let overtaken = match rebased.and_then(|overtaken| part(&mut staged).map(|()| overtaken)) {

@@ -7,7 +7,7 @@ impl OpenStore {
     /// Ends a part of a long write that is written through in parts. The derived passes run over
     /// the rows the part staged, and then the rows are written, each leaving its note. A write
     /// with no row staged ends no part.
-    pub(crate) fn part(
+    pub(crate) fn end_part(
         &self,
         changes: &mut ChangeSet,
         catalog: &Catalog,

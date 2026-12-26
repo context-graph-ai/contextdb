@@ -173,7 +173,7 @@ impl OpenStore {
                 let kept = query::Kept::new(staged.quota.peak_lease("expression evaluation")?);
                 let passes = std::cell::RefCell::new(&mut staged.passes);
                 let part = |changes: &mut ChangeSet| {
-                    self.part(changes, catalog, &staged.quota, &mut passes.borrow_mut())
+                    self.end_part(changes, catalog, &staged.quota, &mut passes.borrow_mut())
                 };
                 // A callback's statement is staged in memory, over the rows its commit wrote.
                 let part: stage::Part = &part;

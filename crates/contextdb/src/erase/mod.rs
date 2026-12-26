@@ -30,7 +30,7 @@ pub(crate) fn stage(
     let passes = RefCell::new(staged.passes);
     let part = |changes: &mut ChangeSet| {
         let passes = &mut passes.borrow_mut();
-        open.part(changes, staged.catalog, staged.quota, passes)
+        open.end_part(changes, staged.catalog, staged.quota, passes)
     };
     let given = Given {
         part: Some(&part),
@@ -193,11 +193,11 @@ pub(crate) fn stage(
 }
 
 /// Takes the keys of `table` with no row in the first view whose copy is selected: by `filter`
-/// when the statement names the table, or by meeting the values a parent taken left for it.
-/// Each key is tested by its newest kept version. A key with no version left is tested by each
-/// saved event of its row, one at a time. A visible saved copy is selected if it matches or
-/// omits a column the condition needs. Selected copies must be writable. Only the columns
-/// that visibility, the condition and the references read are loaded. Returns how many keys it took.
+/// when the statement names the table, or by meeting the values a parent taken left for it. Each
+/// key is tested by its newest kept version. A key with no version left is tested by each saved
+/// event of its row, one at a time. A visible saved copy is selected if it matches or omits a
+/// column the condition needs. Selected copies must be writable. Only the columns that
+/// visibility, the condition and the references read are loaded. Returns how many keys it took.
 fn rowless(
     open: &OpenStore,
     changes: &mut ChangeSet,
