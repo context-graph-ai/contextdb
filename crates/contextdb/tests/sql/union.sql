@@ -161,3 +161,9 @@ error: ColumnNotFound
 SELECT id FROM a WHERE id IN (SELECT 1 UNION SELECT a.nope FROM a);
 ----
 error: ColumnNotFound
+
+# x is a table of the statement around the subquery. That another SELECT of the UNION names one of
+# its own x too gives the first no x to read, so the refusal is that of a correlated subquery.
+SELECT (SELECT x.id FROM b UNION ALL SELECT x.id FROM a x) FROM a x;
+----
+error: CorrelatedSubqueryNotSupported
