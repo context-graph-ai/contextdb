@@ -213,7 +213,7 @@ impl Output {
         };
     }
     /// What refuses the command line itself, which ends the program with status 2.
-    pub fn usage(self, refusal: &Refusal) -> ExitCode {
+    pub fn refuse_command_line(self, refusal: &Refusal) -> ExitCode {
         self.error(refusal, None);
         ExitCode::from(2)
     }

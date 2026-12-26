@@ -160,7 +160,7 @@ fn main() -> ExitCode {
                 result_bytes: u64::MAX,
             };
             if error.kind() != ErrorKind::DisplayHelp {
-                return output.usage(&refusal_from_clap(&error));
+                return output.refuse_command_line(&refusal_from_clap(&error));
             }
             let printed = output.help(&program_help(&command_in_usage(&error.to_string())));
             return ExitCode::from(u8::from(printed.is_err()));
@@ -181,11 +181,11 @@ fn main() -> ExitCode {
     };
     let path = args.store.as_ref();
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
-        return output.usage(&Refusal::NoStoreNamed);
+        return output.refuse_command_line(&Refusal::NoStoreNamed);
     }
     let definitions = match read_definition_files(&args.definition) {
         Ok(definitions) => definitions,
-        Err(refusal) => return output.usage(&refusal),
+        Err(refusal) => return output.refuse_command_line(&refusal),
     };
     let result = match &args.command {
         Some(command) => commands::run(command, &args, output).map(|ok| u8::from(!ok)),
