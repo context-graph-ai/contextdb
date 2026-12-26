@@ -38,7 +38,7 @@ impl OpenStore {
                 .iter_mut()
                 .map(|d| (&d.plan, d.now, Some(&mut d.effect)));
             *catalog = Self::declare_again(again, tables, changes, quota)?;
-            stage::check_provenance(changes, &before, quota)?;
+            stage::check_rows_unchanged_since(changes, &before, quota)?;
             overtaken = Some(before);
         }
         Ok(overtaken)

@@ -239,7 +239,11 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 /// Rejects overtaken inputs before callbacks load their large cells.
-pub(crate) fn check_provenance(changes: &ChangeSet, before: &View, quota: &Quota) -> Result<()> {
+pub(crate) fn check_rows_unchanged_since(
+    changes: &ChangeSet,
+    before: &View,
+    quota: &Quota,
+) -> Result<()> {
     let base = changes.base();
     let mut overtaken = 0;
     for (id, key, row, new_key) in changes.rows_changed() {
