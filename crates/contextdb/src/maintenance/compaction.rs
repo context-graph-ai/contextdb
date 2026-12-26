@@ -76,7 +76,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let left = (disk.limit.bytes()).map(|limit| limit.saturating_sub(disk.used_bytes));
     let forced = asked || left.is_some_and(|left| left < 4096);
     // With no disk limit a refused step met only the tidy-up's own rule that it never lengthens
-    // the file, which is no disk refusal and owes no smaller move.
+    // the file, which is no disk refusal and asks for no smaller move.
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
     let refused = |readers: bool| match readers {
         true => JobState::Waits(vec![WaitsFor::Readers]),

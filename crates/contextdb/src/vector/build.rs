@@ -855,7 +855,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
 /// Stages the removal of a build whose record does not decode: the record and every record
 /// numbered for the build, found by scanning; the partition then builds none, and the notes
 /// of slots in the build's blocks are let go of as the next build packs their rows. A build
-/// that has switched in its IVF owes its sweep: it is answered with the sweep begun again,
+/// that has switched in its IVF still has its sweep to do: it is answered with the sweep begun again,
 /// from the IVF's first block, and the rest of its records are the IVF's.
 fn discard(
     changes: &mut ChangeSet,

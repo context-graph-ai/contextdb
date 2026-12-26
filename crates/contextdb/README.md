@@ -772,12 +772,12 @@ The function runs under the database writer lock, so keep it small and index the
 uses to find rows because a slow update stalls concurrent writers.
 Its writes and the sink's position commit together: a delivery is done exactly when its effects
 are saved, and a crash before that runs it again. That holds while the event is kept:
-retention deletes an event a sink with no `MAX_WAITING_BYTES` is still owed and counts the
-delivery as missed, so declare `MAX_WAITING_BYTES` on a sink whose owed events must outlast
+retention deletes an event still waiting for a sink with no `MAX_WAITING_BYTES` and counts the
+delivery as missed, so declare `MAX_WAITING_BYTES` on a sink whose waiting events must outlast
 retention. When the function is refused (a broken rule,
 a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
 stands and the function's writes roll back. `SHOW SINKS` reports `function failed` without the
-SQL or the row. A failed delivery still owed holds up later events for that sink until a retry
+SQL or the row. A failed delivery still waiting holds up later events for that sink until a retry
 succeeds or the delivery ends.
 <!-- enforced by: excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refused, a_function_sink_decodes_only_the_values_it_reads, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, sink_limits_account_for_overflow_and_keep_owed_events_past_retention -->
 
@@ -786,14 +786,14 @@ keep their order. `sink_metrics(name)` counts these refusals in `memory_refusals
 A long backlog can be delivered one event at a time under a small memory limit.
 <!-- enforced by: an_unloadable_head_holds_later_deliveries_in_order, delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit -->
 
-`ALTER SINK name SKIP EVENT 'commit.index'` ends the deliveries still owed at that event,
+`ALTER SINK name SKIP EVENT 'commit.index'` ends the deliveries still waiting at that event,
 or only the named route with `ROUTE route`, and counts them as missed. It returns
 `SinkNotDeclared` for an unknown sink and `SinkNotAtEvent` if the event or route is
 not due there. It requires an administrator, runs alone and saves no event.
 
 `SUSPEND_AFTER_FAILURES n` suspends the sink at its event after `n` consecutive failures.
 Only a failure of its code counts. A full disk, an engine error or a lack of memory leaves
-the delivery owed. `ALTER SINK name RESUME` clears the failure count and lets it try again.
+the delivery waiting. `ALTER SINK name RESUME` clears the failure count and lets it try again.
 Only an administrator can run `RESUME`, as a statement of its own.
 Without a suspension limit the sink keeps retrying. A new connection, a changed declaration,
 a new function, a seek or an operator skip can start it again before the next poll.
@@ -845,8 +845,8 @@ name. A purge route takes no `WHERE`.
 
 `EVENT_RETENTION_SIZE` defaults to 64 MiB and `EVENT_RETENTION_AGE` to 7 days. The log removes
 old events when either limit is exceeded, oldest first, and `UNLIMITED` disables the named
-limit. A sink with `MAX_WAITING_BYTES` holds the events it still owes past retention while
-other old events can be deleted. At the disk limit only events owed to a `'refuse-writes'`
+limit. A sink with `MAX_WAITING_BYTES` holds the events still waiting for it past retention while
+other old events can be deleted. At the disk limit only events waiting for a `'refuse-writes'`
 sink are held back. A sink with no declared byte limit holds nothing back. Age is read from
 the open's clock, the host's unless `DatabaseOpenOptions::clock` gives another, so a forward
 jump of that clock ages every saved event at once; an edge device without a trusted clock can
@@ -854,7 +854,7 @@ jump of that clock ages every saved event at once; an edge device without a trus
 <!-- enforced by: sink_limits_account_for_overflow_and_keep_owed_events_past_retention, age_retention_removes_old_unpinned_events_but_keeps_owed_ones, writes_skip_pinned_events_between_expirations_and_unrelated_deliveries, every_script_gives_its_expected_output -->
 
 A write that feeds a sink with `MAX_WAITING_BYTES` enforces that sink's limit even when the log
-has room. The default `'drop-oldest'` policy discards the sink's oldest owed deliveries until
+has room. The default `'drop-oldest'` policy discards the sink's oldest waiting deliveries until
 they fit, recording the gap while keeping the events for other sinks. `'refuse-writes'` requires
 a byte limit and refuses a write that would exceed it with `SinkBacklogFull`; purge events
 can still be saved. `CREATE OR REPLACE SINK` keeps the sink's place and refuses a switch
@@ -869,11 +869,11 @@ oldest event kept is refused with `HistoryTrimmed`, one past the newest with
 `EventNotSaved`, and any place in an empty log with `LogEmpty`.
 `SHOW SINKS` prints, for each declared sink, `name`, `type` (`callback` or `function`),
 `connected` (false for a function sink, NULL without live connection data),
-`next_event`, `waiting` (the deliveries it is still
-owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero with none),
+`next_event`, `waiting` (the deliveries still waiting
+for it), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero with none),
 `last_failure` (`transient`, `uncertain`, `function failed` or `code panicked`) and
 `missed_before`, where a recorded backlog gap ends. `blocked_on_event` is the oldest
-failed event still owed or NULL. `waiting_bytes` counts the bytes still owed.
+failed event still waiting or NULL. `waiting_bytes` counts the bytes still waiting.
 `max_waiting_bytes` and `overflow_policy` give the declared limit and policy.
 `missed_deliveries` counts deliveries lost to retention, a sink's byte limit,
 an operator skip or the loss of a row the function needed.
@@ -2228,7 +2228,7 @@ store's data by sync or snapshots, never by mounting one folder.
 <!-- enforced by: rows_that_pass_through_a_statement_are_not_held_by_it, a_cursor_page_reads_its_own_rows, a_killed_reader_leaves_one_file_that_the_next_open_clears -->
 
 `space` is written only by the writer, replaced whole, and read by any process: it holds the
-next move the tidy-up owes after a refused step, and the vector partitions whose seal or build
+next move the tidy-up still has to make after a refused step, and the vector partitions whose seal or build
 step was refused for disk room, which `SHOW VECTOR_PARTITIONS` reports as `stalled` with the
 reason `disk_limit`, or `disk_full` when the disk itself had no room. Each entry is believed
 only while the committed state it was decided at holds, so a missing or stale file says nothing.
@@ -2277,8 +2277,8 @@ pages were then damaged on disk: the open drops it and says so (see below). A ki
 reader killed inside a statement leaves its file in `readers/`; the next open for writing clears
 both, and nobody cleans anything by hand. Readers open and answer at once. The next open for writing after a kill
 reads the pages of the newest commit to prove it whole, not every page of the store. The free-page
-recovery a crash leaves owed is done in steps by maintenance with the store already open. Under a
-disk limit, while that recovery is owed, a write that finds the file within the room kept for
+recovery a crash leaves unfinished is done in steps by maintenance with the store already open. Under a
+disk limit, while that recovery is unfinished, a write that finds the file within the room kept for
 recovery below the limit waits for it. Once recovery ends, a store stopped at
 its disk limit serves a write that fits in the pages earlier commits freed. The historical figures and their source revisions
 belong in the [performance results](../../docs/performance/README.md).
