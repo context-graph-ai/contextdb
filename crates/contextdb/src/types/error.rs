@@ -4,8 +4,8 @@ use super::event::EventId;
 use super::store_format::{RELEASE, StoreFormat};
 use super::*;
 use crate::user_texts::{
-    AvailabilityReason, Diagnostic, DiskHelp, MemoryHelp, NotASearch, OpenOption, SqlStatement,
-    Takes, qualified,
+    AvailabilityReason, Diagnostic, DiskHelp, HeldByRead, MemoryHelp, NotASearch, OpenOption,
+    SqlStatement, Takes, full_disk, qualified,
 };
 use std::fmt::Display;
 
@@ -49,15 +49,17 @@ impl Error {
     }
 
     /// Whether this is a failure of the engine and not of a statement: a memory or disk limit,
-    /// a full disk, a damaged or unreadable store, or a cancel. Such an error says nothing about
-    /// the statement that met it, so it is handed on unchanged, never wrapped inside another
-    /// error such as `TriggerFunctionFailed` or a definition's file and line.
+    /// a full disk, a read ended for a write, a damaged or unreadable store, or a cancel. Such an
+    /// error says nothing about the statement that met it, so it is handed on unchanged, never
+    /// wrapped inside another error such as `TriggerFunctionFailed` or a definition's file and
+    /// line.
     pub(crate) fn is_engine_error(&self) -> bool {
         matches!(
             self,
             Error::MemoryLimitExceeded { .. }
                 | Error::DiskLimitExceeded { .. }
                 | Error::DiskFull { .. }
+                | Error::ReadEndedForWrite { .. }
                 | Error::StoreCorrupted { .. }
                 | Error::CommitNotFinished { .. }
                 | Error::StoreIo { .. }

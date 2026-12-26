@@ -63,9 +63,13 @@ pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Fa
                 .downcast_ref::<redb::FileSizeLimit>()
                 .unwrap();
             if limit_bytes == DISK_FULL {
+                let limit = super::disk_usage::limit_and_free_bytes(folder);
+                let (limit_bytes, free_bytes) = limit.unwrap_or_default();
                 return Error::DiskFull {
                     operation,
                     current_bytes,
+                    limit_bytes,
+                    free_bytes,
                 };
             }
             Error::DiskLimitExceeded {

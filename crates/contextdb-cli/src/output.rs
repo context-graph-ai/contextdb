@@ -376,8 +376,15 @@ fn detail(refusal: &Refusal, typed: Option<&str>) -> Json {
             put("available_bytes", json!(available_bytes));
             put("limit_bytes", json!(limit_bytes));
         }
-        Error::DiskFull { current_bytes, .. } => {
+        Error::DiskFull {
+            current_bytes,
+            limit_bytes,
+            free_bytes,
+            ..
+        } => {
             put("current_bytes", json!(current_bytes));
+            put("limit_bytes", json!(limit_bytes));
+            put("free_bytes", json!(free_bytes));
         }
         Error::DiskLimitExceeded {
             current_bytes,

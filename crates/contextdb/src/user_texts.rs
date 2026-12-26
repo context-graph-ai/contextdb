@@ -967,6 +967,12 @@ macro_rules! user_texts {
     #[error("a PURGE erased rows while this read was open, so the read was stopped")]
     #[help("run it again; reopen a cursor or a one-moment session")]
     AuthoritativeErasure,
+    /// A write found no room on the disk while this read held some that it needed. What can be
+    /// done again gives way to what would be lost.
+    #[error("this read was ended: a write needed the disk space that {held} took")]
+    #[help("run it again for fewer rows, with WHERE or LIMIT, or first make room: raise \
+            DISK_LIMIT, or free space on this disk")]
+    ReadEndedForWrite { held: HeldByRead },
     // Asking the program that writes the store.
     #[error("a request handler is already connected")]
     #[help("disconnect it first")]
@@ -1148,11 +1154,18 @@ io {
     },
     /// The store's disk limit allowed a file of the store, `data` or a temporary file in `spill/`,
     /// to grow, but the disk it is on had no room. The file is back at its old length, committed
-    /// work is intact and the handle stays usable.
-    #[error("disk full during {operation}: the store holds {current_bytes} bytes and the disk has \
-             no room for it to grow")]
+    /// work is intact, the saved events are kept and the handle stays usable. `limit_bytes` is the
+    /// disk limit, when there is one, `current_bytes` what the store's files hold together, and
+    /// `free_bytes` what this disk had left once the growth was refused.
+    #[error("disk full during {operation}: {}; nothing was saved and nothing was deleted",
+            full_disk(&limit_bytes, &current_bytes, &free_bytes))]
     #[help("free space on this disk, then run the statement again")]
-    DiskFull { operation: &'static str, current_bytes: u64 },
+    DiskFull {
+        operation: &'static str,
+        current_bytes: u64,
+        limit_bytes: Option<u64>,
+        free_bytes: u64,
+    },
     /// Memory that grows with data would have passed the declared memory limit. Nothing was
     /// taken, committed work is intact, and the handle stays usable. Returned by an open whose
     /// limit is too small to open with, by any `execute` or commit, and by
@@ -1873,6 +1886,24 @@ impl GapValue for Option<SqlStatement> {
     }
 }
 
+/// A number that is not there is told as nothing.
+impl GapValue for Option<u64> {
+    fn text(&self, _: OptionName) -> Cow<'_, str> {
+        self.map_or("".into(), |number| number.to_string().into())
+    }
+}
+
+/// What a store was promised of its disk, when it was, and what the disk has.
+pub(crate) fn full_disk(limit: &str, used: &str, free: &str) -> String {
+    let left = format!("the disk has {free} bytes left");
+    match limit {
+        "" => left,
+        limit => {
+            format!("DISK_LIMIT gives this store {limit} bytes and it takes {used}, but {left}")
+        }
+    }
+}
+
 /// What a value may be, joined by "or".
 impl GapValue for Vec<Takes> {
     fn text(&self, name: OptionName) -> Cow<'_, str> {
@@ -2225,6 +2256,7 @@ pub enum DiskHelp {
          limit";
     RaiseOnly =
         "the write needs more room than deleting every saved event makes; raise the disk limit";
+    ReadEnded = "a read that held the room it missed was ended; run it again";
     RunAgain = "the oldest saved events were deleted to free the room it missed; run it again";
     AwaitRecovery = "free space is being found; try again when recovery finishes";
     ReopenStore = "open the store again";
@@ -2234,6 +2266,18 @@ pub enum DiskHelp {
     RaiseFurther =
         "saving the higher disk limit needs more room than it gives; raise it further or remove \
          data";
+}
+}
+
+user_texts! {
+/// What a read held of the disk when a write needed it.
+#[derive(Copy, Eq)]
+#[non_exhaustive]
+pub enum HeldByRead {
+    /// The rows it had moved to `spill/`, for a sort, a join or a grouping.
+    TemporaryFiles = "its temporary files";
+    /// Rows changed or deleted since it began.
+    OldRows = "the old versions of rows it kept";
 }
 }
 
