@@ -10,7 +10,7 @@ use super::row_overhead;
 use super::{aggregate::Function, bind};
 use crate::memory::Lease;
 use crate::sql::ast::SortDirection;
-use crate::sql::plan::SortKey;
+use crate::sql::plan::{ProjectColumn, SortKey};
 use crate::sql::{Expr, holds};
 use crate::types::{ColumnType, Result, Value};
 
@@ -137,6 +137,25 @@ pub(super) struct Sort<'s> {
     pub(super) order: &'s [SortKey],
     pub(super) ctx: &'s EvalContext<'s>,
     pub(super) most: usize,
+    /// What is made once for each row, before it is sorted, and put after its other values.
+    pub(super) made: Vec<&'s Expr>,
+}
+
+/// The items of a select list that make an id. `moved` is told where a row that [`Sort`] has made
+/// them for holds each: from `width` on.
+pub(super) fn made<'s>(
+    columns: &'s [ProjectColumn],
+    width: usize,
+    moved: &mut [Option<usize>],
+) -> Vec<&'s Expr> {
+    let id = |e: &Expr| matches!(e, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("uuidv7"));
+    let items = columns.iter().zip(moved);
+    let made = items.filter(|(item, _)| holds(&item.expr, id)).enumerate();
+    made.map(|(at, (item, moved))| {
+        *moved = Some(width + at);
+        &item.expr
+    })
+    .collect()
 }
 
 impl Source for Sort<'_> {
@@ -152,14 +171,24 @@ impl Source for Sort<'_> {
         let disk = ctx.disk.filter(|_| on_disk(keys, scope, ctx));
         let mut held = Sorted::new(lease, disk, (&descending, "sort"));
         let mut arrived = 0_i64;
-        let done = self.input.rows(lease, &mut |row, bytes, lease| {
+        let width = scope.columns().count();
+        let done = self.input.rows(lease, &mut |mut row, mut bytes, lease| {
+            for (at, expr) in self.made.iter().enumerate() {
+                let room = size_of::<Value>() as u64 + most_bytes(expr, scope, &row, ctx);
+                lease.grow(room)?;
+                bytes += room;
+                let value = eval(expr, scope, &row, ctx)?.into_owned();
+                row.insert(width + at, value);
+            }
             let order = self.order.iter();
             let most = order.map(|key| most_bytes(&key.expr, scope, &row, ctx));
             let beside = row_overhead(descending.len()) + most.sum::<u64>();
             lease.grow(beside)?;
-            let order = self.order.iter();
-            let keys = order
-                .map(|key| eval(&key.expr, scope, &row, ctx).map(std::borrow::Cow::into_owned));
+            let made = |key: &SortKey| self.made.iter().position(|made| **made == key.expr);
+            let keys = self.order.iter().map(|key| match made(key) {
+                Some(at) => Ok(row[width + at].clone()),
+                None => eval(&key.expr, scope, &row, ctx).map(std::borrow::Cow::into_owned),
+            });
             let keys: Vec<Value> = keys
                 .chain([Ok(Value::Int64(arrived))])
                 .collect::<Result<_>>()?;

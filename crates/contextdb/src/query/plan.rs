@@ -12,7 +12,7 @@ use super::expression::{EvalContext, Scope, eval, most_bytes, numbers, reads, un
 use super::graph::Graph;
 use super::held::Keyed;
 use super::search::{self, Search};
-use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
+use super::sort::{Key, Sort, infallible, infallible_predicate, made, on_disk, proven};
 use super::table::{self, Path};
 use super::visible::{Gateway, Visible};
 use super::window::{Numbered, Window};
@@ -455,6 +455,7 @@ pub(super) fn one<'a>(
         };
         return Ok((columns, leave(Box::new(numbered))));
     }
+    let mut moved = moved(list, &scope);
     if !in_order {
         rows = Box::new(Sort {
             input: rows,
@@ -462,9 +463,9 @@ pub(super) fn one<'a>(
             order,
             ctx,
             most,
+            made: made(list.unwrap_or_default(), width, &mut moved),
         });
     }
-    let mut moved = moved(list, &scope);
     carried.into_iter().for_each(|at| moved[at] = Some(width));
     let listed = |input| -> Box<dyn Source + 'a> {
         Box::new(Project {
@@ -723,7 +724,9 @@ pub(super) fn listed<'a>(
     ctx: &'a EvalContext<'a>,
     most: usize,
 ) -> Box<dyn Source + 'a> {
+    let mut moved = vec![None; columns.len()];
     if !order.is_empty() {
+        let made = made(columns, scope.columns().count(), &mut moved);
         let scope = scope.clone();
         input = Box::new(Sort {
             input,
@@ -731,9 +734,9 @@ pub(super) fn listed<'a>(
             order,
             ctx,
             most,
+            made,
         });
     }
-    let moved = vec![None; columns.len()];
     let columns = Some(columns);
     Box::new(Project {
         input,
