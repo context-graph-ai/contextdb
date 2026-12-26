@@ -139,7 +139,7 @@ pub(super) fn run_queued(
             let reference = &table.rules.references[place];
             if let Some(rule) = &reference.on_state {
                 let columns = &reference.columns;
-                walk.shift(table, columns, &values, rule, changes, partitions)?;
+                walk.set_state_where(table, columns, &values, rule, changes, partitions)?;
             }
         } else {
             let edge = &table.rules.propagate_edges[place];
@@ -192,7 +192,7 @@ impl Walk<'_> {
                 let next = |after: &mut _, read: &ChangeSet| raw.rows(Some(after), read, quota);
                 super::paged(next, changes, self.part, |changes, _, cells| {
                     let other = split(cells).0.swap_remove(ends[far]);
-                    self.shift(table, &key, &[other], &edge.rule, changes, partitions)
+                    self.set_state_where(table, &key, &[other], &edge.rule, changes, partitions)
                 })?;
             }
         }
@@ -204,7 +204,7 @@ impl Walk<'_> {
     /// already in that state is passed by. A row in any other state is left as it is, or,
     /// under `ABORT ON FAILURE`, refuses the statement; so is every row of a table with no
     /// state machine.
-    fn shift(
+    fn set_state_where(
         &mut self,
         table: &Table,
         columns: &[usize],
