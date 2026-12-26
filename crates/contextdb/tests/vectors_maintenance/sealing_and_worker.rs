@@ -1261,3 +1261,36 @@ fn vectors_below_the_limit_wait_through_poll_intervals_until_the_limit_is_lowere
     db.verify().unwrap();
     support::close(db);
 }
+
+#[test]
+fn the_write_that_reaches_the_limit_writes_one_block_whatever_the_length_of_the_keys() {
+    let folder = support::folder("one-block-of-long-keys");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE docs (id TEXT PRIMARY KEY, v VECTOR(16))");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 600");
+    // The 200 keys that come first in the order of the store are the long ones.
+    for n in 1..=600 {
+        let id = if n <= 200 {
+            format!("a{n:06}{}", "x".repeat(2200))
+        } else {
+            format!("z{n:06}")
+        };
+        let row = params! { "id" => id, "v" => gathered(n) };
+        db.execute("INSERT INTO docs VALUES ($id, $v)", &row).unwrap();
+        if n < 600 {
+            assert_eq!(waiting(&db), n, "fewer than 600 wait");
+        }
+    }
+    // Of 262,140 bytes a slot takes 24, the place where its key ends 4 and a key 2,207 at least.
+    let most = 262_140 / (24 + 4 + 2207);
+    let written = 600 - waiting(&db);
+    assert!(
+        (1..=most).contains(&written),
+        "a write that reaches the limit writes one block, of {most} vectors at most: {written}"
+    );
+    db.verify().unwrap();
+    support::close(db);
+    let records = support::raw::vector_records(&folder);
+    let blocks = records.keys().filter(|key| key[0] == 0).count();
+    assert_eq!(blocks, 1, "one block for one write");
+}
