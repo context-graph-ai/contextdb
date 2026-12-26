@@ -61,7 +61,9 @@ pub(crate) fn count_without_rows(
             let directions: Vec<_> = columns.iter().map(|column| column.1).collect();
             let key = Key::from_values(&values, &directions)?;
             // Every column of the count is given, so the key is one group's whole key.
-            return counted(&|| used(table, columns), &|| read.kept_one(count.id, &key));
+            return counted(&|| used(table, columns), &|| {
+                read.maintained_count(count.id, &key)
+            });
         }
     }
     ctx.say(|| undeclared(table, &names(table, pins.iter().map(|pin| pin.0))));

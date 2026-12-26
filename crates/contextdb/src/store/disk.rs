@@ -503,7 +503,7 @@ impl Read for View {
         Ok(Box::new(kept))
     }
 
-    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
+    fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64> {
         let found = || -> Stored<u64> {
             let record = self.tables.counts.get(stored(count.0, &key.0).as_slice())?;
             record.map_or(Ok(0), |record| {

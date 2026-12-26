@@ -499,7 +499,7 @@ pub(crate) trait Read {
 
     /// The rows of the one group of a kept count whose key, a value for each of the count's
     /// columns, is `key`: one lookup; 0 for a group with no record.
-    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64>;
+    fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64>;
 
     /// How many rows the table holds at this moment. One small record, never a scan.
     fn count(&self, table: TableId) -> Result<u64>;

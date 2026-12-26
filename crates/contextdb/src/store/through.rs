@@ -415,9 +415,9 @@ impl Read for ChangeSet {
         maintained_count::with_staged(self, count, &keys::span(from, to))
     }
 
-    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
+    fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64> {
         let staged = self.kept.get(&count.0).and_then(|kept| kept.get(key));
-        let stored = self.base.kept_one(count, key)?;
+        let stored = self.base.maintained_count(count, key)?;
         Ok(stored.saturating_add_signed(staged.copied().unwrap_or(0)))
     }
 
