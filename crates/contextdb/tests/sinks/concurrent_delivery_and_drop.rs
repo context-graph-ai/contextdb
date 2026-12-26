@@ -4,6 +4,7 @@
 /// what it declares.
 #[derive(Default)]
 struct Hooked {
+    ignore: std::sync::OnceLock<std::thread::ThreadId>,
     reads_left: std::sync::atomic::AtomicU64,
     action: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
@@ -26,9 +27,13 @@ impl contextdb::Clock for Hooked {
 
     fn now(&self) -> std::time::SystemTime {
         let ordering = std::sync::atomic::Ordering::SeqCst;
-        let left = self
-            .reads_left
-            .fetch_update(ordering, ordering, |n| n.checked_sub(1));
+        let left = self.reads_left.fetch_update(ordering, ordering, |n| {
+            if self.ignore.get() == Some(&std::thread::current().id()) {
+                None
+            } else {
+                n.checked_sub(1)
+            }
+        });
         if left == Ok(1)
             && let Some(action) = self.action.lock().unwrap().as_mut()
         {
@@ -1298,3 +1303,178 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
 }
 
 include!("callback_metrics.rs");
+
+mod delivery_turn {
+    use super::*;
+
+    // One step runs ready sinks in name order. Pause after the first sink's
+    // commit, take the turn in the trigger, then let out read its event.
+    fn step_during_write(
+        open: impl FnOnce(contextdb::DatabaseOpenOptions) -> Database,
+        write: &str,
+        sql_sink: bool,
+    ) -> Database {
+        let (paused, mut options) = paused_commit();
+        let clock = Arc::new(Hooked::default());
+        options.clock = Some(clock.clone());
+        let first = paused.clone();
+        let waiting = Arc::new(Barrier::new(2));
+        let release = waiting.clone();
+        let arm = clock.clone();
+        options.trigger("writing", move |_, _| {
+            arm.arm_at(3 + u64::from(sql_sink));
+            first.meet.wait();
+            release.wait();
+            Ok(())
+        });
+        let db = open(options);
+        db.run_all(&[
+            "CREATE TABLE start_step(id INT PRIMARY KEY)",
+            "CREATE TABLE started(id INT PRIMARY KEY)",
+            "CREATE FUNCTION mark_start AS 'INSERT INTO started VALUES ($start_step.id)'",
+            "CREATE EVENT TYPE ready WHEN INSERT ON start_step",
+            "CREATE SINK first FUNCTION mark_start",
+            "CREATE ROUTE begin_step EVENT ready TO first",
+            "INSERT INTO start_step VALUES (1)",
+        ]);
+        // The listener reads first. Ignore its later readings. On the job
+        // thread the first sink reports both clocks, a SQL sink dates its
+        // attempt, then either kind samples the clock waiting for the turn.
+        let listener = Arc::downgrade(&clock);
+        *clock.action.lock().unwrap() = Some(Box::new(move || {
+            listener
+                .upgrade()
+                .unwrap()
+                .ignore
+                .set(std::thread::current().id())
+                .unwrap();
+        }));
+        clock.arm();
+        paused
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| db.step_background_work().unwrap());
+            paused.meet.wait();
+            *clock.action.lock().unwrap() = Some(Box::new(move || {
+                waiting.wait();
+            }));
+            run(&db, write);
+            step.join().unwrap();
+        });
+        let jobs = db.maintenance_jobs().unwrap();
+        let job = jobs
+            .iter()
+            .find(|j| matches!(&j.job, contextdb::JobName::Sink { sink } if sink == "out"))
+            .unwrap();
+        assert_eq!(job.overtaken, 0, "{job:?}");
+        drop(jobs);
+        db
+    }
+
+    #[test]
+    fn a_principal_sink_delivers_a_large_event_across_an_unrelated_commit() {
+        let body = "x".repeat((1 << 20) - 1024);
+        let (send, seen) = mpsc::channel();
+        let db = step_during_write(
+            |options| {
+                let db = open_with(&folder("large-principal"), options).unwrap();
+                db.run_all(&[
+                    "CREATE TABLE busy(id INT PRIMARY KEY)",
+                    "CREATE TRIGGER writing ON busy WHEN INSERT",
+                    "CREATE TABLE notes(id INT PRIMARY KEY, body TEXT)",
+                    "SET EVENT_INLINE_LIMIT 1M",
+                    "CREATE EVENT TYPE made WHEN INSERT ON notes",
+                    "CREATE SINK out MAX_WAITING_BYTES 1M",
+                    "CREATE ROUTE to_out EVENT made TO out",
+                ]);
+                db.execute(
+                    "INSERT INTO notes VALUES (1,$body)",
+                    &params! {"body"=>body.clone()},
+                )
+                .unwrap();
+                db.connect_sink("out", Some(agent("a")), move |_, event, answer| {
+                    send.send(event.values()["body"].clone()).unwrap();
+                    answer.success()
+                })
+                .unwrap();
+                db
+            },
+            "INSERT INTO busy VALUES (1)",
+            false,
+        );
+        db.finish_background_work().unwrap();
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [text(&body)]);
+        assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
+        close(db);
+    }
+
+    #[test]
+    fn a_revoked_grant_hides_the_event_in_the_same_step() {
+        let (send, seen) = mpsc::channel();
+        let db = step_during_write(
+            |options| {
+                let db = store_with_grants(
+                    &folder("revoke-at-turn"),
+                    options,
+                    &["CREATE TRIGGER writing ON grants WHEN DELETE"],
+                    &[(1, 1)],
+                );
+                db.connect_sink("out", Some(agent("a")), move |_, _, answer| {
+                    send.send(()).unwrap();
+                    answer.success()
+                })
+                .unwrap();
+                db
+            },
+            "DELETE FROM grants WHERE id = 1",
+            false,
+        );
+        assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
+        db.finish_background_work().unwrap();
+        assert_eq!(seen.try_iter().count(), 0);
+        close(db);
+    }
+
+    #[test]
+    fn a_function_sink_reads_the_live_value_at_its_turn() {
+        for (table, action, write, expected) in [
+            ("busy", "INSERT", "INSERT INTO busy VALUES (1)", "before"),
+            (
+                "notes",
+                "UPDATE",
+                "UPDATE notes SET body = 'after' WHERE id = 1",
+                "after",
+            ),
+        ] {
+            let db = step_during_write(
+                |options| {
+                    let db = open_with(&folder(table), options).unwrap();
+                    db.run_all(&[
+                    "CREATE TABLE busy(id INT PRIMARY KEY)",
+                    "CREATE TABLE notes(id INT PRIMARY KEY, body TEXT)",
+                    "CREATE TABLE copies(body TEXT)",
+                    "CREATE FUNCTION copy_note AS 'INSERT INTO copies VALUES (''old'')'",
+                    "CREATE EVENT TYPE made WHEN INSERT ON notes",
+                    "CREATE SINK out FUNCTION copy_note",
+                    "CREATE ROUTE to_out EVENT made TO out",
+                    &format!("INSERT INTO notes VALUES (1, '{}')", "x".repeat(2048)),
+                    "UPDATE notes SET body = 'before' WHERE id = 1",
+                    "CREATE OR REPLACE FUNCTION copy_note AS 'INSERT INTO copies VALUES ($notes.body)'",
+                    &format!("CREATE TRIGGER writing ON {table} WHEN {action}"),
+                ]);
+                    assert_eq!(
+                        json(&row_events(&db)[0], "body")["omitted_columns"][0],
+                        "body"
+                    );
+                    db
+                },
+                write,
+                true,
+            );
+            assert_eq!(rows(&db, "SELECT body FROM copies"), [vec![text(expected)]]);
+            assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
+            close(db);
+        }
+    }
+}

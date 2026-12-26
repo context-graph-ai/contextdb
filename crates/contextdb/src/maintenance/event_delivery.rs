@@ -95,19 +95,18 @@ fn saved(
     state
 }
 
-// The place and declaration must still be the ones read. A grant or a value read
-// from a live row can also have changed in a commit that left the log alone.
+// The place and declaration must still be the ones read. The caller reads again what a
+// commit that left the log alone can have changed: a grant, or a value of a live row.
 fn current(
     changes: &ChangeSet,
     snapshot: &ChangeSet,
     name: &str,
     position: SinkPosition,
-    reads_live: bool,
 ) -> Result<Option<SinkPosition>> {
     if changes.commit() == snapshot.commit() {
         return Ok(Some(position));
     }
-    if reads_live || changes.base().schema_commit()? != snapshot.base().schema_commit()? {
+    if changes.base().schema_commit()? != snapshot.base().schema_commit()? {
         return Ok(None);
     }
     snapshot.valid()?;
@@ -169,7 +168,7 @@ struct NextDelivery {
     delivery: Delivery,
     body: Result<Option<SinkEvent>>,
     generation: u64,
-    reads_live: bool,
+    reader: Reader,
     held: Lease,
 }
 
@@ -259,7 +258,7 @@ impl ProgramSink {
                 delivery,
                 body,
                 generation,
-                reads_live: !reader.is_admin(),
+                reader,
                 held,
             })
         } else {
@@ -276,18 +275,18 @@ impl ProgramSink {
         snapshot: ChangeSet,
         position: SinkPosition,
         reply: Option<Reply<'_>>,
-        next: Option<NextDelivery>,
+        mut next: Option<NextDelivery>,
     ) -> Result<JobState> {
         let open = step.store;
         let name = &self.name;
         let calls = &open.sink_calls;
-        let reads_live = next.as_ref().is_some_and(|next| next.reads_live);
         // The next event is called for or passed over on the word of this connection.
         let kind = next.as_ref().map_or(Bookkeeping, |next| {
             crate::commit::CommitKind::Admission(name, next.generation)
         });
         let mut stage = open.turn_for_job()?.begin()?;
-        let changes = stage.work().changes;
+        let work = stage.work();
+        let changes = work.changes;
         if reply.as_ref().is_some_and(|r| !calls.is_out(name, r.call))
             || next
                 .as_ref()
@@ -295,9 +294,23 @@ impl ProgramSink {
         {
             return Ok(step.go_on(Saved::Overtaken, 0));
         }
-        let Some(mut position) = current(changes, &snapshot, name, position, reads_live)? else {
+        let Some(mut position) = current(changes, &snapshot, name, position)? else {
             return Ok(step.go_on(Saved::Overtaken, 0));
         };
+        if let Some(next) = &mut next
+            && !next.reader.is_admin()
+            && changes.commit() != snapshot.commit()
+        {
+            next.body = Ok(None);
+            next.held = open.quota.lease(0, "delivery")?;
+            next.body = choose::prepare(
+                changes.base(),
+                work.catalog,
+                &next.reader,
+                &next.delivery,
+                &mut next.held,
+            );
+        }
         drop(snapshot);
         let now = system::now_millis(&*open.clock);
         let mut delivered = false;

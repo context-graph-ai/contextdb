@@ -30,7 +30,7 @@ impl EngineJob for SqlSink {
         let cause = cause(event, previous);
         let generation = open.cancels(0);
         let mut reads_live = false;
-        let params = bind(
+        let mut params = bind(
             (&view, &catalog),
             &function.reads,
             event,
@@ -40,11 +40,19 @@ impl EngineJob for SqlSink {
         let mut staged = open
             .turn_for_job()?
             .stage_plan(&function.plan, &Reader::admin())?;
-        let Some(mut position) =
-            current(staged.work().changes, &snapshot, name, place, reads_live)?
-        else {
+        let changes = staged.work().changes;
+        let Some(mut position) = current(changes, &snapshot, name, place)? else {
             return Ok(step.go_on(Saved::Overtaken, 0));
         };
+        if reads_live && changes.commit() != snapshot.commit() {
+            params = bind(
+                (changes.base(), &catalog),
+                &function.reads,
+                event,
+                step.memory,
+                &mut reads_live,
+            );
+        }
         examined(open, &first)?;
         let mut delivered = false;
         let attempt = params.and_then(|params| {
@@ -97,7 +105,7 @@ impl EngineJob for SqlSink {
         let retry = (open.clock.monotonic()).saturating_add(Duration::from_millis(interval));
         let mut staged = open.turn_for_job()?.begin()?;
         let work = staged.work();
-        if let Some(mut at) = current(work.changes, &snapshot, name, place, false)? {
+        if let Some(mut at) = current(work.changes, &snapshot, name, place)? {
             let state = first.fail(work.changes, &mut at, decl.suspend_after_failures, failure)?;
             staged.commit(failure_commit(name, &at))?;
             step.counts.retry_at = Some(retry);
