@@ -14,15 +14,15 @@ use crate::commit::OpenStore;
 use crate::query::{Statements, admin};
 use crate::sql::plan::KeptPlans;
 use crate::system::locked;
-mod channel;
 mod cursor;
-pub use channel::{
+mod writer_sock;
+pub use cursor::Cursor;
+pub use writer_sock::{
     CancellationListener, OwnerReadCancellation, OwnerRequestHandler, request_owner,
 };
-pub(crate) use channel::{
+pub(crate) use writer_sock::{
     Channel, Draining, Retirements, Unstarted, defer, listening_here, retiring_here,
 };
-pub use cursor::Cursor;
 
 use crate::memory::Quota;
 use crate::query::{self, QueryResult};

@@ -130,13 +130,13 @@ crates = ["contextdb"]
 dirs = ["."]
 
 # Operating-system calls are made only by the part that owns them: the store folder by store, the
-# reader channel by reader/channel.rs, timing and processor facts by system, CPU intrinsics by
+# reader channel by reader/writer_sock.rs, timing and processor facts by system, CPU intrinsics by
 # vector/binary.rs. Two gaps the stock checker cannot see: a literal store file name such as
 # "writer.channel" written outside store, and a future `pub(crate) static` inside `thread_local!`.
 [[forbid]]
 name = "fs-only-in-owners"
 patterns = ["fs", "File", "OpenOptions", "DirBuilder", "canonicalize", "read_dir", "try_exists", "is_file", "is_dir"]
-allow = ["crates/contextdb/src/store/**", "crates/contextdb/src/system/**", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/reader/channel/**", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/store/**", "crates/contextdb/src/system/**", "crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/reader/writer_sock/**", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
@@ -163,7 +163,7 @@ crates = ["contextdb"]
 [[forbid]]
 name = "env-only-in-channel"
 patterns = ["env"]
-allow = ["crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/types/format.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/types/format.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
@@ -200,7 +200,7 @@ crates = ["contextdb"]
 [[forbid]]
 name = "refcell-only-in-existing-owners"
 patterns = ["RefCell"]
-allow = ["crates/contextdb/src/query/**", "crates/contextdb/src/commit/**", "crates/contextdb/src/erase/mod.rs", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/database/mod.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/query/**", "crates/contextdb/src/commit/**", "crates/contextdb/src/erase/mod.rs", "crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/database/mod.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]
@@ -208,5 +208,5 @@ name = "thread-local-only-in-owners"
 patterns = ["thread_local"]
 # ENGINE identifies the open and whether this thread uses a run's share of memory.
 # HELD checks the order of locks on this thread in debug builds.
-allow = ["crates/contextdb/src/memory/limit.rs", "crates/contextdb/src/store/disk.rs", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/commit/observers.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/memory/limit.rs", "crates/contextdb/src/store/disk.rs", "crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/commit/observers.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
