@@ -279,6 +279,42 @@ fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_pri
     );
 }
 
+/// A command called without its arguments names the missing ones by what they are: the store, and
+/// for an export the copy. The value of a flag, as in `--table <TABLE>`, is not looked at.
+#[test]
+fn a_command_without_its_arguments_asks_for_a_store_and_an_export_also_for_a_copy() {
+    let dir = folder("missing-arguments-named");
+    for (command, wanted) in [
+        ("snapshot export", &["<STORE>", "<COPY>"][..]),
+        ("purge", &["<STORE>"]),
+        ("reset", &["<STORE>"]),
+        ("doctor", &["<STORE>"]),
+        ("inspect key", &["<STORE>"]),
+        ("inspect blob", &["<STORE>"]),
+        ("inspect sync-apply-state", &["<STORE>"]),
+    ] {
+        let args: Vec<_> = command.split_whitespace().collect();
+        let run = shell(&dir, &args, "");
+        assert_eq!(run.code, Some(2), "contextdb {command}: {}", run.stderr);
+        let mut named = Vec::new();
+        let mut before = "";
+        for word in run.stderr.split_whitespace() {
+            let value = before.trim_start_matches('-').to_uppercase();
+            let value_of_a_flag = word == format!("<{}>", value.replace('-', "_"));
+            if word.starts_with('<') && !value_of_a_flag {
+                named.push(word);
+            }
+            before = word;
+        }
+        assert_eq!(
+            named, wanted,
+            "contextdb {command} tells the user which arguments are missing, by the names of \
+             what they are: {}",
+            run.stderr
+        );
+    }
+}
+
 #[test]
 fn compact_runs_to_the_end_and_stops_for_a_reader() {
     let (dir, store) = folder_with_store("compact-to-the-end");
