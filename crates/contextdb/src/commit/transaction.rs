@@ -459,7 +459,7 @@ impl OpenStore {
         missing_pages: Option<std::num::NonZeroU64>,
         mut error: Error,
     ) -> Refusal {
-        let deleted = self.delete_old_events_for_missing_room(guard, missing_pages, &mut error);
+        let deleted = self.delete_old_events_for_room(guard, missing_pages, &mut error);
         Refusal {
             error,
             deleting_old_events: deleted.err().map(Box::new),

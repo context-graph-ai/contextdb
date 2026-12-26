@@ -244,7 +244,7 @@ impl OpenStore {
     /// counted. The callers are a refused commit (`commit/transaction.rs`), a statement refused
     /// while it stages a part (`Database::execute` in `database/mod.rs`) and a function sink's
     /// delivery refused for room (`maintenance/event_delivery/sql.rs`).
-    pub(crate) fn delete_old_events_for_missing_room(
+    pub(crate) fn delete_old_events_for_room(
         &self,
         guard: &Guard<'_>,
         missing_pages: Option<NonZeroU64>,
