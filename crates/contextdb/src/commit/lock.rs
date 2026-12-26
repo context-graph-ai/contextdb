@@ -1,6 +1,7 @@
 //! The commit lock. A store commits one write at a time.
 
 use super::*;
+use crate::policy::{Kind, Priority, Then, When, gives_way};
 
 /// Writers and at most one job queue in arrival order. Each departing job lets one more join.
 #[derive(Default)]
@@ -32,7 +33,9 @@ impl Queue {
 }
 
 impl Lock {
-    fn acquire(open: &OpenStore, job: bool) -> Result<Guard<'_>> {
+    /// Takes the lock for work of this kind, which goes to the line that `policy` gives it.
+    fn acquire(open: &OpenStore, kind: Kind) -> Result<Guard<'_>> {
+        let job = gives_way(kind, When::LineForSaving) == Some(Then::Waits);
         let place = crate::memory::Place::take();
         let this = &open.commit_lock;
         let mut taken = locked(&this.0);
@@ -86,6 +89,10 @@ impl Lock {
             };
             taken = system::wait_at_most(&this.1, taken, left);
         }
+        drop(taken);
+        if let Kind::Write = kind {
+            open.store.take_from_reads(Some(open.callback_wait));
+        }
         Ok(Guard {
             open,
             number: mine,
@@ -104,6 +111,7 @@ pub(crate) struct Guard<'a> {
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
+        self.open.store.take_from_reads(None);
         locked(&self.open.commit_lock.0).leave(self.number);
         self.open.commit_lock.1.notify_all();
     }
@@ -112,7 +120,7 @@ impl Drop for Guard<'_> {
 impl OpenStore {
     /// Takes the commit lock, first finishing a `PURGE` that is not finished yet.
     pub(crate) fn acquire_commit_lock(&self) -> Result<Guard<'_>> {
-        let guard = Lock::acquire(self, false)?;
+        let guard = Lock::acquire(self, Kind::Write)?;
         self.finish_purge(&guard)?;
         Ok(guard)
     }
@@ -131,8 +139,8 @@ impl OpenStore {
         self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))
     }
 
-    pub(crate) fn acquire_commit_lock_for_job(&self) -> Result<Guard<'_>> {
-        let guard = Lock::acquire(self, true)?;
+    pub(crate) fn acquire_commit_lock_for_job(&self, priority: Priority) -> Result<Guard<'_>> {
+        let guard = Lock::acquire(self, Kind::Background(priority))?;
         self.finish_purge(&guard)?;
         Ok(guard)
     }

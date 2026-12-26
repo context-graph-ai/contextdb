@@ -84,7 +84,7 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
         let mut ready = jobs_with_work(jobs, now, running);
         if !started.load(SeqCst) {
             // Opening with a lower limit may itself have to wait for disk space.
-            ready.retain(|j| j.priority() <= crate::policy::Priority::FreesDisk);
+            ready.retain(super::jobs::Job::goes_on_with_full_disk);
         }
         steps.select(jobs, &mut ready, alone);
         let idle = alone && ready.is_empty();

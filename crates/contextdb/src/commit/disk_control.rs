@@ -48,7 +48,7 @@
 //! deletion so that the deletion can use the new space.
 
 use super::*;
-use crate::policy::{DeletedFor, DeletedFor::*, WaitingLimit, keeps_events};
+use crate::policy::{DeletedFor, DeletedFor::*, Priority, WaitingLimit, keeps_events};
 use crate::settings::{EventRetentionAge, EventRetentionSize};
 use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
 use crate::types::SinkDecl;
@@ -342,8 +342,8 @@ impl OpenStore {
 
     /// Applies the log's size and age limits while holding the commit lock, in batches that
     /// each read at most `DELETE_BATCH_KEYS` events, kept ones included.
-    pub(crate) fn delete_old_events_past_retention(&self) -> Result<bool> {
-        let guard = self.acquire_commit_lock_for_job()?;
+    pub(crate) fn delete_old_events_past_retention(&self, priority: Priority) -> Result<bool> {
+        let guard = self.acquire_commit_lock_for_job(priority)?;
         let view = self.last_committed_state()?.view;
         let keep = resolve_retention_size(&view)?;
         let saved_before = view

@@ -9,7 +9,7 @@ use crate::{
     events::{CallOut, Calls, SinkAnswer},
     memory::Lease,
     policy::{
-        Priority,
+        self, Priority,
         background::{SINK_RUNS, only_alone},
     },
     schema::Catalog,
@@ -118,6 +118,7 @@ pub(crate) struct StepContext<'a> {
     pub(crate) memory: &'a mut Lease,
     pub(crate) state: &'a State,
     pub(crate) counts: &'a mut StepCounts,
+    pub(crate) priority: Priority,
     /// What runs held when the step began.
     held: u64,
 }
@@ -340,6 +341,10 @@ impl Job {
             Job::DueIndexes(_) | Job::WaitingVectors(_) | Job::IndexBuild(_) => Priority::Speeds,
         }
     }
+    pub(super) fn goes_on_with_full_disk(&self) -> bool {
+        let kind = policy::Kind::Background(self.priority());
+        policy::gives_way(kind, policy::When::DiskShort) == Some(policy::Then::GoesOn)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -349,7 +354,7 @@ pub(crate) struct RefusedWriteCounts;
 
 impl EngineJob for OldEvents {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
-        if step.store.delete_old_events_past_retention()? {
+        if step.store.delete_old_events_past_retention(step.priority)? {
             return Ok(step.go_on(Saved::Yes, 1));
         }
         let ms = step.store.interval.load(SeqCst);
@@ -364,7 +369,7 @@ impl EngineJob for RefusedWriteCounts {
         let more = open
             .access_denials
             .save_refused_write_counts(&mut |principal, counts| {
-                let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
+                let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
                 let changes = staged.work().changes;
                 let commit = Commit::new(changes.commit_number(), 0, principal, None);
                 for denial in counts {
@@ -819,7 +824,7 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, running: usize) -> Vec<Job> 
     if let Some(s) = next_alone(&list, &open.quota) {
         found.retain(|job| running == 0 && *job == s.job);
     }
-    let frees = |s: &&Standing| s.job.priority() <= Priority::FreesDisk;
+    let frees = |s: &&Standing| s.job.goes_on_with_full_disk();
     let busy = list
         .iter()
         .filter(frees)
@@ -1009,6 +1014,7 @@ fn steps(
             memory: &mut memory,
             state: &jobs.state,
             counts: &mut counts,
+            priority,
             held: jobs.signal.notice.own.load(SeqCst),
         };
         let state = one(&mut step).unwrap_or_else(|error| step.stopped_by(error));

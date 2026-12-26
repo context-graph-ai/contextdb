@@ -220,7 +220,7 @@ impl ProgramSink {
             let first = choose::head(&snapshot, name, &place)?.filter(Delivery::in_flight);
             let Some(delivery) = first else {
                 // Overflow or retention took the delivery. Its code still had to finish.
-                let _guard = open.acquire_commit_lock_for_job()?;
+                let _guard = open.acquire_commit_lock_for_job(step.priority)?;
                 if calls.is_out(name, call) {
                     calls.make_void(name);
                 }
@@ -286,7 +286,7 @@ impl ProgramSink {
         let kind = next.as_ref().map_or(Bookkeeping, |next| {
             crate::commit::CommitKind::Admission(name, next.generation)
         });
-        let mut stage = open.acquire_commit_lock_for_job()?.begin()?;
+        let mut stage = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
         let work = stage.work();
         let changes = work.changes;
         if reply.as_ref().is_some_and(|r| !calls.is_out(name, r.call))

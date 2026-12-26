@@ -60,7 +60,7 @@ fn waiting(
 impl EngineJob for ScheduleTick {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
-        let mut stage = open.acquire_commit_lock_for_job()?.begin()?;
+        let mut stage = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
         let catalog = stage.catalog.clone();
         let Some((decl, due)) = schedule(&catalog, &self.name) else {
             return Ok(JobState::Done);
@@ -85,7 +85,7 @@ impl CallbackJob for ScheduleCallback {
     fn start_call(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
         let name = &self.name;
-        let guard = open.acquire_commit_lock_for_job()?;
+        let guard = open.acquire_commit_lock_for_job(step.priority)?;
         let catalog = open.last_committed_state()?.catalog;
         let Some((decl, due)) = schedule(&catalog, name) else {
             return Ok(JobState::Done);
@@ -184,7 +184,7 @@ impl CallbackJob for ScheduleCallback {
         };
         let open = step.store;
         let name = &self.name;
-        let guard = open.acquire_commit_lock_for_job()?;
+        let guard = open.acquire_commit_lock_for_job(step.priority)?;
         let calls = &open.schedule_calls;
         if !calls.is_out(name, &call) {
             return Ok(step.go_on(Saved::Overtaken, 0));
@@ -224,7 +224,7 @@ impl CallbackJob for ScheduleCallback {
                     }
                     Err(e) => (
                         ReportedFailure::by_refusal(e)?,
-                        open.acquire_commit_lock_for_job()?,
+                        open.acquire_commit_lock_for_job(step.priority)?,
                     ),
                 }
             }
