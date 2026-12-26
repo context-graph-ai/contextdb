@@ -133,15 +133,15 @@ fn holder(file: &File, path: PathBuf) -> Error {
 }
 
 /// Waits for the lock on `lock`, which makes this the only writer. Then locks the file `writer`, so
-/// that no read session opens, and `readers/`, so that those just opening are done. Hands back the
-/// first two locks held, and `readers/` open and unlocked. Every wait ends at the open's deadline
+/// that no read session opens, and `readers/`, so that those just opening are done. Hands back all
+/// three held. Every wait ends at the open's deadline
 /// or cancel, and every lock taken is held by a guard, so no refusal leaves one held.
 pub(super) fn take(
     dir: &Folder,
     folder: &Path,
     options: &WriteOpenOptions,
     clock: &dyn Clock,
-) -> io::Result<Result<(Locked, Locked, Claim, File)>> {
+) -> io::Result<Result<(Locked, Locked, Claim, Locked)>> {
     let lock = dir.open("lock".as_ref(), Opening::Kept)?;
     let claim = match claim_in_this_process(&lock, folder, options, clock)? {
         Ok(claim) => claim,
@@ -202,7 +202,7 @@ pub(super) fn take(
         dir.1,
         system::monotonic_millis(clock),
     )?;
-    let gate = held.pop().expect("the readers gate").unlocked()?;
+    let gate = held.pop().expect("the readers gate");
     let lock = held.pop().expect("ownership");
     Ok(Ok((
         lock,

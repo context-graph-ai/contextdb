@@ -1124,7 +1124,7 @@ io {
     #[error("store I/O failed during {operation} at {path}: {reason}")]
     StoreIo { operation: &'static str, path: PathBuf, reason: String },
     #[error("a commit to the store at {path} did not finish")]
-    #[help("open the store for writing again")]
+    #[help("open the store again")]
     CommitNotFinished { path: PathBuf },
     #[error("staged on an older commit; nothing was written")]
     StagedOnOlderCommit,

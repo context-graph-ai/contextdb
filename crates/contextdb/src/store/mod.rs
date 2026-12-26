@@ -901,24 +901,13 @@ impl Store {
 
     /// Cuts off every reader with a file in `readers/`, of any program, for a `PURGE` about to be
     /// saved. Answers that folder, held alone so that none begins before the save is over, and the
-    /// newest moment, which `disk_usage` names as long.
-    fn cut_off_readers(&self) -> Result<(impl Drop, u64)> {
-        struct Saving<'a> {
-            usage: Option<&'a disk_usage::SharedDiskUsage>,
-            _gate: Locked,
-        }
-        impl Drop for Saving<'_> {
-            fn drop(&mut self) {
-                self.usage.inspect(|usage| usage.set_before_purge(0));
-            }
-        }
+    /// newest moment.
+    fn cut_off_readers(&self) -> Result<(Locked, u64)> {
         let cut_off = || -> Stored<_> {
             let gate = Locked::exclusive(self.dir.open("readers".as_ref(), Folder)?)?;
             let newest = redb::ReadableDatabase::begin_read(&**self.data())?.commit_id();
-            readers::cut_off(&gate, self.dir.1)?;
-            let usage = self.disk_usage.get();
-            usage.inspect(|usage| usage.set_before_purge(newest));
-            Ok((Saving { usage, _gate: gate }, newest))
+            readers::cut_off(&gate, self.dir.1, u64::MAX)?;
+            Ok((gate, newest))
         };
         cut_off().map_err(|e| failure::failed(&self.held.folder, "purge", e))
     }

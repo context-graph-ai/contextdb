@@ -104,9 +104,9 @@ pub(super) fn open(
         Default::default(),
     ));
     let clock = options.clock.cloned().unwrap_or_else(system::machine_clock);
-    let (lock, waiting, claim, gate) =
+    // No reader begins until the open is over.
+    let (lock, waiting, claim, no_readers) =
         writer_lock::take(&dir, folder, options, &*clock).map_err(failed)??;
-    let gate = Arc::new(gate);
     let mut marked = false;
     let (open, own) = (|name: &str, how| dir.open(name.as_ref(), how), dir.1);
     let opened = (|| -> Stored<_> {
@@ -130,7 +130,7 @@ pub(super) fn open(
             bytes = remembered_cache(backend.clone())?;
         }
         cache.grow(bytes.saturating_sub(cache.bytes()))?;
-        let (pins, gate, clock) = (Pins::default(), gate.clone(), clock.clone());
+        let (pins, gate) = (Pins::default(), open("readers", Opening::Folder)?);
         let data = redb::Builder::new()
             .set_incremental_recovery(true)
             .set_verify_on_read(true)
@@ -185,20 +185,10 @@ pub(super) fn open(
     };
     let failed = |e| failure::failed(folder, "open", e).past_damage(store.past_damage(), folder);
     super::write::prepare(store.data()).map_err(failed)?;
-    // The folder is counted under the readers gate held alone. Everything that can fail is done
+    end_older_readers(&store, &no_readers).map_err(failed)?;
+    // The folder is counted while no reader begins. Everything that can fail is done
     // with `disk_usage` unmarked, so a failure or a kill leaves readers counting `data` itself; a
     // page that was not marked waits for `data` on disk.
-    let held = Locked::exclusive_within(&*gate, options, &*clock);
-    let held = held
-        .map_err(|e| failed(e.into()))?
-        .map_err(|(cancelled, _)| {
-            let path = folder.to_path_buf();
-            let refused = match cancelled {
-                true => Error::OpenCancelled { path },
-                false => Error::HeldByReaders { path },
-            };
-            refused.past_damage(store.past_damage(), folder)
-        })?;
     let page = if creating.is_some() {
         DISK_USAGE_CREATING
     } else {
@@ -210,10 +200,19 @@ pub(super) fn open(
         .and_then(|()| Ok(file.0.len()? + sweep(&store.dir.0, None, Sweep::Dead(None))?))
         .map_err(|e| failed(e.into()))?;
     usage.set_used_bytes(len);
-    usage.set_before_purge(0);
-    drop((held, file.2.set(usage)));
+    drop((no_readers, file.2.set(usage)));
     drop(waiting);
     Ok((store, Unnamed(creating)))
+}
+
+/// Ends every reader of an older moment where the open finds a `PURGE` that is not finished: its
+/// writer may have died before other programs saw it, and a reader have begun on the old rows since.
+fn end_older_readers(store: &Store, no_readers: &Locked) -> Stored<()> {
+    let read = redb::ReadableDatabase::begin_read(&**store.data())?;
+    if disk::number(&read.open_table(disk::NUMBERS)?, disk::PURGE_UNFINISHED)? != 0 {
+        super::readers::cut_off(no_readers, store.dir.1, read.commit_id())?;
+    }
+    Ok(())
 }
 
 /// The page cache the limit a store remembers calls for, read from its data file.
