@@ -129,16 +129,16 @@ impl View {
         lease: &mut Lease,
         each: &mut dyn FnMut(Saved<'_>) -> Result<bool>,
     ) -> Result<()> {
-        self.walk_events_newest_first(below, lease, || Ok(()), each)
+        self.walk_events_newest_first(below, lease, |_| Ok(()), each)
     }
 
-    /// Walks the saved events newest first, calling `admit` for every traversed record,
+    /// Walks the saved events newest first, calling `admit` with the bytes of every traversed record,
     /// including erased records. The principal's name is held for the duration of the walk.
     pub(crate) fn walk_events_newest_first(
         &self,
         below: Option<EventId>,
         lease: &mut Lease,
-        mut admit: impl FnMut() -> Result<()>,
+        mut admit: impl FnMut(u64) -> Result<()>,
         each: &mut dyn FnMut(Saved<'_>) -> Result<bool>,
     ) -> Result<()> {
         let bounds = KeyBounds::new(Unbounded, below.map_or(Unbounded, Excluded));
@@ -147,7 +147,7 @@ impl View {
         let mut layer = CommitLayer::default();
         for stored in self.told(self.tables.vectors.range(range))?.rev() {
             let (key, value) = self.told(stored)?;
-            admit()?;
+            admit(value.value().len() as u64)?;
             let id = event_id(key.value()).ok_or_else(|| self.damaged(Damage::EventKey))?;
             // An erased event is passed over: it keeps its id and nothing to show.
             let record = match self.read_event(value.value())? {

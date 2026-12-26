@@ -90,12 +90,13 @@ fn before_alter(
 
 /// A key taken by row or version loses every event, even an earlier purge notice. Its
 /// older events can name other values for children to follow. For the remaining keys,
-/// let `gone` choose the individual copies.
+/// let `gone` choose the individual copies. `passed` is given the bytes of each event read.
 pub(crate) fn erase_taken(
     changes: &mut ChangeSet,
     saved: &mut Option<u128>,
     (table, history): (&Table, Option<&[bool]>),
     quota: &Quota,
+    passed: impl FnMut(u64) -> Result<()>,
     mut gone: impl FnMut(&mut ChangeSet, SavedRow<'_>) -> Result<()>,
     mut follow: impl FnMut(&mut ChangeSet, &[Value]) -> Result<()>,
 ) -> Result<()> {
@@ -111,7 +112,7 @@ pub(crate) fn erase_taken(
     let mut names: Vec<_> = columns.iter().map(|c| Some(c.name.clone())).collect();
     let first = changes.first().clone();
     let mut seen = 0;
-    first.events_newest_first(None, &mut held.split(0), &mut |event| {
+    first.walk_events_newest_first(None, &mut held.split(0), passed, &mut |event| {
         let (id, record) = (event.id, event.record);
         let Some(header) = record.row_header() else {
             if record.event_type() == EventType::SchemaAlter

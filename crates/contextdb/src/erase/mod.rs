@@ -311,6 +311,7 @@ fn rowless(
             saved,
             (table, history),
             quota,
+            |bytes| work.passed(1, bytes),
             gone,
             |changes, row| follow(changes, given, table, row),
         )
