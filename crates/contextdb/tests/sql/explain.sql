@@ -127,9 +127,13 @@ Scan
 EXPLAIN SELECT id, COUNT(*) FROM kept GROUP BY id;
 ----
 QUERY PLAN  (read 0, compared 0)
-maintained count: not declared — ALTER TABLE kept SET MAINTAIN COUNT (ctx), (ctx, conn), (id) makes this O(1)
 Scan
 *
+
+# No declaration is named above, for this one is refused: each id has at most one row to count.
+ALTER TABLE kept SET MAINTAIN COUNT (ctx), (ctx, conn), (id);
+----
+error: CountListIsUnique
 
 # A count whose filter no kept count could serve says nothing of a maintained count: the line
 # names a declaration that would make it O(1), and none would (the filter is not an equality).
@@ -230,6 +234,10 @@ CREATE TABLE m (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, conn TEXT NOT NULL
 EXPLAIN SELECT COUNT(*) FROM m WHERE conn = 'a';
 ----
 QUERY PLAN  (read 0, compared 0)
-maintained count: not declared — ALTER TABLE m SET MAINTAIN COUNT (ctx), (conn) makes this O(1)
 Scan
   indexes_considered: [__pk_id: first column not in WHERE, __unique_ctx_id: first column not in WHERE]
+
+# No declaration is named above, for this one is refused: no index begins with conn.
+ALTER TABLE m SET MAINTAIN COUNT (ctx), (conn);
+----
+error: CountListNotIndexed

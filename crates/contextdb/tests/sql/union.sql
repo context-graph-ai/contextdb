@@ -152,3 +152,12 @@ h  (read 0, compared 0)
 SELECT 1 AS one WHERE 9007199254740993 = 9007199254740992.0;
 ----
 one  (read 0, compared 0)
+
+# A column that no table has is named, in whichever SELECT of the UNION it stands.
+SELECT id FROM a WHERE id IN (SELECT a.nope FROM a UNION SELECT 1);
+----
+error: ColumnNotFound
+
+SELECT id FROM a WHERE id IN (SELECT 1 UNION SELECT a.nope FROM a);
+----
+error: ColumnNotFound

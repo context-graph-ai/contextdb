@@ -1543,14 +1543,14 @@ fn a_numbered_select_checks_the_distance_before_reading_even_an_empty_table() {
 
 #[test]
 fn an_indexed_search_names_the_first_clause_that_stops_it() {
-    use contextdb::NotASearch::{Distinct, From, GroupBy, Join, Limit, OrderBy, RowNumber, Union};
+    use contextdb::NotASearch::{Distinct, From, GroupBy, Limit, OrderBy, RowNumber, Union};
     let db = support::open(&support::folder("first-search-refusal"));
     support::declare_docs(&db, 2, "");
     for (select, expected, words) in [
         (
             "SELECT a.id FROM docs a JOIN docs b ON a.id = b.id UNION SELECT id FROM docs",
-            Join,
-            "has a JOIN",
+            Union,
+            "has a UNION",
         ),
         (
             "SELECT id FROM docs GROUP BY id UNION SELECT id FROM docs",

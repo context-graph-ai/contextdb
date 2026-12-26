@@ -37,7 +37,7 @@ name  (read 6, compared 0)
 
 SELECT name FROM items WHERE id = (SELECT item_id FROM tags);
 ----
-error: SubqueryRowCount
+error: SubqueryRowCount | more than one row returned by a subquery used as an expression
 
 SELECT name FROM items WHERE id = (SELECT item_id, label FROM tags WHERE id = 10);
 ----
