@@ -201,6 +201,17 @@ pub(super) fn records_from(view: &View, from: VectorRecord<'_>) -> usize {
     count
 }
 
+/// The one partition of `docs.v` as SHOW gives it: its maintenance state and the reason.
+fn maintenance_shown(db: &Database, state: &str) -> [Value; 2] {
+    let shown = db
+        .execute("SHOW VECTOR_PARTITIONS FOR docs.v", &HashMap::new())
+        .unwrap_or_else(|told| panic!("{state}: SHOW answers beside a damaged build: {told:?}"));
+    ["maintenance_state", "maintenance_reason"].map(|field| {
+        let at = shown.columns().iter().position(|column| column == field);
+        shown.rows()[0][at.expect("a field of SHOW")].clone()
+    })
+}
+
 /// Closes the store: how many slots its `SlotPlaces` records note in blocks the partition keeps
 /// no more, and how many `Departed` records the column keeps.
 fn loose(folder: &Path, db: Database) -> (usize, usize) {
@@ -604,9 +615,12 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 db = opened(&folder);
                 ("a search USE VECTOR INDEXED", ten(&db, "INDEXED").map(drop))
             } else if building {
-                // A build's damage is told by its reads, and the cycles build it again.
-                let read = db.execute("SHOW VECTOR_PARTITIONS FOR docs.v", &HashMap::new());
-                assert!(matches!(read, Err(Error::StoreCorrupted { .. })));
+                // SHOW answers and names the damage, and the cycles build the index again.
+                assert_eq!(
+                    maintenance_shown(&db, "a changed build record"),
+                    ["pending", "damaged"].map(|word| Value::Text(word.into())),
+                    "SHOW says that the build is damaged and is to be made again"
+                );
                 let check = db.verify().map(drop);
                 for _ in 0..99 {
                     db.step_background_work().unwrap();
