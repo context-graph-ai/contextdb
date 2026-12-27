@@ -40,21 +40,15 @@ impl OpenStore {
 }
 
 impl Staged {
-    /// A `PURGE` also erases why a sink failed: the text may name an erased row. It voids a call
-    /// for an event deleted since, for nothing is left that says whether it was of an erased row.
-    pub(super) fn clear_sinks(&mut self, open: &OpenStore) -> Result<()> {
+    /// A `PURGE` also erases why a sink failed: the text may name an erased row.
+    pub(super) fn clear_failures_of_sinks(&mut self) -> Result<()> {
         for (decl, _) in self.catalog.named_values() {
             if let Sink(sink) = decl
                 && let Some(mut position) = self.changes.staged_position(&sink.name)?
+                && position.reason().is_some()
             {
-                let out = open.sink_calls.event_out(&sink.name);
-                if out.is_some_and(|event| position.missed_before > Some(event)) {
-                    self.changes.void_sinks.insert(sink.name.clone());
-                }
-                if position.reason().is_some() {
-                    position.clear_reason();
-                    self.changes.put_sink_position(&sink.name, &position)?;
-                }
+                position.clear_reason();
+                self.changes.put_sink_position(&sink.name, &position)?;
             }
         }
         Ok(())
