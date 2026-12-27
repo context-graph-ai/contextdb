@@ -612,8 +612,8 @@ impl SinkChanges {
         STAGED_BYTES + 2 * (2 + sink.len() as u64) + POSITION_BYTES as u64
     }
 
-    fn pending_bytes(names: u64, present: bool) -> u64 {
-        STAGED_BYTES + 2 * (18 + names) + 9 * u64::from(present)
+    fn pending_bytes(names: u64) -> u64 {
+        STAGED_BYTES + 2 * (18 + names)
     }
 
     fn new(mut held: Lease) -> Self {
@@ -637,7 +637,7 @@ impl SinkChanges {
             routes += 1;
             let names = (route.sink.len() + route.route.len()) as u64;
             collected += names;
-            staged += Self::pending_bytes(names, false);
+            staged += Self::pending_bytes(names);
             if !self.positions.contains_key(route.sink) {
                 collected += route.sink.len() as u64 + 112 + POSITION_BYTES as u64;
                 staged += Self::position_bytes(route.sink);
@@ -734,7 +734,7 @@ impl SinkChanges {
                     self.held.reserve(&mut self.pending)?;
                     let erased = !missed && delivery.state == PendingState::InFlight;
                     self.pending.push((pending_id.owned(), erased));
-                    self.staged_bytes += Self::pending_bytes(names, false);
+                    self.staged_bytes += Self::pending_bytes(names);
                     if delivery.state == PendingState::Skipped {
                         continue;
                     }
