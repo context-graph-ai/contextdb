@@ -707,6 +707,12 @@ impl<A> Database<A> {
                     )?;
                     Ok(QueryResult::affected(0))
                 }
+                Plan::SeekSink { sink, to } => {
+                    open.deliveries.check_not_in_sink_call(alone)?;
+                    let asked = events::asked_sink(&open, sink)?;
+                    events::seek_declared(&open, sink, asked.as_ref(), *to)?;
+                    Ok(QueryResult::affected(0))
+                }
                 Plan::RegenerateStoreId => {
                     open.deliveries.check_not_in_sink_call(alone)?;
                     events::commit_bookkeeping(&open, None, |changes, _| {

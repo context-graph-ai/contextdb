@@ -902,16 +902,19 @@ macro_rules! user_texts {
     #[error("event {requested} is no longer in the log, which begins at {oldest}; nothing was \
              moved")]
     #[help("seek to {oldest} or a later event, once the log holds one")]
-    #[help("pass no event id to start at the oldest event kept")]
+    #[help("ALTER SINK .. SEEK OLDEST, or `seek_sink` with `None`, starts at the oldest event kept, or in \
+            an empty log at the next one saved")]
     HistoryTrimmed { requested: EventId, oldest: EventId },
     /// The event asked for is past the newest one kept.
     #[error("event {requested} is not saved, and the newest event is {newest}; nothing was moved")]
     #[help("seek to {newest} or an earlier event")]
-    #[help("pass no event id to start at the oldest event kept")]
+    #[help("ALTER SINK .. SEEK OLDEST, or `seek_sink` with `None`, starts at the oldest event kept, or in \
+            an empty log at the next one saved")]
     EventNotSaved { requested: EventId, newest: EventId },
     /// An event was asked for, and the log keeps none.
     #[error("event {requested} is not saved, and the log is empty; nothing was moved")]
-    #[help("pass no event id to start at the next event saved")]
+    #[help("ALTER SINK .. SEEK OLDEST, or `seek_sink` with `None`, starts at the oldest event kept, or in \
+            an empty log at the next one saved")]
     LogEmpty { requested: EventId },
     /// One commit numbers its events up to 4,294,967,294.
     #[error("this transaction saves more events than one commit can number")]
@@ -2098,8 +2101,10 @@ CREATE EVENT TYPE name WHEN SINK sink SUSPENDED")]
     CreateSink = "CREATE SINK",
 
     #[usage("ALTER SINK name SKIP EVENT 'commit.index' [ROUTE route]
+ALTER SINK name SEEK 'commit.index' | OLDEST
 ALTER SINK name RESUME")]
-    #[does("Passes over the event at which a sink stands, or lets a suspended sink go on.")]
+    #[does("Passes over the event at which a sink stands, sends the sink back or forward to an event, or lets a \
+            suspended sink go on.")]
     #[note("SHOW EVENTS has the commit and the index of each event; the first of commit 12 is '12.0'")]
     AlterSink = "ALTER SINK",
 

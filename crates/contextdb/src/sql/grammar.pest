@@ -25,7 +25,7 @@ stmt = _{
     | reset_stmt
     | regenerate_store_id_stmt
     | vacuum_stmt | resume_sink | resume_schedule
-    | skip_event_stmt
+    | skip_event_stmt | seek_sink
     | explain_stmt
     | select_stmt
     | create_trigger_stmt | create_event_type_stmt | create_sink_stmt | create_route_stmt
@@ -466,6 +466,7 @@ vacuum_stmt = { ^"VACUUM" }
 resume_sink = { ^"ALTER" ~ ^"SINK" ~ identifier ~ ^"RESUME" }
 resume_schedule = { ^"ALTER" ~ ^"SCHEDULE" ~ identifier ~ ^"RESUME" }
 skip_event_stmt = { ^"ALTER" ~ ^"SINK" ~ identifier ~ ^"SKIP" ~ ^"EVENT" ~ string ~ (^"ROUTE" ~ identifier)? }
+seek_sink = { ^"ALTER" ~ ^"SINK" ~ identifier ~ ^"SEEK" ~ (string | ^"OLDEST") }
 sink_function = { ^"FUNCTION" ~ identifier }
 create_route_stmt = { ^"CREATE" ~ ^"ROUTE" ~ identifier ~ ^"EVENT" ~ identifier ~ ^"TO" ~ identifier ~ route_where_clause? }
 route_where_clause = { ^"WHERE" ~ identifier ~ ^"IN" ~ labels }

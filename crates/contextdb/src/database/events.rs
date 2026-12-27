@@ -106,7 +106,8 @@ impl Database {
     /// Sends the sink back or forward: it is handed its events from `to` on, `to` included, also
     /// those delivered before. When `to` was erased, or names no event between two that exist,
     /// the sink goes on from the next event kept after it. `None` starts at the oldest event kept,
-    /// and with no event kept, at the next one saved.
+    /// and with no event kept, at the next one saved. In SQL it is `ALTER SINK name SEEK 'id'`,
+    /// or `SEEK OLDEST` for `None`.
     ///
     /// Deliveries still pending are dropped, and so is `missed_before`. The seek is saved when
     /// this returns. An answer still out for the old position no longer counts.

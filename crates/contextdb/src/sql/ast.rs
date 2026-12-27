@@ -44,6 +44,11 @@ pub(crate) enum Statement {
         event: crate::types::event::EventId,
         route: Option<String>,
     },
+    /// Send a sink back or forward to an event; `None` is the oldest one kept.
+    SeekSink {
+        sink: String,
+        to: Option<crate::types::event::EventId>,
+    },
     /// Give the store a new persistent identity.
     RegenerateStoreId,
 }

@@ -218,6 +218,15 @@ fn statement(pair: Pair) -> Result<Statement> {
                 route: parts.next().as_ref().map(ident),
             })
         }
+        Rule::seek_sink => {
+            let mut parts = pair.into_inner();
+            Ok(Statement::SeekSink {
+                sink: ident(&parts.next().expect("a sink")),
+                to: (parts.next().as_ref())
+                    .map(|event| string(event).parse())
+                    .transpose()?,
+            })
+        }
         Rule::set_setting => {
             let mut parts = pair.into_inner();
             let at = crate::settings::named("SET", parts.next().unwrap().as_str())?;

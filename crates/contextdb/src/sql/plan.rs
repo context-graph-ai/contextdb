@@ -162,6 +162,7 @@ impl Statement {
             | Statement::ResumeSink(_)
             | Statement::ResumeSchedule(_)
             | Statement::SkipEvent { .. }
+            | Statement::SeekSink { .. }
             | Statement::RegenerateStoreId => Effect::Bookkeeps,
             Statement::Select(_)
             | Statement::ShowSetting(_)
@@ -179,6 +180,7 @@ impl Statement {
             Statement::ResumeSink(_)
             | Statement::ResumeSchedule(_)
             | Statement::SkipEvent { .. }
+            | Statement::SeekSink { .. }
             | Statement::RegenerateStoreId
             | Statement::DropNamed {
                 kind: crate::types::Kind::Sink,
@@ -201,7 +203,9 @@ impl Statement {
             Statement::DropIndex(_) => "DROP INDEX",
             Statement::SetSetting(at, _) => crate::settings::SETTINGS[*at as usize].0,
             Statement::ResetStatements => "RESET STATEMENT_STATISTICS",
-            Statement::SkipEvent { .. } | Statement::ResumeSink(_) => "ALTER SINK",
+            Statement::SkipEvent { .. } | Statement::SeekSink { .. } | Statement::ResumeSink(_) => {
+                "ALTER SINK"
+            }
             Statement::ResumeSchedule(_) => "ALTER SCHEDULE",
             Statement::Vacuum => "VACUUM",
             Statement::RegenerateStoreId => "REGENERATE STORE_ID",
