@@ -46,11 +46,8 @@ impl ExpiredRows {
         let now = system::now_millis(&*open.clock);
         let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
         let catalog = staged.catalog.clone();
-        let Some(table) = catalog
-            .tables()
-            .into_iter()
-            .find(|t| t.id == self.table && t.meta.retain.is_some())
-        else {
+        let table = catalog.by_id(self.table);
+        let Some(table) = table.filter(|t| t.meta.retain.is_some()) else {
             return Ok(JobState::Done);
         };
         let cost = 1 + table.index_ids.len() as u64 + table.vectors.len() as u64;
