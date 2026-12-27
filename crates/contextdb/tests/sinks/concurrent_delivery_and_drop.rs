@@ -1815,14 +1815,35 @@ fn a_purge_of_no_row_repeats_no_call_whose_event_lost_its_other_route_to_overflo
     );
 }
 
-/// The user's code need not bear two calls at once, so a PURGE of the row it works on lets the
-/// next event wait until that code has returned.
+/// The two ways to erase row 1 of `t`, and the event of its insert with it.
+const ERASES: [(&str, &[&str]); 2] = [
+    ("purge", &["PURGE FROM t WHERE id = 1"]),
+    (
+        "drop table",
+        &["DROP ROUTE send", "DROP EVENT TYPE made", "DROP TABLE t"],
+    ),
+];
+
+/// A store whose sink `out` is sent the inserts into `t` by the route `send` and those into
+/// `stays` by the route `keep`.
+fn two_tables_to_out(name: &str) -> Database {
+    let db = open(&folder(name));
+    crate::support::declare_out(&db);
+    db.run_all(&[
+        "CREATE ROUTE send EVENT made TO out",
+        "CREATE TABLE stays (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE noted WHEN INSERT ON stays",
+        "CREATE ROUTE keep EVENT noted TO out",
+    ]);
+    db
+}
+
+/// The user's code need not bear two calls at once, so when the row it works on is erased, by a
+/// PURGE or with its table, the next event waits until that code has returned.
 #[test]
-fn a_purge_of_the_row_a_sinks_code_works_on_starts_no_second_call_beside_it() {
-    for panics in [false, true] {
-        let db = open(&folder(&format!("purge-of-the-running-row-{panics}")));
-        crate::support::declare_out(&db);
-        run(&db, "CREATE ROUTE send EVENT made TO out");
+fn erasing_the_row_a_sinks_code_works_on_starts_no_second_call_beside_it() {
+    for ((way, erase), panics) in ERASES.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+        let db = two_tables_to_out(&format!("erase-the-running-row-{way}-{panics}"));
         let (told, called) = mpsc::channel();
         let (go, held) = mpsc::channel::<()>();
         let held = Mutex::new(held);
@@ -1842,14 +1863,14 @@ fn a_purge_of_the_row_a_sinks_code_works_on_starts_no_second_call_beside_it() {
         run(&db, "INSERT INTO t VALUES (1)");
         db.step_background_work().unwrap();
         assert_eq!(called.recv().unwrap().1, Value::Int64(1));
-        run(&db, "INSERT INTO t VALUES (2)");
+        run(&db, "INSERT INTO stays VALUES (2)");
         let second = shown_event_id(&row_events(&db)[0]);
-        run(&db, "PURGE FROM t WHERE id = 1");
+        db.run_all(erase);
         for _ in 0..2 {
             db.step_background_work().unwrap();
             assert!(
                 !response_awaited(&db).contains(&WaitsFor::Response { event_id: second }),
-                "panics: {panics}: the code still works on row 1, so it is not given row 2"
+                "{way}, panics: {panics}: the code still works on row 1, so it is not given row 2"
             );
         }
         drop(go);
@@ -1858,20 +1879,26 @@ fn a_purge_of_the_row_a_sinks_code_works_on_starts_no_second_call_beside_it() {
         assert_eq!(
             after,
             [(second, Value::Int64(2), false)],
-            "panics: {panics}: once it has returned it is given row 2, and row 1 never again"
+            "{way}, panics: {panics}: once it has returned it is given row 2, and row 1 never again"
         );
         assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
     }
 }
 
 /// Code that never comes back holds up its sink until a user passes over its event. That works
-/// too when a PURGE erased the event: the job report still names it, SKIP EVENT of that name lets
-/// the sink go on, and since the event is gone the skip loses no delivery.
+/// too when the event was erased, by a PURGE or with its table: the job report still names it, SKIP
+/// EVENT of that name lets the sink go on, and since the event is gone the skip loses no delivery.
 #[test]
 fn skipping_the_erased_event_a_sinks_code_hangs_on_lets_the_sink_go_on() {
-    let db = open(&folder("skip-of-an-erased-event"));
-    crate::support::declare_out(&db);
-    run(&db, "CREATE ROUTE send EVENT made TO out");
+    for (way, erase) in ERASES {
+        skip_an_erased_event(way, erase, "");
+        skip_an_erased_event(way, erase, " ROUTE send");
+    }
+}
+
+/// `route` is what the last SKIP of the erased event says after its id.
+fn skip_an_erased_event(way: &str, erase: &[&str], route: &str) {
+    let db = two_tables_to_out(&format!("skip-erased-{way}{route}"));
     let (told, called) = mpsc::channel();
     let (go, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
@@ -1889,54 +1916,59 @@ fn skipping_the_erased_event_a_sinks_code_hangs_on_lets_the_sink_go_on() {
     db.step_background_work().unwrap();
     let (erased, _, late) = called.recv().unwrap();
     for id in [2, 3] {
-        run(&db, &format!("INSERT INTO t VALUES ({id})"));
+        run(&db, &format!("INSERT INTO stays VALUES ({id})"));
     }
     let [third, second] = [0, 1].map(|at| shown_event_id(&row_events(&db)[at]));
-    run(&db, "PURGE FROM t WHERE id = 1");
+    db.run_all(erase);
+    let missed = || db.sink_metrics("out").unwrap().missed_deliveries;
+    let missed_before = missed();
     let skip = |event: EventId| format!("ALTER SINK out SKIP EVENT '{event}'");
-    // Passing over the next event is one delivery missed, and says nothing of the code that hangs.
+    let not_there = |sql: &str| {
+        let error = refusal(&db, sql);
+        assert!(
+            matches!(&error, Error::SinkNotAtEvent { event_id, .. } if *event_id == erased),
+            "{way}{route}: {sql}: {error:?}"
+        );
+    };
+    // The event came by the route `send`, so by `keep` nothing waits at it. Passing over the next
+    // event is one delivery missed, and says nothing of the code that hangs.
+    not_there(&format!("{} ROUTE keep", skip(erased)));
     run(&db, &skip(second));
     db.step_background_work().unwrap();
     assert_eq!(
         response_awaited(&db),
         [WaitsFor::Response { event_id: erased }],
-        "the code still hangs on row 1, so the sink is given nothing else"
+        "{way}{route}: the code still hangs on row 1, so the sink is given nothing else"
     );
-    let kept = || {
-        let missed = db.sink_metrics("out").unwrap().missed_deliveries;
-        (missed, watermark(&db), support::saved_events(&db))
-    };
+    let kept = || (missed(), watermark(&db), support::saved_events(&db));
     let before = kept();
-    assert_eq!(before.0, 1, "row 2 was passed over");
-    run(&db, &skip(erased));
+    assert_eq!(before.0, missed_before + 1, "{way}: row 2 was passed over");
+    run(&db, &format!("{}{route}", skip(erased)));
     assert_eq!(
         kept(),
         before,
-        "row 1 was erased already: the skip of its event misses no delivery and saves nothing"
+        "{way}{route}: row 1 was erased already: the skip of its event misses no delivery and saves nothing"
     );
     db.step_background_work().unwrap();
     assert_eq!(
         response_awaited(&db),
         [WaitsFor::Response { event_id: third }],
-        "the sink goes on with row 3 while the code still hangs on row 1"
+        "{way}{route}: the sink goes on with row 3 while the code still hangs on row 1"
     );
     let (at, row, answer) = called.recv().unwrap();
     assert_eq!((at, row), (third, Value::Int64(3)));
-    let again = refusal(&db, &skip(erased));
-    assert!(
-        matches!(&again, Error::SinkNotAtEvent { event_id, .. } if *event_id == erased),
-        "nothing waits at that event any more: {again:?}"
-    );
+    not_there(&skip(erased)); // nothing waits there any more
     late.success();
     drop(go);
     db.finish_background_work().unwrap();
     let counts = || {
         let now = db.sink_metrics("out").unwrap();
-        (now.waiting, now.delivered, now.missed_deliveries)
+        (now.waiting, now.delivered)
     };
-    assert_eq!(counts(), (1, 0, 1), "the late answer is no answer to row 3");
+    assert_eq!(counts(), (1, 0), "{way}: the late answer is no answer to row 3");
     answer.success();
     db.finish_background_work().unwrap();
-    assert_eq!(counts(), (0, 1, 1), "row 3 is delivered");
-    assert!(called.try_recv().is_err(), "no other call was made");
+    assert_eq!(counts(), (0, 1), "{way}: row 3 is delivered");
+    assert_eq!(missed(), missed_before + 1, "{way}: row 2 alone was missed");
+    assert!(called.try_recv().is_err(), "{way}{route}: no other call was made");
 }
