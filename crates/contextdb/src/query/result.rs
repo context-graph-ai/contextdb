@@ -17,7 +17,7 @@ pub struct QueryResult {
     pub(super) pages: Option<(u64, u64)>,
     pub(super) distance_evaluations: u64,
     pub(super) peak_bytes: Option<u64>,
-    /// Never read: held so that the memory the rows take stays counted against the limit, and
+    /// Held so that the memory the rows take stays counted against the limit, and
     /// dropping it with the result gives that memory back.
     pub(super) _lease: Option<Lease>,
 }
