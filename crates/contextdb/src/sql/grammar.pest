@@ -416,7 +416,8 @@ formula_operand = _{ coalesce | float | integer | braced | "(" ~ formula_sum ~ "
 coalesce = { ^"coalesce" ~ "(" ~ formula_sum ~ "," ~ (float | integer) ~ ")" }
 braced = { "{" ~ identifier ~ "}" }
 
-// `$name`, or `$table.column` for a value of the row that fired a function.
+// `$name`, or `$table.column` for a value of the row that fired a function. In a function a `$name`
+// is a value of the event that a sink got.
 parameter = @{ "$" ~ ident ~ ("." ~ ident)? }
 null_lit = { ^"NULL" }
 bool_lit = { ^"TRUE" | ^"FALSE" }

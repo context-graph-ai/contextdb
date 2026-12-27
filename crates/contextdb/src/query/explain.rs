@@ -69,54 +69,58 @@ pub(crate) fn check_function(
     let mut held = quota.lease(0, "query")?;
     let mut params = HashMap::new();
     let mut has_text = false;
+    // SQL requires an identifier after $. In a private copy, a name that begins with a dot marks
+    // unknown TEXT without making distinct names equal. LIMIT and OFFSET still use the original
+    // names, as does the plan kept for firing.
+    let unknown_text = |name: &str| match name.find('.') {
+        Some(dot) => name[dot..].to_owned(),
+        None => format!("..{name}"),
+    };
+    let mut bind = |name: String, column_type| -> Result<()> {
+        held.grow(crate::memory::node::<(String, Value)>() + name.len() as u64)?;
+        // A vector search checks dimension, and LIMIT and OFFSET require a
+        // nonnegative integer. No spelling of TEXT represents every possible
+        // conversion, so leave the value absent until the row is available.
+        let value = match column_type {
+            ColumnType::Integer => Value::Int64(0),
+            ColumnType::Real => Value::Float64(0.0),
+            ColumnType::Boolean => Value::Bool(false),
+            ColumnType::Text => {
+                has_text = true;
+                let unknown = unknown_text(&name);
+                held.grow(crate::memory::node::<(String, Value)>() + unknown.len() as u64)?;
+                params.insert(unknown, Value::Null);
+                Value::Null
+            }
+            ColumnType::Json => Value::Json(serde_json::Value::Null),
+            ColumnType::Timestamp => Value::Timestamp(0),
+            ColumnType::TxId => Value::TxId(Default::default()),
+            ColumnType::Uuid => Value::Uuid(Default::default()),
+            ColumnType::Vector(n) => {
+                held.grow((n * size_of::<f32>()) as u64)?;
+                Value::Vector(vec![0.0; n])
+            }
+        };
+        params.insert(name, value);
+        Ok(())
+    };
     if let RowRead::Columns { table, columns } = &function.reads {
         let firing = gateway.policy().require_table(table)?;
-        let entry = crate::memory::node::<(String, Value)>() + 1;
-        held.grow(
-            columns
-                .iter()
-                .map(|c| entry + (table.len() + c.len()) as u64)
-                .sum(),
-        )?;
-        params.reserve(columns.len());
         for column in columns {
-            let at = firing.column(column)?;
-            // A vector search checks dimension, and LIMIT and OFFSET require a
-            // nonnegative integer. No spelling of TEXT represents every possible
-            // conversion, so leave the value absent until the row is available.
-            let value = match firing.meta.columns[at].column_type {
-                ColumnType::Integer => Value::Int64(0),
-                ColumnType::Real => Value::Float64(0.0),
-                ColumnType::Boolean => Value::Bool(false),
-                ColumnType::Text => {
-                    has_text = true;
-                    held.grow(entry + column.len() as u64)?;
-                    params.insert(crate::schema::param_name("", column), Value::Null);
-                    Value::Null
-                }
-                ColumnType::Json => Value::Json(serde_json::Value::Null),
-                ColumnType::Timestamp => Value::Timestamp(0),
-                ColumnType::TxId => Value::TxId(Default::default()),
-                ColumnType::Uuid => Value::Uuid(Default::default()),
-                ColumnType::Vector(n) => {
-                    held.grow((n * size_of::<f32>()) as u64)?;
-                    Value::Vector(vec![0.0; n])
-                }
-            };
-            params.insert(crate::schema::param_name(table, column), value);
+            let column_type = firing.meta.columns[firing.column(column)?].column_type;
+            bind(crate::schema::param_name(table, column), column_type)?;
         }
     }
-    // SQL requires an identifier after $. In a private copy, $.column marks
-    // unknown TEXT without making distinct columns equal. LIMIT and OFFSET
-    // still use the original names, as does the plan kept for firing.
+    for &(name, column_type) in &function.event_values {
+        bind(name.to_owned(), column_type)?;
+    }
     let mut plan = std::borrow::Cow::Borrowed(&function.plan);
     if has_text {
         held.grow(crate::sql::planning(&function.declared.text))?;
         subquery::parameters(plan.to_mut(), &|name| {
-            if let Some(dot) = name.find('.')
-                && params.contains_key(&name[dot..])
-            {
-                name.drain(..dot);
+            let unknown = unknown_text(name);
+            if params.contains_key(&unknown) {
+                *name = unknown;
             }
         });
     }

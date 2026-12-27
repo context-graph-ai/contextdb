@@ -721,8 +721,9 @@ macro_rules! user_texts {
     FunctionNotOneStatement,
     #[error("'{name}' is a function built into the engine")]
     FunctionBuiltIn { name: String },
-    #[error("${parameter} in function '{function}' names no column of the firing row")]
-    #[help("write $table.column")]
+    #[error("`${parameter}` in function '{function}' is not a name of contextdb")]
+    #[help("without a dot there are $event_id, $event_at and $event_route; a column of the row is \
+            $table.column")]
     FunctionParameter { function: String, parameter: String },
     #[error("function '{function}' reads the rows of two tables, '{first}' and '{second}': a \
              function reads the one row that fired it")]
@@ -2060,7 +2061,7 @@ WITH name AS (select), ... SELECT ...")]
 
     #[usage("CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete'")]
     #[does("Keeps one statement under a name, for a trigger or a sink to run.")]
-    #[note("it reads the row as $table.column")]
+    #[note("it reads the row as $table.column, and for a sink its event as $event_id, $event_at and $event_route")]
     CreateFunction = "CREATE FUNCTION",
 
     #[usage("DROP FUNCTION [IF EXISTS] name")]

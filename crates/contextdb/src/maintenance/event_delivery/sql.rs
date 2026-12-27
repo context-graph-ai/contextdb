@@ -27,7 +27,7 @@ impl EngineJob for SqlSink {
         };
         let event = first.id.event;
         let now = system::now_millis(&*open.clock);
-        let (_, previous) = choose::commit_header(&view, event, step.memory)?;
+        let (committed_at_ms, previous) = choose::commit_header(&view, event, step.memory)?;
         let cause = cause(event, previous);
         let generation = open.cancels_so_far();
         let mut reads_live = false;
@@ -62,7 +62,7 @@ impl EngineJob for SqlSink {
         examined(open, &first)?;
         let mut delivered = false;
         let attempt = params.and_then(|params| {
-            let Some(params) = params else {
+            let Some(mut params) = params else {
                 return first.done(
                     staged.work().changes,
                     &mut position,
@@ -71,6 +71,8 @@ impl EngineJob for SqlSink {
                     decl.max_waiting_bytes.is_some(),
                 );
             };
+            let event = (event, committed_at_ms, first.id.route.as_str());
+            function.bind_event_values(Some(event), &mut params, step.memory)?;
             let text = function.declared.text.as_str();
             let parsing = crate::sql::charge(text, &staged.quota)?;
             open.run_with_query_hooks(text, || {

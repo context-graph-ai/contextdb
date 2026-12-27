@@ -522,10 +522,12 @@ fn fired<'c>(
     let run = match &trigger.trigger_type {
         TriggerType::Function { name } => {
             let function = catalog.function_entry(name, &staged.changes)?;
+            let mut params = function.reads.bind(table, &mut held, read)?;
+            function.bind_event_values(None, &mut params, &mut held)?;
             FiredRun::Function {
                 function,
                 name,
-                params: function.reads.bind(table, &mut held, read)?,
+                params,
             }
         }
         _ => {
