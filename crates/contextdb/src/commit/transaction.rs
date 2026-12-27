@@ -262,12 +262,19 @@ fn save(
         staged.work().save_due(schedule, next)?;
     }
     if purge {
-        staged.clear_failures_of_sinks()?;
+        staged.clear_sinks(open)?;
     }
+    // Once it is saved, a call that is out for a sink that moved counts no more.
+    let void_calls = |staged: &Staged| {
+        for sink in &staged.changes.void_sinks {
+            open.sink_calls.make_void(sink);
+        }
+    };
     // A PURGE that matches no row still removes the dropped records that are left.
     if staged.changes.is_empty()
         && !(purge && open.last_committed_state()?.view.has_dropped_records()?)
     {
+        void_calls(staged);
         return Ok(None);
     }
     if !staged.declared.is_empty() {
@@ -305,10 +312,7 @@ fn save(
         open.stage_deletion_of_old_events_past_retention(staged, &mut events.scan)?;
     }
     let StoreCommit { commit, disk } = save::to_disk(guard, staged, to_store)?;
-    // It is on the disk. A call that is out for a sink that moved counts no more.
-    for sink in &staged.changes.void_sinks {
-        open.sink_calls.make_void(sink);
-    }
+    void_calls(staged);
     let before = open.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
     if let Some(last) = staged.changes.purged {
         open.store.cut_off_views(last);

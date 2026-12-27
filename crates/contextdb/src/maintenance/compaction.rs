@@ -66,12 +66,11 @@ fn at_rest(readers: bool) -> JobState {
 /// Takes one step of the pass. `Done` says that the pass rests until its interval is over.
 fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (open, state) = (step.store, step.state);
-    let now = open.clock.monotonic();
-    let guard = open.acquire_commit_lock_for_job(step.priority)?;
-    // Under the lock no write looks for readers while this view is open.
     let settings = open.last_committed_state()?.view.settings()?;
     let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
+    let now = open.clock.monotonic();
+    let guard = open.acquire_commit_lock_for_job(step.priority)?;
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.
