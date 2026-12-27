@@ -670,6 +670,9 @@ fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
     let verified: Meets = |db| db.verify().map(drop);
     let ghost = (verified, "sink ghost, which is not declared");
     damaged("place-without-sink", ("out", "ghost"), |_| {}, ghost);
+    let more: fn(&mut [u8]) = |place| place[12..20].copy_from_slice(&9_u64.to_le_bytes());
+    let miscounted = (verified, "sink out has an inconsistent count");
+    damaged("place-of-another-count", ("out", "out"), more, miscounted);
     // `out`, with no code, is owed the most a count holds; `spare` asks to retry its row.
     let delivered: Meets = |db| {
         let retry = |_, _, answer: contextdb::SinkResponse| {
