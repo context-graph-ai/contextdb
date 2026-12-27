@@ -60,7 +60,7 @@ pub(crate) fn execute_in_own_transaction(
     after_purge: impl FnOnce() -> Result<()>,
     change_admin: impl FnOnce(&Plan) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
-    let (mut seen, mut writes, mut dropped_sink_code) = (None, false, None);
+    let (mut seen, mut writes, mut disconnected_code) = (None, false, None);
     let result = open.run_with_query_hooks(sql, || {
         let (plan, mut parsing, form) = open.plans().planned(sql, &open.quota)?;
         writes = plan.effect() != Effect::Reads;
@@ -92,7 +92,7 @@ pub(crate) fn execute_in_own_transaction(
             // VACUUM, or an administrator's change of a sink, a schedule or the store's id.
             Effect::Bookkeeps => change_admin(&plan),
             Effect::Declares | Effect::WritesRows => {
-                let (by, code) = ((reader, generation), &mut dropped_sink_code);
+                let (by, code) = ((reader, generation), &mut disconnected_code);
                 if matches!(plan, Plan::Delete(_) | Plan::Purge(_)) {
                     // Lent, so what a trigger runs counts beside this text until the commit is
                     // over.
@@ -118,7 +118,7 @@ pub(crate) fn execute_in_own_transaction(
     });
     // Only now, with no lock held and the plug-in told: what this code holds may run a statement
     // when it is let go.
-    drop(dropped_sink_code);
+    drop(disconnected_code);
     if let Some(view) = &seen {
         view.valid()?;
     }

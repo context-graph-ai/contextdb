@@ -12,8 +12,8 @@ use super::statement::{Params, Text};
 use super::*;
 use crate::policy::RUNS_AGAIN;
 use crate::store::DiskMeasurement;
+use crate::types::Principal;
 use crate::types::event::{CommitCause, PrincipalRef};
-use crate::types::{Kind, Principal};
 
 // ==== BEGIN .. COMMIT
 
@@ -66,7 +66,7 @@ impl Guard<'_> {
 /// Checks the statement, takes the commit lock before the statement reads anything, so that no
 /// other commit gets in between, and commits what `stage` staged, or rolls it back. `stage` is
 /// called again when the statement found no room on the disk, see [`Guard::run_until_it_fits`]. The
-/// code of a sink that a `DROP SINK` disconnected goes to `dropped_sink_code`.
+/// code of a sink that the statement disconnected goes to `disconnected_code`.
 pub(super) fn run_in_own_transaction(
     open: &OpenStore,
     plan: &Plan,
@@ -74,7 +74,7 @@ pub(super) fn run_in_own_transaction(
     (reader, generation): (&query::Reader, u64),
     mut stage: impl FnMut(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
     after_purge: impl FnOnce() -> Result<()>,
-    dropped_sink_code: &mut Detached,
+    disconnected_code: &mut Detached,
 ) -> Result<QueryResult> {
     // An unauthorized statement never waits for the lock, deletes old events, or reaches the
     // plug-in.
@@ -96,12 +96,7 @@ pub(super) fn run_in_own_transaction(
         let saved = staged.save_or_roll_back(staging_result, CommitKind::User, to_store)?;
         Ok((quota, saved))
     })?;
-    if let Plan::DropNamed {
-        kind: Kind::Sink, ..
-    } = plan
-    {
-        *dropped_sink_code = (saved.staged.declared.iter_mut()).find_map(|d| d.detached.take());
-    }
+    *disconnected_code = saved.staged.disconnected_code().next();
     saved.finish_commit()?;
     if matches!(plan, Plan::Purge(_)) {
         after_purge()?;
@@ -339,10 +334,12 @@ impl SavedUnderLock<'_> {
         // Whatever ends this early, the work is let go before the commit lock.
         let SavedUnderLock {
             guard,
-            staged,
+            mut staged,
             written,
         } = self;
         let open = guard.open;
+        // Let go when this returns, with the commit lock let go before.
+        let _disconnected_code: Vec<_> = staged.disconnected_code().collect();
         let purge = staged.erasing == Erasure::Purge;
         if purge {
             open.sink_calls.void_not_begun();
