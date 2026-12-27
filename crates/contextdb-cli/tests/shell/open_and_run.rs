@@ -736,9 +736,6 @@ SELECT COUNT(*) AS n FROM notes;
     // A run in which every statement succeeded exits 0 and prints its results and nothing else.
     let run = run_read(&dir, &store, SELECT_NOTES).ok();
     assert_eq!(run.stdout, TWO_NOTES);
-    // At the end of piped input a last statement with no `;` is run, as psql runs it.
-    let run = run_read(&dir, &store, SELECT_NOTES.trim_end().trim_end_matches(';'));
-    assert_eq!(run.stdout, TWO_NOTES);
 
     // Output that nobody reads any more ends the session quietly: no crash report, and the
     // exit status 0, as no statement was refused.

@@ -251,19 +251,7 @@ fn an_update_written_in_parts_goes_in_in_one_call_beside_a_held_session_and_is_s
 fn a_delete_written_in_parts_goes_in_in_one_call_beside_a_held_session_and_is_saved_once() {
     let folder = support::folder("parts-beside-session-delete");
     let db = support::open(&folder);
-    support::run(
-        &db,
-        &format!(
-            "CREATE TABLE small (id INTEGER PRIMARY KEY) {}",
-            support::NO_VERSIONS
-        ),
-    );
-    let tx = db.transaction().unwrap();
-    for id in 1..=20_000 {
-        let row = params! { "id" => id };
-        tx.execute("INSERT INTO small VALUES ($id)", &row).unwrap();
-    }
-    tx.commit().unwrap();
+    declare_small(&db);
     let session = support::full_beside_a_session(&db, &folder, 16);
     let before = support::watermark(&db);
     let done = db
