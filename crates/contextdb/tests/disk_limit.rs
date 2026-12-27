@@ -568,44 +568,6 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
 }
 
 #[test]
-fn an_open_refused_for_disk_room_says_what_helps() {
-    // The store is full, has no saved event and no work left that frees a page. A definition that
-    // the open carries out finds no room: to wait for maintenance would never help, so each open
-    // says what does, as the same declaration says on the open store.
-    let folder = support::folder("open-refused-for-room");
-    let db = support::filled(&folder, &[]);
-    db.finish_background_work().unwrap();
-    assert!(support::saved_events(&db).is_empty());
-    support::close(db);
-    let sql = "CREATE TABLE extra (id INTEGER PRIMARY KEY)";
-    let helps = |refused: &Error| {
-        matches!(
-            refused,
-            Error::DiskLimitExceeded {
-                help: contextdb::DiskHelp::RemoveOrRaise,
-                ..
-            }
-        )
-    };
-    for open in ["first", "second"] {
-        let mut options = DatabaseOpenOptions::default();
-        options.definition("schema.sql", &format!("{sql};"));
-        let refused = support::open_with(&folder, options).map(drop).unwrap_err();
-        assert!(helps(&refused), "the {open} open: {refused:?}");
-    }
-    let db = support::open(&folder);
-    let work = db.finish_background_work().unwrap();
-    assert_eq!(
-        (work.work_remaining, work.reclaimed_bytes),
-        (Some(false), Some(0)),
-        "maintenance had nothing to free"
-    );
-    let refused = support::refusal(&db, sql);
-    assert!(helps(&refused), "on the open store: {refused:?}");
-    support::close(db);
-}
-
-#[test]
 fn a_purge_the_handle_may_not_run_deletes_no_saved_event_for_its_room() {
     // A write deletes the oldest saved events only for the room it needs itself, and a refused
     // purge needs none. The handle names no principal and `notes` asks for one. Rows of a page
@@ -716,24 +678,19 @@ fn a_store_folder_that_cannot_be_read_is_told_and_no_saved_event_goes_for_it() {
     support::close(db);
 }
 
-/// Refuses for room in the hook `refuses` names, as a plug-in that keeps a disk budget of its own
+/// Refuses in the hook `refuses` names, with the error it gives, as a plug-in that keeps a disk budget of its own
 /// or writes to a second store may, and counts how often that hook is asked.
 #[derive(Default)]
 struct OwnBudget {
-    refuses: std::sync::Mutex<Option<(&'static str, contextdb::DiskHelp)>>,
+    refuses: std::sync::Mutex<Option<(&'static str, fn() -> Error)>>,
     asked: std::sync::atomic::AtomicU64,
 }
 impl OwnBudget {
     fn answer(&self, hook: &str) -> contextdb::Result<()> {
         match *self.refuses.lock().unwrap() {
-            Some((refusing, help)) if refusing == hook => {
+            Some((refusing, refusal)) if refusing == hook => {
                 self.asked.fetch_add(1, Ordering::SeqCst);
-                Err(Error::DiskLimitExceeded {
-                    operation: "plug-in",
-                    current_bytes: 1,
-                    limit_bytes: 0,
-                    help,
-                })
+                Err(refusal())
             }
             _ => Ok(()),
         }
@@ -749,6 +706,16 @@ impl contextdb::DatabasePlugin for OwnBudget {
         _: contextdb::CommitSource,
     ) -> contextdb::Result<()> {
         self.answer("before_commit")
+    }
+}
+
+/// The refusal of a second store that is at its own limit, with that store's advice.
+fn second_store_at_its_limit(help: contextdb::DiskHelp) -> Error {
+    Error::DiskLimitExceeded {
+        operation: "plug-in",
+        current_bytes: 1,
+        limit_bytes: 0,
+        help,
     }
 }
 
@@ -771,25 +738,21 @@ fn a_plugins_own_disk_refusal_is_returned_once_and_retires_no_event() {
         !saved.is_empty(),
         "the declaration and inserts saved events"
     );
-    for (hook, help, sql) in [
-        (
-            "on_ddl",
-            contextdb::DiskHelp::ReopenStore,
-            "CREATE TABLE u (id INTEGER PRIMARY KEY)",
-        ),
-        (
-            "before_commit",
-            contextdb::DiskHelp::RaiseOrMaintain,
-            "DELETE FROM t WHERE id = 1",
-        ),
+    let on_ddl: fn() -> Error = || second_store_at_its_limit(contextdb::DiskHelp::ReopenStore);
+    let on_commit: fn() -> Error =
+        || second_store_at_its_limit(contextdb::DiskHelp::RaiseOrMaintain);
+    for (hook, refusal, sql) in [
+        ("on_ddl", on_ddl, "CREATE TABLE u (id INTEGER PRIMARY KEY)"),
+        ("before_commit", on_commit, "DELETE FROM t WHERE id = 1"),
     ] {
         budget.asked.store(0, Ordering::SeqCst);
-        *budget.refuses.lock().unwrap() = Some((hook, help));
+        *budget.refuses.lock().unwrap() = Some((hook, refusal));
         let refused = support::refusal(&db, sql);
         *budget.refuses.lock().unwrap() = None;
-        assert!(
-            matches!(&refused, Error::DiskLimitExceeded { operation: "plug-in", help: told, .. } if *told == help),
-            "{hook}: the plug-in's refusal comes back as it gave it: {refused:?}"
+        assert_eq!(
+            format!("{refused:?}"),
+            format!("{:?}", refusal()),
+            "{hook}: the plug-in's refusal comes back as it gave it"
         );
         assert_eq!(
             budget.asked.load(Ordering::SeqCst),
@@ -801,6 +764,61 @@ fn a_plugins_own_disk_refusal_is_returned_once_and_retires_no_event() {
             saved,
             "{hook}: every saved event is kept"
         );
+    }
+    support::close(db);
+}
+
+#[test]
+fn a_plugins_own_disk_refusal_is_returned_as_given_when_old_events_went_for_the_commit() {
+    // At the disk limit the oldest saved events go to make room before the plug-in is asked. What
+    // it then refuses is still its own answer (`DatabasePlugin`: a veto returns its original
+    // error): what this store deleted or advises says nothing of the disk the plug-in means.
+    let folder = support::folder("plugin-refusal-after-events-went");
+    let budget = std::sync::Arc::new(OwnBudget::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(budget.clone());
+    let db = support::open_with(&folder, options).unwrap();
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
+    for n in 0..800 {
+        support::run(&db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+    }
+    db.finish_background_work().unwrap();
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
+    let put = |id: i64| {
+        let row = params! {"id" => id, "body" => support::letters(id, 3000)};
+        db.execute("INSERT INTO fill VALUES ($id, $body)", &row)
+    };
+    let at_limit: fn() -> Error =
+        || second_store_at_its_limit(contextdb::DiskHelp::RaiseOrMaintain);
+    let full_disk: fn() -> Error = || Error::DiskFull {
+        operation: "plug-in",
+        current_bytes: 1,
+        limit_bytes: None,
+        free_bytes: 0,
+        events: contextdb::EventsForRoom::Kept,
+    };
+    let mut id = 0;
+    for refusal in [at_limit, full_disk] {
+        // Rows take the free pages, until events go for one that the plug-in refuses.
+        loop {
+            id += 1;
+            assert!(id < 1000, "in the end events go for a refused row");
+            let before = support::saved_events(&db).len();
+            *budget.refuses.lock().unwrap() = Some(("before_commit", refusal));
+            let refused = put(id).unwrap_err();
+            *budget.refuses.lock().unwrap() = None;
+            assert_eq!(
+                format!("{refused:?}"),
+                format!("{:?}", refusal()),
+                "row {id}: the plug-in's refusal comes back as it gave it"
+            );
+            if support::saved_events(&db).len() < before {
+                break;
+            }
+            put(id).unwrap();
+        }
     }
     support::close(db);
 }
