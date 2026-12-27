@@ -7,7 +7,6 @@
 use super::*;
 use crate::settings::{MaintenancePollInterval, Setting, disk_ceiling};
 use crate::store::DiskMeasurement;
-use crate::user_texts::DiskHelp;
 
 /// Hard representation bound: `u64::MAX` takes at most 20 ASCII decimal digits.
 const MAX_U64_DECIMAL_DIGITS: u64 = 20;
@@ -205,14 +204,6 @@ impl NewLimits<'_> {
         // Only now do the early limits end, so there is no moment without a limit.
         drop((self.0, self.1));
     }
-}
-
-/// The commit is refused although it could use the higher disk limit: the refusal says so.
-pub(super) fn explain_refused_raise(mut error: Error) -> Error {
-    if let Error::DiskLimitExceeded { help, .. } = &mut error {
-        *help = DiskHelp::RaiseFurther;
-    }
-    error
 }
 
 /// A disk limit raised for this writer alone, under the commit lock, while the commit that saves

@@ -695,9 +695,10 @@ fn setting_at_spent_limit(sql_setting: bool) {
         limit += u64::from(raised.is_none());
         raised.map(|error| (n, error))
     });
-    let Some((_, Error::DiskLimitExceeded { .. })) = refused else {
+    let Some((_, Error::DiskLimitExceeded { help, .. })) = refused else {
         panic!("a byte more gives no page, so the pages run out for a raise: {refused:?}")
     };
+    assert_eq!(help, contextdb::DiskHelp::RaiseFurther);
     let sql = format!("SET DISK_LIMIT {}K", limit.div_ceil(1024) + 1);
     // A raise by SQL after the refused raise is refused too.
     support::assert_disk_refusal(db.execute(&sql, &params! {}));

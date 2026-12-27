@@ -3,6 +3,7 @@
 use super::*;
 use crate::policy::READS_GIVE;
 use crate::store::DiskMeasurement;
+use crate::user_texts::DiskHelp;
 
 /// Writes the commit to `data` with `to_store`, with the limits it changes in force around it,
 /// and puts them in force for good once it is written.
@@ -32,11 +33,12 @@ pub(super) fn to_disk(
             _ => break,
         }
     }
-    if staged.raised_disk_limit.is_some() && matches!(written, Err(Error::DiskLimitExceeded { .. }))
+    if staged.raised_disk_limit.is_some()
+        && let Err(Error::DiskLimitExceeded { help, .. }) = &mut written
     {
         // No saved event is deleted to make room for a higher limit.
         staged.changes.missing_pages = None;
-        written = written.map_err(settings::explain_refused_raise);
+        *help = DiskHelp::RaiseFurther;
     }
     let written = written?;
     limits.put_in_force(open, staged);
