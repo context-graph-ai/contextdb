@@ -510,13 +510,17 @@ impl Drop for SpillTable {
 
 impl Drop for Store {
     /// Closes the file to writes, so the library's close writes nothing, drops the transaction
-    /// and the store, empties the file and removes the folder, else left to the next cleanup.
+    /// and the store, empties the file and removes the folder, else left to the next cleanup. So
+    /// is the whole folder when the gate cannot be had: a cleanup beside this one may be giving the
+    /// same bytes back.
     fn drop(&mut self) {
-        let _gate = Locked::shared(&self.gate);
+        let gate = Locked::shared(&self.gate);
         self.file.1.1.store(true, AtomicOrdering::Release);
         drop(self.store.take());
-        emptied(&self.file);
-        let _ = system::remove_dir_all_in(&self.folder.0, self.folder.1.as_ref());
+        if gate.is_ok() {
+            emptied(&self.file);
+            let _ = system::remove_dir_all_in(&self.folder.0, self.folder.1.as_ref());
+        }
     }
 }
 
