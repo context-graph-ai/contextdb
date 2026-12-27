@@ -103,8 +103,8 @@ use disk::{CommittedTables, Tables};
 pub(crate) use disk::{DROPPED_RANGE, Record, SCHEDULE, set_ivf_being_read};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
-    Access, ChangedRow, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader, Saved,
-    StoredEvent, event_bill, event_omits_column,
+    Access, ChangedRow, ChangedValues, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader,
+    Saved, StoredEvent, event_bill, event_omits_column,
 };
 use failure::Stored;
 use file_lock::Locked;

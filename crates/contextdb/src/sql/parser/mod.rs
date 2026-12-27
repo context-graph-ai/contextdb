@@ -527,6 +527,29 @@ pub(super) fn formula(text: &str) -> Result<Expr> {
     expr::additive_expr(read.flatten().nth(1).expect("a formula is one sum"))
 }
 
+/// Reads the saved WHERE of a route again.
+pub(crate) fn route_condition(text: &str) -> Result<RouteCondition> {
+    check_source_nesting(text)?;
+    let mut read =
+        SqlParser::parse(Rule::expr, text).map_err(|error| syntax_error(text, &error))?;
+    expr::route_condition(read.next().expect("one expression"))
+}
+
+/// The WHERE of a route after its column `from` has been renamed; `to` is the new name as SQL.
+pub(crate) fn renamed_in_condition(text: &str, from: &str, to: &str) -> Result<RouteCondition> {
+    let read = SqlParser::parse(Rule::expr, text).map_err(|error| syntax_error(text, &error))?;
+    let (mut renamed, mut copied) = (String::new(), 0);
+    let columns = read
+        .flatten()
+        .filter(|part| part.as_rule() == Rule::identifier);
+    for column in columns.filter(|column| ident(column) == from) {
+        renamed += &text[copied..column.as_span().start()];
+        renamed += to;
+        copied = column.as_span().end();
+    }
+    route_condition(&(renamed + &text[copied..]))
+}
+
 /// A name in lower case, or what is between the double quotes of a quoted one. What the
 /// grammar reads `as_written` keeps its letters without quotes too.
 fn ident(pair: &Pair<'_>) -> String {

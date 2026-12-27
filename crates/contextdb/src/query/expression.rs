@@ -14,6 +14,7 @@ use crate::memory::{Lease, PeakLease, node};
 use crate::schema::Table;
 use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
 use crate::sql::{Expr, Plan, holds};
+use crate::store::ChangedValues;
 use crate::types::{
     ColumnDef, ColumnType, Error, Result, Uuid, Value, excerpt, heap_bytes, json_bytes,
     json_heap_bytes, timestamp_millis, vector_numbers,
@@ -231,6 +232,8 @@ pub(crate) struct EvalContext<'a> {
     pub(super) membership: Option<(usize, &'a std::cell::Cell<Option<bool>>)>,
     /// The room in `spill/` a statement's holders may move their rows to.
     pub(super) disk: Option<&'a crate::store::StatementSpill<'a>>,
+    /// The changed row that a route's WHERE is asked of, in place of a row's values.
+    changed: Option<&'a ChangedValues<'a>>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -246,6 +249,7 @@ impl<'a> EvalContext<'a> {
             explained: None,
             membership: None,
             disk: None,
+            changed: None,
         }
     }
 
@@ -315,6 +319,14 @@ pub(crate) fn eval<'a>(
     result
 }
 
+/// Whether a route's WHERE is true for a changed row; unknown is not.
+pub(crate) fn takes(condition: &Expr, scope: &Scope, changed: &ChangedValues<'_>) -> Result<bool> {
+    let (params, kept) = (HashMap::new(), Kept::new(changed.peak_lease()?));
+    let mut ctx = EvalContext::new(&params, 0, &kept);
+    ctx.changed = Some(changed);
+    Ok(*eval(condition, scope, &[], &ctx)? == Value::Bool(true))
+}
+
 fn worked<'a>(
     expr: &'a Expr,
     scope: &Scope,
@@ -327,7 +339,10 @@ fn worked<'a>(
         let value = worked(expr, scope, row, ctx, true);
         ctx.kept.live.set(live);
         let value = value?;
-        if let Cow::Owned(value) = &value {
+        // A column gives a value of its own from a changed row only, which has charged for it.
+        if let Cow::Owned(value) = &value
+            && !matches!(expr, Expr::Column(_))
+        {
             ctx.kept.live.set(ctx.kept.live.get() + heap_bytes(value));
         }
         Ok(value)
@@ -340,10 +355,11 @@ fn worked<'a>(
         }
         Expr::Column(column) => {
             let (at, _) = scope.find(column)?;
-            return row
-                .get(at)
-                .map(Cow::Borrowed)
-                .ok_or_else(|| scope.missing(column));
+            return match (row.get(at), ctx.changed) {
+                (Some(value), _) => Ok(Cow::Borrowed(value)),
+                (None, Some(changed)) => changed.value(at),
+                (None, None) => Err(scope.missing(column)),
+            };
         }
         Expr::Literal(value) => return Ok(Cow::Borrowed(value)),
         Expr::Parameter(name) => {
@@ -406,7 +422,13 @@ fn worked<'a>(
                 return Err(Error::NegateNeedsNumber);
             }
         },
-        Expr::IsNull { expr, negated } => Value::Bool((*value(expr)? == Value::Null) != *negated),
+        Expr::IsNull { expr, negated } => {
+            let null = match (&**expr, ctx.changed) {
+                (Expr::Column(column), Some(changed)) => changed.is_null(scope.find(column)?.0),
+                _ => *value(expr)? == Value::Null,
+            };
+            Value::Bool(null != *negated)
+        }
         Expr::FunctionCall { name, args } => match (scalar(name), args.as_slice()) {
             (Some(Scalar::Arithmetic(op)), [left, right]) => {
                 arithmetic(op, &*value(left)?, &*value(right)?)?

@@ -42,6 +42,7 @@ pub(crate) use self::dependencies::{
     check_declared, check_dependencies, check_statement_dependencies,
 };
 pub(crate) use self::function::{Function, RowRead, param_name};
+pub(crate) use self::render::declared_route;
 pub(crate) use self::rules::{Reference, Rules, count_index};
 pub(crate) use self::vector_column::{Compaction, VectorColumn};
 use crate::memory::{self, Lease, Owned, Quota};
@@ -70,7 +71,7 @@ const _: () = assert!(
         && size_of::<VectorColumn>() <= 64 * 17
         && size_of::<rules::RankPolicy>() <= 64 * 24
         && size_of::<crate::types::StateMachine>() <= 64 * 8
-        && size_of::<crate::types::RouteDecl>() <= 64 * 13
+        && size_of::<crate::sql::ast::DeclaredRoute>() <= 64 * 13
 );
 
 /// What the name of an index the engine makes for itself begins with. An index of CREATE INDEX

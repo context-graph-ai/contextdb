@@ -47,7 +47,7 @@ use super::old_events::DeletingOldEvents;
 use super::write::{remove_slices, save_slices};
 use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record};
 use crate::byte_reader;
-use crate::memory::Lease;
+use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::event::{
     AccessDenialRule, Change, Commit, CommitCause, CommitSummary, Event, EventId, EventType,
     NameList, Principal, PrincipalRef, RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
@@ -474,7 +474,55 @@ enum RowSource<'s> {
     Stored(super::Row, bool),
 }
 
+/// The values of a changed row as the tests of a condition ask for them, each test for one.
+pub(crate) struct ChangedValues<'a> {
+    changes: &'a ChangeSet,
+    row: &'a ChangedRow<'a>,
+    source: RowSource<'a>,
+    quota: &'a Quota,
+    /// What the value loaded last holds.
+    loaded: std::cell::Cell<Option<Lease>>,
+    _cover: PeakLease,
+}
+
+impl ChangedValues<'_> {
+    /// The value of a column. One kept beside the row is loaded, and takes the place in memory of
+    /// the one loaded before it, which its test is done with.
+    pub(crate) fn value(&self, column: usize) -> Result<Cow<'_, Value>> {
+        self.loaded.take();
+        let mut lease = self.quota.lease(0, "a route's WHERE")?;
+        let value = (self.changes).source_value(&self.source, self.row, column, &mut lease)?;
+        self.loaded.set(Some(lease));
+        Ok(value)
+    }
+
+    /// Whether the column has no value; none is loaded to say so.
+    pub(crate) fn is_null(&self, column: usize) -> bool {
+        self.source.beside(column).is_none() && *self.source.here(self.row, column) == Value::Null
+    }
+
+    /// Room for what a condition works out.
+    pub(crate) fn peak_lease(&self) -> Result<PeakLease> {
+        self.quota.peak_lease("a route's WHERE")
+    }
+}
+
 impl RowSource<'_> {
+    /// The value of a column that is not kept beside the row; for a row older than the column,
+    /// what the column gives such a row.
+    fn here<'a>(&'a self, row: &'a ChangedRow<'_>, column: usize) -> &'a Value {
+        let value = match self {
+            Self::Staged(values, _) => values.get(column),
+            Self::Stored(stored, _) => match stored.cells.get(column) {
+                Some(Cell::Here(value)) => Some(value),
+                _ => None,
+            },
+        };
+        value
+            .or_else(|| row.missing.get(column))
+            .unwrap_or(&Value::Null)
+    }
+
     fn beside(&self, column: usize) -> Option<&Beside> {
         match self {
             Self::Staged(_, left) => left
@@ -490,11 +538,7 @@ impl RowSource<'_> {
 }
 
 impl ChangeSet {
-    fn row_source(
-        &self,
-        row: &ChangedRow<'_>,
-        cover: &mut crate::memory::PeakLease,
-    ) -> Result<RowSource<'_>> {
+    fn row_source(&self, row: &ChangedRow<'_>, cover: &mut PeakLease) -> Result<RowSource<'_>> {
         if let Some(rows) = self.rows.get(&row.table.0)
             && let Some(staged) = rows.get(row.key)
             && let Some(values) = staged.values.as_deref()
@@ -511,7 +555,7 @@ impl ChangeSet {
     fn source_value<'s>(
         &self,
         source: &'s RowSource<'_>,
-        row: &ChangedRow<'s>,
+        row: &'s ChangedRow<'_>,
         column: usize,
         lease: &mut Lease,
     ) -> Result<Cow<'s, Value>> {
@@ -522,18 +566,7 @@ impl ChangeSet {
             };
             return view.load(place, lease).map(Cow::Owned);
         }
-        let value = match source {
-            RowSource::Staged(values, _) => values.get(column),
-            RowSource::Stored(stored, _) => match stored.cells.get(column) {
-                Some(Cell::Here(value)) => Some(value),
-                _ => None,
-            },
-        };
-        Ok(Cow::Borrowed(
-            value
-                .or_else(|| row.missing.get(column))
-                .unwrap_or(&Value::Null),
-        ))
+        Ok(Cow::Borrowed(source.here(row, column)))
     }
 
     /// Lends a changed value while its row is held. A value stored beside the row is
@@ -548,6 +581,24 @@ impl ChangeSet {
         let mut cover = lease.peak_lease();
         let source = self.row_source(row, &mut cover)?;
         read(self.source_value(&source, row, column, lease)?, lease)
+    }
+
+    /// The values of a changed row, for conditions.
+    pub(crate) fn changed_values<'a>(
+        &'a self,
+        row: &'a ChangedRow<'a>,
+        quota: &'a Quota,
+    ) -> Result<ChangedValues<'a>> {
+        let mut cover = quota.peak_lease("a route's WHERE")?;
+        let source = self.row_source(row, &mut cover)?;
+        Ok(ChangedValues {
+            changes: self,
+            row,
+            source,
+            quota,
+            loaded: std::cell::Cell::new(None),
+            _cover: cover,
+        })
     }
 
     /// Saves the row as the commit's next event, reading one large value at a time so the row

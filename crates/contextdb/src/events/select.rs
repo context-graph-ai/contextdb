@@ -3,14 +3,14 @@
 //! no row is read and no memory is taken.
 
 use crate::schema::Catalog;
-use crate::sql::ast::NamedDeclaration;
+use crate::sql::ast::{DeclaredRoute, NamedDeclaration};
 use crate::store::TableId;
-use crate::types::{EventSource, EventTypeDecl, Kind, RouteDecl, RowOperation, TriggerDecl};
+use crate::types::{EventSource, EventTypeDecl, Kind, RowOperation, TriggerDecl};
 
 /// A route, with the event type it leads from.
 pub(crate) struct ListeningRoute<'c> {
     pub(crate) event_type: &'c EventTypeDecl,
-    pub(crate) route: &'c RouteDecl,
+    pub(crate) route: &'c DeclaredRoute,
 }
 
 /// Triggers listening to this statement operation on this table, in name order.

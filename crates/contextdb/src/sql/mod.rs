@@ -12,12 +12,14 @@ pub(crate) mod plan;
 mod planner;
 
 pub(crate) use ast::{Expr, Statement, Statement as Plan};
-pub(crate) use parser::{MAX_EXPR_NESTING, balanced, depth_error, recognize};
+pub(crate) use parser::{
+    MAX_EXPR_NESTING, balanced, depth_error, recognize, renamed_in_condition, route_condition,
+};
 pub use parser::{read_identifier, read_session_answers};
 pub(crate) use plan::Effect;
 pub(crate) use planner::{
     AGGREGATES, any_inside, find_asked_vector, find_vector_search, graph_expressions, holds,
-    inside, inside_mut, only_in_a_search, try_inside_mut,
+    inside, inside_mut, only_in_a_search, try_inside, try_inside_mut,
 };
 
 use crate::memory::{Lease, Quota};

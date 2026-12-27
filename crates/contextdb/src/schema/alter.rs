@@ -8,7 +8,7 @@
 use super::rules::{self, Count, RankPolicy};
 use super::{Catalog, Kind, RESERVED_PREFIXES, Table, VectorColumn, check, record, render};
 use crate::memory::Quota;
-use crate::sql::ast::{AlterAction, NamedDeclaration::*, Statement, VectorClauses};
+use crate::sql::ast::{AlterAction, DeclaredRoute, NamedDeclaration::*, Statement, VectorClauses};
 use crate::sql::plan::CreateTablePlan;
 use crate::sql::{self, Plan};
 use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorId, VectorNumber};
@@ -180,9 +180,10 @@ fn altered(
 ) -> Result<Table> {
     let name = &old.name;
     let position = |column: &str| rules::position(name, &old.meta, column);
-    // A route fed by an event type of the table that filters on the column.
-    let uses = |r: &crate::types::RouteDecl, col: &str| {
-        r.where_in.as_ref().is_some_and(|f| f.column == col)
+    // A route fed by an event type of the table whose WHERE names the column.
+    let uses = |r: &DeclaredRoute, col: &str| {
+        let condition = r.condition.as_ref();
+        condition.is_some_and(|condition| condition.expr.reads_column(col))
     };
     // The VECTOR column an `ALTER COLUMN ... SET` names.
     let vector = |column: &str| -> Result<&VectorColumn> {
@@ -392,8 +393,12 @@ fn altered(
             }
             for (route, _) in catalog.on(old.id, Kind::Route) {
                 let Route(r) = route else { continue };
-                let mut r = r.clone();
-                if uses(&r, from) && rename(&mut r.where_in.as_mut().unwrap().column) {
+                if uses(r, from) {
+                    let mut r = r.clone();
+                    if let Some(condition) = &mut r.condition {
+                        let to = render::word(to, false);
+                        *condition = sql::renamed_in_condition(&condition.text, from, &to)?;
+                    }
                     let route = Route(r);
                     let (record, heap) = record::encode_named(&route);
                     changes.put_schema(&Kind::Route.key(route.identity().1), record)?;

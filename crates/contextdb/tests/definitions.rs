@@ -3,6 +3,7 @@
 //! in one commit or not at all, and a reopen with the same definitions changes nothing.
 mod support;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use contextdb::{
@@ -752,6 +753,7 @@ fn a_handle_that_may_not_run_a_statement_is_told_so_in_a_transaction_too() {
     for (sql, named) in [
         ("DROP SINK s", "DROP SINK"),
         ("ALTER SINK s SKIP EVENT '1.0'", "ALTER SINK"),
+        ("ALTER SINK s SEEK OLDEST", "ALTER SINK"),
         ("REGENERATE STORE_ID", "REGENERATE STORE_ID"),
     ] {
         let tx = scoped.transaction().unwrap();
@@ -761,6 +763,46 @@ fn a_handle_that_may_not_run_a_statement_is_told_so_in_a_transaction_too() {
             "{sql}: a narrowed handle may not run it, in a transaction or alone: {denied:?}"
         );
     }
+}
+
+/// A store whose event type `seen` leads by a route with a condition from the table `sure`, where
+/// `confidence` is a number. It is a text in the table `told`.
+fn routed_from_sure(name: &str) -> PathBuf {
+    let path = folder(name);
+    let db = open(&path);
+    db.run_all(&[
+        "CREATE TABLE sure (id INTEGER PRIMARY KEY, confidence REAL)",
+        "CREATE TABLE told (id INTEGER PRIMARY KEY, confidence TEXT)",
+        "CREATE SINK out",
+        "CREATE EVENT TYPE seen WHEN INSERT ON sure",
+        "CREATE ROUTE r EVENT seen TO out WHERE confidence > 0.9",
+    ]);
+    close(db);
+    path
+}
+
+#[test]
+fn an_event_type_is_not_moved_to_a_table_where_a_routes_condition_does_not_fit() {
+    let path = routed_from_sure("definitions-moved-under-a-condition");
+    let moved = "CREATE EVENT TYPE seen WHEN INSERT ON told;";
+    let refused = defined(&path, &[("events.sql", moved)]).err();
+    let Some(Error::DefinitionLineRefused { error, .. }) = &refused else {
+        panic!("the condition compares a TEXT with a number now: {refused:?}")
+    };
+    assert!(matches!(**error, Error::NotComparable { .. }), "{error:?}");
+}
+
+#[test]
+fn an_event_type_moves_together_with_a_condition_that_fits_its_new_table() {
+    let path = routed_from_sure("definitions-moved-with-a-condition");
+    let moved = "CREATE EVENT TYPE seen WHEN INSERT ON told;\n\
+        CREATE ROUTE r EVENT seen TO out WHERE confidence = 'high';";
+    let db = defined(&path, &[("events.sql", moved)]).unwrap();
+    let sent = connect(&db, "out").events;
+    run(&db, "INSERT INTO told VALUES (2, 'high'), (3, 'low')");
+    db.finish_background_work().unwrap();
+    assert_eq!(row_ids(&sent), [2]);
+    close(db);
 }
 
 #[test]

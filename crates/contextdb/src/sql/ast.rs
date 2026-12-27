@@ -305,6 +305,44 @@ pub(crate) enum Expr {
 }
 
 impl Expr {
+    /// Whether it tests one column, or a text field of one, against fixed values.
+    pub(crate) fn tests_a_column(&self) -> bool {
+        let compares = |side: &Expr| {
+            side.is_of_a_column() && !matches!(side, Expr::Field { as_text: false, .. })
+        };
+        match self {
+            Expr::Column(_) => self.is_of_a_column(),
+            Expr::IsNull { expr, .. } => expr.is_of_a_column(),
+            Expr::BinaryOp { left, right, .. } => {
+                compares(left) && right.is_fixed() || left.is_fixed() && compares(right)
+            }
+            Expr::InList { expr, list, .. } => compares(expr) && list.iter().all(Expr::is_fixed),
+            Expr::Like { expr, pattern, .. } => compares(expr) && pattern.is_fixed(),
+            Expr::Between {
+                expr, low, high, ..
+            } => compares(expr) && low.is_fixed() && high.is_fixed(),
+            _ => false,
+        }
+    }
+
+    fn is_fixed(&self) -> bool {
+        matches!(self, Expr::Literal(value) if *value != crate::types::Value::Null)
+    }
+
+    /// Whether it is a column, or what fixed keys find in one.
+    fn is_of_a_column(&self) -> bool {
+        match self {
+            Expr::Column(column) => column.table.is_none(),
+            Expr::Field { json, key, .. } => json.is_of_a_column() && key.is_fixed(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn reads_column(&self, name: &str) -> bool {
+        matches!(self, Expr::Column(column) if column.column == name)
+            || crate::sql::any_inside(self, |inner| inner.reads_column(name))
+    }
+
     /// The expressions of one side of `=` or IN: those of a row value, or the one expression.
     pub(crate) fn sides(&self) -> &[Expr] {
         match self {
@@ -553,14 +591,31 @@ pub(crate) struct DropIndex {
 
 /// A declaration kept under a kind and a name. The kind's byte also separates its namespace in
 /// the schema store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NamedDeclaration {
     Trigger(crate::types::TriggerDecl),
     EventType(crate::types::EventTypeDecl),
     Sink(crate::types::SinkDecl),
-    Route(crate::types::RouteDecl),
+    Route(DeclaredRoute),
     Schedule(crate::types::ScheduleDecl),
     Function(crate::types::FunctionDecl),
+}
+
+/// A route's `WHERE`: its SQL, and the tree of it that the evaluator of a SELECT works out for a
+/// changed row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RouteCondition {
+    pub(crate) text: String,
+    pub(crate) expr: Expr,
+}
+
+/// A route as it is declared now.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeclaredRoute {
+    pub(crate) name: String,
+    pub(crate) event_type: String,
+    pub(crate) sink: String,
+    pub(crate) condition: Option<RouteCondition>,
 }
 
 /// What a declaration does when its name is already declared.

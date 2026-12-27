@@ -37,6 +37,52 @@ pub(super) fn expr(pair: Pair<'_>) -> Result<Expr> {
     within_limit(balanced(any, BinOp::Or))
 }
 
+/// The WHERE of a route: tests of a column against fixed values, joined by AND, OR and NOT, so
+/// that none can fail on a row.
+pub(super) fn route_condition(condition: Pair<'_>) -> Result<RouteCondition> {
+    let text = condition.as_str().trim_end().to_owned();
+    let expr = expr(condition.clone())?;
+    check_tests_columns(condition)?;
+    Ok(RouteCondition { text, expr })
+}
+
+/// Refuses the first comparison of `condition` that is no test of a column, by its own text.
+fn check_tests_columns(condition: Pair<'_>) -> Result<()> {
+    let mut parts = condition.into_inner().peekable();
+    while let Some(side) = parts.next() {
+        if side.as_rule() != Rule::distance_expr {
+            continue;
+        }
+        let suffix = parts.next_if(|next| !matches!(next.as_rule(), Rule::and_op | Rule::or_op));
+        if suffix.is_none()
+            && let Some(condition) = in_parentheses(&side)
+        {
+            check_tests_columns(condition)?;
+            continue;
+        }
+        let (text, start) = (side.get_input(), side.as_span().start());
+        let end = suffix.as_ref().unwrap_or(&side).as_span().end();
+        if !comparison_expr(side, suffix)?.tests_a_column() {
+            let part = excerpt(text[start..end].trim_end());
+            return Err(Error::RouteConditionNotTaken { part });
+        }
+    }
+    Ok(())
+}
+
+/// The expression, when `side` is one in parentheses and nothing else.
+fn in_parentheses<'a>(side: &Pair<'a>) -> Option<Pair<'a>> {
+    let only = |pair: Pair<'a>| {
+        let mut parts = pair.into_inner();
+        let first = parts.next()?;
+        parts.next().is_none().then_some(first)
+    };
+    let operand = only(side.clone()).and_then(only)?;
+    (operand.as_rule() == Rule::parenthesized)
+        .then_some(operand)
+        .and_then(only)
+}
+
 /// `built`, refused when it nests deeper than the limit.
 fn within_limit(built: Expr) -> Result<Expr> {
     let depth = depth_of(&built);

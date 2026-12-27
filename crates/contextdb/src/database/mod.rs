@@ -570,7 +570,7 @@ impl<A> Database<A> {
                 Trigger(d) => answer.triggers.push(d.clone()),
                 EventType(d) => answer.event_types.push(d.clone()),
                 Sink(d) => answer.sinks.push(d.clone()),
-                Route(d) => answer.routes.push(d.clone()),
+                Route(d) => answer.routes.push(schema::declared_route(d)),
                 Schedule(_) | Function(_) => {}
             }
         }

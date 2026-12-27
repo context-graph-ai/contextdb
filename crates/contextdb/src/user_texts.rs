@@ -771,8 +771,13 @@ macro_rules! user_texts {
     #[error("route '{route}' cannot filter on column '{table}.{column}', which declares NOT IN \
              EVENTS")]
     RouteFilterNotInEvents { route: String, table: String, column: String },
-    #[error("route '{route}' requires a TEXT filter column, but '{table}.{column}' is not TEXT")]
-    RouteFilterNotText { route: String, table: String, column: String },
+    #[error("a route's WHERE cannot take what begins with `{part}`; the route was not declared")]
+    #[help("compare a column with a fixed value, as in confidence > 0.45, test it with IS NULL, \
+            LIKE or ->>, or name a BOOLEAN column alone")]
+    RouteConditionNotTaken { part: String },
+    #[error("a route cannot compare all of '{table}.{column}', which is JSON")]
+    #[help("to compare a field of it, write {column}->>'field' = 'text'")]
+    RouteComparesJson { table: String, column: String },
     #[error("route '{route}' supplies table '{table}' to function '{function}', which reads a row \
              of table '{read}'")]
     RouteFunctionTable { route: String, table: String, function: String, read: String },
@@ -2114,8 +2119,10 @@ ALTER SINK name RESUME")]
     #[note("it runs only as a statement of its own, and one that a route or an event type names is not dropped")]
     DropSink = "DROP SINK",
 
-    #[usage("CREATE ROUTE name EVENT event_type TO sink [WHERE column IN ('text', ...)]")]
-    #[does("Sends the events of one type to a sink: all of them, or those whose row has one of the texts in the column.")]
+    #[usage("CREATE ROUTE name EVENT event_type TO sink [WHERE condition]")]
+    #[does("Sends the events of one type to a sink: all of them, or those whose row the condition takes.")]
+    #[note("a condition compares columns with fixed values, as in confidence > 0.9 AND camera <> 'garage'; it takes \
+            IN, BETWEEN, LIKE, IS NULL, a field with ->> and a BOOLEAN column alone, too")]
     CreateRoute = "CREATE ROUTE",
 
     #[usage("DROP ROUTE [IF EXISTS] name")]
@@ -2349,6 +2356,8 @@ pub enum MemoryHelp {
         "select or write less at once, or raise the limit with SET MEMORY_LIMIT or the \
          memory_limit open option";
     RaiseReadMemory = "select less at once, or raise {}", OpenOption::Memory;
+    TestAColumnOfItsOwn =
+        "put the field in a column of its own and test that, or raise MEMORY_LIMIT";
     RaiseMemoryLimitInWriter = "raise the writer memory limit or reduce the request";
     /// The bytes needed are the smallest limit that an open session can take.
     OpenWithLimit =

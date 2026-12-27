@@ -994,10 +994,17 @@ macro_rules! declarations {
     )*};
 }
 declarations! {
-    RouteWhereIn { column: String, values: Vec<String> }
-    RouteDecl { name: String, event_type: String, sink: String, where_in: Option<RouteWhereIn> }
     FunctionDecl { name: String, text: String }
     VectorOptions { column: String, partition_key_columns: Vec<String>, max_partitions: Option<u32>, search_mode: Option<VectorSearchMode>, quantization: Quantization }
+}
+/// A route as it is declared now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteDecl {
+    pub name: String,
+    pub event_type: String,
+    pub sink: String,
+    /// The route's `WHERE` as it was written, but each column by the name it has now.
+    pub condition: Option<String>,
 }
 /// The committed event declarations, each list in name order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

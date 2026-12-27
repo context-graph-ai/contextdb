@@ -4,9 +4,9 @@
 
 use super::*;
 use crate::query::Gateway;
-use crate::sql::ast::{AlterAction, NamedDeclaration};
-use crate::types::SinkDecl;
-use NamedDeclaration::Sink;
+use crate::sql::ast::{AlterAction, DeclaredRoute, NamedDeclaration};
+use crate::types::{Kind, SinkDecl};
+use NamedDeclaration::{EventType, Route, Sink};
 
 /// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
 /// CASCADE` dropped, and what it did to the catalog.
@@ -28,7 +28,7 @@ impl OpenStore {
         // An existing sink with no dependencies left can be dropped. Staging its removal here
         // would hold the whole backlog in memory instead of streaming it under the commit lock.
         if let Plan::DropNamed {
-            kind: crate::types::Kind::Sink,
+            kind: Kind::Sink,
             name,
             ..
         } = plan
@@ -50,7 +50,7 @@ impl OpenStore {
         let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
         let declared =
             Self::declare_schema(&resolved, catalog, &mut changes, (&self.quota, now, work))?;
-        schema::check_declared(&resolved, &declared.catalog)
+        check_declared(&resolved, &declared.catalog)
     }
 
     /// Stages the declaration and fills what it needs from the rows that are there, such as a new
@@ -100,7 +100,7 @@ impl OpenStore {
         stored: &Catalog,
     ) -> Result<()> {
         for declaration in declared {
-            schema::check_declared(&declaration.plan, catalog)?;
+            check_declared(&declaration.plan, catalog)?;
         }
         for declaration in declared {
             self.check_sink_kind_may_change(view, stored, &declaration.plan, Some(catalog))?;
@@ -130,7 +130,7 @@ impl OpenStore {
             if declaration.effect != CatalogEffect::Unchanged {
                 match &declaration.plan {
                     Plan::DropNamed {
-                        kind: crate::types::Kind::Schedule,
+                        kind: Kind::Schedule,
                         name,
                         ..
                     } => self.schedule_calls.make_void(name),
@@ -140,7 +140,7 @@ impl OpenStore {
                     // The sink's code goes too, so a sink declared again under the name starts
                     // disconnected and counts from nothing.
                     Plan::DropNamed {
-                        kind: crate::types::Kind::Sink,
+                        kind: Kind::Sink,
                         name,
                         ..
                     } => {
@@ -242,7 +242,7 @@ impl OpenStore {
         // A statement of SQL is judged on its own; the declarations of a write that replaces
         // (`OR REPLACE`, a definition) are judged together when the write commits.
         if let Plan::DeclareNamed(_, sql::ast::IfDeclared::Refuse) = plan {
-            schema::check_declared(plan, &catalog)?;
+            check_declared(plan, &catalog)?;
         }
         // What a declaration made is on its own table, which is filled.
         if let Some(table) = schema::changed_table(plan).and_then(|name| catalog.table(name)) {
@@ -345,6 +345,30 @@ impl OpenStore {
         next.named_values()
             .try_for_each(|(decl, _)| check(decl, Some(table)))
     }
+}
+
+/// Does this declaration fit the `catalog` as the write leaves it?
+pub(super) fn check_declared(plan: &Plan, catalog: &Catalog) -> Result<()> {
+    schema::check_declared(plan, catalog)?;
+    let Plan::DeclareNamed(declared, _) = plan else {
+        return Ok(());
+    };
+    let concerns = |route: &DeclaredRoute| match declared {
+        Route(d) => d.name == route.name,
+        EventType(d) => d.name == route.event_type,
+        _ => false,
+    };
+    for table in catalog.tables() {
+        for (route, _) in catalog.on(table.id, Kind::Route) {
+            if let Route(route) = route
+                && let Some(condition) = &route.condition
+                && concerns(route)
+            {
+                query::check_route_condition(&condition.expr, table)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The new sink when this write changes its delivery kind. Use the final declaration of

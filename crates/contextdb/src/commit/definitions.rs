@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::declarations::check_declared;
 use super::{CommitKind, OpenStore, Staged, settings};
 use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
@@ -282,7 +283,7 @@ impl OpenStore {
         for &at in ran.iter().rev() {
             let stmt = &statements[at];
             let catalog = &staged.catalog;
-            schema::check_declared(&stmt.statement.plan, catalog).map_err(|e| stmt.refused(e))?;
+            check_declared(&stmt.statement.plan, catalog).map_err(|e| stmt.refused(e))?;
             self.check_sink_kind_may_change(
                 staged.changes.base(),
                 &stored,

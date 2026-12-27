@@ -2,10 +2,10 @@
 
 use super::rules::Reference;
 use super::{Compaction, Quantization, Table, alter};
-use crate::sql::ast::{EdgeDiscard, Propagation};
+use crate::sql::ast::{DeclaredRoute, EdgeDiscard, Propagation};
 use crate::types::{
-    ColumnDefault, ConflictPolicy, History, KeptCounts, RetainUnit, SortDirection, SyncDirection,
-    Value, VectorSearchMode,
+    ColumnDefault, ConflictPolicy, History, KeptCounts, RetainUnit, RouteDecl, SortDirection,
+    SyncDirection, Value, VectorSearchMode,
 };
 
 /// A table's declaration as SQL: the CREATE TABLE, then one CREATE INDEX for each index the
@@ -311,6 +311,19 @@ fn literal(value: &Value) -> String {
     }
 }
 
+/// A route as a program is told of it.
+pub(crate) fn declared_route(route: &DeclaredRoute) -> RouteDecl {
+    RouteDecl {
+        name: route.name.clone(),
+        event_type: route.event_type.clone(),
+        sink: route.sink.clone(),
+        condition: route
+            .condition
+            .as_ref()
+            .map(|condition| condition.text.clone()),
+    }
+}
+
 /// A text between single quotes.
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
@@ -329,7 +342,7 @@ fn as_written(text: &str) -> String {
 }
 
 /// `text` bare when `bare` allows it and it is one plain word, in double quotes otherwise.
-fn word(text: &str, bare: bool) -> String {
+pub(super) fn word(text: &str, bare: bool) -> String {
     let plain = text.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if bare && plain {

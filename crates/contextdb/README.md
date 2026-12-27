@@ -262,9 +262,10 @@ DROP EVENT TYPE [IF EXISTS] name
 CREATE [OR REPLACE] SINK name [TYPE callback | FUNCTION function]
   [MAX_WAITING_BYTES size] [OVERFLOW_POLICY 'drop-oldest' | 'refuse-writes'] [SUSPEND_AFTER_FAILURES n]
 ALTER SINK name SKIP EVENT 'commit.index' [ROUTE route]
+ALTER SINK name SEEK 'commit.index' | OLDEST
 ALTER SINK name RESUME
 DROP SINK [IF EXISTS] name
-CREATE ROUTE name EVENT event_type TO sink [WHERE column IN ('text', ...)]
+CREATE ROUTE name EVENT event_type TO sink [WHERE condition]
 DROP ROUTE [IF EXISTS] name
 CREATE SCHEDULE name EVERY n SECONDS | 'duration'
   [EXECUTE CALLBACK callback

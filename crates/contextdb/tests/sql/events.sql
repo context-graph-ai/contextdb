@@ -347,16 +347,16 @@ CREATE OR REPLACE SINK read_note FUNCTION note_body;
 ----
 error: RouteColumnNotInKey | route 'read_key' cannot run function 'note_body' on PURGE: column 'notes.body' is outside the primary key
 
-# Route filters need a TEXT column whose value may be used in events.
+# A route's WHERE compares a column with a value of its type, and the column may be used in events.
 CREATE TABLE route_filters (id INTEGER PRIMARY KEY, flag BOOLEAN, public_label TEXT, secret_label TEXT NOT IN EVENTS);
 CREATE EVENT TYPE route_filter_insert WHEN INSERT ON route_filters;
 CREATE ROUTE filter_integer EVENT route_filter_insert TO audit WHERE id IN ('1');
 ----
-error: RouteFilterNotText
+error: NotComparable | cannot compare INTEGER with TEXT
 
 CREATE ROUTE filter_boolean EVENT route_filter_insert TO audit WHERE flag IN ('true');
 ----
-error: RouteFilterNotText
+error: NotComparable | cannot compare BOOLEAN with TEXT
 
 CREATE ROUTE filter_secret EVENT route_filter_insert TO audit WHERE secret_label IN ('private');
 ----

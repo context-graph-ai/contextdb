@@ -9,6 +9,7 @@ use std::ops::Bound::Included;
 
 use super::select::{ListeningRoute, job_routes, row_routes};
 use crate::memory::{Lease, Quota};
+use crate::query;
 use crate::schema::{Catalog, RowRead, Table};
 use crate::store::{
     Access, Cell, ChangeSet, ChangedRow, ChangedTable, EventRoute, Key, NOTE, PurgedRow, Read as _,
@@ -19,6 +20,7 @@ use crate::types::event::{Commit, EventId};
 use crate::types::{
     Ceiling, ColumnType, ContextId, Damage, Error, Result, SinkOverflowPolicy, TxId, Value, excerpt,
 };
+use crate::user_texts::MemoryHelp;
 
 /// Saves rows in table and key order and returns whether to wake delivery. Each route tests
 /// the row as the commit leaves it, or the removed row for a delete.
@@ -64,7 +66,7 @@ pub(crate) fn stage_row_events(
     let (first, mut after) = (changes.first().clone(), vec![b'N']);
     let mut read = quota.peak_lease("routed row")?;
     let mut staged = staged.into_iter();
-    let (mut chosen, mut loaded) = (Vec::new(), quota.lease(0, "routed row value")?);
+    let mut chosen = Vec::new();
     let mut waiting = BTreeMap::new();
     let mut always = Vec::new();
     loop {
@@ -99,8 +101,7 @@ pub(crate) fn stage_row_events(
             event_excluded: &table.rules.event_excluded_columns,
         };
         let routes = (&mut chosen, &mut always);
-        let leases = (&mut held, &mut loaded);
-        select_routes((changes, catalog, table), &row, routes, leases)?;
+        select_routes((changes, catalog, table), &row, routes, (&mut held, quota))?;
         if chosen.is_empty() {
             continue;
         }
@@ -443,16 +444,25 @@ fn row_operation(present: bool, new_key: bool) -> Option<RowOperation> {
     }
 }
 
+/// The refusal of a write because a route's WHERE looks into a value that does not fit in the
+/// memory left.
+fn with_help_of_a_route(mut error: Error) -> Error {
+    if let Error::MemoryLimitExceeded { help, .. } = &mut error {
+        *help = MemoryHelp::TestAColumnOfItsOwn;
+    }
+    error
+}
+
 /// Puts in `chosen` the routes that select `row`: each route listening to its change whose
-/// `WHERE column IN (...)` holds for the row as the commit leaves it, or as it was for a delete.
+/// `WHERE` holds for the row as the commit leaves it, or as it was for a delete.
 /// `always` holds the key, purge reference columns, INCLUDE columns and text or JSON a selected
 /// function reads.
-/// Both lists are charged to `held`. A predicate releases its value as soon as it has tested it.
+/// Both lists are charged to `held`.
 fn select_routes<'c>(
     (changes, catalog, table): (&ChangeSet, &'c Catalog, &Table),
     row: &ChangedRow<'_>,
     (chosen, always): (&mut Vec<EventRoute<'c>>, &mut Vec<usize>),
-    (held, loaded): (&mut Lease, &mut Lease),
+    (held, quota): (&mut Lease, &Quota),
 ) -> Result<()> {
     chosen.clear();
     always.clear();
@@ -460,14 +470,14 @@ fn select_routes<'c>(
         held.reserve(always)?;
         always.push(at);
     }
+    let mut asked = None;
     for listening in row_routes(catalog, row.table, Some(row.operation)) {
-        if let Some(predicate) = &listening.route.where_in {
-            let at = table.column(&predicate.column)?;
-            let selected = changes.with_changed_value(row, at, loaded, |value, _| {
-                Ok(matches!(value.as_ref(), Value::Text(text) if predicate.values.contains(text)))
-            })?;
-            loaded.shrink(loaded.bytes());
-            if !selected {
+        if let Some(condition) = &listening.route.condition {
+            let (scope, values) = match &asked {
+                Some(asked) => asked,
+                None => asked.insert((query::scope(table), changes.changed_values(row, quota)?)),
+            };
+            if !query::takes(&condition.expr, scope, values).map_err(with_help_of_a_route)? {
                 continue;
             }
         }

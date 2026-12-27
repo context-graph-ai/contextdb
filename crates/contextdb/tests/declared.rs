@@ -48,10 +48,7 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
             sorted(triggers.map(|t| (&t.name, &t.table, &t.operation, t.including_sync))),
             sorted(types.map(|e| (&e.name, &e.source))),
             sorted(events.sinks.iter().map(|s| (&s.name, &s.sink_type))),
-            sorted(routes.map(|r| {
-                let where_in = r.where_in.as_ref().map(|w| (&w.column, &w.values));
-                (&r.name, &r.event_type, &r.sink, where_in)
-            })),
+            sorted(routes.map(|r| (&r.name, &r.event_type, &r.sink, &r.condition))),
         ]
         .join("\n")
     };
@@ -64,7 +61,7 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
         ),
         r#"[("audit", Callback), ("hook", Function { name: "note_hook" })]"#,
         concat!(
-            r#"[("to_audit", "note_added", "audit", Some(("body", ["urgent", "late"]))), "#,
+            r#"[("to_audit", "note_added", "audit", Some("body IN ('urgent', 'late')")), "#,
             r#"("to_hook", "note_added", "hook", None)]"#
         ),
     ];

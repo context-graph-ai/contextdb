@@ -282,7 +282,7 @@ fn every_statement_has_an_entry_and_every_entry_a_statement() {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(!name.is_empty(), "unrecognized prefix of {rule}");
-        if rule == "skip_event_stmt" {
+        if ["skip_event_stmt", "seek_sink"].contains(&rule) {
             assert_eq!(name, "ALTER SINK");
         } else {
             assert!(expected.insert(name), "{rule} duplicates a statement");

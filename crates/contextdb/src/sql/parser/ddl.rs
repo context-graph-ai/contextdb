@@ -638,14 +638,13 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
             include_columns: child(pair.clone(), Rule::columns).map_or_else(Vec::new, idents),
         }),
         Rule::create_sink_stmt => Sink(sink(pair.clone(), name)?),
-        Rule::create_route_stmt => Route(RouteDecl {
+        Rule::create_route_stmt => Route(DeclaredRoute {
             name,
             event_type: names.next().expect("an event type"),
             sink: names.next().expect("a sink"),
-            where_in: child(pair.clone(), Rule::route_where_clause).map(|p| RouteWhereIn {
-                column: first_ident(p.clone()),
-                values: strings(child(p, Rule::labels).expect("labels")),
-            }),
+            condition: child(pair.clone(), Rule::expr)
+                .map(expr::route_condition)
+                .transpose()?,
         }),
         Rule::create_schedule_stmt => {
             let kind = match names.next() {

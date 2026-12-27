@@ -86,6 +86,35 @@ fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
 }
 
 #[test]
+fn alter_sink_seek_sends_a_sink_to_an_event_or_to_the_oldest() {
+    let db = open(&folder("sinks-seek-in-sql"));
+    declare_out(&db);
+    run(&db, "CREATE ROUTE to_out EVENT made TO out");
+    run(&db, "INSERT INTO t VALUES (1), (2), (3)");
+    let sent = connect(&db, "out").events;
+    db.finish_background_work().unwrap();
+    let second = sent.lock().unwrap()[1].event_id;
+    for (to, comes_again) in [(format!("'{second}'"), vec![2, 3]), ("OLDEST".into(), vec![1, 2, 3])] {
+        sent.lock().unwrap().clear();
+        run(&db, &format!("ALTER SINK out SEEK {to}"));
+        db.finish_background_work().unwrap();
+        assert_eq!(row_ids(&sent), comes_again, "SEEK {to}");
+    }
+    close(db);
+}
+
+/// A sink is moved at once, not when a transaction commits.
+#[test]
+fn alter_sink_seek_is_refused_in_a_transaction() {
+    let db = open(&folder("sinks-seek-in-a-transaction"));
+    declare_out(&db);
+    let refused = refusal(&db.transaction().unwrap(), "ALTER SINK out SEEK OLDEST");
+    let alone = Error::RequiresStandaloneExecution { statement: "ALTER SINK" };
+    assert_eq!(refused.to_string(), alone.to_string());
+    close(db);
+}
+
+#[test]
 fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name() {
     let path = folder("sinks-seek");
     let db = open(&path);
@@ -1178,3 +1207,5 @@ fn a_program_that_writes_knows_that_nothing_was_delivered_yet() {
     assert_eq!((metrics.delivered, metrics.retried), (Some(0), Some(0)));
     assert_eq!(metrics.memory_refused, Some(false));
 }
+
+include!("route_conditions.rs");

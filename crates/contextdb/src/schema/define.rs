@@ -6,7 +6,7 @@ use super::{
 };
 use crate::memory::{Lease, Owned, Quota};
 use crate::sql::Plan;
-use crate::sql::ast::{IfDeclared, NamedDeclaration};
+use crate::sql::ast::{DeclaredRoute, IfDeclared, NamedDeclaration};
 use crate::store::{ChangeSet, VectorId};
 use crate::types::excerpt;
 use crate::types::{
@@ -69,7 +69,7 @@ impl Catalog {
     fn routes_from<'c>(
         &'c self,
         event_type: &'c str,
-    ) -> impl Iterator<Item = (&'c crate::types::RouteDecl, u64)> {
+    ) -> impl Iterator<Item = (&'c DeclaredRoute, u64)> {
         self.named_values()
             .filter_map(move |(declared, charged)| match declared {
                 NamedDeclaration::Route(route) if route.event_type == event_type => {

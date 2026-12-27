@@ -8,8 +8,8 @@ use crate::sql::Plan;
 use crate::sql::ast::{AlterAction, NamedDeclaration, Reference};
 use crate::sql::plan::CreateTablePlan;
 use crate::types::{
-    ColumnType, Error, EventSource, Kind, Result, RowOperation, ScheduleDecl, ScheduleKind,
-    SinkOverflowPolicy, excerpt,
+    Error, EventSource, Kind, Result, RowOperation, ScheduleDecl, ScheduleKind, SinkOverflowPolicy,
+    excerpt,
 };
 
 impl Catalog {
@@ -405,21 +405,14 @@ fn check_pairing(
         match &event_type.source {
             source @ (EventSource::Row { table, .. } | EventSource::Purge { table }) => {
                 let found = catalog.require_table(table)?;
-                if let Some(where_in) = &route.where_in {
+                if let Some(condition) = &route.condition {
                     if matches!(source, EventSource::Purge { .. }) {
                         return Err(Error::RouteFiltersPurge { route: name() });
                     }
-                    let column = &where_in.column;
-                    let at = found.column(column)?;
-                    if found.rules.event_excluded_columns.contains(&at) {
+                    let excluded = found.rules.event_excluded_columns.iter();
+                    let mut excluded = excluded.map(|&at| &*found.meta.columns[at].name);
+                    if let Some(column) = excluded.find(|name| condition.expr.reads_column(name)) {
                         return Err(Error::RouteFilterNotInEvents {
-                            route: name(),
-                            table: excerpt(table),
-                            column: excerpt(column),
-                        });
-                    }
-                    if found.meta.columns[at].column_type != ColumnType::Text {
-                        return Err(Error::RouteFilterNotText {
                             route: name(),
                             table: excerpt(table),
                             column: excerpt(column),
@@ -487,7 +480,7 @@ fn check_pairing(
                 } else {
                     "a schedule"
                 };
-                if route.where_in.is_some() {
+                if route.condition.is_some() {
                     return Err(Error::RouteFiltersSchedule {
                         route: name(),
                         subject,

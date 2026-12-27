@@ -17,14 +17,14 @@ use super::vector_column::MAX_VECTOR_DIMENSIONS;
 use super::{Compaction, Kind, Quantization, Rules, Table, VectorColumn};
 use crate::byte_reader;
 use crate::memory::{Lease, PeakLease};
-use crate::sql::ast;
+use crate::sql::{self, ast};
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
     CatchUpRange, ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Damage, Error, EventSource,
     EventTypeDecl, FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain,
-    RetainUnit, RouteDecl, RouteWhereIn, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl,
-    SinkOverflowPolicy, SinkType, SortDirection, StateMachine, SyncDirection, TableMeta,
-    TriggerDecl, TriggerType, Value, VectorSearchMode,
+    RetainUnit, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl, SinkOverflowPolicy, SinkType,
+    SortDirection, StateMachine, SyncDirection, TableMeta, TriggerDecl, TriggerType, Value,
+    VectorSearchMode,
 };
 
 /// The kind of a table's record, and the only one this code reads.
@@ -659,13 +659,26 @@ impl Stored for CatchUpRange {
     }
 }
 
+/// The WHERE of a route is stored as its SQL and read again.
+impl Stored for ast::RouteCondition {
+    fn put(&self, out: &mut Encoded<impl Write>) {
+        out.1 += sql::planning(&self.text);
+        self.text.put(out);
+    }
+
+    fn get(read: &mut Reader) -> Option<Self> {
+        let text = String::get(read)?;
+        read.count(sql::planning(&text))?;
+        sql::route_condition(&text).ok()
+    }
+}
+
 fields! {
     TriggerDecl { name, table, operation, including_sync, trigger_type }
     FunctionDecl { name, text }
     EventTypeDecl { name, source, include_columns }
     SinkDecl { name, sink_type, max_waiting_bytes, overflow_policy, suspend_after_failures }
-    RouteWhereIn { column, values }
-    RouteDecl { name, event_type, sink, where_in }
+    ast::DeclaredRoute { name, event_type, sink, condition }
     ScheduleDecl { name, every_ms, kind, suspend_after_failures }
 }
 kinds! {

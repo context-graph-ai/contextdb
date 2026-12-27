@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 
 use super::expression::{Bindings, Scalar, Scope, cast, refused, scalar, type_of, unbound};
+use crate::schema::Table;
 use crate::sql::Expr;
-use crate::sql::ast::{BinOp, UnaryOp};
+use crate::sql::ast::{BinOp, ColumnRef, UnaryOp};
 use crate::types::ColumnType::{Integer, Json, Real, Timestamp, Uuid, Vector};
-use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
+use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt};
 
 #[derive(PartialEq)]
 enum Inferred {
@@ -230,6 +231,42 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
             Some(Integer)
         }
     }))
+}
+
+/// Refuses a route's WHERE that compares values that do not compare.
+pub(crate) fn check_route_condition(condition: &Expr, table: &Table) -> Result<()> {
+    bind(condition, &super::scope(table), (&HashMap::new()).into())?;
+    check_whole_columns(condition, table)
+}
+
+/// Refuses a column that stands alone and is no BOOLEAN, and all of a JSON column beside a value.
+fn check_whole_columns(condition: &Expr, table: &Table) -> Result<()> {
+    let column_type = |name: &str| Ok(table.meta.columns[table.column(name)?].column_type);
+    match condition {
+        Expr::Column(ColumnRef { column, .. }) => match column_type(column)? {
+            ColumnType::Boolean => Ok(()),
+            _ => Err(Error::RouteConditionNotTaken {
+                part: excerpt(column),
+            }),
+        },
+        Expr::BinaryOp {
+            op: BinOp::And | BinOp::Or,
+            ..
+        }
+        | Expr::UnaryOp { .. } => {
+            crate::sql::try_inside(condition, |inner| check_whole_columns(inner, table))
+        }
+        Expr::IsNull { .. } => Ok(()),
+        comparison => crate::sql::try_inside(comparison, |side| match side {
+            Expr::Column(ColumnRef { column, .. }) if column_type(column)? == Json => {
+                Err(Error::RouteComparesJson {
+                    table: excerpt(&table.name),
+                    column: excerpt(column),
+                })
+            }
+            _ => Ok(()),
+        }),
+    }
 }
 
 /// Whether values of the two types compare: the same type, or an INTEGER and a REAL. Only quoted
