@@ -13,9 +13,8 @@ pub type Outcome = std::result::Result<Result<()>, Refusal>;
 #[derive(Clone, Copy)]
 pub struct Output {
     pub json: bool,
-    /// Only with `--read-memory`, and for `snapshot export`: the memory that a read may take, and
-    /// the flag or flags that raise it.
-    pub read: Option<(u64, &'static str)>,
+    /// The flag or flags that raise the memory of a read.
+    pub raise_read: &'static str,
     pub result_bytes: u64,
 }
 impl Output {
@@ -192,22 +191,21 @@ impl Output {
     /// was typed there.
     pub fn error(self, refusal: &Refusal, at: Option<(u64, &str)>, named: bool) {
         let mut told = refusal.diagnostic_with(OpenOption::flag);
-        if let Refusal::Engine {
-            error:
-                Error::MemoryLimitExceeded {
-                    help: MemoryHelp::RaiseMemoryLimit,
-                    limit_bytes,
-                    ..
-                },
-        } = refusal
+        if let Refusal::Engine { error } = refusal
+            && let Error::MemoryLimitExceeded { help, .. } = refused_by(error)
         {
-            let read = self.read.filter(|(limit, _)| limit == limit_bytes);
-            told.help = vec![format!("raise {}", read.map_or("--memory-limit", |r| r.1))];
+            match help {
+                MemoryHelp::RaiseMemoryLimit => told.help = vec!["raise --memory-limit".into()],
+                MemoryHelp::RaiseReadMemory => {
+                    told.help = vec![format!("raise {}", self.raise_read)];
+                }
+                _ => {}
+            }
         }
         // The error stream is there to say what went wrong; when it is gone, nobody listens.
         let _ = if self.json {
             let mut error = json!(told);
-            error["class"] = json!(refusal_class(refusal));
+            error["class"] = json!(class(refusal));
             error["detail"] = detail(refusal, at.map(|at| at.1));
             if let Some((line, _)) = at {
                 error["line"] = json!(line);
@@ -313,19 +311,19 @@ fn print_lines(told: &Diagnostic, line: Option<u64>, mut out: impl Write) -> Res
         None => writeln!(out, "usage: {}", usage.replace('\n', "\n       ")),
     }
 }
-/// The class of an error, by what the caller can do: io for the store and the writer it reaches,
+/// The class of a refusal, by what the caller can do: io for the store and the writer it reaches,
 /// command for misuse of the shell, sql for the statement.
-pub(crate) fn class(error: &Error) -> &'static str {
-    match error {
-        // What is wrong is what refused the open; the damage it passed is told beside it.
-        Error::OpenedPastDamage { error, .. } => class(error),
-        error => error.class(),
+fn class(refusal: &Refusal) -> &'static str {
+    match refusal {
+        Refusal::Engine { error } | Refusal::AnswerTooLarge { error, .. } => error.class(),
+        own => own.class(),
     }
 }
-fn refusal_class(refusal: &Refusal) -> &'static str {
-    match refusal {
-        Refusal::Engine { error } | Refusal::AnswerTooLarge { error, .. } => class(error),
-        own => own.class(),
+/// What refused: of an open that dropped a damaged commit, the error it met then.
+fn refused_by(error: &Error) -> &Error {
+    match error {
+        Error::OpenedPastDamage { error, .. } => error,
+        error => error,
     }
 }
 /// What a program reads beside the sentences: which refusal it is, its numbers, and for an answer
@@ -345,7 +343,7 @@ fn detail(refusal: &Refusal, typed: Option<&str>) -> Json {
         }
     };
     put("kind", json!(snake_case(error.name())));
-    match error {
+    match refused_by(error) {
         Error::MemoryLimitExceeded {
             requested_bytes,
             available_bytes,

@@ -15,7 +15,7 @@ use crate::reader::{defer, listening_here, retiring_here};
 use crate::settings::{Declared, DiskLimit};
 use crate::store::{Create, Store};
 use crate::types::{Ceiling, Error, MemoryLimit, Result, excerpt};
-use crate::user_texts::OpenOption;
+use crate::user_texts::{MemoryHelp, OpenOption};
 
 /// Why [`Database::close`] closed nothing.
 pub enum CloseError<A = Full> {
@@ -189,7 +189,8 @@ impl Database {
             cache,
             crate::store::writer_file_index_bytes(file),
         );
-        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline)?;
+        let help = MemoryHelp::RaiseMemoryLimit;
+        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline, help)?;
         let quota = Quota::new(ceiling)?;
         let channel_dir = options.channel_dir.take();
 

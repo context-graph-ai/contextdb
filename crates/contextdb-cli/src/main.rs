@@ -178,7 +178,7 @@ fn main() -> ExitCode {
         Err(error) => {
             let output = Output {
                 json: std::env::args_os().any(|arg| arg == "--json"),
-                read: None,
+                raise_read: "--memory-limit",
                 result_bytes: u64::MAX,
             };
             if error.kind() != ErrorKind::DisplayHelp {
@@ -189,15 +189,13 @@ fn main() -> ExitCode {
         }
     };
     let l = args.limits_for_reading();
-    let snap = matches!(args.command, Some(Command::Snapshot { .. }));
-    let both = l.memory == args.memory_limit;
-    let read = !args.read_memory.is_default() || snap;
-    let flag = ["--read-memory", "--memory-limit and --read-memory"][usize::from(both)];
     let output = Output {
         json: args.json,
-        read: match l.memory {
-            MemoryLimit::Bytes(memory) if read => Some((memory, flag)),
-            _ => None,
+        raise_read: match args.read_memory {
+            MemoryLimit::Default => "--memory-limit",
+            read if read == args.memory_limit => "--memory-limit and --read-memory",
+            _ if l.memory == args.memory_limit => "--memory-limit",
+            _ => "--read-memory",
         },
         result_bytes: l.result_bytes.unwrap_or(u64::MAX),
     };

@@ -2328,6 +2328,7 @@ pub enum MemoryHelp {
     RaiseMemoryLimit =
         "select or write less at once, or raise the limit with SET MEMORY_LIMIT or the \
          memory_limit open option";
+    RaiseReadMemory = "select less at once, or raise {}", OpenOption::Memory;
     RaiseMemoryLimitInWriter = "raise the writer memory limit or reduce the request";
     /// The bytes needed are the smallest limit that an open session can take.
     OpenWithLimit =

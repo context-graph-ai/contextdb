@@ -68,7 +68,7 @@ mod report {
 }
 const OUTPUT: Output = Output {
     json: false,
-    read: None,
+    raise_read: "--memory-limit",
     result_bytes: u64::MAX,
 };
 
@@ -182,11 +182,11 @@ fn a_refusal_is_put_in_the_class_of_what_the_caller_can_do() {
                     message: "no".into(),
                 }),
             },
-            "sql",
+            "io",
         ),
         (Error::OwnerDisconnected, "io"),
     ] {
-        assert_eq!(crate::output::class(&error), wanted, "{error:?}");
+        assert_eq!(error.class(), wanted, "{error:?}");
     }
 }
 
@@ -328,7 +328,7 @@ fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
     use contextdb::{ReadPhase, ReadProgress, ReadProgressObserver};
     let output = Output {
         json: false,
-        read: None,
+        raise_read: "--memory-limit",
         result_bytes: 0,
     };
     let at = |ms| ReadProgress {

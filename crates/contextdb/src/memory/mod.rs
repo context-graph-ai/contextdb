@@ -244,13 +244,14 @@ impl StartupBaseline {
 pub(crate) fn ensure_ceiling_covers_baseline(
     ceiling: Ceiling,
     baseline: &StartupBaseline,
+    help: MemoryHelp,
 ) -> Result<()> {
     let Ceiling::Bytes(limit) = ceiling else {
         return Ok(());
     };
     let required = baseline.total_bytes();
     if limit < required {
-        return Err(refused("open", required, limit, limit));
+        return Err(refused("open", required, limit, limit, help));
     }
     Ok(())
 }
@@ -302,6 +303,8 @@ pub(crate) struct Quota {
 struct Counts {
     /// The limit in bytes, `NO_CEILING` when none is declared.
     limit: AtomicU64,
+    /// Which limit that is, as a refusal under it says how to raise it.
+    help: MemoryHelp,
     /// A lower limit being committed, which leases are held under and the limit does not
     /// show; `NO_CEILING` when none is.
     pending: AtomicU64,
@@ -324,20 +327,30 @@ impl Quota {
     ///
     /// Refuses with `MemoryLimitExceeded` a limit too small to hold the base cushion.
     pub(crate) fn new(ceiling: Ceiling) -> Result<Quota> {
-        let quota = Self::empty(ceiling, None);
+        Self::with_cushion(ceiling, MemoryHelp::RaiseMemoryLimit)
+    }
+
+    /// A read session's own quota: `ReadLimits::memory` raises its limit.
+    pub(crate) fn for_reads(ceiling: Ceiling) -> Result<Quota> {
+        Self::with_cushion(ceiling, MemoryHelp::RaiseReadMemory)
+    }
+
+    fn with_cushion(ceiling: Ceiling, help: MemoryHelp) -> Result<Quota> {
+        let quota = Self::empty(ceiling, help, None);
         quota.take(BASE_CUSHION_BYTES, "open")?;
         Ok(quota)
     }
 
     /// A quota for one request to a writer, which opens no store and so holds no base cushion.
     pub(crate) fn for_request(ceiling: Ceiling) -> Quota {
-        Self::empty(ceiling, None)
+        Self::empty(ceiling, MemoryHelp::RaiseReadMemory, None)
     }
 
-    fn empty(ceiling: Ceiling, parent: Option<Quota>) -> Quota {
+    fn empty(ceiling: Ceiling, help: MemoryHelp, parent: Option<Quota>) -> Quota {
         Quota {
             counts: Arc::new(Counts {
                 limit: AtomicU64::new(ceiling.bytes().unwrap_or(NO_CEILING)),
+                help,
                 pending: AtomicU64::new(NO_CEILING),
                 used: AtomicU64::new(0),
                 peak: AtomicU64::new(0),
@@ -356,12 +369,13 @@ impl Quota {
 
     /// What standing memory, such as the shared newest view, draws on before fresh room.
     pub(crate) fn standing(&self) -> &Quota {
-        (self.counts.standing).get_or_init(|| Self::empty(Ceiling::Bytes(BASE_CUSHION_BYTES), None))
+        let cushion = Ceiling::Bytes(BASE_CUSHION_BYTES);
+        (self.counts.standing).get_or_init(|| Self::empty(cushion, self.counts.help, None))
     }
 
     /// A statement shares its handle's ceiling, without a second base cushion.
     pub(crate) fn for_statement(&self) -> Quota {
-        Self::empty(Ceiling::Unlimited, Some(self.clone()))
+        Self::empty(Ceiling::Unlimited, self.counts.help, Some(self.clone()))
     }
 
     pub(crate) fn peak_bytes(&self) -> u64 {
@@ -412,7 +426,7 @@ impl Quota {
     pub(crate) fn set_ceiling(&self, ceiling: Ceiling) -> Result<()> {
         let (new, used) = (ceiling.bytes().unwrap_or(NO_CEILING), self.used());
         if used > new {
-            return Err(refused("set_limit", used, new, new));
+            return Err(refused("set_limit", used, new, new, self.counts.help));
         }
         self.counts.limit.store(new, SeqCst);
         Ok(())
@@ -433,7 +447,7 @@ impl Quota {
         self.counts.pending.store(next, SeqCst);
         let lowering = Lowering(self.clone());
         match self.used() {
-            used if used > next => Err(refused("set_limit", used, next, next)),
+            used if used > next => Err(refused("set_limit", used, next, next, self.counts.help)),
             _ => Ok(lowering),
         }
     }
@@ -474,7 +488,7 @@ impl Quota {
                         run.refused
                             .store(run.own.load(SeqCst).wrapping_add(bytes), SeqCst);
                     }
-                    return Err(refused(operation, bytes, available, allowed));
+                    return Err(refused(operation, bytes, available, allowed, counts.help));
                 }
             }
             match counts
@@ -521,13 +535,19 @@ impl Quota {
 }
 
 /// The refusal of this part. Its labels are fixed words, so making it allocates nothing.
-fn refused(operation: &'static str, requested: u64, available: u64, limit: u64) -> Error {
+fn refused(
+    operation: &'static str,
+    requested: u64,
+    available: u64,
+    limit: u64,
+    help: MemoryHelp,
+) -> Error {
     Error::MemoryLimitExceeded {
         operation,
         requested_bytes: requested,
         available_bytes: available,
         limit_bytes: limit,
-        help: MemoryHelp::RaiseMemoryLimit,
+        help,
     }
 }
 

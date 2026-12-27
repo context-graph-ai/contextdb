@@ -20,7 +20,7 @@ use crate::types::{
     ContextId, Error, MemoryLimit, Principal, Result, ScopeLabel, StatusMode, TableMeta, TxId,
     Value, excerpt,
 };
-use crate::user_texts::{OpenOption, Quantity};
+use crate::user_texts::{MemoryHelp, OpenOption, Quantity};
 
 /// Whether an answer built from `view` may still go out: not after the writer that the session was
 /// opened through has failed, nor after a `PURGE` that was saved since the view was made. The
@@ -173,8 +173,9 @@ impl ReadSession {
             cache,
             crate::store::reader_commit_check_bytes(),
         );
-        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline)?;
-        let quota = Quota::new(ceiling)?;
+        let help = MemoryHelp::RaiseReadMemory;
+        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline, help)?;
+        let quota = Quota::for_reads(ceiling)?;
         let store = ReadStore::open(
             path.as_ref(),
             &quota,

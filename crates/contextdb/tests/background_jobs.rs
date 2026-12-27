@@ -3452,7 +3452,7 @@ fn show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit() 
         assert_eq!(*limit_bytes, limit as u64, "{sql}");
         assert!(requested_bytes > available_bytes, "{sql}: {error}");
         assert!(
-            hint.to_string().contains("SET MEMORY_LIMIT"),
+            hint.to_string().contains("ReadLimits::memory"),
             "{sql}: {error}"
         );
         let message = error.to_string();
