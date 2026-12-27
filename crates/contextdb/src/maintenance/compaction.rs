@@ -76,7 +76,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let now = open.clock.monotonic();
     let guard = open.acquire_commit_lock_for_job(step.priority)?;
     let mut window = locked(&state.last_sweep);
-    let (free, total, freed, rested) = open.store.compaction_state()?;
+    let (free, total, waiting, freed, rested) = open.store.compaction_space()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.
     let disk = open.store.recovery_state()?;
     let left = (disk.limit.bytes()).map(|limit| limit.saturating_sub(disk.used_bytes));
@@ -115,6 +115,12 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
                 (*window, _) = (Some(now), open.store.surplus());
             }
             return Ok(JobState::Done);
+        }
+        // The last commit freed more than its rows' pages, so as many that wait are of older
+        // commits: a reader held them, and nothing was written after him.
+        if waiting >= freed.max(1) {
+            open.store.commit_to_reclaim_freed_pages()?;
+            return Ok(JobState::MoreToDo);
         }
         let surplus = open
             .store
