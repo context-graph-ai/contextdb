@@ -1,14 +1,14 @@
 //! Give free space back to disk, one step without waiting for readers.
 use super::jobs::*;
 use crate::{
-    commit::CommittedState,
+    commit::Guard,
     policy::background::WALKS_WITHOUT_SHRINKING,
-    settings::{CompactionInterval, CompactionStart, CompactionStop, Setting},
+    settings::{CompactionInterval, CompactionStart, CompactionStop, Setting, Values},
     store::Read,
     system::{locked, ordered},
     types::{Error, Result},
 };
-use std::sync::atomic::Ordering::Relaxed;
+use std::{sync::atomic::Ordering::Relaxed, time::Duration};
 
 /// A request belongs to the next run. Keep its answer across later runs.
 #[derive(Default)]
@@ -37,22 +37,28 @@ impl EngineJob for Compaction {
             Vacuum::Running => true,
             _ => false,
         };
-        let next = compact(step, asked)?;
+        let now = open.clock.monotonic();
+        let guard = open.acquire_commit_lock_for_job(step.priority)?;
+        // Read under the lock: a view kept while others commit holds the pages they free.
+        let settings = open.last_committed_state()?.view.settings()?;
+        let next = compact(step, guard, now, &settings, asked)?;
         if matches!(next, JobState::Done)
             && !asked
             && let Some(at) = *locked(&state.last_sweep)
-            && let Ok(CommittedState { view, .. }) = open.last_committed_state()
-            && let Ok(interval) = view.setting(CompactionInterval as usize)
         {
-            let delay = interval.number().unwrap_or(CompactionInterval.default());
             let passed = open.clock.monotonic().saturating_sub(at);
-            let ms = delay.saturating_sub(passed.as_millis() as u64);
+            let interval = number(&settings, CompactionInterval);
+            let ms = interval.saturating_sub(passed.as_millis() as u64);
             if ms > 0 {
                 return Ok(JobState::Waits(vec![WaitsFor::Interval { ms }]));
             }
         }
         Ok(next)
     }
+}
+
+fn number(settings: &Values, at: Setting) -> u64 {
+    settings[at as usize].number().unwrap_or(at.default())
 }
 
 /// Nothing is worth moving now. What readers hold may be when they have gone.
@@ -64,13 +70,16 @@ fn at_rest(readers: bool) -> JobState {
 }
 
 /// Takes one step of the pass. `Done` says that the pass rests until its interval is over.
-fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
+fn compact(
+    step: &mut StepContext<'_>,
+    guard: Guard<'_>,
+    now: Duration,
+    settings: &Values,
+    asked: bool,
+) -> Result<JobState> {
     let (open, state) = (step.store, step.state);
-    let settings = open.last_committed_state()?.view.settings()?;
-    let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
-    let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
-    let now = open.clock.monotonic();
-    let guard = open.acquire_commit_lock_for_job(step.priority)?;
+    let ratio = |at| f64::from_bits(number(settings, at));
+    let interval = number(settings, CompactionInterval);
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.

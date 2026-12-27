@@ -8,10 +8,12 @@ pub(crate) struct DroppedRecords;
 impl EngineJob for DroppedRecords {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
+        let guard = open.acquire_commit_lock_for_job(step.priority)?;
+        // Looked at under the lock: a view kept while others commit holds the pages they free.
         if !open.last_committed_state()?.view.has_dropped_records()? {
             return Ok(JobState::Done);
         }
-        let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
+        let mut staged = guard.begin()?;
         let asked = Arc::new(Mutex::new(Reclaim::default()));
         staged.work().changes.reclaim = Some(asked.clone());
         staged.commit(CommitKind::Bookkeeping)?;
