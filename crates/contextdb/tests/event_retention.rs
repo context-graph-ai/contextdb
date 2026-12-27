@@ -599,10 +599,10 @@ fn fill_row(id: i64) -> std::collections::HashMap<String, contextdb::Value> {
     params! { "id" => id, "body" => support::letters(id, 3000) }
 }
 
-/// Has a transaction of 200 page-sized rows refused at the disk limit.
+/// Has a transaction of 100 page-sized rows refused at the disk limit.
 fn assert_large_transaction_refused(db: &Database) {
     let tx = db.transaction().unwrap();
-    for id in -200..0 {
+    for id in -100..0 {
         tx.execute("INSERT INTO fill VALUES ($id, $body)", &fill_row(id))
             .unwrap();
     }
@@ -610,18 +610,26 @@ fn assert_large_transaction_refused(db: &Database) {
     support::assert_disk_refusal(refused);
 }
 
-/// How many saved events are left after 1,200 page-sized writes to `db` at its disk limit.
+/// How many saved events are left after 75 writes of four page-sized rows to `db` at its disk
+/// limit.
 fn kept_after_small_writes(db: Database) -> usize {
     // A write that a page split takes past the room kept is refused once while old events are
     // deleted to make that room, then run again, as its refusal says.
-    let insert = |id| db.execute("INSERT INTO fill VALUES ($id, $body)", &fill_row(id));
-    for id in 1..=1200 {
-        match insert(id) {
+    let write = |n: i64| {
+        let tx = db.transaction().unwrap();
+        for id in 4 * n..4 * n + 4 {
+            tx.execute("INSERT INTO fill VALUES ($id, $body)", &fill_row(id))
+                .unwrap();
+        }
+        tx.commit()
+    };
+    for n in 0..75 {
+        match write(n) {
             Ok(_) => {}
             Err(Error::DiskLimitExceeded { .. }) => {
-                insert(id).unwrap();
+                write(n).unwrap();
             }
-            Err(other) => panic!("write {id}: {other:?}"),
+            Err(other) => panic!("write {n}: {other:?}"),
         }
     }
     let kept = saved_events(&db).len();
@@ -632,21 +640,22 @@ fn kept_after_small_writes(db: Database) -> usize {
 #[test]
 fn a_refused_writes_owed_room_is_spent_once_made_and_later_writes_give_way_as_any_would() {
     // After a write is refused at the disk limit, the oldest saved events are deleted until the
-    // 200 pages it missed are free. Once they are, later writes delete events only for the few
-    // pages each needs. After 1,200 writes, a store that had the refusal keeps within 128
-    // events (some 64 pages) of one that did not; still reserving the refused write's 200 pages
-    // would delete some 400 more events, two to a page.
+    // 100 pages it missed are free. Once they are, later writes delete events only for the few
+    // pages each needs. The later writes here take 300 pages, three times those, so by the end a
+    // store that had the refusal has used up the room made for it and keeps within 8 events (some
+    // 32 pages) of one that did not; still reserving the refused write's 100 pages would delete
+    // some 24 more events, two to eight pages.
     let base = support::folder("owed-room-base");
     let db = support::open(&base);
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
     support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
     support::run(&db, "CREATE INDEX tn ON t (n)");
-    // 2,000 events of a 2,000-letter statement each, two to a page, saved while the disk had
-    // room. A clean close gives back the free pages at the end of the file, and each copy's
+    // 70 schema changes of a 30,000-letter statement each, saved while the disk had room: each
+    // takes eight pages for its two events, its own and its commit's. A clean close gives back the free pages at the end of the file, and each copy's
     // limit is the length it left.
-    for i in 0..2000 {
+    for i in 0..70 {
         let word = ["DROP INDEX tn", "CREATE INDEX tn ON t (n)"][i % 2];
-        let sql = format!("{word} /* {} */", support::letters(i as i64, 2000));
+        let sql = format!("{word} /* {} */", support::letters(i as i64, 30_000));
         support::run(&db, &sql);
     }
     support::close(db);
@@ -655,7 +664,7 @@ fn a_refused_writes_owed_room_is_spent_once_made_and_later_writes_give_way_as_an
     assert_large_transaction_refused(&refused);
     let after = kept_after_small_writes(refused);
     assert!(
-        after + 2 * 64 >= plain,
+        after + 8 >= plain,
         "the refused write's room, once made, is owed no more: {after} events are kept after it \
          and {plain} without it"
     );
