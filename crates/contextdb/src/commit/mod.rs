@@ -276,7 +276,6 @@ pub(crate) struct OpenStore {
     pub(crate) deliveries: Arc<crate::events::Deliveries>,
     pub(crate) access_denials: crate::events::AccessDenials,
     pub(crate) triggers: Triggers,
-    path: PathBuf,
     storage: Option<WrapStorage>,
     pub(crate) quota: Quota,
     pub(crate) vector_totals: Ordered<vector::Totals, 4>,
@@ -418,7 +417,7 @@ impl OpenStore {
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        &self.gate.folder
     }
 
     pub(crate) fn storage(&self) -> Option<&WrapStorage> {
@@ -515,7 +514,6 @@ impl OpenStore {
             ),
             deliveries,
             old_event_scan: Mutex::default(),
-            path: path.into(),
             storage: options.storage.clone(),
             vector_totals: Ordered::new(live),
             work_done: Ordered::new(WorkDone::default()),
