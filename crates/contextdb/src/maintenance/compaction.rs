@@ -61,12 +61,18 @@ fn number(settings: &Values, at: Setting) -> u64 {
     settings[at as usize].number().unwrap_or(at.default())
 }
 
+/// Whether no page of room is left under the saved disk limit.
+fn is_full(open: &OpenStore, used: u64) -> bool {
+    let limit = locked(open.disk_limit()).bytes();
+    limit.is_some_and(|limit| limit.saturating_sub(used) < 4096)
+}
+
 /// Whether pages freed now give the job nothing to do until its interval is over. They do after a
 /// step that was refused for room, and in a full file.
 pub(super) fn rests(open: &OpenStore, state: &JobState) -> bool {
     matches!(state.waits(), [WaitsFor::Interval { .. }])
-        && open.store.refused_maintenance().retry.1 == 0
-        && (open.store.recovery_state()).is_ok_and(|disk| !disk.is_full())
+        && open.store.refused_retry().1 == 0
+        && (open.store.recovery_state()).is_ok_and(|disk| !is_full(open, disk.used_bytes))
 }
 
 /// Nothing is worth moving now. What readers hold may be when they have gone.
@@ -92,7 +98,7 @@ fn compact(
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A full file starts a pass at once, as one over its limit does.
     let disk = open.store.recovery_state()?;
-    let forced = asked || disk.is_full();
+    let forced = asked || is_full(open, disk.used_bytes);
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
     // After each commit the newest view is read again, so it holds no page the commit let go.
     let drop_view = || ordered(&open.last_committed_state).view = None;
@@ -102,7 +108,7 @@ fn compact(
             .map(|()| drop_view())
     };
     let mark = open.store.compaction_mark()?;
-    let (at, k, terminal) = open.store.refused_maintenance().retry;
+    let (at, k, terminal) = open.store.refused_retry();
     let (k, terminal) = if at == mark {
         (k, terminal)
     } else {

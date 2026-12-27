@@ -127,9 +127,10 @@ impl RefusedMaintenance {
 }
 
 impl Store {
-    /// The writer's copy of the folder's `refused_maintenance` file.
-    pub(crate) fn refused_maintenance(&self) -> RefusedMaintenance {
-        locked(&self.refused_maintenance).0.clone()
+    /// The retry of a refused compaction step, from the writer's copy of the folder's
+    /// `refused_maintenance` file.
+    pub(crate) fn refused_retry(&self) -> ((u64, u64), u32, bool) {
+        locked(&self.refused_maintenance).0.retry
     }
 
     /// Changes the writer's copy and writes the file when it changed or an earlier write
