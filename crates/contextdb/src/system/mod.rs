@@ -484,7 +484,7 @@ pub(crate) fn each_name_in(
     directory: &std::fs::File,
     mut each: impl FnMut(&std::ffi::OsStr) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    use std::os::{fd::IntoRawFd, unix::ffi::OsStrExt};
     /// The stream, closed however the walk ends, an unwinding `each` included.
     struct Stream(std::ptr::NonNull<libc::DIR>);
     impl Drop for Stream {
@@ -493,14 +493,12 @@ pub(crate) fn each_name_in(
             unsafe { libc::closedir(self.0.as_ptr()) };
         }
     }
+    // Not `dup`: its copy would stay open in a program that another thread starts meanwhile.
+    let copy = directory.try_clone()?.into_raw_fd();
     // SAFETY: the stream reads a copy of the open descriptor, which it owns once open; each
     // entry's name is used before the next read, and the thread's error number is cleared
     // before each read so that an end and a failure are told apart.
     unsafe {
-        let copy = libc::dup(directory.as_raw_fd());
-        if copy < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
         let Some(stream) = std::ptr::NonNull::new(libc::fdopendir(copy)) else {
             let error = std::io::Error::last_os_error();
             libc::close(copy);
