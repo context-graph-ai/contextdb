@@ -1180,7 +1180,6 @@ fn camera(rate: usize, seconds: u64, period: Option<u64>, folder: &Path) -> Fall
         let c = db.step_background_work()?;
         let show = |what: &str, x: Option<f64>| line(&label(what), x.unwrap_or(f64::NAN), "");
         show("compaction_free_ratio", c.compaction_free_ratio);
-        show("page_slack_ratio", db.page_slack_ratio());
         show("cycle_compacted_pages", c.compacted_pages.map(|p| p as f64));
         Ok([size, used, evaluations])
     };

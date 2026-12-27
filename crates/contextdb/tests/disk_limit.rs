@@ -94,11 +94,17 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(limit));
     let shown = support::rows(&db, "SHOW DISK_LIMIT");
     assert_eq!(shown[0][0], Value::Int64(limit as i64));
-    assert_eq!(
-        shown[0][2],
-        Value::Int64(0),
-        "a file over its limit can grow by nothing"
-    );
+    // The file is over its limit and cannot grow. Its empty pages are filled, up to the limit.
+    let [
+        Value::Int64(used),
+        Value::Int64(available),
+        Value::Int64(on_disk),
+    ] = shown[0][1..]
+    else {
+        panic!("{shown:?}");
+    };
+    assert_eq!(used + available, limit as i64);
+    assert_eq!(on_disk, bytes as i64);
     let body = support::letters(7, 2 << 20);
     let insert = "INSERT INTO t (id, name, tag) VALUES (4, $body, 0)";
     let args = params! {"body" => body};
@@ -120,9 +126,10 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     support::run(&db, "UPDATE t SET tag = 9 WHERE id = 1");
     assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 1"), 9);
     assert_eq!(support::data_file(&folder), bytes);
-    // A SET answers with the row a SHOW then gives: the limit and the bytes its commit left.
+    // A SET answers with the row a SHOW then gives: the limit and what its commit left on disk.
     let set = support::rows(&db, "SET DISK_LIMIT 16M");
-    assert_eq!(set[0][..2], support::rows(&db, "SHOW DISK_LIMIT")[0][..2]);
+    let shown = support::rows(&db, "SHOW DISK_LIMIT");
+    assert_eq!((&set[0][0], &set[0][3]), (&shown[0][0], &shown[0][3]));
     db.execute(insert, &args).unwrap();
     assert!(support::data_file(&folder) <= 16 << 20);
     support::close(db);
@@ -824,6 +831,53 @@ fn a_plugins_own_disk_refusal_is_returned_as_given_when_old_events_went_for_the_
         }
     }
     support::close(db);
+}
+
+#[test]
+fn show_disk_limit_says_what_still_fits_in_the_pages_a_delete_emptied() {
+    let folder = support::folder("what-still-fits");
+    let db = support::open(&folder);
+    let notes =
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC OFF";
+    support::run(&db, notes);
+    let limit = 32_u64 << 20;
+    db.set_disk_limit(limit).unwrap();
+    let body = params! { "body" => support::letters(1, 8 << 20) };
+    let put = |id| {
+        let insert = format!("INSERT INTO notes VALUES ({id}, $body)");
+        db.execute(&insert, &body).unwrap()
+    };
+    let shown = |on: &dyn Fn() -> Vec<support::Shown>| {
+        let row = on().remove(0);
+        ["limit", "used", "available", "on_disk"].map(|name| support::whole(&row, name) as u64)
+    };
+    let here = || support::shown(&db, "SHOW DISK_LIMIT");
+    put(1);
+    put(2);
+    let [.., before, _] = shown(&here);
+    support::run(&db, "DELETE FROM notes");
+    db.finish_background_work().unwrap();
+    let [said, used, available, on_disk] = shown(&here);
+    assert_eq!((said, used + available), (limit, limit));
+    assert_eq!(
+        on_disk,
+        support::data_file(&folder),
+        "the file is no shorter"
+    );
+    assert!(
+        available > before + (12 << 20),
+        "{before}, then {available}"
+    );
+    let session = db.read_session(contextdb::ReadLimits::default()).unwrap();
+    let there = || support::shown(&session, "SHOW DISK_LIMIT");
+    assert_eq!(
+        shown(&there),
+        shown(&here),
+        "a session of the writer says the same"
+    );
+    put(3);
+    let [.., on_disk_now] = shown(&here);
+    assert_eq!(on_disk_now, on_disk, "the row went into the empty pages");
 }
 
 #[test]

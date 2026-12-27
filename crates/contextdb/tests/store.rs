@@ -143,10 +143,10 @@ fn a_creation_cut_anywhere_leaves_no_store_or_the_old_one_whole() {
                 support::insert(&db, 1..=3);
             }
             support::assert_rows_are(&db, 1..=3);
-            let used = support::rows(&db, "SHOW DISK_LIMIT")[0][1].clone();
+            let on_disk = support::rows(&db, "SHOW DISK_LIMIT")[0][3].clone();
             let data = Value::Int64(support::data_file(&folder) as i64);
             assert_eq!(
-                used, data,
+                on_disk, data,
                 "{what}: room counts the data the open ended with"
             );
             support::assert_rows_are(&support::reopen(db, &folder), 1..=3);

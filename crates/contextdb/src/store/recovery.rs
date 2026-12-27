@@ -10,11 +10,13 @@ const RECOVERY_RESERVE_MIN: u64 = 64 * crate::types::MIB;
 const RECOVERY_FREE_MIN: u64 = 4 * crate::types::KIB;
 const RECOVERY_PROBE_PAGES: usize = 16;
 
-/// The disk a commit left, measured while no reader could start.
+/// What the store takes of its disk, for the row of `SHOW DISK_LIMIT`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiskMeasurement {
-    /// The bytes the folder uses.
-    pub(crate) used_bytes: u64,
+    /// The bytes of `data` and of the temporary files in `spill/`.
+    pub(crate) file_bytes: u64,
+    /// Those of them in empty pages of `data`, which a write fills before `data` grows.
+    pub(crate) empty_bytes: u64,
     /// The bytes free on its disk.
     pub(crate) free_bytes: u64,
 }

@@ -112,6 +112,21 @@ impl Store {
         Ok((free, waiting))
     }
 
+    /// The bytes of the pages of `data` that the next write fills before the file grows: the free
+    /// ones, and the freed ones it releases as it begins, which are at the least `RELEASE_PAGES`
+    /// less one entry of their list, 400 pages. 0 while a write is taking them.
+    pub(crate) fn empty_bytes(&self) -> Result<u64> {
+        let count = || -> Stored<u64> {
+            let write = match self.data().try_begin_write() {
+                Err(redb::TransactionError::WouldBlock) => return Ok(0),
+                write => write?,
+            };
+            let (free, _, waiting, ..) = write.compaction_space(&mut { 16 })?;
+            Ok((free + waiting.min(redb::RELEASE_PAGES as u64 - 400)) * super::PAGE_BYTES)
+        };
+        count().map_err(|e| failure::failed(&self.held.folder, "read", e))
+    }
+
     pub(crate) fn compaction_state(&self) -> Result<(u64, u64, u64, bool)> {
         self.compaction(|t| Ok(t.compaction_state()?))
     }

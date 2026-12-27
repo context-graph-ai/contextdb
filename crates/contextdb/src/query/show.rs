@@ -76,19 +76,21 @@ const PART_FIELDS: [&str; 18] = [
     "recovery_action",
 ];
 
-pub(crate) const LIMIT_FIELDS: [&str; 3] = ["limit", "used", "available"];
+pub(crate) const DISK_LIMIT_FIELDS: [&str; 4] = ["limit", "used", "available", "on_disk"];
 
-/// The row `SHOW DISK_LIMIT` gives under the disk limit `limit`, with `used` bytes in the folder
-/// and `free` on its disk: what the store can still grow is the room under the limit and on the
-/// disk, whichever is less.
+/// The row `SHOW DISK_LIMIT` gives under the disk limit `limit`: what the data takes, what still
+/// fits, and what the files take. What still fits are the empty pages of `data` and what the disk
+/// has free, as far as the limit allows it.
 pub(crate) fn disk_row(limit: Option<u64>, measured: crate::store::DiskMeasurement) -> Vec<Value> {
-    let (used, free) = (measured.used_bytes, measured.free_bytes);
-    let room = limit.map_or(free, |n| n.saturating_sub(used).min(free));
+    let used = measured.file_bytes.saturating_sub(measured.empty_bytes);
+    let fits = measured.empty_bytes + measured.free_bytes;
+    let available = limit.map_or(fits, |limit| limit.saturating_sub(used).min(fits));
     let value = |n| crate::settings::value(DiskLimit as usize, n);
     vec![
         limit.map_or(text("unlimited"), value),
         value(used),
-        value(room),
+        value(available),
+        value(measured.file_bytes),
     ]
 }
 const SHARE_FIELDS: [&str; 5] = [
@@ -223,13 +225,15 @@ pub(super) fn show(
                         disk_row(
                             disk.bytes(),
                             crate::store::DiskMeasurement {
-                                used_bytes: committed.folder_bytes()?,
+                                file_bytes: committed.folder_bytes()?,
+                                empty_bytes: reports.empty_bytes.map_or(Ok(0), |count| count())?,
                                 free_bytes: committed.free_bytes()?,
                             },
                         )
                     };
                     push(row, None)?;
-                    &LIMIT_FIELDS
+                    // The memory limit has the first three.
+                    &DISK_LIMIT_FIELDS[..if memory { 3 } else { 4 }]
                 }
                 Quantity::Ratio => {
                     for i in selected.clone() {

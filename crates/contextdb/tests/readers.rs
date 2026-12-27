@@ -797,9 +797,9 @@ fn a_killed_reader_leaves_one_file_that_the_next_open_clears() {
         1,
         "one store for the sort in spill/"
     );
-    let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
+    let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][3] {
         Value::Int64(n) => n as u64,
-        ref other => panic!("SHOW DISK_LIMIT used {other:?}"),
+        ref other => panic!("SHOW DISK_LIMIT on_disk {other:?}"),
     };
     let db = support::open(&folder);
     let (data, held) = (support::data_file(&folder), used(&db));

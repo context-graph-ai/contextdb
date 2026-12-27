@@ -60,12 +60,13 @@ impl OpenStore {
         };
         let free = base.free_bytes()?;
         let mut written = self.commit_to_store(changes)?;
-        let used_bytes = self.store.used_bytes_counted().unwrap_or(before);
+        let file_bytes = self.store.used_bytes_counted().unwrap_or(before);
         drop(gate);
-        let free_bytes = free.saturating_sub(used_bytes.saturating_sub(before));
         written.disk = Some(DiskMeasurement {
-            used_bytes,
-            free_bytes,
+            file_bytes,
+            // The commit is saved, so a count that fails is no refusal.
+            empty_bytes: self.store.empty_bytes().unwrap_or(0),
+            free_bytes: free.saturating_sub(file_bytes.saturating_sub(before)),
         });
         Ok(written)
     }

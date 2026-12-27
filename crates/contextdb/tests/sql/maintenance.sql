@@ -98,8 +98,8 @@ error: InvalidValue
 SET DISK_LIMIT '1G';
 SHOW DISK_LIMIT;
 ----
-limit | used | available  (read 0, compared 0)
-1073741824 | * | *
+limit | used | available | on_disk  (read 0, compared 0)
+1073741824 | * | * | *
 
 SET STORAGE_COMPACTION STOP_RATIO DEFAULT;
 SHOW STORAGE_COMPACTION STOP_RATIO;
@@ -110,8 +110,8 @@ stop_ratio | 0.02 | default
 SET DISK_LIMIT UNLIMITED;
 SHOW DISK_LIMIT;
 ----
-limit | used | available  (read 0, compared 0)
-unlimited | * | *
+limit | used | available | on_disk  (read 0, compared 0)
+unlimited | * | * | *
 
 SET STORAGE_COMPACTION STOP_RATIO -0.0;
 ----

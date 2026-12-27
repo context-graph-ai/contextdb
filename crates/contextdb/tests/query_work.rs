@@ -147,7 +147,7 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     // `data`. A read whose spill fits under the limit but not under that reserve is refused for
     // the disk, and a write still commits into the reserve.
     let folder = spill.parent().unwrap();
-    let used = |db: &Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
+    let used = |db: &Database| match support::rows(db, "SHOW DISK_LIMIT")[0][3] {
         Value::Int64(used) => used as u64,
         ref other => panic!("{other:?}"),
     };

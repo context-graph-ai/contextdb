@@ -274,7 +274,7 @@ fn a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_say
     let data = Value::Int64(support::data_file(&folder) as i64);
     let said = "with its writer killed, a reader measures data, never a dead writer's count";
     assert_eq!(
-        support::rows(&reader, "SHOW DISK_LIMIT")[0][1],
+        support::rows(&reader, "SHOW DISK_LIMIT")[0][3],
         data,
         "{said}"
     );
@@ -286,7 +286,7 @@ fn a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_say
     let reader = support::open_reader(&folder, None);
     let named_here = support::ids(&reader, sql);
     assert_eq!(
-        support::rows(&reader, "SHOW DISK_LIMIT")[0][1],
+        support::rows(&reader, "SHOW DISK_LIMIT")[0][3],
         data,
         "a short room is not read"
     );

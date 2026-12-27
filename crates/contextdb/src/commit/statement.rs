@@ -308,6 +308,7 @@ impl OpenStore {
             Effect::Bookkeeps => unreachable!("bookkeeping runs outside a staged statement"),
             Effect::Reads => {
                 let settings = || self.settings();
+                let empty_bytes = || self.store.empty_bytes();
                 let connected = |sink: &crate::types::SinkDecl| self.deliveries.connected(sink);
                 let reports = query::Reports {
                     statements: Some(&self.statements),
@@ -317,6 +318,7 @@ impl OpenStore {
                         opened_without_code: self.triggers.without_code,
                     },
                     settings: Some(&settings),
+                    empty_bytes: Some(&empty_bytes),
                     limits: None,
                 };
                 let (catalog, changes) = (&staged.catalog, &staged.changes);

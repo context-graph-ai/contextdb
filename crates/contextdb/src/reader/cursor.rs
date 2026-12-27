@@ -3,12 +3,12 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use super::ReadSession;
-use super::session::{WriterSinks, check_purge_finished, check_still_readable};
+use super::session::{Live, WriterSinks, check_purge_finished, check_still_readable};
 use crate::commit::CommittedState;
 use crate::memory::Quota;
 use crate::query::{self, QueryResult, ReadLimits, ReadProgressObserver, Statements};
@@ -33,9 +33,7 @@ pub struct Cursor {
     touched: u64,
     /// Through a writer, whether its store can still be read.
     writer: Option<Health>,
-    /// Through a writer, its connected sinks and its status mode, which says whether it opened
-    /// without code, for `SHOW SINKS` and `SHOW SCHEDULES`.
-    live: Option<(Weak<crate::events::Deliveries>, crate::types::StatusMode)>,
+    live: Option<Live>,
 }
 /// A reading cursor holds its rows, their view with its own protection, and the store that
 /// view is of; a finished one holds nothing, and every later fetch is an empty page.

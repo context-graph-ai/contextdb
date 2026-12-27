@@ -733,25 +733,6 @@ impl View {
     pub(crate) fn folder(&self) -> &Path {
         &self.tables.folder
     }
-    pub(crate) fn page_slack(&self) -> Result<f64> {
-        use redb::ReadableTableMetadata as _;
-        let m = &self.tables;
-        let a = [
-            m.rows.stats(),
-            m.index.stats(),
-            m.beside.stats(),
-            m.versions.stats(),
-        ];
-        let b = [m.counts.stats(), m.schema.stats(), m.numbers.stats()];
-        let c = [m.blocks.stats(), m.vectors.stats()];
-        let (mut held, mut slack) = (0, 0);
-        for found in a.into_iter().chain(b).chain(c) {
-            let found = self.told(found)?;
-            held += found.stored_bytes() + found.metadata_bytes();
-            slack += found.fragmented_bytes();
-        }
-        Ok(slack as f64 / (held + slack).max(1) as f64)
-    }
     /// The folder's `refused_maintenance` file, read through the folder this view opened.
     pub(crate) fn refused_maintenance(&self) -> super::RefusedMaintenance {
         super::RefusedMaintenance::read(&self.tables.dir)

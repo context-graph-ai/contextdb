@@ -73,9 +73,7 @@ pub struct ReadSession {
     /// Its own record when opened by path; the writer's when opened through it.
     pub(super) statements: Arc<Statements>,
     pub(super) store: Arc<ReadStore>,
-    /// Through a writer, its delivery registry and its status mode, which says whether it was
-    /// opened without code, for `event_bus_status` alone.
-    pub(super) live: Option<(Weak<crate::events::Deliveries>, StatusMode)>,
+    pub(super) live: Option<Live>,
     /// Through a writer, whether its store can still be read: a session opened through a
     /// handle refuses as the handle does until it is reopened.
     pub(super) writer: Option<Health>,
@@ -90,15 +88,22 @@ pub struct ReadSession {
     /// `readers/` says that nobody is reading: each read holds the moment with a file of its own.
     pub(super) pinned: Option<KeptCommittedState>,
 }
+/// What a session asks the writer it was opened through: its delivery registry; its status mode,
+/// which says whether it was opened without code; and the bytes of the empty pages of `data`.
+pub(super) type Live = (
+    Weak<crate::events::Deliveries>,
+    StatusMode,
+    Arc<dyn Fn() -> Result<u64> + Send + Sync>,
+);
 /// The sinks of the writer a session was opened through, while that writer is open. `SHOW SINKS`
 /// asks it whether each sink has code connected: false when the writer has none for a sink, and
 /// NULL when the writer is not open.
-pub(super) struct WriterSinks(Option<(Arc<crate::events::Deliveries>, StatusMode)>);
+pub(super) struct WriterSinks<'a>(Option<(Arc<crate::events::Deliveries>, &'a Live)>);
 
-impl WriterSinks {
-    /// The writer's sinks and its status mode, while it is open.
-    pub(super) fn new(live: Option<&(Weak<crate::events::Deliveries>, StatusMode)>) -> Self {
-        Self(live.and_then(|(deliveries, mode)| Some((deliveries.upgrade()?, *mode))))
+impl<'a> WriterSinks<'a> {
+    /// The writer's sinks and what else it is asked, while it is open.
+    pub(super) fn new(live: Option<&'a Live>) -> Self {
+        Self(live.and_then(|live| Some((live.0.upgrade()?, live))))
     }
 
     /// The question a statement is given, `None` when no writer is open.
@@ -109,7 +114,7 @@ impl WriterSinks {
 
     /// What a `SHOW` is answered from: the statistics and the limits of the session, and the
     /// status mode, which is the writer's while it is open and offline otherwise.
-    pub(super) fn reports<'a>(
+    pub(super) fn reports(
         &self,
         (statements, limits): (&'a Statements, &'a ReadLimits),
         connected: Option<query::Connected<'a>>,
@@ -118,8 +123,9 @@ impl WriterSinks {
             statements: Some(statements),
             verify: crate::maintenance::verify,
             connected,
-            status_mode: (self.0.as_ref()).map_or(StatusMode::Offline, |(_, mode)| *mode),
+            status_mode: (self.0.as_ref()).map_or(StatusMode::Offline, |(_, live)| live.1),
             settings: None,
+            empty_bytes: self.0.as_ref().map(|(_, live)| &*live.2 as _),
             limits: Some(limits),
         }
     }
@@ -226,7 +232,13 @@ impl ReadSession {
         let mode = StatusMode::Live {
             opened_without_code: open.triggers.without_code,
         };
-        session.live = Some((Arc::downgrade(&open.deliveries), mode));
+        let gate = open.gate.clone();
+        let empty_bytes = move || match gate.enter(false) {
+            Ok(writer) => writer.open.store.empty_bytes(),
+            Err(_) => Ok(0),
+        };
+        let deliveries = Arc::downgrade(&open.deliveries);
+        session.live = Some((deliveries, mode, Arc::new(empty_bytes)));
         session.writer = Some(open.store.health());
         session.statements = open.statements.clone();
         Ok(session)
@@ -369,7 +381,7 @@ impl ReadSession {
             self.committed_state()?.newest(&*self.store, &self.quota)?;
         // The writer's registry is held for this one call, which runs no host code.
         let live = WriterSinks::new(self.live.as_ref()).0;
-        let (deliveries, mode) = live.unwrap_or_else(|| (Default::default(), StatusMode::Offline));
+        let (deliveries, mode) = live.map_or_else(Default::default, |(d, live)| (d, live.1));
         let result = deliveries
             .status(&view, &catalog, &self.quota, mode)
             .and_then(|all| {

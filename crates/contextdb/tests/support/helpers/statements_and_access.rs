@@ -336,11 +336,11 @@ pub fn data_file(folder: &Path) -> u64 {
         .len()
 }
 
-/// The bytes that `SHOW DISK_LIMIT` says the store takes, temporary files included.
+/// The bytes that `SHOW DISK_LIMIT` says the files take, temporary ones included.
 pub fn used_bytes(on: &impl Run) -> u64 {
-    match rows(on, "SHOW DISK_LIMIT")[0][1] {
+    match rows(on, "SHOW DISK_LIMIT")[0][3] {
         Value::Int64(used) => used as u64,
-        ref other => panic!("SHOW DISK_LIMIT used {other:?}"),
+        ref other => panic!("SHOW DISK_LIMIT on_disk {other:?}"),
     }
 }
 

@@ -55,8 +55,8 @@ limit | used | available  (read 0, compared 0)
 SET DISK_LIMIT 1000;
 SHOW DISK_LIMIT;
 ----
-limit | used | available  (read 0, compared 0)
-1000 | * | *
+limit | used | available | on_disk  (read 0, compared 0)
+1000 | * | * | *
 
 SET DISK_LIMIT UNLIMITED;
 

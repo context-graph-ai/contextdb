@@ -15,11 +15,11 @@
 //! - **Reusing.** Pages freed by deletes and updates are reused inside the file, once no reader
 //!   still needs them, before the file grows; so a store at its limit still takes writes that
 //!   fit in freed pages.
-//! - **Looking.** `SHOW DISK_LIMIT` reports three numbers: the limit (or `unlimited`), `used`
-//!   (the sizes of `data` and the stores in `spill/`, measured, so a dead program's count never
-//!   shows), and the room left:
-//!   the smaller of `limit - used` and the free space on the disk the file is on; with no
-//!   limit, the disk's free space.
+//! - **Looking.** `SHOW DISK_LIMIT` reports four numbers: the limit (or `unlimited`); `used`, the
+//!   sizes of `data` and the stores in `spill/` less the empty pages of `data`; `available`, what
+//!   still fits: those pages, and what the files can grow by under the limit and on the disk; and
+//!   `on_disk`, the sizes, measured, so a dead program's count never shows. The writer counts the
+//!   empty pages when it is asked, 0 while a write takes them; another program counts none.
 //! - **Writes before spills.** The last tenth of a limit, at most 16 MiB ([`write_reserve`]), is
 //!   kept for `data`: a store in `spill/` maps `disk_usage` marked as one, and its growth is
 //!   refused with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit

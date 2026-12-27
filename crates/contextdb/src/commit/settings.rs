@@ -36,7 +36,7 @@ fn save_disk_limit_and_answer(
     value: Declared,
     quota: &Quota,
 ) -> Result<QueryResult> {
-    let fields = query::LIMIT_FIELDS;
+    let fields = query::DISK_LIMIT_FIELDS;
     let names = (fields.iter())
         .map(|name| (size_of::<String>() + name.len()) as u64)
         .sum::<u64>();

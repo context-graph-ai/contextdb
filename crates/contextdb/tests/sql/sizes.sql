@@ -8,8 +8,8 @@ limit | used | available  (read 0, compared 0)
 SET DISK_LIMIT '512 MB';
 SHOW DISK_LIMIT;
 ----
-limit | used | available  (read 0, compared 0)
-536870912 | * | *
+limit | used | available | on_disk  (read 0, compared 0)
+536870912 | * | * | *
 
 SET EVENT_INLINE_LIMIT 512b;
 SHOW EVENT_INLINE_LIMIT;

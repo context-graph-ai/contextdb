@@ -362,11 +362,6 @@ impl Database {
         maintenance::export(newest, dest.as_ref(), &open.quota, None, None)
     }
 
-    pub fn page_slack_ratio(&self) -> Option<f64> {
-        let open = self.opened().ok()?;
-        open.last_committed_state().ok()?.view.page_slack().ok()
-    }
-
     /// Running work totals for this open.
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.

@@ -137,9 +137,9 @@ fn a_cursor_page_reads_its_own_rows() {
         // ends by its last page or is dropped.
         let big = params! {"big" => support::letters(1, 512 << 10)};
         let (work, ids) = (folder.join("spill"), (1..=41).filter(|id| *id != 30));
-        let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
+        let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][3] {
             Value::Int64(n) => n as u64,
-            ref other => panic!("SHOW DISK_LIMIT used {other:?}"),
+            ref other => panic!("SHOW DISK_LIMIT on_disk {other:?}"),
         };
         for end in ["last page", "drop", "purge"] {
             let cursor = bounded.open_cursor("SELECT DISTINCT id, $big FROM t", &big);

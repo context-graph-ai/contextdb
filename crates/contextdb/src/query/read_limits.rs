@@ -183,6 +183,9 @@ pub(crate) struct Reports<'a> {
     /// Whether a live writer can dispatch schedules for this report.
     pub(crate) status_mode: crate::types::StatusMode,
     pub(crate) settings: Option<Settings<'a>>,
+    /// The bytes of the empty pages of `data`, for `SHOW DISK_LIMIT`; `None` where no writer is
+    /// known, who alone can count them.
+    pub(crate) empty_bytes: Option<&'a dyn Fn() -> Result<u64>>,
     /// The limits a session's page cache is made from, for `SHOW READ_CACHE_SHARE`.
     pub(crate) limits: Option<&'a ReadLimits>,
 }
