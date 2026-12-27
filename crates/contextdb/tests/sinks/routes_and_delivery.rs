@@ -1,11 +1,14 @@
-fn sink_state(db: &Database, name: &str) -> contextdb::JobState {
+fn sink_job(db: &Database, name: &str) -> contextdb::MaintenanceJob {
     db.maintenance_jobs()
         .unwrap()
         .iter()
         .find(|job| matches!(&job.job,contextdb::JobName::Sink{sink} if sink == name))
         .unwrap()
-        .state
         .clone()
+}
+
+fn sink_state(db: &Database, name: &str) -> contextdb::JobState {
+    sink_job(db, name).state
 }
 
 fn sink_clock() -> (

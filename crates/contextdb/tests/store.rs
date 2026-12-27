@@ -694,6 +694,70 @@ fn a_failed_open_hook_runs_no_close_hook_and_on_query_sees_every_statement() {
     assert_eq!(hooks.closes.load(SeqCst), before + 1);
 }
 
+/// `on_query` is shown each statement of `db.execute` and of a transaction, and the code of a
+/// trigger and of a schedule runs inside one: a statement refused before it is planned is shown
+/// too, once, in its turn.
+#[test]
+fn on_query_sees_each_statement_of_trigger_and_schedule_code_once_and_refused_ones_too() {
+    const CODE: [&str; 4] = [
+        "SELEC 1",
+        "SET CASCADE_DEPTH_LIMIT 2",
+        "DROP TRIGGER code",
+        "SELECT id FROM t",
+    ];
+    let hooks = Arc::new(Hooks::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(hooks.clone());
+    let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let run_all = |save: &contextdb::InSave<'_>, answers: &std::sync::Mutex<Vec<_>>| {
+        let each = CODE.map(|sql| save.execute(sql, &params! {}).map(drop));
+        answers.lock().unwrap().extend(each);
+        Ok(())
+    };
+    let told = answers.clone();
+    options.trigger("code", move |save, _| run_all(save, &told));
+    let told = answers.clone();
+    options.schedule("code", move |save| run_all(save, &told));
+    let now = Arc::new(AtomicU64::new(100));
+    options.clock = Some(Arc::new(support::At(now.clone())));
+    let db = support::open_with(&support::folder("hook-hears-code"), options).unwrap();
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TRIGGER code ON t WHEN INSERT",
+        "CREATE SCHEDULE timer EVERY '10 seconds' EXECUTE CALLBACK code",
+    ]);
+    for by in ["trigger", "schedule"] {
+        hooks.heard.lock().unwrap().clear();
+        let submitted: &[&str] = if by == "trigger" {
+            run(&db, "INSERT INTO t VALUES (1)");
+            &["INSERT INTO t VALUES (1)"]
+        } else {
+            now.fetch_add(10, SeqCst);
+            db.finish_background_work().unwrap();
+            &[]
+        };
+        assert_eq!(
+            *hooks.heard.lock().unwrap(),
+            [submitted, &CODE].concat(),
+            "a host that counts statements misses none of a {by}'s code, and counts none twice"
+        );
+        let answers: Vec<_> = answers.lock().unwrap().drain(..).collect();
+        assert!(
+            matches!(
+                &answers[..],
+                [
+                    Err(Error::UnexpectedWord { .. }),
+                    Err(Error::CallbackReentry { operation: set }),
+                    Err(Error::CallbackReentry { operation: dropped }),
+                    Ok(()),
+                ] if set.starts_with("SET ") && dropped == "DROP TRIGGER"
+            ),
+            "being heard changes no answer in a {by}'s code: {answers:?}"
+        );
+    }
+    support::close(db);
+}
+
 /// An open that dropped a damaged newest commit and then fails (here, the host's `on_open`) still
 /// tells the user: its error is `OpenedPastDamage`, naming the store and the cause. Without that
 /// the failed open would end the handle and the next open would stay silent.
