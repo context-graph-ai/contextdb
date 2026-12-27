@@ -3439,11 +3439,11 @@ fn show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit() 
                 &format!("CREATE TABLE {table} (id INT PRIMARY KEY) RETAIN 1 SECONDS"),
             );
         }
-        run(&db, "CREATE TABLE scratch (id INT PRIMARY KEY)");
-        run(&db, "INSERT INTO scratch VALUES (1)");
         finish(&db);
-        // PURGE publishes the current job report before returning.
-        run(&db, "PURGE FROM scratch");
+        let listed = |report: String| report.contains("archive_31") && report.contains("audit");
+        while !std::fs::read_to_string(role.folder.join("jobs")).is_ok_and(listed) {
+            std::thread::yield_now();
+        }
         say("published");
         hear();
         close(db);
@@ -3573,6 +3573,17 @@ fn a_shell_beside_the_program_sees_its_jobs() {
     assert!(!quoted(file()), "a PURGE answers when the words are gone");
     program.kill();
     nobody_runs("after the program was killed");
+}
+
+/// A folder in the place of the report refuses every write of it.
+#[test]
+fn a_purge_leaves_a_report_that_names_no_value_as_it_is() {
+    let (folder, db) = held("report-without-values", DatabaseOpenOptions::default());
+    feed(&db, &["asked"]);
+    insert_row(&db, "fed", 1);
+    std::fs::create_dir(folder.join("jobs")).unwrap();
+    run(&db, "PURGE FROM fed");
+    close(db);
 }
 
 /// Every way into the store that takes more than one lock is gone once, with jobs under way. A

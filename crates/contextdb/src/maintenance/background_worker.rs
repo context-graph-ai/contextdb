@@ -29,7 +29,7 @@ impl BackgroundWorker {
             let closed = || crate::types::Error::StoreClosed { path: path.clone() };
             let jobs = weak.upgrade().ok_or_else(closed)?;
             let open = jobs.store.upgrade().ok_or_else(closed)?;
-            jobs.rows(&open, held)
+            Ok(jobs.rows(&open, jobs.report(&open, held)?))
         });
         let started = Arc::new(AtomicBool::new(false));
         let worker = jobs.clone();

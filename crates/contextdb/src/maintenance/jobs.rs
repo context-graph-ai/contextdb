@@ -501,7 +501,9 @@ pub(crate) struct Jobs {
     list: Ordered<Vec<Standing>, 6>,
     dirty: AtomicBool,
     pub(super) writing: AtomicBool,
-    file: Mutex<()>,
+    /// Held while the saved report is written. Says whether that report names values of rows: the
+    /// text of a failure, or the key of a partition.
+    file: Mutex<bool>,
     vacuum: Mutex<()>,
     runs: Arc<system::Threads>,
     /// A ready job was put off: every place of a sink's run is taken, or one run has the whole
@@ -1118,6 +1120,10 @@ impl WaitsFor {
 }
 
 impl MaintenanceJob {
+    /// Whether the text of a failure or the key of a partition is in it.
+    fn names_values(&self) -> bool {
+        self.last_failure.is_some() || matches!(self.job, JobName::Index { .. })
+    }
     fn row(self, can_run: Option<bool>) -> JobRow {
         use JobName::*;
         let name = match self.job {
@@ -1195,8 +1201,7 @@ impl Jobs {
         }
         Ok(rows)
     }
-    pub(super) fn rows(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<JobRow>> {
-        let rows = self.report(open, held)?;
+    pub(super) fn rows(&self, open: &OpenStore, jobs: Vec<MaintenanceJob>) -> Vec<JobRow> {
         let catalog = ordered(&open.last_committed_state).catalog.clone();
         let can_run = |job: &JobName| match job {
             JobName::Sink { sink } => {
@@ -1209,13 +1214,12 @@ impl Jobs {
             }
             _ => None,
         };
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let can_run = can_run(&row.job);
-                row.row(can_run)
+        jobs.into_iter()
+            .map(|job| {
+                let can_run = can_run(&job.job);
+                job.row(can_run)
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -1241,28 +1245,40 @@ impl JobState {
 }
 
 impl Jobs {
-    fn write(&self, open: &OpenStore) -> std::io::Result<()> {
+    fn write(&self, open: &OpenStore, names_values: &mut bool) -> std::io::Result<()> {
         let snapshot = || {
             let mut held = open.quota.lease(0, "jobs").ok()?;
-            let rows = self.rows(open, &mut held).ok()?;
-            serde_json::to_vec(&rows).ok()
+            let jobs = self.report(open, &mut held).ok()?;
+            let named = jobs.iter().any(MaintenanceJob::names_values);
+            Some((serde_json::to_vec(&self.rows(open, jobs)).ok()?, named))
         };
-        if snapshot().is_some_and(|bytes| open.store.write_jobs(&bytes).is_ok()) {
-            return Ok(());
-        }
-        open.store.remove_jobs()
+        let report = snapshot();
+        *names_values |= matches!(report, Some((_, true)));
+        *names_values = match report {
+            Some((bytes, named)) if open.store.write_jobs(&bytes).is_ok() => named,
+            _ => {
+                open.store.remove_jobs()?;
+                false
+            }
+        };
+        Ok(())
     }
+    /// Erases what the jobs say of rows, here and in the saved report.
     pub(crate) fn purge(&self, open: &OpenStore) -> Result<()> {
-        let _file = locked(&self.file);
+        let mut names_values = locked(&self.file);
         for entry in ordered(&self.list).iter_mut() {
             entry.counts.failure = None;
             entry.state.clear_text();
         }
-        self.write(open).map_err(|e| Error::StoreIo {
-            operation: "purge",
-            path: open.path().to_owned(),
-            reason: e.to_string(),
-        })
+        if !*names_values {
+            return Ok(());
+        }
+        self.write(open, &mut names_values)
+            .map_err(|e| Error::StoreIo {
+                operation: "purge",
+                path: open.path().to_owned(),
+                reason: e.to_string(),
+            })
     }
     pub(super) fn publish(self: &Arc<Self>, after: &mut Duration, delay: Duration) -> Duration {
         if !self.dirty.load(SeqCst) || self.writing.load(SeqCst) {
@@ -1278,9 +1294,9 @@ impl Jobs {
         let jobs = self.clone();
         if system::launch(None, move || {
             {
-                let _file = locked(&jobs.file);
+                let mut names_values = locked(&jobs.file);
                 if let Some(open) = jobs.store.upgrade() {
-                    let _ = jobs.write(&open);
+                    let _ = jobs.write(&open, &mut names_values);
                 }
             }
             jobs.writing.store(false, SeqCst);
