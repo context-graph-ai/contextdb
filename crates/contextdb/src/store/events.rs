@@ -49,8 +49,8 @@ use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record};
 use crate::byte_reader;
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::event::{
-    AccessDenialRule, Change, Commit, CommitCause, CommitSummary, Event, EventId, EventType,
-    NameList, Principal, PrincipalRef, RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
+    AccessDenialRule, Change, Commit, CommitCause, CommitSummary, EventId, EventType, NameList,
+    Principal, PrincipalRef, RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
 };
 use crate::types::{
     Ceiling, ColumnDef, ColumnType, ContextId, Damage, Error, Result, RowOperation, TxId, Uuid,
@@ -139,17 +139,23 @@ const RATIO: u8 = 4;
 
 /// The bytes an event takes plain. It checks every length the record writes, so the event can
 /// then be encoded without failing.
-pub(super) fn encoded_len(event: &Event<'_>) -> Result<usize> {
+pub(super) fn encoded_len(commit: Commit<'_>, change: Change<'_>) -> Result<usize> {
     // A writer that only counts the bytes put through it (`store/record.rs`); nothing is kept.
     let mut len = record::Length(0);
-    put_change(&mut len, event, |written| written.0)?;
+    put_change(&mut len, commit, change, |written| written.0)?;
     Ok(len.0)
 }
 
 /// An event as it is stored: its header, then its body, packed when that saves room.
-pub(super) fn encode(event: &Event<'_>, len: usize, lease: &mut Lease) -> EncodedEvent {
+pub(super) fn encode(
+    commit: Commit<'_>,
+    change: Change<'_>,
+    len: usize,
+    lease: &mut Lease,
+) -> EncodedEvent {
     let mut record = Vec::with_capacity(len);
-    let head = put_change(&mut record, event, Vec::len).expect("encoded_len checked every length");
+    let head = put_change(&mut record, commit, change, Vec::len)
+        .expect("encoded_len checked every length");
     pack_body(record, head, lease)
 }
 
@@ -157,14 +163,14 @@ pub(super) fn encode(event: &Event<'_>, len: usize, lease: &mut Lease) -> Encode
 /// before writing the body, so compression leaves the fields used for filtering in place.
 fn put_change<W: io::Write>(
     out: &mut W,
-    event: &Event<'_>,
+    commit: Commit<'_>,
+    change: Change<'_>,
     position: impl FnOnce(&W) -> usize,
 ) -> Result<usize> {
-    put(out, &[PLAIN, event.event_type().code()]);
+    put(out, &[PLAIN, change.event_type().code()]);
     let head;
-    match *event.change() {
+    match change {
         Change::CommitSummary(summary) => {
-            let commit = event.commit();
             put(out, &commit.at().to_le_bytes());
             put(out, &[u8::from(commit.cause().is_some())]);
             if let Some(cause) = commit.cause() {
@@ -305,12 +311,11 @@ impl ChangeSet {
     /// own writers for the routes that matched. The event is charged as a staged record
     /// before its bytes are made and packed when that saves room.
     pub(crate) fn put_event(&mut self, commit: Commit<'_>, change: Change<'_>) -> Result<EventId> {
-        let event = Event::new(commit, self.next_event(commit)?.index(), change);
-        let len = encoded_len(&event)?;
-        let charge = self.counted(&key(event.id()), len as u64)?;
-        let encoded = encode(&event, len, &mut self.reserved);
-        self.stage_event(event.id(), encoded, charge)
-            .map(|(id, _)| id)
+        let id = self.next_event(commit)?;
+        let len = encoded_len(commit, change)?;
+        let charge = self.counted(&key(id), len as u64)?;
+        let encoded = encode(commit, change, len, &mut self.reserved);
+        self.stage_event(id, encoded, charge).map(|(id, _)| id)
     }
 
     /// The id the next event takes, reserving the last index for an end-of-commit cursor.

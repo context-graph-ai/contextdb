@@ -21,8 +21,8 @@ use super::{
 use crate::DatabaseOpenOptions;
 use crate::memory::{PeakLease, Quota};
 use crate::types::event::{
-    AccessDenialRule, Change, Commit, CommitCause, CommitSummary, Event, EventId, EventType,
-    NameList, Principal, PrincipalRef, SchemaObject, SchemaOp, SettingValue, Subject,
+    AccessDenialRule, Change, Commit, CommitCause, CommitSummary, EventId, EventType, NameList,
+    Principal, PrincipalRef, SchemaObject, SchemaOp, SettingValue, Subject,
 };
 use crate::types::{Ceiling, ColumnType, Error, Result, SortDirection, TxId, Uuid, Value};
 

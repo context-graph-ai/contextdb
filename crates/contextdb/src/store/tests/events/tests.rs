@@ -25,11 +25,10 @@ const DENIAL: Change<'static> = Change::AccessDenied {
 
 /// What `change` is stored as under `commit`, with no limit on memory.
 fn stored(commit: Commit<'_>, change: Change<'_>) -> Vec<u8> {
-    let event = Event::new(commit, 2, change);
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let mut lease = quota.lease(0, "encode").expect("a lease");
-    let len = super::super::events::encoded_len(&event).expect("every length fits");
-    super::super::events::encode(&event, len, &mut lease).record
+    let len = super::super::events::encoded_len(commit, change).expect("every length fits");
+    super::super::events::encode(commit, change, len, &mut lease).record
 }
 
 /// The kept event `bytes` hold.
@@ -501,16 +500,6 @@ pub(super) fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_
 
 // ---- how events and records are stored packed, and what packing is charged ----
 
-/// An event whose change declares the table `orders` with `statement`. Its header takes 13
-/// bytes: the form, the type, the object, and the name's length and its six letters.
-fn statement_event(statement: &str) -> Event<'_> {
-    Event::new(
-        layer(Principal::HOST),
-        0,
-        declared(SchemaOp::Create, statement),
-    )
-}
-
 /// `len` letters of which the first `same` are one letter repeated, and the rest scattered.
 fn partly_repeated(len: usize, same: usize) -> String {
     "a".repeat(same) + &scattered(len - same)
@@ -545,12 +534,15 @@ struct StoredStatement {
     held_bytes: u64,
 }
 
-/// Encodes the event with `statement` from a lease with `free` bytes left.
+/// Encodes an event that declares the table `orders` with `statement`, from a lease with `free`
+/// bytes left. Its header takes 13 bytes: the form, the type, the object, and the name's length
+/// and its six letters.
 fn stored_statement(statement: &str, free: u64) -> StoredStatement {
-    let event = statement_event(statement);
+    let commit = layer(Principal::HOST);
+    let change = declared(SchemaOp::Create, statement);
     let mut fixture = lease_with_free(free);
-    let len = super::super::events::encoded_len(&event).expect("every length fits");
-    let encoded = super::super::events::encode(&event, len, &mut fixture.lease_under_test);
+    let len = super::super::events::encoded_len(commit, change).expect("every length fits");
+    let encoded = super::super::events::encode(commit, change, len, &mut fixture.lease_under_test);
     let held_bytes = fixture.lease_under_test.bytes();
     StoredStatement {
         encoded,
@@ -751,8 +743,8 @@ pub(super) fn a_packed_events_compressor_room_counts_towards_a_part_while_it_is_
     let (store, quota) = opened(&fresh_folder("event-part"));
     let text = "a".repeat(4_096);
     let change = declared(SchemaOp::Create, &text);
-    let event = statement_event(&text);
-    let len = super::super::events::encoded_len(&event).expect("every length fits");
+    let len = super::super::events::encoded_len(layer(Principal::HOST), change)
+        .expect("every length fits");
     let room = get_maximum_output_size(len - 13) as u64;
     let begin = |fill: u64| {
         let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
