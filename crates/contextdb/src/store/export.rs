@@ -318,7 +318,8 @@ impl Export {
     pub(super) fn publish(self) -> io::Result<()> {
         system::rename_no_replace_in(&self.beside, self.temp.name(), &self.to)?;
         self.temp.keep();
-        Ok(())
+        // A power cut must not take the finished copy away.
+        self.beside.sync_all()
     }
 }
 

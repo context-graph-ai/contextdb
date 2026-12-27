@@ -2,6 +2,7 @@
 //! makes its copy through it too.
 
 use std::fs::{self, File};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -80,11 +81,27 @@ impl Store {
                 path: folder.into(),
             });
         }
-        let dir = fs::create_dir_all(folder).and_then(|()| File::open(folder));
+        let dir = make_folder(folder).and_then(|()| File::open(folder));
         let dir = Folder(dir.map_err(failed)?, false);
         let cache = writer_page_cache_bytes(options.memory_limit.unwrap_or_default());
         open(folder, dir, quota, &options, cache)
     }
+}
+
+/// Makes the folder and those above it that are missing, and flushes the name of each to the disk,
+/// so that a power cut does not take the store away.
+fn make_folder(folder: &Path) -> io::Result<()> {
+    let missing = |at: &&Path| !at.as_os_str().is_empty() && !at.is_dir();
+    let made: Vec<_> = folder.ancestors().take_while(missing).collect();
+    fs::create_dir_all(folder)?;
+    for at in made {
+        match File::open(at.join("..")) {
+            // A folder that may be written in and not read cannot be opened to be flushed.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            above => above?.sync_all()?,
+        }
+    }
+    Ok(())
 }
 
 /// Takes writer ownership of the folder open as `dir`, named `folder`, within the caller's
