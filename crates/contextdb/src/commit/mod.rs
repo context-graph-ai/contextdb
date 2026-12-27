@@ -83,8 +83,9 @@ pub struct DatabaseOpenOptions {
     /// The most memory, in bytes, that this open may hold for its page cache, its transactions
     /// and its results.
     ///
-    /// [`crate::MemoryLimit::Default`], the default, takes the limit the store remembers from the
-    /// last `SET MEMORY_LIMIT` or [`crate::Database::set_memory_limit`]; its page cache is a
+    /// [`crate::MemoryLimit::Default`], the default, takes the limit a definition sets, else the
+    /// one the store remembers from the last `SET MEMORY_LIMIT` or
+    /// [`crate::Database::set_memory_limit`]; its page cache is a
     /// quarter of that limit, at least 8 MiB. If never declared, the limit is a quarter of known
     /// Linux machine/cgroup-v2 memory, or 2 GiB when unknown, and the page cache is 8 MiB.
     /// Detection uses Linux procfs; macOS uses the 2 GiB fallback.
@@ -108,7 +109,8 @@ pub struct DatabaseOpenOptions {
     /// every later open uses it. Left out (`None`), the open uses the limit the store has saved,
     /// or no limit if none was ever set. Given, it is saved exactly as `SET DISK_LIMIT` saves
     /// it: by a commit made once the store is open. When it equals the saved limit, nothing is
-    /// written. The command line's `--disk-limit` sets this field.
+    /// written. A `SET DISK_LIMIT` in a definition is passed over in this open. The command line's
+    /// `--disk-limit` sets this field.
     ///
     /// A higher limit is in force for that commit, so raising the limit of a store full at the
     /// old one succeeds without deleting anything; a lower limit takes effect only after its
@@ -181,7 +183,9 @@ impl DatabaseOpenOptions {
     /// applied in the order they were added. `name` is what a refusal calls this text.
     ///
     /// A definition holds CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE TRIGGER, CREATE
-    /// EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE. A declaration the store
+    /// EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE, and `SET` of any setting. A
+    /// setting that a definition names has the value given there at each open, the last one's
+    /// when several name it; a limit given to the open goes before it. A declaration the store
     /// already holds is left alone. A table or an index that differs from the store refuses
     /// the open. Any other declaration that differs takes the stored one's place; when two
     /// definitions declare it, the one added last counts. A declaration that no definition
@@ -227,7 +231,7 @@ impl<'a> From<&'a DatabaseOpenOptions> for crate::store::WriteOpenOptions<'a> {
     fn from(options: &'a DatabaseOpenOptions) -> Self {
         Self {
             create: options.create,
-            memory_limit: options.memory_limit,
+            memory_limit: Some(options.memory_limit).filter(|limit| !limit.is_default()),
             clock: options.clock.as_ref(),
             deadline: options.deadline,
             cancel: options.cancel.as_deref(),
@@ -444,11 +448,13 @@ impl OpenStore {
         let mut cache_limit = ceiling;
         let view = crate::store::Viewing::view_on(&store, quota.standing(), false)?;
         let settings = view.settings()?;
-        // With none named, the limit is the one the store remembers, or the default.
+        // With none named, the limit is the definitions', else the one the store remembers, or
+        // the default.
         if options.memory_limit.is_default() {
-            let remembered = settings[MemoryLimit as usize];
-            cache_limit = remembered.number();
-            quota.set_ceiling(settings::resolve_memory_limit(remembered, || {
+            let defined = definitions.as_ref().and_then(|d| d.setting(MemoryLimit));
+            let declared = defined.unwrap_or(settings[MemoryLimit as usize]);
+            cache_limit = declared.number();
+            quota.set_ceiling(settings::resolve_memory_limit(declared, || {
                 view.file_bytes()
             })?)?;
         }

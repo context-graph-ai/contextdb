@@ -789,7 +789,7 @@ macro_rules! user_texts {
     RouteColumnOmitted { route: String, function: String, table: String, column: String },
     // Definitions.
     #[error("a definition holds only CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE TRIGGER, \
-             CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE")]
+             CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE, CREATE SCHEDULE and SET")]
     NotADeclaration,
     #[error("two definitions are named '{name}'")]
     DefinitionNamedTwice { name: String },
@@ -1444,8 +1444,8 @@ io {
     #[note("needs --write")]
     DiskLimit = "--disk-limit",
     #[usage("--definition file")]
-    #[does("Applies the CREATE statements of a file when the store is opened.")]
-    #[note("needs --write; may be given several times. Where two files differ the last one counts, but a table or an index that differs refuses the open")]
+    #[does("Applies the CREATE and SET statements of a file when the store is opened.")]
+    #[note("needs --write; may be given several times. Where two files differ the last one counts, and a flag such as --disk-limit before both, but a table or an index that differs refuses the open")]
     Definition = "--definition",
     #[usage("--maintenance-poll-ms n")]
     #[does("Sets how many milliseconds maintenance waits before it looks for work again, and saves it as \

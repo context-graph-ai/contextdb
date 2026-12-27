@@ -12,7 +12,7 @@ use crate::maintenance;
 use crate::memory::Quota;
 use crate::query;
 use crate::reader::{defer, listening_here, retiring_here};
-use crate::settings::{Declared, DiskLimit};
+use crate::settings::{Declared, DiskLimit, Setting};
 use crate::store::{Create, Store};
 use crate::types::{Ceiling, Error, MemoryLimit, Result, excerpt};
 use crate::user_texts::{MemoryHelp, OpenOption};
@@ -196,10 +196,19 @@ impl Database {
 
         // The SQL files, before a file of the store is touched.
         let read = (!given.is_empty()).then(|| OpenStore::read_definitions(&given, &quota));
-        let read = read.transpose()?;
+        let mut read = read.transpose()?;
+        if let Some(read) = &mut read {
+            // A limit given to this open goes before a definition's.
+            if limit_given.is_some() {
+                read.pass_over(DiskLimit);
+            }
+        }
 
         // The folder and its files.
-        let opened = Store::open_for_writing(path, &quota, &options)?;
+        let mut store_options = crate::store::WriteOpenOptions::from(&options);
+        let defined = read.as_ref().and_then(|d| d.setting(Setting::MemoryLimit));
+        store_options.memory_limit = store_options.memory_limit.or(defined.map(Into::into));
+        let opened = Store::open_for_writing(path, &quota, store_options)?;
         // From here a refusal also says when a damaged newest commit was dropped.
         let dropped = opened.0.past_damage();
         let failed = |e: Error| e.past_damage(dropped, path);

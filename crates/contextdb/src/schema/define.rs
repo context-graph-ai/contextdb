@@ -181,10 +181,11 @@ pub(crate) enum DeclaredObject<'p> {
     Table(&'p str),
     Index { table: &'p str, name: &'p str },
     Named(Kind, &'p str),
+    Setting(crate::settings::Setting),
 }
 
 /// What `plan` declares. Any statement but CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE
-/// TRIGGER, CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE is refused with
+/// TRIGGER, CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE, CREATE SCHEDULE and SET is refused with
 /// `NotADeclaration`, whose message lists these.
 pub(crate) fn declared_object(plan: &Plan) -> Result<DeclaredObject<'_>> {
     Ok(match plan {
@@ -197,6 +198,7 @@ pub(crate) fn declared_object(plan: &Plan) -> Result<DeclaredObject<'_>> {
             let (kind, name) = declared.identity();
             DeclaredObject::Named(kind, name)
         }
+        Plan::SetSetting(setting, _) => DeclaredObject::Setting(*setting),
         _ => {
             return Err(Error::NotADeclaration);
         }
@@ -209,7 +211,7 @@ pub(crate) enum Precedence {
     /// It declares a table or an index, or no later statement declares the same thing.
     Counts,
     /// A later statement declares the same function, trigger, event type, sink, route or
-    /// schedule.
+    /// schedule or sets the same setting, or the open was given its own value for it.
     Overridden,
 }
 
@@ -219,7 +221,9 @@ pub(crate) fn precedence(objects: &[DeclaredObject<'_>]) -> Vec<Precedence> {
     let later = |at: usize| objects[at + 1..].contains(&objects[at]);
     (0..objects.len())
         .map(|at| match objects[at] {
-            DeclaredObject::Named(..) if later(at) => Precedence::Overridden,
+            DeclaredObject::Named(..) | DeclaredObject::Setting(_) if later(at) => {
+                Precedence::Overridden
+            }
             _ => Precedence::Counts,
         })
         .collect()

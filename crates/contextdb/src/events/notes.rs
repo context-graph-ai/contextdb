@@ -70,7 +70,7 @@ fn save_settings(changes: &mut ChangeSet, commit: &Commit<'_>) -> Result<()> {
         let Some(to) = changes.changed_setting(slot) else {
             continue;
         };
-        let from = changes.base().setting(slot)?;
+        let from = changes.first().setting(slot)?;
         let name = statement[4..].replace(' ', "_").to_ascii_lowercase();
         let change = Change::Setting {
             name: &name,

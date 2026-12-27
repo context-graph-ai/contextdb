@@ -410,10 +410,9 @@ impl DatabasePlugin for Heard {
     }
 
     fn on_query(&self, sql: &str) -> contextdb::Result<()> {
-        self.0.lock().unwrap().push(format!(
-            "query {}",
-            sql.split_whitespace().next().unwrap_or("")
-        ));
+        let words: Vec<_> = sql.split_whitespace().take(2).collect();
+        let heard = format!("query {}", words.join(" "));
+        self.0.lock().unwrap().push(heard);
         match sql.starts_with("SELECT 'refuse me'") {
             true => Err(Error::Raised {
                 message: "refused by the host".into(),
@@ -454,7 +453,13 @@ fn a_plug_in_hears_each_definition_and_each_function_it_runs() {
         other => panic!("the plug-in refuses the open: {:?}", other.err()),
     }
     run(&db, &camera_insert(7, 4));
-    assert!(heard.0.lock().unwrap().contains(&"query UPDATE".to_owned()));
+    assert!(
+        heard
+            .0
+            .lock()
+            .unwrap()
+            .contains(&"query UPDATE camera_checks".to_owned())
+    );
     // The plug-in may refuse a function's statement, which refuses the write.
     let refuse = "CREATE OR REPLACE FUNCTION fill_camera_note AS 'SELECT ''refuse me'' FROM camera_checks WHERE id = $camera_checks.id'";
     run(&db, refuse);
@@ -728,7 +733,11 @@ fn a_plug_in_never_hears_a_declaration_the_handle_may_not_run() {
     let heard = heard.0.lock().unwrap().clone();
     assert_eq!(
         heard,
-        ["query CREATE", "query CREATE", "ddl CREATE SINK allowed"],
+        [
+            "query CREATE SINK",
+            "query CREATE SINK",
+            "ddl CREATE SINK allowed"
+        ],
         "the denied declaration never reaches on_ddl"
     );
     drop(scoped);
@@ -874,4 +883,206 @@ fn a_definition_file_that_does_not_read_is_told_before_any_fault_of_the_store() 
         assert_eq!(of_the_store, wanted, "{what}: {refused:?}");
     }
     close(written);
+}
+
+/// The value of a setting whose SHOW has one number.
+fn setting(db: &Database, name: &str) -> i64 {
+    whole(&shown(db, &format!("SHOW {name}"))[0], "limit")
+}
+
+/// The store at `folder` opened with one definition file of this text.
+fn with_file(folder: &std::path::Path, text: &str) -> contextdb::Result<Database> {
+    defined(folder, &[("settings.sql", text)])
+}
+
+/// The reason why this text is refused as a definition of the store at `folder`.
+fn refusal_of_file(folder: &std::path::Path, text: &str) -> String {
+    with_file(folder, text).err().expect("refused").to_string()
+}
+
+const TABLE_AND_SETTINGS: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY);\n\
+                                  SET CASCADE_DEPTH_LIMIT 5;\nSET DISK_LIMIT 1G;";
+
+#[test]
+fn the_settings_of_a_definition_are_saved_in_one_commit_with_what_it_declares() {
+    let db = with_file(&folder("definitions-set"), TABLE_AND_SETTINGS).unwrap();
+    let events = shown(&db, "SHOW EVENTS");
+    let mut kinds: Vec<_> = events.iter().map(|event| word(event, "type")).collect();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        ["commit", "schema.create", "setting.set", "setting.set"]
+    );
+    let first = &events[0]["commit"];
+    assert!(events.iter().all(|event| event["commit"] == *first));
+}
+
+#[test]
+fn a_setting_that_the_store_has_already_makes_no_commit() {
+    let path = folder("definitions-set-again");
+    let db = with_file(&path, TABLE_AND_SETTINGS).unwrap();
+    let watermark = db.committed_watermark().unwrap();
+    close(db);
+    let db = with_file(&path, TABLE_AND_SETTINGS).unwrap();
+    assert_eq!(db.committed_watermark().unwrap(), watermark);
+}
+
+#[test]
+fn a_setting_changed_by_hand_goes_back_to_what_the_definition_says() {
+    let path = folder("definitions-set-by-hand");
+    let db = with_file(&path, TABLE_AND_SETTINGS).unwrap();
+    run(&db, "SET CASCADE_DEPTH_LIMIT 9");
+    close(db);
+    let db = with_file(&path, TABLE_AND_SETTINGS).unwrap();
+    assert_eq!(setting(&db, "CASCADE_DEPTH_LIMIT"), 5);
+}
+
+#[test]
+fn a_setting_stays_when_its_definition_is_left_out() {
+    let path = folder("definitions-set-left-out");
+    close(with_file(&path, TABLE_AND_SETTINGS).unwrap());
+    assert_eq!(setting(&open(&path), "CASCADE_DEPTH_LIMIT"), 5);
+}
+
+#[test]
+fn of_definitions_that_set_the_same_the_last_counts() {
+    let files = [
+        (
+            "a.sql",
+            "SET CASCADE_DEPTH_LIMIT 4; SET CASCADE_DEPTH_LIMIT 6;",
+        ),
+        ("b.sql", "SET CASCADE_DEPTH_LIMIT 7;"),
+    ];
+    let db = defined(&folder("definitions-set-twice"), &files).unwrap();
+    assert_eq!(setting(&db, "CASCADE_DEPTH_LIMIT"), 7);
+}
+
+#[test]
+fn a_refused_definition_saves_none_of_its_settings() {
+    let path = folder("definitions-set-refused");
+    close(with_file(&path, TABLE_AND_SETTINGS).unwrap());
+    let text = "SET CASCADE_DEPTH_LIMIT 7;\nCREATE ROUTE lost EVENT nothing TO nowhere;";
+    let reason = refusal_of_file(&path, text);
+    assert!(reason.starts_with("settings.sql, line 2: "), "{reason}");
+    assert_eq!(setting(&open(&path), "CASCADE_DEPTH_LIMIT"), 5);
+}
+
+#[test]
+fn a_value_out_of_range_is_refused_at_its_line() {
+    let path = folder("definitions-set-out-of-range");
+    let reason = refusal_of_file(&path, "\nSET STORAGE_COMPACTION START_RATIO 1.5;");
+    assert!(reason.starts_with("settings.sql, line 2: "), "{reason}");
+}
+
+#[test]
+fn two_compaction_ratios_that_fit_each_other_may_stand_in_either_order() {
+    for (start, stop) in [("0.90", "0.85"), ("0.50", "0.40")] {
+        let start = format!("SET STORAGE_COMPACTION START_RATIO {start};");
+        let stop = format!("SET STORAGE_COMPACTION STOP_RATIO {stop};");
+        for text in [format!("{start}\n{stop}"), format!("{stop}\n{start}")] {
+            close(with_file(&folder("definitions-set-ratios"), &text).unwrap());
+        }
+    }
+}
+
+#[test]
+fn of_two_compaction_ratios_that_disagree_the_later_line_is_refused() {
+    let path = folder("definitions-set-ratios-refused");
+    let start = "SET STORAGE_COMPACTION START_RATIO 0.50;";
+    let stop = "SET STORAGE_COMPACTION STOP_RATIO 0.60;";
+    for text in [format!("{start}\n{stop}"), format!("{stop}\n{start}")] {
+        let reason = refusal_of_file(&path, &text);
+        assert!(reason.starts_with("settings.sql, line 2: "), "{reason}");
+    }
+}
+
+#[test]
+fn of_two_disagreeing_ratios_the_later_line_is_refused_also_when_the_store_has_its_value() {
+    let path = folder("definitions-set-ratio-stored");
+    let stop = "SET STORAGE_COMPACTION STOP_RATIO 0.60;";
+    let start = "SET STORAGE_COMPACTION START_RATIO 0.90;";
+    close(with_file(&path, &format!("{start}{stop}")).unwrap());
+    let text = format!("SET STORAGE_COMPACTION START_RATIO 0.50;\n{stop}");
+    let reason = refusal_of_file(&path, &text);
+    assert!(reason.starts_with("settings.sql, line 2: "), "{reason}");
+}
+
+#[test]
+fn a_disk_limit_given_to_the_open_goes_before_a_definitions() {
+    let mut options = DatabaseOpenOptions::default();
+    options.disk_limit = Some(DiskLimit::from_mib(512));
+    options.definition("settings.sql", TABLE_AND_SETTINGS);
+    let db = open_with(&folder("definitions-disk-option"), options).unwrap();
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::from_mib(512));
+}
+
+#[test]
+fn a_memory_limit_in_a_definition_holds_from_the_start_of_its_open() {
+    let path = folder("definitions-memory-first");
+    let refused = with_file(&path, "SET MEMORY_LIMIT 2M;").err();
+    assert!(
+        matches!(refused, Some(Error::MemoryLimitExceeded { limit_bytes, .. }) if limit_bytes == 2 << 20),
+        "{refused:?}"
+    );
+    assert!(!path.join("data").exists(), "{:?}", listing(&path));
+}
+
+#[test]
+fn the_default_memory_limit_in_a_definition_sizes_the_page_cache_of_that_open() {
+    let path = folder("definitions-memory-default");
+    close(with_file(&path, "SET MEMORY_LIMIT 512M;").unwrap());
+    let used = || {
+        let db = with_file(&path, "SET MEMORY_LIMIT DEFAULT;").unwrap();
+        db.memory_used()
+    };
+    assert_eq!(used(), used());
+}
+
+/// A closed store with four million bytes of text to index, whose disk limit leaves an index no
+/// room, and that limit.
+fn full_store(name: &str) -> (std::path::PathBuf, u64) {
+    let path = folder(name);
+    let db = open(&path);
+    run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    for n in 0..40 {
+        let rows = (n * 500..(n + 1) * 500).map(|id| format!("({id}, '{}')", letters(id, 200)));
+        let rows: Vec<_> = rows.collect();
+        run(&db, &format!("INSERT INTO t VALUES {}", rows.join(", ")));
+    }
+    let limit = data_file(&path) + (1 << 20);
+    db.set_disk_limit(DiskLimit::Bytes(limit)).unwrap();
+    close(db);
+    (path, limit)
+}
+
+const INDEX: &str = "CREATE INDEX by_body ON t (body);";
+
+#[test]
+fn an_index_has_the_room_that_its_own_definition_gives() {
+    let (path, _) = full_store("definitions-room");
+    let oldest = raw::saved_event_numbers(&path).0;
+    close(with_file(&path, &format!("{INDEX}\nSET DISK_LIMIT 1G;")).unwrap());
+    assert_eq!(
+        raw::saved_event_numbers(&path).0,
+        oldest,
+        "no event gave way"
+    );
+}
+
+#[test]
+fn a_disk_limit_refused_with_its_definition_gives_no_room() {
+    let (path, limit) = full_store("definitions-room-refused");
+    let text = "SET DISK_LIMIT 1G;\nCREATE INDEX missing ON t (missing);";
+    refusal_of_file(&path, text);
+    assert_eq!(open(&path).disk_limit().unwrap(), DiskLimit::Bytes(limit));
+}
+
+#[test]
+fn a_setting_beside_an_index_built_in_parts_is_saved_with_its_event() {
+    let (path, limit) = full_store("definitions-set-in-parts");
+    let db = with_file(&path, &format!("{INDEX}\nSET DISK_LIMIT 1G;")).unwrap();
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::from_mib(1024));
+    let events = shown(&db, "SHOW EVENTS WHERE type = 'setting.set' LIMIT 1");
+    let body = Value::Json(serde_json::json!({"from": limit, "to": 1u64 << 30}));
+    assert_eq!(events[0]["body"], body);
 }

@@ -105,7 +105,8 @@ impl ChangeSet {
         self.reserved.shrink(self.derived);
         self.derived = 0;
         self.vectors.clear();
-        self.numbers.clear();
+        // A setting comes into force, and has its event, when the commit is saved.
+        self.numbers.retain(|at, _| disk::is_setting_key(*at));
         (self.erased_event_bytes, self.deleting_old_events) = (0, None);
         if rows {
             self.rows.clear();

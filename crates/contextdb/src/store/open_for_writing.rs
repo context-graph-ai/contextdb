@@ -46,7 +46,8 @@ pub enum Create {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteOpenOptions<'a> {
     pub(crate) create: Create,
-    pub(crate) memory_limit: crate::types::MemoryLimit,
+    /// `None`: the one that the store remembers.
+    pub(crate) memory_limit: Option<crate::types::MemoryLimit>,
     pub(crate) clock: Option<&'a Arc<dyn Clock>>,
     pub(crate) deadline: Option<SystemTime>,
     pub(crate) cancel: Option<&'a AtomicBool>,
@@ -59,7 +60,7 @@ impl Store {
     /// Waits for the folder's `lock` and holds it for the life of the value.
     /// Clears what a killed reader or writer left behind.
     ///
-    /// Reserves the page cache from `quota`: the cache the quota's limit calls for, and with
+    /// Reserves the page cache from `quota`: the cache the limit in `options` calls for, and with
     /// no limit there the cache that the limit the store remembers calls for. The caller sets
     /// the remembered limit on the quota afterwards, and the cache fits under it.
     ///
@@ -81,7 +82,7 @@ impl Store {
         }
         let dir = fs::create_dir_all(folder).and_then(|()| File::open(folder));
         let dir = Folder(dir.map_err(failed)?, false);
-        let cache = writer_page_cache_bytes(quota.ceiling().into());
+        let cache = writer_page_cache_bytes(options.memory_limit.unwrap_or_default());
         open(folder, dir, quota, &options, cache)
     }
 }
@@ -126,7 +127,7 @@ pub(super) fn open(
         // Waits at most for a probe's instant.
         let running = Locked::exclusive(open(name, Opening::Read)?)?;
         let file = backend.clone();
-        if options.memory_limit.is_default() && bytes != 0 {
+        if options.memory_limit.is_none() && bytes != 0 {
             bytes = remembered_cache(backend.clone())?;
         }
         cache.grow(bytes.saturating_sub(cache.bytes()))?;

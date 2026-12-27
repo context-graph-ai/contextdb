@@ -10,9 +10,10 @@ use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
 use crate::schema::{self, Precedence, Standing};
-use crate::settings::{Declared, DiskLimit, disk_ceiling};
+use crate::settings::{Declared, DiskLimit, Setting, disk_ceiling};
 use crate::sql::ast::{IfDeclared, NamedDeclaration};
 use crate::sql::{self, DefinitionStatement, Plan};
+use crate::store::Read;
 use crate::system::locked;
 use crate::types::{Definition, Error, Kind, Result};
 
@@ -23,8 +24,36 @@ pub(crate) struct ReadDefinitions<'t> {
     _lease: Lease,
 }
 
+impl ReadDefinitions<'_> {
+    /// Leaves out what the definitions set this setting to: the open was given its own.
+    pub(crate) fn pass_over(&mut self, passed: Setting) {
+        for stmt in &mut self.statements {
+            if matches!(stmt.statement.plan, Plan::SetSetting(setting, _) if setting == passed) {
+                stmt.precedence = Precedence::Overridden;
+            }
+        }
+    }
+
+    /// What the definitions set this setting to, if they name it.
+    pub(crate) fn setting(&self, wanted: Setting) -> Option<Declared> {
+        let mut settings = self.settings();
+        settings.find_map(|(setting, value, _)| (setting == wanted).then_some(value))
+    }
+
+    /// Each `SET` that counts, the last one first.
+    fn settings(&self) -> impl Iterator<Item = (Setting, Declared, &ReadStatement<'_>)> {
+        let statements = self.statements.iter().rev();
+        statements.filter_map(|stmt| match (stmt.precedence, &stmt.statement.plan) {
+            (Precedence::Counts, Plan::SetSetting(setting, value)) => {
+                Some((*setting, *value, stmt))
+            }
+            _ => None,
+        })
+    }
+}
+
 /// One statement of a definition: the definition's name, the statement with its line, and
-/// whether a later definition declares the same thing (`Overridden`) or none does (`Counts`).
+/// whether something given later takes its place (`Overridden`) or nothing does (`Counts`).
 struct ReadStatement<'t> {
     definition: &'t str,
     statement: DefinitionStatement<'t>,
@@ -102,7 +131,8 @@ impl OpenStore {
     /// the store already has all of them, nothing is written.
     ///
     /// The commit is a user's, with the host as its principal. A higher `disk_limit` given at
-    /// this open is saved first, so that the definitions fit.
+    /// this open is saved first, so that the definitions fit. One that a definition sets counts
+    /// from before room is made, and is saved with the rest.
     pub(crate) fn apply_definitions_at_open(
         &self,
         definitions: &ReadDefinitions<'_>,
@@ -121,6 +151,11 @@ impl OpenStore {
         if let Some(limit) = disk_limit.map(Declared::from).filter(raised) {
             settings::save(self, DiskLimit, limit)?;
         }
+        let raise = definitions
+            .setting(DiskLimit)
+            .filter(raised)
+            .map(disk_ceiling);
+        let _until_saved = raise.map(|limit| settings::RaisedDiskLimit::new(&self.store, limit));
         // The background worker is not started yet, so room is made without waiting for it.
         let guard = self.acquire_commit_lock()?.make_room_without_waiting()?;
         let mut under_lock = guard.begin_writing_in_parts(&Reader::admin())?;
@@ -131,7 +166,8 @@ impl OpenStore {
     }
 
     /// Declares into `staged` each statement that differs from the catalog as staged so far, as
-    /// `Database::execute` declares it. Answers whether any declaration ran.
+    /// `Database::execute` declares it, and each `SET` of another value than the saved one.
+    /// Answers whether there was any.
     ///
     /// After all of them, each one that ran is checked against the catalog as they left it,
     /// the later statements first: when two disagree, the refusal names the later one, from
@@ -150,6 +186,15 @@ impl OpenStore {
     ) -> Result<bool> {
         let (generation, reader) = (self.cancels_so_far(), Reader::admin());
         let stored = Arc::clone(&staged.catalog);
+        let saved = staged.changes.settings()?;
+        // Judged before anything runs, by the settings as the definitions leave them.
+        let mut left = saved;
+        for (setting, value, _) in definitions.settings() {
+            left[setting as usize] = value;
+        }
+        for (setting, value, stmt) in definitions.settings() {
+            crate::settings::check(setting, value, &left).map_err(|e| stmt.refused(e))?;
+        }
         let mut ran = Vec::new();
         let statements = &definitions.statements;
         let mut next = 0..statements.len();
@@ -174,7 +219,15 @@ impl OpenStore {
                 waiting.push((at, key));
                 continue;
             }
-            let plan = &stmt.statement.plan;
+            let (plan, text) = (&stmt.statement.plan, stmt.statement.text);
+            if let Plan::SetSetting(setting, value) = *plan {
+                if saved[setting as usize] != value {
+                    let heard = rehearsal.then_some(text);
+                    settings::stage_from_definition(self, setting, value, staged, heard)
+                        .map_err(|e| stmt.refused(e))?;
+                }
+                continue;
+            }
             let standing = schema::standing(plan, &staged.catalog, &staged.quota);
             if standing.map_err(|e| stmt.refused(e))? == Standing::Same {
                 continue;
@@ -188,7 +241,6 @@ impl OpenStore {
                 other => other,
             };
             let on_stored = schema::changed_table(&plan).is_some_and(|t| stored.table(t).is_some());
-            let text = stmt.statement.text;
             let mut run = || {
                 if let (true, Plan::CreateIndex(index), true) = (rehearsal, &plan, on_stored) {
                     // A plug-in sees the staged schema record even when the index is
@@ -239,6 +291,6 @@ impl OpenStore {
             )
             .map_err(|e| stmt.refused(e))?;
         }
-        Ok(!ran.is_empty())
+        Ok(left != saved || !ran.is_empty())
     }
 }

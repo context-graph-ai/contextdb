@@ -1,5 +1,5 @@
-//! A setting is set, saved and comes into force: `SET DISK_LIMIT 2G`, `db.set_disk_limit(..)`, or
-//! `disk_limit` at open. Every setting, whichever way it comes in.
+//! A setting is set, saved and comes into force: `SET DISK_LIMIT 2G`, `db.set_disk_limit(..)`,
+//! `disk_limit` at open, or a `SET` in a definition. Every setting, whichever way it comes in.
 //!
 //! What each setting may be, and its default, is the table in `crate::settings`. A
 //! `memory_limit` given at open is not saved.
@@ -57,15 +57,31 @@ fn save_disk_limit_and_answer(
 pub(crate) fn save(open: &OpenStore, setting: Setting, value: Declared) -> Result<()> {
     // The commit every statement has: in it the new limits come into force.
     stage_and_save(open, setting, value, OpenStore::commit_to_store)?;
-    if setting == MaintenancePollInterval {
-        let interval = value.number().unwrap_or(setting.default());
-        open.interval.store(interval, Relaxed);
-    }
     open.maintenance_signal.wake();
     Ok(())
 }
 
-// ==== Every way in goes on here, before the save. After a refusal the old value stays
+/// Stages a `SET` of a definition, which is saved in the one commit of the definitions. The
+/// plug-in hears `text`, when it is given.
+pub(super) fn stage_from_definition(
+    open: &OpenStore,
+    setting: Setting,
+    value: Declared,
+    staged: &mut Staged,
+    text: Option<&str>,
+) -> Result<()> {
+    let mut stage = || {
+        staged.changes.put_setting(setting as usize, value)?;
+        Ok(QueryResult::affected(0))
+    };
+    match text {
+        Some(text) => open.run_with_query_hooks(text, stage)?,
+        None => stage()?,
+    };
+    Ok(())
+}
+
+// ==== Every other way in goes on here, before the save. After a refusal the old value stays
 
 /// Stages the setting under the commit lock and saves it. A full disk first gives up its oldest
 /// saved events, but for a higher disk limit, whose own commit already uses the new room. Answers
@@ -178,6 +194,10 @@ impl NewLimits<'_> {
             open.store.put_disk_limit_in_force(limit);
             *locked(&open.disk_limit) = limit;
         }
+        if let Some(poll) = changed(MaintenancePollInterval) {
+            let interval = poll.number().unwrap_or(MaintenancePollInterval.default());
+            open.interval.store(interval, Relaxed);
+        }
         if let Some(limit) = changed(StatementStatisticsLimit) {
             let limit = StatementStatisticsLimit.effective(limit);
             open.statements.set_limit(limit.unwrap_or(0));
@@ -198,10 +218,10 @@ pub(super) fn explain_refused_raise(mut error: Error) -> Error {
 /// A disk limit raised for this writer alone, under the commit lock, while the commit that saves
 /// the raise runs. When it is dropped, the raise is taken away, whether the commit went in or
 /// not.
-struct RaisedDiskLimit<'s>(&'s Store);
+pub(super) struct RaisedDiskLimit<'s>(&'s Store);
 
 impl<'s> RaisedDiskLimit<'s> {
-    fn new(store: &'s Store, next: Ceiling) -> Self {
+    pub(super) fn new(store: &'s Store, next: Ceiling) -> Self {
         store.raise_disk_limit_for_commit(Some(next));
         RaisedDiskLimit(store)
     }
