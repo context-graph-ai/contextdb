@@ -63,10 +63,10 @@ fn number(settings: &Values, at: Setting) -> u64 {
 
 /// Whether no page of room is left under the saved disk limit, beside `data` and what sorts keep in
 /// `spill/`.
-fn is_full(open: &OpenStore, data: u64) -> bool {
-    let used = open.store.used_bytes_counted().unwrap_or(data);
+fn is_full(open: &OpenStore) -> bool {
     let limit = locked(open.disk_limit()).bytes();
-    limit.is_some_and(|limit| limit.saturating_sub(used) < 4096)
+    (limit.zip(open.store.used_bytes_counted()))
+        .is_some_and(|(limit, used)| limit.saturating_sub(used) < 4096)
 }
 
 /// Whether pages freed now give the job nothing to do until its interval is over. They do after a
@@ -74,7 +74,7 @@ fn is_full(open: &OpenStore, data: u64) -> bool {
 pub(super) fn rests(open: &OpenStore, state: &JobState) -> bool {
     matches!(state.waits(), [WaitsFor::Interval { .. }])
         && open.store.refused_retry().1 == 0
-        && (open.store.recovery_state()).is_ok_and(|disk| !is_full(open, disk.used_bytes))
+        && !is_full(open)
 }
 
 /// Nothing is worth moving now. What readers hold may be when they have gone.
@@ -100,7 +100,7 @@ fn compact(
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A full file starts a pass at once, as one over its limit does.
     let disk = open.store.recovery_state()?;
-    let forced = asked || is_full(open, disk.used_bytes);
+    let forced = asked || is_full(open);
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
     // After each commit the newest view is read again, so it holds no page the commit let go.
     let drop_view = || ordered(&open.last_committed_state).view = None;
