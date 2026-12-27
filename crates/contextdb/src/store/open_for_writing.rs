@@ -161,6 +161,8 @@ pub(super) fn open(
                     let mut pins = locked(&pins);
                     pins.retain(|_, pin| pin.strong_count() != 0);
                     let local = pins.first_key_value().map(|(commit, _)| *commit);
+                    // A read that begins takes it, and shall not wait for the files.
+                    drop(pins);
                     let now = system::monotonic_millis(&*clock);
                     let external = oldest_held_commit(&gate, own, now).unwrap_or(Some(0));
                     local.into_iter().chain(external).min()
