@@ -29,6 +29,24 @@ fn tables_read_names_the_tables_inside_the_statement_plan() {
     }
 }
 
+#[test]
+fn a_session_limited_to_some_tables_is_shown_the_sizes_of_those_alone() {
+    let db = support::open(&support::folder("content-size-of-some"));
+    support::run(&db, "CREATE TABLE open (id INTEGER PRIMARY KEY)");
+    support::run(&db, "CREATE TABLE secret (id INTEGER PRIMARY KEY)");
+    let limits = contextdb::ReadLimits {
+        tables: Some(["open".to_owned()].into()),
+        ..Default::default()
+    };
+    let session = db.read_session(limits).unwrap();
+    let shown = support::shown(&session, "SHOW CONTENT_SIZE");
+    let named: Vec<_> = shown
+        .iter()
+        .map(|row| support::word(row, "table"))
+        .collect();
+    assert_eq!(named, ["open"]);
+}
+
 /// An answer from a reader is charged to the reader by what it holds: refused when it does not
 /// fit, charged exactly what it is asked for, held while it is held and given back when dropped.
 fn charged<T>(

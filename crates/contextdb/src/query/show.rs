@@ -15,7 +15,8 @@ use crate::sql::Plan;
 use crate::sql::ast::{Report, Show};
 use crate::store::{Key, Read, ReportedJobs, VectorNumber};
 use crate::types::{
-    Damage, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode, run_state,
+    ContentSize, Damage, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef,
+    VectorSearchMode, run_state,
 };
 use crate::vector::{self, Inspected, State};
 
@@ -505,7 +506,9 @@ fn runs(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
 fn content(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();
     let report = (from.reports.verify)(view, &Catalog::load(view, from.quota)?, from.quota)?;
-    for t in &report.tables {
+    let allowed = from.gateway.tables();
+    let listed = |t: &&ContentSize| allowed.is_none_or(|names| names.contains(&t.table));
+    for t in report.tables.iter().filter(listed) {
         let values = [
             t.rows,
             t.large_values,
