@@ -1017,6 +1017,21 @@ fn a_disk_limit_given_to_the_open_goes_before_a_definitions() {
 }
 
 #[test]
+fn a_memory_limit_given_to_the_open_goes_before_a_definitions() {
+    let path = folder("definitions-memory-option");
+    let db = open(&path);
+    run(&db, "SET MEMORY_LIMIT 128M");
+    close(db);
+    let mut options = DatabaseOpenOptions::default();
+    options.memory_limit = contextdb::MemoryLimit::from_mib(96);
+    options.definition("settings.sql", "SET MEMORY_LIMIT 64M;");
+    let db = open_with(&path, options).unwrap();
+    assert_eq!(setting(&db, "MEMORY_LIMIT"), 96 << 20);
+    close(db);
+    assert_eq!(setting(&open(&path), "MEMORY_LIMIT"), 128 << 20);
+}
+
+#[test]
 fn a_memory_limit_in_a_definition_holds_from_the_start_of_its_open() {
     let path = folder("definitions-memory-first");
     let refused = with_file(&path, "SET MEMORY_LIMIT 2M;").err();

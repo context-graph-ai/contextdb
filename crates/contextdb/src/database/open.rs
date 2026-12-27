@@ -199,6 +199,9 @@ impl Database {
         let mut read = read.transpose()?;
         if let Some(read) = &mut read {
             // A limit given to this open goes before a definition's.
+            if !options.memory_limit.is_default() {
+                read.pass_over(Setting::MemoryLimit);
+            }
             if limit_given.is_some() {
                 read.pass_over(DiskLimit);
             }
