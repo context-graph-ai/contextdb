@@ -190,6 +190,8 @@ struct Launch {
     start: std::sync::mpsc::Sender<CallOut>,
     /// The state of its delivery before the call.
     before: PendingState,
+    /// The end of the program cut off the call before this one.
+    cut_off: bool,
 }
 
 impl ProgramSink {
@@ -409,9 +411,7 @@ impl ProgramSink {
                             let Some(code) =
                                 callbacks.get(&sink).filter(|c| c.generation == generation)
                             else {
-                                if calls.is_out(&sink, &ticket) {
-                                    calls.make_void(&sink);
-                                }
+                                calls.withdraw(&sink, &ticket);
                                 return;
                             };
                             if !calls.begin(&sink, &ticket) {
@@ -419,7 +419,6 @@ impl ProgramSink {
                             }
                             deliveries.update_counters(&sink, |c| {
                                 c.metrics.retried += u64::from(retry);
-                                c.metrics.uncertain += u64::from(cut_off);
                                 c.retrying_uncertain = before == PendingState::Uncertain;
                             });
                             code.clone()
@@ -441,6 +440,7 @@ impl ProgramSink {
                         event: id,
                         start,
                         before,
+                        cut_off,
                     });
                     JobState::Waits(vec![WaitsFor::Response { event_id: id }])
                 }
@@ -484,6 +484,8 @@ impl ProgramSink {
             let at = changes.commit_number();
             let start = stage.commit_call(kind, || {
                 open.deliveries.update_counters(name, |c| {
+                    // Counted as it is found, whether or not the code is called again.
+                    c.metrics.uncertain += u64::from(launch.as_ref().is_some_and(|l| l.cut_off));
                     let count =
                         u64::from(settled_uncertain) + u64::from(answered && c.retrying_uncertain);
                     if count > 0 {
@@ -495,6 +497,7 @@ impl ProgramSink {
                     start,
                     event,
                     before,
+                    ..
                 }) = launch
                 {
                     Some((start, calls.hand_out(name, Some(event), before)))

@@ -36,9 +36,11 @@ enum Call<A> {
     HandedOut(PendingState),
     /// Made void before the code began. Its delivery is in this state again.
     NeverBegan(PendingState),
-    Unanswered,
-    /// Made void while the code runs. The next call waits until the code has returned.
-    Ending,
+    /// The code runs, for this event of a sink.
+    Unanswered(Option<EventId>),
+    /// The event was erased while the code runs. The next call waits until the code has returned,
+    /// or a SKIP of this event gives it up.
+    Ending(Option<EventId>),
     /// The code has returned and kept its response.
     Kept,
     Answered(CallOut, A),
@@ -85,8 +87,8 @@ impl<A> Calls<A> {
             Some((
                 _,
                 Call::HandedOut(_)
-                    | Call::Unanswered
-                    | Call::Ending
+                    | Call::Unanswered(_)
+                    | Call::Ending(_)
                     | Call::Kept
                     | Call::Panicking(_)
             ))
@@ -95,7 +97,7 @@ impl<A> Calls<A> {
     pub(crate) fn put_answer(&self, job: &str, call: CallOut, answer: A) {
         if let Some((out, state)) = ordered(&self.of).get_mut(job)
             && *out == call.number
-            && matches!(state, Call::Taken | Call::Unanswered | Call::Kept)
+            && matches!(state, Call::Taken | Call::Unanswered(_) | Call::Kept)
         {
             *state = Call::Answered(call, answer);
             self.signal.changed();
@@ -121,7 +123,7 @@ impl<A> Calls<A> {
     pub(crate) fn begin(&self, job: &str, call: &CallOut) -> bool {
         match ordered(&self.of).get_mut(job) {
             Some((out, state)) if *out == call.number => {
-                *state = Call::Unanswered;
+                *state = Call::Unanswered(call.event);
                 true
             }
             _ => false,
@@ -134,24 +136,43 @@ impl<A> Calls<A> {
         }
         self.signal.changed();
     }
+    /// Nothing is left of the call: its job, its delivery, or the wait for its code is given up.
     pub(crate) fn make_void(&self, job: &str) {
-        self.void(job, false)
+        ordered(&self.of).remove(job);
+        self.signal.changed();
     }
-    /// The call's answer counts no more. One that `runs_on` stays listed until its code returns,
-    /// where nobody gave the code up.
-    pub(crate) fn void(&self, job: &str, runs_on: bool) {
-        let mut of = ordered(&self.of);
-        if let Some((number, call)) = of.get_mut(job)
-            && !call.withdraw(number)
+    /// The code was disconnected before the call began. Its delivery still waits.
+    pub(crate) fn withdraw(&self, job: &str, call: &CallOut) {
+        if let Some((out, state)) = ordered(&self.of).get_mut(job)
+            && *out == call.number
         {
-            match call {
-                Call::Unanswered | Call::Panicking(_) | Call::Ending if runs_on => {
-                    *call = Call::Ending
-                }
-                _ => drop(of.remove(job)),
-            }
+            state.withdraw(out);
         }
         self.signal.changed();
+    }
+    /// The event of the call was erased. Code that runs stays listed until it returns.
+    pub(crate) fn void_erased(&self, job: &str) {
+        let mut of = ordered(&self.of);
+        if let Some((_, call)) = of.get_mut(job)
+            && let Call::Unanswered(event)
+            | Call::Ending(event)
+            | Call::Panicking(CallOut { event, .. }) = *call
+        {
+            *call = Call::Ending(event);
+        } else {
+            of.remove(job);
+        }
+        self.signal.changed();
+    }
+    /// Waits no more for code that runs for `event`, which was erased. Answers whether it did.
+    pub(crate) fn give_up_erased(&self, sink: &str, event: EventId) -> bool {
+        let mut of = ordered(&self.of);
+        let waits = matches!(of.get(sink), Some((_, Call::Ending(Some(of)))) if *of == event);
+        if waits {
+            of.remove(sink);
+            self.signal.changed();
+        }
+        waits
     }
     /// The state before its last call of a delivery whose code never began.
     pub(crate) fn never_began(&self, job: &str) -> Option<PendingState> {
@@ -181,12 +202,12 @@ impl Calls<SinkAnswer> {
         if *out != number {
             return;
         }
-        if matches!(state, Call::Ending) {
+        if matches!(state, Call::Ending(_)) {
             calls.remove(job);
             return self.signal.changed();
         }
         *state = match std::mem::replace(state, Call::Taken) {
-            Call::Unanswered => Call::Kept,
+            Call::Unanswered(_) => Call::Kept,
             Call::Panicking(call) => {
                 let dropped = || SinkError::OutcomeUncertain(RESPONSE_DROPPED.into());
                 let answer = panic.map(SinkAnswer::Panicked);
@@ -239,7 +260,7 @@ impl Drop for SinkResponse {
         if std::thread::panicking()
             && self.thread == std::thread::current().id()
             && let Some(calls) = self.calls.upgrade()
-            && let Some((out, state @ Call::Unanswered)) = ordered(&calls.of).get_mut(&self.sink)
+            && let Some((out, state @ Call::Unanswered(_))) = ordered(&calls.of).get_mut(&self.sink)
             && let Some(call) = self.call.take_if(|call| *out == call.number)
         {
             *state = Call::Panicking(call);
@@ -355,8 +376,8 @@ impl Deliveries {
             && !call.withdraw(number)
             && matches!(
                 call,
-                Call::Unanswered
-                    | Call::Ending
+                Call::Unanswered(_)
+                    | Call::Ending(_)
                     | Call::Kept
                     | Call::Panicking(..)
                     | Call::Answered(_, SinkAnswer::Failure(_) | SinkAnswer::Panicked(_))
