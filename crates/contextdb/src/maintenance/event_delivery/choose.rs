@@ -203,7 +203,8 @@ pub(super) fn commit_header(
 ) -> Result<(i64, Option<CommitCause>)> {
     let mut header = None;
     let commit = event_id.commit();
-    let below = Some(EventId::new(commit, u32::MAX));
+    // Read from the last key of the commit, also one that no event may have.
+    let below = Some(EventId::new(crate::types::TxId(commit.0 + 1), 0));
     view.events_newest_first(below, &mut held.split(0), &mut |saved| {
         if saved.id.commit() == commit {
             header = Some((saved.commit.at(), saved.commit.cause()));
