@@ -138,6 +138,10 @@ impl StepContext<'_> {
             let refused = self.store.maintenance_signal.notice.refused.load(SeqCst);
             self.counts.needed = (refused.wrapping_sub(self.held) as i64).max(0) as u64;
         }
+        // A PURGE ended the read: the step is made again.
+        if let Error::AuthoritativeErasure = error {
+            return self.go_on(Saved::Overtaken, 0);
+        }
         error.into()
     }
     pub(crate) fn go_on(&mut self, saved: Saved, finished: u64) -> JobState {
@@ -1032,15 +1036,6 @@ fn steps(
         };
         let state = one(&mut step).unwrap_or_else(|error| step.stopped_by(error));
         memory.shrink(memory.bytes() - stack);
-        let state = match state {
-            JobState::Failed(Failure::Other(ref error))
-                if matches!(**error, Error::AuthoritativeErasure) =>
-            {
-                counts.overtaken += 1;
-                JobState::MoreToDo
-            }
-            state => state,
-        };
         if counts.finished > 0 && priority <= Priority::FreesDisk {
             open.maintenance_signal.name(commit::SPACE);
         }
