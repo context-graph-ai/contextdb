@@ -522,22 +522,39 @@ fn personal(of: i64) -> [Value; 3] {
 }
 
 /// Ann is 17, is changed until nothing of her first values is in her row, and is deleted; Bob
-/// takes 17. 18 is Cid, deleted too, who no PURGE of Ann means.
+/// takes 17. 18 is Cid, deleted too, who no PURGE of Ann means. The rows of others, there for the
+/// index, are all but one saved before any event is routed to the sink.
 fn ann_then_bob(db: &Database, how: Written) {
     let threshold = if how.vectors == "grouped" { 100 } else { 1000 };
+    let tx = db.transaction().unwrap();
     run(
-        db,
+        &tx,
         &format!(
             "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, seen INTEGER, note TEXT, \
              big TEXT, v VECTOR({DIM}) INDEXING_THRESHOLD {threshold} COMPACTION NONE) {} SYNC OFF",
             how.clause
         ),
     );
-    run(db, "CREATE INDEX by_note ON people (note)");
-    run(db, "CREATE SINK absent TYPE callback");
-    route_to_absent(db, "came", "INSERT ON people");
-    route_to_absent(db, "changed", "UPDATE ON people");
-    route_to_absent(db, "left", "DELETE ON people");
+    run(&tx, "CREATE INDEX by_note ON people (note)");
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    let add = |tx: &contextdb::Transaction<'_>, id: i64, name: &str| {
+        tx.execute(
+            "INSERT INTO people (id, name, seen, v) VALUES ($id, $name, 0, $v)",
+            &params! { "id" => id, "name" => name, "v" => gathered(id, DIM) },
+        )
+        .unwrap();
+    };
+    for id in (1..=200).filter(|id| !(16..=18).contains(id)) {
+        add(&tx, id, "other");
+    }
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    run(&tx, "CREATE SINK absent TYPE callback");
+    route_to_absent(&tx, "came", "INSERT ON people");
+    route_to_absent(&tx, "changed", "UPDATE ON people");
+    route_to_absent(&tx, "left", "DELETE ON people");
+    tx.commit().unwrap();
     fn given(id: i64, name: &str, of: i64) -> std::collections::HashMap<String, Value> {
         let [note, big, v] = personal(of);
         params! { "id" => id, "name" => name, "note" => note, "big" => big, "v" => v }
@@ -549,15 +566,8 @@ fn ann_then_bob(db: &Database, how: Written) {
         }
     };
     let tx = db.transaction().unwrap();
-    for id in (1..=200).filter(|id| *id != 17) {
-        let name = if id == 18 { "Cid" } else { "other" };
-        let v = gathered(id, DIM);
-        tx.execute(
-            "INSERT INTO people (id, name, seen, v) VALUES ($id, $name, 0, $v)",
-            &params! { "id" => id, "name" => name, "v" => v },
-        )
-        .unwrap();
-    }
+    add(&tx, 16, "other");
+    add(&tx, 18, "Cid");
     tx.execute(insert, &given(17, "Ann", ANN)).unwrap();
     tx.commit().unwrap();
     settle(db);
@@ -662,8 +672,7 @@ fn assert_bob_is_whole(db: &Database, copy: &Path, versions: usize, what: &str) 
 /// Ann is deleted, Bob takes her id, and a PURGE names her: nothing of Ann is left, in her
 /// versions, saved events, vectors, large texts or an export, and Bob keeps all that is his,
 /// however the table keeps history, before and after a change of that, and wherever vectors are.
-#[test]
-fn a_purge_erases_the_earlier_row_of_a_key_in_use_and_nothing_of_the_new_one() {
+fn check_purge_of_an_earlier_row(vectors: &'static str) {
     const CURRENT: &str = "HISTORY CURRENT ONLY";
     const RETAIN: &str = "RETAIN 30 DAYS";
     let histories = [
@@ -675,69 +684,81 @@ fn a_purge_erases_the_earlier_row_of_a_key_in_use_and_nothing_of_the_new_one() {
         (RETAIN, "ALTER TABLE people DROP RETAIN"),
     ];
     for (clause, altered) in histories {
-        for vectors in ["waiting", "in blocks", "grouped"] {
-            for together in [false, true] {
-                let how = Written {
-                    clause,
-                    altered,
-                    together,
-                    vectors,
-                };
-                let what = format!("{how:?}");
-                let name = what.replace(|c: char| !c.is_ascii_alphanumeric(), "");
-                let folder = support::folder(&name);
-                let db = open(&folder);
-                ann_then_bob(&db, how);
-                // A version is kept of a changed row unless the table keeps current rows alone.
-                let current =
-                    altered.ends_with("ONLY") || (clause == CURRENT && altered.is_empty());
-                let versions = usize::from(!current);
-                let before = folder.join("before");
-                let left = left_of_ann(&db, &before);
-                assert!(
-                    left.1 > 0 && left.3,
-                    "{what}: Ann's events and values are there to erase"
-                );
-                assert_bob_is_whole(&db, &before, versions, &what);
-                let cid = (versions_of(&db, 18), events_naming(&db, "Cid"));
+        for together in [false, true] {
+            let how = Written {
+                clause,
+                altered,
+                together,
+                vectors,
+            };
+            let what = format!("{how:?}");
+            let name = what.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+            let folder = support::folder(&name);
+            let db = open(&folder);
+            ann_then_bob(&db, how);
+            // A version is kept of a changed row unless the table keeps current rows alone.
+            let current = altered.ends_with("ONLY") || (clause == CURRENT && altered.is_empty());
+            let versions = usize::from(!current);
+            let before = folder.join("before");
+            let left = left_of_ann(&db, &before);
+            assert!(
+                left.1 > 0 && left.3,
+                "{what}: Ann's events and values are there to erase"
+            );
+            assert_bob_is_whole(&db, &before, versions, &what);
+            let cid = (versions_of(&db, 18), events_naming(&db, "Cid"));
 
-                let purge = "PURGE FROM people WHERE name = 'Ann'";
-                assert_eq!(
-                    run(&db, purge).rows_affected(),
-                    1,
-                    "{what}: one person of that name was there, before Bob"
-                );
-                let after = folder.join("after");
-                assert_eq!(
-                    left_of_ann(&db, &after),
-                    (0, 0, 0, false),
-                    "{what}: a PURGE that names Ann leaves no version, event, vector or byte of her"
-                );
-                assert_bob_is_whole(&db, &after, versions, &what);
-                assert_derived(&support::vector_records(&after));
-                assert_eq!(
-                    (versions_of(&db, 18), events_naming(&db, "Cid")),
-                    cid,
-                    "{what}: what a person of another name left stays"
-                );
-                let found = db
-                    .execute(
-                        "SELECT id FROM people WHERE note = $by",
-                        &params! { "by" => personal(ANN + 1)[0].clone() },
-                    )
-                    .unwrap();
-                assert!(found.rows().is_empty(), "{what}: no index entry of hers");
-                assert_eq!(run(&db, purge).rows_affected(), 0, "{what}: she is gone");
-                let sent = delivered(&db, |row| row["name"].clone());
-                let of = |name: &str| sent.iter().filter(|(_, n)| *n == text(name)).count();
-                assert_eq!(
-                    (of("Ann"), of("Bob")),
-                    (0, 2),
-                    "{what}: a sink is never sent Ann, and is sent Bob's two events"
-                );
-            }
+            let purge = "PURGE FROM people WHERE name = 'Ann'";
+            assert_eq!(
+                run(&db, purge).rows_affected(),
+                1,
+                "{what}: one person of that name was there, before Bob"
+            );
+            let after = folder.join("after");
+            assert_eq!(
+                left_of_ann(&db, &after),
+                (0, 0, 0, false),
+                "{what}: a PURGE that names Ann leaves no version, event, vector or byte of her"
+            );
+            assert_bob_is_whole(&db, &after, versions, &what);
+            assert_derived(&support::vector_records(&after));
+            assert_eq!(
+                (versions_of(&db, 18), events_naming(&db, "Cid")),
+                cid,
+                "{what}: what a person of another name left stays"
+            );
+            let found = db
+                .execute(
+                    "SELECT id FROM people WHERE note = $by",
+                    &params! { "by" => personal(ANN + 1)[0].clone() },
+                )
+                .unwrap();
+            assert!(found.rows().is_empty(), "{what}: no index entry of hers");
+            assert_eq!(run(&db, purge).rows_affected(), 0, "{what}: she is gone");
+            let sent = delivered(&db, |row| row["name"].clone());
+            let of = |name: &str| sent.iter().filter(|(_, n)| *n == text(name)).count();
+            assert_eq!(
+                (of("Ann"), of("Bob")),
+                (0, 2),
+                "{what}: a sink is never sent Ann, and is sent Bob's two events"
+            );
         }
     }
+}
+
+#[test]
+fn a_purge_erases_the_earlier_row_of_a_key_in_use_with_vectors_waiting_to_be_indexed() {
+    check_purge_of_an_earlier_row("waiting");
+}
+
+#[test]
+fn a_purge_erases_the_earlier_row_of_a_key_in_use_with_vectors_in_blocks() {
+    check_purge_of_an_earlier_row("in blocks");
+}
+
+#[test]
+fn a_purge_erases_the_earlier_row_of_a_key_in_use_with_vectors_in_groups() {
+    check_purge_of_an_earlier_row("grouped");
 }
 
 /// An earlier row that two of a statement's conditions mean is one erased row, beside the person
@@ -1293,7 +1314,7 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
     );
 }
 
-fn route_to_absent(db: &Database, event: &str, when: &str) {
+fn route_to_absent(db: &impl support::Run, event: &str, when: &str) {
     db.run_all(&[
         &format!("CREATE EVENT TYPE {event} WHEN {when}"),
         &format!("CREATE ROUTE {event}_to EVENT {event} TO absent"),
