@@ -335,6 +335,9 @@ fn worked<'a>(
     intermediate: bool,
 ) -> Result<Cow<'a, Value>> {
     let value = |expr: &'a Expr| {
+        if let Expr::Literal(value) = expr {
+            return Ok(Cow::Borrowed(value));
+        }
         let live = ctx.kept.live.get();
         let value = worked(expr, scope, row, ctx, true);
         ctx.kept.live.set(live);
@@ -457,10 +460,17 @@ fn worked<'a>(
             list,
             negated,
         } => {
-            let items = list
-                .iter()
-                .map(|item| Ok((Some(item.sides()), side(item, value)?)));
-            among(&side(expr, value)?, items, *negated, expr.sides(), ctx)?
+            if let Expr::Row(_) = **expr {
+                let items = list
+                    .iter()
+                    .map(|item| Ok((Some(item.sides()), side(item, value)?)));
+                among(&side(expr, value)?, items, *negated, expr.sides(), ctx)?
+            } else {
+                let items = list
+                    .iter()
+                    .map(|item| Ok((Some(item.sides()), [value(item)?])));
+                among(&[value(expr)?], items, *negated, expr.sides(), ctx)?
+            }
         }
         Expr::InSubquery {
             expr,
@@ -661,6 +671,13 @@ fn rows_equal(
 ) -> Result<Option<bool>> {
     let mut equal = Some(true);
     for (at, (left, right)) in left.iter().zip(right).enumerate() {
+        // Texts of unlike length are told apart without a look at their bytes.
+        if let (Value::Text(left), Value::Text(right)) = (&**left, &**right) {
+            if left != right {
+                return Ok(Some(false));
+            }
+            continue;
+        }
         match compared(
             ctx,
             (expr.0.and_then(|items| items.get(at)), left),
