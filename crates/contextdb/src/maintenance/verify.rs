@@ -25,15 +25,14 @@ use std::collections::BTreeMap;
 use std::ops::Bound::Included;
 
 use crate::memory::{Lease, PeakLease, Quota};
-use crate::schema::{Catalog, Table, VectorColumn};
+use crate::schema::{Catalog, Count, Table, VectorColumn};
 use crate::store::{
     Cell, CountId, Entry, EventScratch, IndexId, Key, PendingState, Read, Record, Row,
     SinkPosition, SinkRecord, StoredEvent, TableId, VectorId, VectorRecord, View, event_bill,
     read_record, set_ivf_being_read,
 };
 use crate::types::event::{EventId, EventType};
-use crate::types::excerpt;
-use crate::types::{ContentSize, Damage, Kind, Result, Value, VerifyReport};
+use crate::types::{ContentSize, Damage, Kind, Result, Value, VerifyReport, excerpt, listed};
 use crate::vector::{Owners, verify_record};
 
 /// Checks every record of `view` against `catalog` and against each other, and answers the
@@ -293,7 +292,7 @@ impl<'a> Walk<'a> {
                 .map(|(_, way)| *way)
                 .collect();
             let group = Key::from_values(&values[..ways.len()], &ways)?;
-            self.count_entry(count.id, group)?;
+            self.count_entry(table, count, group)?;
         }
         self.report.tables[at].indexes += bytes;
         Ok(())
@@ -302,14 +301,14 @@ impl<'a> Walk<'a> {
     /// Moves a maintained count on by one entry of its index, which is in `group`. Entries come in
     /// key order, so the rows of one group come together. When a new group starts, the group
     /// before it must be kept with its number of rows.
-    fn count_entry(&mut self, id: CountId, group: Key) -> Result<()> {
+    fn count_entry(&mut self, table: &Table, count: &Count, group: Key) -> Result<()> {
         let check = self
             .maintained_counts
-            .get_mut(&id)
+            .get_mut(&count.id)
             .expect("set up for each count");
         if check.group != group {
             if check.group_rows > 0 {
-                check_group_count(self.view, id, &check.group, check.group_rows)?;
+                check_group_count(self.view, (table, count), &check.group, check.group_rows)?;
                 check.groups_ended += 1;
             }
             self.held.grow(group.as_bytes().len() as u64)?;
@@ -392,10 +391,10 @@ impl<'a> Walk<'a> {
         for count in &table.rules.counts {
             let check = &self.maintained_counts[&count.id];
             if check.group_rows > 0 {
-                check_group_count(view, count.id, &check.group, check.group_rows)?;
+                check_group_count(view, (table, count), &check.group, check.group_rows)?;
             }
             if check.groups_ended + u64::from(check.group_rows > 0) != check.records {
-                return Err(view.damaged(Damage::KeptCountEmpty { count: count.id.0 }));
+                return Err(view.damaged(damaged_count(table, count)));
             }
         }
         Ok(())
@@ -547,13 +546,30 @@ impl EventsMet {
     }
 }
 
-/// Checks that the maintained count `id` keeps the group `key` with `rows` rows.
-fn check_group_count(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
-    let mut found = view.maintained_count_groups(id, Included(key), Included(key))?;
+/// Checks that the maintained count keeps the group `key` with `rows` rows.
+fn check_group_count(
+    view: &View,
+    (table, count): (&Table, &Count),
+    key: &Key,
+    rows: u64,
+) -> Result<()> {
+    let mut found = view.maintained_count_groups(count.id, Included(key), Included(key))?;
     if found.next().transpose()?.is_none_or(|(_, n)| n != rows) {
-        return Err(view.damaged(Damage::KeptCountRows { count: id.0 }));
+        return Err(view.damaged(damaged_count(table, count)));
     }
     Ok(())
+}
+
+/// The damage of a maintained count, told with its table and the columns it was declared with.
+fn damaged_count(table: &Table, count: &Count) -> Damage {
+    let columns = table.count_columns(count).iter();
+    let columns: Vec<_> = columns
+        .map(|(at, _)| &*table.meta.columns[*at].name)
+        .collect();
+    Damage::MaintainedCount {
+        table: excerpt(&table.name),
+        columns: listed(&columns),
+    }
 }
 
 /// The values of a row that `index` is over, and the entry the row calls for in it, if any.

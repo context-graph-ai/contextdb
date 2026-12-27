@@ -590,3 +590,15 @@ fn a_kept_count_that_would_fall_below_zero_is_damage_and_never_saved_as_zero() {
         other => panic!("one counted row fewer than two deleted ones: {other:?}"),
     }
 }
+
+#[test]
+fn a_damaged_count_is_told_with_its_table_and_its_columns() {
+    let db = support::open(&store_with_a_wrong_count("kept-count-damaged", 7));
+    match db.verify() {
+        Err(Error::StoreCorrupted { reason, .. }) => assert_eq!(
+            reason.to_string(),
+            "MAINTAIN COUNT (site, kind) of cams differs from its rows"
+        ),
+        other => panic!("a count of 7 over two rows: {other:?}"),
+    }
+}

@@ -43,7 +43,7 @@ pub(crate) use self::dependencies::{
 };
 pub(crate) use self::function::{Function, RowRead, param_name};
 pub(crate) use self::render::declared_route;
-pub(crate) use self::rules::{Reference, Rules, count_index};
+pub(crate) use self::rules::{Count, Reference, Rules, count_index};
 pub(crate) use self::vector_column::{Compaction, VectorColumn};
 use crate::memory::{self, Lease, Owned, Quota};
 use crate::sql::ast::{NamedDeclaration, OnConflict};

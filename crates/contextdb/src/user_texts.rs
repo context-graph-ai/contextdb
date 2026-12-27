@@ -1222,6 +1222,8 @@ io {
     ScheduleUndeclared { name: String } = "undeclared schedule cursor '{name}'";
     IndexRows { index: String } = "index {index} disagrees with its rows";
     IndexCount { index: String } = "index {index} has a different entry count";
+    MaintainedCount { table: String, columns: String } =
+        "MAINTAIN COUNT ({columns}) of {table} differs from its rows";
     RowCount { table: String } = "row count of {table} differs from its rows";
     SinkCounts { sink: String } =
         "sink {sink} has an inconsistent count of queued deliveries or bytes";
@@ -1251,8 +1253,6 @@ io {
     CountShort = "a stored count of rows is below the rows that it counts";
     RowCountRange = "a row count exceeds the range of INTEGER";
     KeptCountRecord = "a kept count's record does not hold its values";
-    KeptCountEmpty { count: u32 } = "kept count {count} has a group with no rows";
-    KeptCountRows { count: u32 } = "kept count {count} differs from its rows";
     LargeValuePlace = "a large value's address or length is outside the store";
     LargeValueSlices = "a large value's slices are not the bytes its row records";
     LargeValueFront = "a large value is shorter than its tag and length";
