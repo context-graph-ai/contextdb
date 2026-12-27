@@ -1221,7 +1221,8 @@ io {
     Setting { said: String } = "a stored setting is refused: {said}";
     ScheduleUndeclared { name: String } = "undeclared schedule cursor '{name}'";
     IndexRows { index: String } = "index {index} disagrees with its rows";
-    IndexCount { index: String } = "index {index} has a different entry count";
+    RetainIndexRows { table: String } =
+        "the index that RETAIN keeps for {table} disagrees with its rows";
     MaintainedCount { table: String, columns: String } =
         "MAINTAIN COUNT ({columns}) of {table} differs from its rows";
     RowCount { table: String } = "row count of {table} differs from its rows";

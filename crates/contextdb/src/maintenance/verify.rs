@@ -224,7 +224,7 @@ impl<'a> Walk<'a> {
         }
         check_large_values(view, row, loaded)?;
         for (index, id) in table.index_ids.iter().enumerate() {
-            if index_name(table, index).starts_with("__pk_") {
+            if (table.meta.indexes.get(index)).is_some_and(|i| i.name.starts_with("__pk_")) {
                 continue;
             }
             let called_for = entry(view, table, index, row, loaded)?.1.is_some();
@@ -264,12 +264,7 @@ impl<'a> Walk<'a> {
         let check = self.indexes.get_mut(&id).ok_or_else(|| undeclared(view))?;
         let (at, index) = (check.table, check.place);
         let table = self.tables[at];
-        let name = index_name(table, index);
-        let damage = || {
-            view.damaged(Damage::IndexRows {
-                index: excerpt(name),
-            })
-        };
+        let damage = || view.damaged(damaged_index(table, index));
         let key = Key::from_bytes(&joined.as_bytes()[length..]);
         let row = view
             .row(table.id, &key, &mut self.cover)?
@@ -384,8 +379,7 @@ impl<'a> Walk<'a> {
         for (index, id) in table.index_ids.iter().enumerate() {
             let check = &self.indexes[id];
             if check.called_for != check.met {
-                let index = excerpt(index_name(table, index));
-                return Err(view.damaged(Damage::IndexCount { index }));
+                return Err(view.damaged(damaged_index(table, index)));
             }
         }
         for count in &table.rules.counts {
@@ -596,11 +590,14 @@ fn entry(
     Ok((values, entry))
 }
 
-/// The name of an index, or `write time` for the index retention keeps.
-fn index_name(table: &Table, index: usize) -> &str {
-    table
-        .meta
-        .indexes
-        .get(index)
-        .map_or("write time", |i| &i.name)
+/// The damage of an index. The one that `RETAIN` keeps has no name, and is told with its table.
+fn damaged_index(table: &Table, index: usize) -> Damage {
+    match table.meta.indexes.get(index) {
+        Some(index) => Damage::IndexRows {
+            index: excerpt(&index.name),
+        },
+        None => Damage::RetainIndexRows {
+            table: excerpt(&table.name),
+        },
+    }
 }

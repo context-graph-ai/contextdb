@@ -499,6 +499,26 @@ fn the_engine_never_replaces_the_hosts_panic_hook() {
 }
 
 #[test]
+fn a_damaged_index_that_retain_keeps_is_told_with_its_table() {
+    let folder = support::folder("retain-index-damaged");
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE logs (id INTEGER PRIMARY KEY) RETAIN 7 DAYS",
+        "INSERT INTO logs VALUES (1), (2)",
+    ]);
+    support::close(db);
+    let mut lost = false;
+    support::raw::change_records(&folder, "index", |_| std::mem::replace(&mut lost, true));
+    match support::open(&folder).verify() {
+        Err(Error::StoreCorrupted { reason, .. }) => assert_eq!(
+            reason.to_string(),
+            "the index that RETAIN keeps for logs disagrees with its rows"
+        ),
+        other => panic!("two rows and one entry: {other:?}"),
+    }
+}
+
+#[test]
 fn the_content_size_is_the_live_bytes_and_its_walk_reads_each_record_once() {
     let size = |db: &Database| rows(db, "SHOW CONTENT_SIZE");
     let twin = |name: &str, live: std::ops::RangeInclusive<i64>| {
