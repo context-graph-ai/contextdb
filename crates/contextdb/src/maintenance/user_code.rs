@@ -3,37 +3,29 @@ use super::jobs::{CallbackJob, StepContext};
 use crate::{
     events::CallOut,
     store::DeliveryFailure,
-    system,
     types::{Error, Result, SinkError},
 };
 use std::sync::{Arc, mpsc};
 
-pub(crate) fn call<J: CallbackJob>(
-    _job: &J,
-    threads: &Arc<system::Threads>,
-    code: impl FnOnce() + Send + 'static,
-) -> Result<()> {
-    threads.launch(code).map_err(|e| Error::MaintenanceFailed {
-        reason: e.to_string(),
-    })
-}
-
 /// Start the thread first. The step hands it the call only after a successful save.
 pub(super) fn prepare<J: CallbackJob>(
-    job: &J,
+    _job: &J,
     step: &StepContext<'_>,
     code: impl FnOnce(CallOut) + Send + 'static,
 ) -> Result<mpsc::Sender<CallOut>> {
     let (start, wait) = mpsc::channel();
     let signal = Arc::clone(&step.store.maintenance_signal);
     let running = step.state.calling();
-    call(job, &step.state.calls, move || {
+    let launched = step.state.calls.launch(move || {
         signal.notice.enter(false);
         if let Ok(ticket) = wait.recv() {
             code(ticket);
         }
         drop(running);
         signal.changed();
+    });
+    launched.map_err(|e| Error::MaintenanceFailed {
+        reason: e.to_string(),
     })?;
     Ok(start)
 }
