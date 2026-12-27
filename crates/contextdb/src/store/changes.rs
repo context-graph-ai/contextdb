@@ -73,7 +73,8 @@ pub struct ChangeSet {
     pub(crate) more_retention: Option<u64>,
     pub(crate) versions_dropped: bool,
     pub(crate) expiry: BTreeMap<TableId, i64>,
-    pub(crate) void_sinks: std::collections::BTreeSet<String>,
+    /// The sinks whose call counts no more, with the delivery it was for when that was erased.
+    pub(crate) void_sinks: BTreeMap<String, Option<OwnedPendingId>>,
     pub(crate) routed: std::collections::BTreeSet<String>,
     /// The bytes of the large value a refused write left unwritten.
     pub(super) unwritten: u64,

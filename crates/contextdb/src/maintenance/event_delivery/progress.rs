@@ -134,7 +134,7 @@ pub(crate) fn skip_event(
         }
     } else {
         if first.in_flight() {
-            changes.void_sinks.insert(sink.into());
+            changes.void_sinks.insert(sink.into(), None);
         }
         loop {
             first.done(changes, &mut position, DoneBy::SkipEvent, now, true)?;
