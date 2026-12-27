@@ -560,3 +560,33 @@ fn a_count_with_every_column_given_is_its_own_group_and_never_one_its_text_begin
     tx.commit().expect("commit");
     group_counts_agree(&db, "after the commit");
 }
+
+/// A closed store whose table `cams` keeps a count of each site and kind, where the count of the
+/// one group with two rows says `rows`.
+fn store_with_a_wrong_count(name: &str, rows: u64) -> std::path::PathBuf {
+    let folder = support::folder(name);
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE cams (id INTEGER PRIMARY KEY, site TEXT, kind TEXT)",
+        "CREATE INDEX cams_site_kind ON cams (site, kind)",
+        "ALTER TABLE cams SET MAINTAIN COUNT (site, kind)",
+        "INSERT INTO cams VALUES (1, 'a', 'x'), (2, 'a', 'x'), (3, 'b', 'y')",
+    ]);
+    support::close(db);
+    support::raw::change_records(&folder, "counts", |record| {
+        if *record == 2_u64.to_le_bytes() {
+            *record = rows.to_le_bytes().to_vec();
+        }
+        true
+    });
+    folder
+}
+
+#[test]
+fn a_kept_count_that_would_fall_below_zero_is_damage_and_never_saved_as_zero() {
+    let db = support::open(&store_with_a_wrong_count("kept-count-below-zero", 1));
+    match support::refusal(&db, "DELETE FROM cams WHERE site = 'a'") {
+        Error::StoreCorrupted { reason, .. } => assert_eq!(reason, contextdb::Damage::CountShort),
+        other => panic!("one counted row fewer than two deleted ones: {other:?}"),
+    }
+}

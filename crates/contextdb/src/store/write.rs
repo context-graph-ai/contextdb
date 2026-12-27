@@ -410,7 +410,8 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
         }
 
         for (table, change) in &changes.row_counts {
-            let count = number(&numbers, row_count_key(*table))?.saturating_add_signed(*change);
+            let before = number(&numbers, row_count_key(*table))?;
+            let count = maintained_count::changed(before, *change)?;
             numbers.insert_discard(row_count_key(*table), count)?;
             checkpoint(write)?;
         }

@@ -312,6 +312,29 @@ pub fn copy_sink_place(folder: &Path, (from, to): (&str, &str), change: impl FnO
     write.commit().unwrap();
 }
 
+/// Goes through a table of a closed store, whose records no statement can damage. `change` may
+/// change a record, and answers whether it stays.
+pub fn change_records(folder: &Path, table: &str, mut change: impl FnMut(&mut Vec<u8>) -> bool) {
+    let file = redb::Database::open(folder.join("data")).unwrap();
+    let write = file.begin_write().unwrap();
+    {
+        let table = TableDefinition::<&[u8], &[u8]>::new(table);
+        let mut table = write.open_table(table).unwrap();
+        let records = table.iter().unwrap().map(Result::unwrap);
+        let records: Vec<_> = records
+            .map(|(key, record)| (key.value().to_vec(), record.value().to_vec()))
+            .collect();
+        for (key, mut record) in records {
+            if change(&mut record) {
+                table.insert(key.as_slice(), record.as_slice()).unwrap();
+            } else {
+                table.remove(key.as_slice()).unwrap();
+            }
+        }
+    }
+    write.commit().unwrap();
+}
+
 /// Removes one record of a closed store's vectors, as no statement can.
 pub fn remove_record(folder: &Path, key: &[u8]) {
     let file = redb::Database::open(folder.join("data")).unwrap();

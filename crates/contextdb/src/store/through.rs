@@ -427,12 +427,14 @@ impl Read for ChangeSet {
             .get(&count.0)
             .and_then(|kept| kept.get(key));
         let stored = self.base.maintained_count(count, key)?;
-        Ok(stored.saturating_add_signed(staged.copied().unwrap_or(0)))
+        maintained_count::changed(stored, staged.copied().unwrap_or(0))
+            .map_err(|damage| self.damaged(damage))
     }
 
     fn row_count(&self, table: TableId) -> Result<u64> {
         let change = self.row_counts.get(&table.0).copied().unwrap_or(0);
-        Ok(self.base.row_count(table)?.saturating_add_signed(change))
+        maintained_count::changed(self.base.row_count(table)?, change)
+            .map_err(|damage| self.damaged(damage))
     }
 
     fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value> {

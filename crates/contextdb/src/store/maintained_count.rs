@@ -6,7 +6,7 @@ use redb::{ReadableTable, Table};
 
 use super::failure::Stored;
 use super::keys::{Span, stored};
-use super::{ChangeSet, CountId, Key, MaintainedCountIter, Staged, Undo, overlay, staged_in};
+use super::{ChangeSet, CountId, Key, MaintainedCountIter, Read, Staged, Undo, overlay, staged_in};
 use crate::types::{Damage, Result};
 
 impl ChangeSet {
@@ -25,6 +25,12 @@ impl ChangeSet {
     }
 }
 
+/// A stored count of rows after a transaction's change to it. One that would fall below zero was
+/// wrong before.
+pub(super) fn changed(stored: u64, change: i64) -> std::result::Result<u64, Damage> {
+    stored.checked_add_signed(change).ok_or(Damage::CountShort)
+}
+
 /// A maintained count as its record holds it; `None` for a record that is not eight bytes.
 pub(super) fn read(record: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(record.try_into().ok()?))
@@ -40,7 +46,8 @@ pub(super) fn with_staged<'a>(
     let stored = changes.base.tables.maintained_count_groups(count.0, span)?;
     let staged = staged_in(&changes.maintained_counts, count.0, span.clone(), false);
     let laid = |before: Option<u64>, change: &i64| {
-        Ok(Some(before.unwrap_or(0).saturating_add_signed(*change)).filter(|&count| count != 0))
+        let count = changed(before.unwrap_or(0), *change).map_err(|e| changes.damaged(e))?;
+        Ok(Some(count).filter(|&count| count != 0))
     };
     Ok(overlay(stored, staged, false, laid))
 }
@@ -58,7 +65,7 @@ pub(super) fn write(
                 Some(record) => read(record.value()).ok_or(Damage::Record)?,
                 None => 0,
             };
-            match before.saturating_add_signed(*change) {
+            match changed(before, *change)? {
                 0 => drop(counts.remove(key.as_slice())?),
                 count => counts.insert_discard(key.as_slice(), count.to_le_bytes().as_slice())?,
             }

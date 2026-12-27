@@ -1248,6 +1248,7 @@ io {
     IndexKey = "an invalid index key";
     IndexRow = "an index entry names no row";
     IndexCut = "an index entry ends inside its cut";
+    CountShort = "a stored count of rows is below the rows that it counts";
     RowCountRange = "a row count exceeds the range of INTEGER";
     KeptCountRecord = "a kept count's record does not hold its values";
     KeptCountEmpty { count: u32 } = "kept count {count} has a group with no rows";
