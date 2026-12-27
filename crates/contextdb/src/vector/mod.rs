@@ -49,7 +49,7 @@ pub(crate) mod tests;
 mod ungrouped_blocks;
 mod write;
 
-pub(crate) use calculation::quantized_vector::{Reduced, distance};
+pub(crate) use calculation::quantized_vector::distance;
 pub(crate) use inspect::{
     Inspected, Owners, State, owners, partition_state_hash, partitions, verify_record,
 };

@@ -14,7 +14,8 @@ use crate::sql::{self, Plan};
 use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorId, VectorNumber};
 use crate::types::excerpt;
 use crate::types::{
-    ColumnDefault, ColumnType, Error, IndexDecl, KeptCounts, Result, Value, VectorIndexRef, listed,
+    ColumnDefault, ColumnType, Error, IndexDecl, KeptCounts, Quantization, Reduced, Result, Value,
+    VectorIndexRef, listed,
 };
 use crate::user_texts::Takes;
 
@@ -231,6 +232,8 @@ fn altered(
             // What a row written before the column reads in it, worked out once, here.
             let added = table.meta.columns.last();
             let default = added.and_then(|c| Some((c, c.default.clone()?)));
+            let sq8 = (added.and_then(|c| table.vector(&c.name)))
+                .is_some_and(|v| v.quantization == Quantization::Sq8);
             if let (Some(missing), Some((added, default))) = (table.missing.last_mut(), default) {
                 *missing = match default {
                     ColumnDefault::Literal(value) => crate::types::typed(name, added, value)?,
@@ -261,6 +264,13 @@ fn altered(
                         Value::Null
                     }
                 };
+                // As a row that is written keeps it.
+                if sq8
+                    && let Value::Vector(vector) = missing
+                    && let Some(reduced) = Reduced::of(vector)
+                {
+                    *vector = reduced.numbers();
+                }
             }
             Ok(table)
         }

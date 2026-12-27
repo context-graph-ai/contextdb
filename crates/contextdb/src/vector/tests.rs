@@ -24,14 +24,12 @@ use super::partition::{self, Grouped, Partition};
 use super::calculation::centroids::{
     Mean, Round, first_centroids, groups_for, nearest, product, sampled,
 };
-use super::calculation::quantized_vector::{
-    Reduced, Screen, distance, quantized_len, write_quantized,
-};
+use super::calculation::quantized_vector::{Screen, distance, quantized_len, write_quantized};
 use super::write::stage_records;
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::store::{Cell, ChangeSet, Key, Read, Store, VectorId, VectorRecord, View};
-use crate::types::{Ceiling, Error, Value};
+use crate::types::{Ceiling, Error, Reduced, Value};
 use crate::{Database, DatabaseOpenOptions, StorageBackend, WrapStorage};
 
 #[path = "tests/records_and_arithmetic/tests.rs"]

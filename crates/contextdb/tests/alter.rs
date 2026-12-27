@@ -119,6 +119,21 @@ fn an_added_column_reads_its_default_from_a_row_written_before_it() {
 }
 
 #[test]
+fn an_added_sq8_default_is_the_same_vector_in_an_old_row_and_a_new_one() {
+    let db = support::open(&support::folder("added-sq8-default"));
+    db.run_all(&[
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO p VALUES (1, 0)",
+        "ALTER TABLE p ADD COLUMN v VECTOR(3) WITH (quantization = 'SQ8') DEFAULT '[0.1,0.2,0.3]'",
+        "INSERT INTO p (id, n) VALUES (2, 0)",
+    ]);
+    let kept = support::rows(&db, "SELECT v FROM p ORDER BY id");
+    assert_eq!(kept[0], kept[1]);
+    support::run(&db, "UPDATE p SET n = 1");
+    assert_eq!(support::rows(&db, "SELECT v FROM p ORDER BY id"), kept);
+}
+
+#[test]
 fn adding_a_column_writes_no_row_again() {
     // 2,000 rows of 500 letters: a million bytes of rows.
     const ROWS: i64 = 2_000;

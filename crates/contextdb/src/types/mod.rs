@@ -313,6 +313,8 @@ pub enum CommitSource {
 }
 
 pub(crate) mod quantity;
+mod reduced_vector;
+pub(crate) use reduced_vector::Reduced;
 mod store_format;
 pub(crate) use store_format::RELEASE;
 pub use store_format::StoreFormat;

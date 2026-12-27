@@ -41,11 +41,11 @@ use crate::store::{
     Beside, Cell, ChangeSet, Compact, Entry, IndexId, KEY_LIMIT, Key, Read, Row, join_cells,
 };
 use crate::types::{
-    self, ColumnDefault, ColumnType, Error, Result, SortDirection, TxId, Value, excerpt, listed,
-    shown, typed,
+    self, ColumnDefault, ColumnType, Error, Reduced, Result, SortDirection, TxId, Value, excerpt,
+    listed, shown, typed,
 };
 use crate::user_texts::KeyHelp;
-use crate::vector::{PartitionLimit, Reduced};
+use crate::vector::PartitionLimit;
 
 /// What a statement that writes rows is run with.
 pub(crate) struct Given<'a> {
