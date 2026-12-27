@@ -1496,6 +1496,20 @@ enum Writer {
     Closed,
 }
 
+/// Lets the writer's jobs finish, until other programs read them as they stand.
+fn finish_and_publish(writer: &Database, store: &Path) {
+    const JOBS: &str = "SHOW MAINTENANCE_JOBS";
+    let reader = contextdb::ReadSession::open(store, contextdb::ReadLimits::default()).unwrap();
+    loop {
+        writer.finish_background_work().unwrap();
+        let stand = writer.execute(JOBS, &contextdb::params! {}).unwrap();
+        let read = reader.execute(JOBS, &contextdb::params! {});
+        if read.is_ok_and(|read| read.rows() == stand.rows()) {
+            return;
+        }
+    }
+}
+
 fn reports(label: &str, mode: Writer) -> Vec<Json> {
     let (dir, store) = folder_with_store(label);
     let mut options = contextdb::DatabaseOpenOptions::default();
@@ -1544,10 +1558,7 @@ fn reports(label: &str, mode: Writer) -> Vec<Json> {
         }
     };
     if let Some(writer) = &writer {
-        writer.finish_background_work().unwrap();
-        // PURGE rewrites the job report before returning. The ordinary publication
-        // can still be showing the state from before the worker ran.
-        run_sql(writer, "PURGE FROM scratch");
+        finish_and_publish(writer, &store);
     }
     let run = run_json(
         &dir,
@@ -1621,8 +1632,6 @@ fn check_disconnect(outstanding: bool) {
     options.hold_background_work();
     let writer = Database::open_with_options(&store, options).unwrap();
     for sql in [
-        "CREATE TABLE scratch (id INT PRIMARY KEY)",
-        "INSERT INTO scratch VALUES (1)",
         "CREATE TABLE jobs (id INT PRIMARY KEY)",
         "CREATE EVENT TYPE added WHEN INSERT ON jobs",
         "CREATE SINK audit TYPE callback",
@@ -1655,14 +1664,12 @@ fn check_disconnect(outstanding: bool) {
         assert!(matches!(job_state(), contextdb::JobState::Done));
     }
     connection.disconnect();
-    writer.finish_background_work().unwrap();
+    finish_and_publish(&writer, &store);
     if !outstanding {
-        // Check the idle job now waits for code before publishing its state.
         assert!(
             matches!(job_state(), contextdb::JobState::Waits(on) if on == [contextdb::WaitsFor::Code])
         );
     }
-    run_sql(&writer, "PURGE FROM scratch");
     let run = run_json(&dir, &store, "SHOW SINKS;\n").ok();
     let printed = documents(&run.stdout);
     assert_eq!(
