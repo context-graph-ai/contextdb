@@ -64,26 +64,32 @@ pub(super) fn parse(text: &str) -> Result<(Statement, String)> {
     check_source_nesting(text)?;
     let read =
         SqlParser::parse(Rule::statement, text).map_err(|error| syntax_error(text, &error))?;
+    let first = read.flatten().nth(1);
+    let first = first.expect("the statement rule holds one statement");
+    statement_and_form(first, (text, 0))
+}
+
+/// The statement a pair holds, and the form of its text, which begins at `from` of what was read:
+/// each constant of it, a vector whole, as `?`.
+fn statement_and_form(pair: Pair, (text, from): (&str, usize)) -> Result<(Statement, String)> {
     let (mut form, mut end) = (String::new(), 0);
-    for part in read.clone().flatten() {
-        // A constant, a vector whole, becomes `?` in the statement's form.
-        if is_constant(&part) && part.as_span().start() >= end {
-            form.extend([&text[end..part.as_span().start()], "?"]);
-            end = part.as_span().end();
+    for part in pest::iterators::Pairs::single(pair.clone()).flatten() {
+        let (start, stop) = (part.as_span().start() - from, part.as_span().end() - from);
+        if is_constant(&part) && start >= end {
+            form.extend([&text[end..start], "?"]);
+            end = stop;
             continue;
         }
         refuse_later(&part)?;
     }
     form += &text[end..];
-    let first = read.flatten().nth(1);
-    let first = first.expect("the statement rule holds one statement");
-    Ok((statement(first)?, form))
+    Ok((statement(pair)?, form))
 }
 
 /// One statement of several, as read.
 pub(super) struct Listed<'t> {
-    /// The statement, or its refusal as [`parse`] would refuse it alone.
-    pub(super) statement: Result<Statement>,
+    /// The statement and its form, or its refusal, as [`parse`] would answer it alone.
+    pub(super) statement: Result<(Statement, String)>,
     /// The statement's own text, without its `;`.
     pub(super) text: &'t str,
     /// The line of the whole text it begins on, counted from 1.
@@ -103,20 +109,17 @@ pub(super) fn statements(text: &str) -> Result<Vec<Listed<'_>>> {
     let mut listed = Vec::new();
     for pair in all.into_inner().filter(|pair| pair.as_rule() != Rule::EOI) {
         let mut parameters: Vec<String> = Vec::new();
-        let mut parts = pair.clone().into_inner().flatten();
-        for part in parts
-            .clone()
-            .filter(|part| part.as_rule() == Rule::parameter)
-        {
+        let parts = pair.clone().into_inner().flatten();
+        for part in parts.filter(|part| part.as_rule() == Rule::parameter) {
             let name = &part.as_str()[1..];
             if !parameters.iter().any(|known| known == name) {
                 parameters.push(name.to_owned());
             }
         }
         let (text, line) = (pair.as_str(), pair.as_span().start_pos().line_col().0);
-        let later = parts.try_for_each(|part| refuse_later(&part));
+        let from = pair.as_span().start();
         listed.push(Listed {
-            statement: later.and_then(|()| statement(pair)),
+            statement: statement_and_form(pair, (text, from)),
             text,
             line: u32::try_from(line).unwrap_or(u32::MAX),
             parameters,

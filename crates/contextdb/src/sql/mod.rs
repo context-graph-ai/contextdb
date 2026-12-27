@@ -80,7 +80,7 @@ pub(crate) fn function_body(text: &str, quota: &Quota) -> Result<FunctionBody> {
     let held = charge(text, quota)?;
     let [listed] = <[_; 1]>::try_from(parser::statements(text)?)
         .map_err(|_| Error::FunctionNotOneStatement)?;
-    let statement = listed.statement?;
+    let (statement, form) = listed.statement?;
     if !matches!(
         statement,
         Plan::Select(_) | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_)
@@ -89,7 +89,7 @@ pub(crate) fn function_body(text: &str, quota: &Quota) -> Result<FunctionBody> {
     }
     Ok(FunctionBody {
         plan: plan(statement)?,
-        form: parser::parse(listed.text)?.1.into(),
+        form: form.into(),
         names: listed.parameters,
         held,
     })
@@ -124,7 +124,8 @@ pub(crate) fn definition<'t>(
     })?;
     let mut statements = Vec::with_capacity(listed.len());
     for listed in listed {
-        let plan = (listed.statement.and_then(plan)).map_err(|e| at_line(name, listed.line, e))?;
+        let plan = (listed.statement.and_then(|(statement, _)| plan(statement)))
+            .map_err(|e| at_line(name, listed.line, e))?;
         statements.push(DefinitionStatement {
             plan,
             text: listed.text,
