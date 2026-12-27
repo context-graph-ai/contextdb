@@ -452,15 +452,14 @@ impl Guard<'_> {
         let gave = match missing_pages {
             _ if self.end_reads_after(error)? => DiskHelp::ReadEnded,
             Some(pages) if self.open.delete_old_events_for_room(self, pages)? => DiskHelp::RunAgain,
-            _ => {
-                // The store names a reader, or that the write needs more than all events take.
-                if let Error::DiskLimitExceeded { help, .. } = error
-                    && matches!(help, DiskHelp::RaiseOrMaintain)
-                {
+            Some(_) => {
+                if let Error::DiskLimitExceeded { help, .. } = error {
                     *help = self.open.choose_disk_help()?;
                 }
                 return Ok(false);
             }
+            // The store names a reader, or that the write needs more than all events take.
+            None => return Ok(false),
         };
         if let Error::DiskLimitExceeded { help, .. } = error {
             *help = gave;

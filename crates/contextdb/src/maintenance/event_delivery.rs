@@ -354,13 +354,22 @@ impl ProgramSink {
         let mut settled_uncertain = false;
         let mut launch = None;
         let state = if let Some(NextDelivery {
-            delivery: next,
+            delivery: mut next,
             body,
             generation,
             held,
             ..
         }) = next
         {
+            // Marked in flight and never called, it is as it was before the mark.
+            open.deliveries.update_counters(name, |c| {
+                if let (Some(pending), Some((event, before))) = (&mut next.pending, c.uncalled)
+                    && pending.state == PendingState::InFlight
+                    && event == next.id.event
+                {
+                    pending.state = before;
+                }
+            });
             match body {
                 Ok(Some(event)) => {
                     let id = event.event_id;
@@ -381,6 +390,7 @@ impl ProgramSink {
                                 calls.make_void(&sink);
                                 return;
                             };
+                            deliveries.update_counters(&sink, |c| c.uncalled = None);
                             code.clone()
                         };
                         let number = ticket.number;
@@ -457,9 +467,18 @@ impl ProgramSink {
                             Some((at, c.settled_uncertain.map_or(0, |(_, n)| n) + count));
                     }
                     if let Some(Launch {
-                        retry, previous, ..
+                        event,
+                        retry,
+                        previous,
+                        ..
                     }) = launch
                     {
+                        // A cut-off call is counted already, so its delivery is only uncertain now.
+                        let counted = match previous {
+                            PendingState::InFlight => PendingState::Uncertain,
+                            before => before,
+                        };
+                        c.uncalled = Some((event, counted));
                         c.metrics.retried += u64::from(retry);
                         c.metrics.uncertain += u64::from(previous == PendingState::InFlight);
                         c.retrying_uncertain =
