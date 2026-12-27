@@ -208,6 +208,9 @@ pub(crate) struct SinkCounters {
     /// watermark at which they had all settled.
     pub(crate) settled_uncertain: Option<(TxId, u64)>,
     pub(crate) retrying_uncertain: bool,
+    /// The event last handed out, until the code is called with it, and the state of its delivery
+    /// before.
+    pub(crate) uncalled: Option<(EventId, PendingState)>,
     pub(crate) scan: Option<EventId>,
     _held: Lease,
 }
@@ -363,6 +366,7 @@ impl Deliveries {
                 metrics: SinkMetrics::default(),
                 settled_uncertain: None,
                 retrying_uncertain: false,
+                uncalled: None,
                 scan: None,
                 _held: held,
             })
