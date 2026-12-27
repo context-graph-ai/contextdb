@@ -21,6 +21,9 @@ pub struct Shell<'a> {
     pub interrupted: bool,
     output: Output,
     state: State<'a>,
+    /// Whether BEGIN was typed, however it went on, and no COMMIT or ROLLBACK since: what follows
+    /// is meant for its transaction and is not saved alone.
+    begun: bool,
     /// The lines typed since no statement was open.
     typed: String,
     /// Where in them the open statement begins, and the text that the library reads of it.
@@ -79,6 +82,7 @@ impl<'a> Shell<'a> {
             interrupted: false,
             output,
             state: State::Idle,
+            begun: false,
             typed: String::new(),
             began: 0,
             read_from: 0,
@@ -240,12 +244,10 @@ impl<'a> Shell<'a> {
             return self.print_error_and_go_on_or_end(Err(error.into()), sql);
         }
         if let Some((command, rest)) = command_in(sql) {
+            self.begun |= matches!(command, ShellCommand::Begin);
             return self.command(command, rest, sql);
         }
         let result = self.execute(sql).map(|result| {
-            if self.trace {
-                self.output.trace(&result);
-            }
             let printed = if result.is_report() {
                 self.output.fields(&result)
             } else {
@@ -259,22 +261,33 @@ impl<'a> Shell<'a> {
                 if disk {
                     self.output.disk_limit_notices(&result)
                 }
+                self.print_trace(&result);
             })
         });
-        self.print_error_and_go_on_or_end(result.map_err(Refusal::from), sql)
+        self.print_error_and_go_on_or_end(result, sql)
+    }
+    fn print_trace(&self, result: &QueryResult) {
+        if self.trace {
+            self.output.trace(result);
+        }
     }
     /// The open transaction answers all; else the read session reads, and the writer the rest.
-    fn execute(&self, sql: &str) -> contextdb::Result<QueryResult> {
+    fn execute(&self, sql: &str) -> Result<QueryResult, Refusal> {
         let (params, reader) = (HashMap::new(), &self.store.reader);
-        let write = |db: &Database| interrupt::with_writer(db, || db.execute(sql, &params));
         // ONE of these three
-        match (&self.state, &self.store.writer) {
+        let answer = match (&self.state, &self.store.writer) {
             (State::Transaction(tx), Some(db)) => {
                 interrupt::with_writer(db, || tx.execute(sql, &params))
             }
-            (_, Some(db)) if !contextdb::read_session_answers(sql) => write(db),
+            (_, Some(db)) if !contextdb::read_session_answers(sql) => {
+                if self.begun {
+                    return Err(Refusal::NoTransactionBegan);
+                }
+                interrupt::with_writer(db, || db.execute(sql, &params))
+            }
             _ => interrupt::with_reader(reader, || reader.execute(sql, &params)),
-        }
+        };
+        Ok(answer?)
     }
     /// Where a statement ends, and a command of the shell but `.quit`: what went wrong is printed,
     /// and the run goes on or ends.
@@ -413,9 +426,14 @@ impl<'a> Shell<'a> {
     fn begin(&mut self) -> Outcome {
         let db = self.store.writer.as_ref().ok_or(Error::ReadOnlySession)?;
         match self.state {
-            State::Idle => self.state = State::Transaction(Box::new(db.transaction()?)),
             State::Transaction(_) => self.output.notice(&Notice::AlreadyInTransaction),
-            State::Cursor { .. } => return Err(Refusal::TransactionCursorOpen),
+            State::Cursor { ref cursor, .. } if cursor.has_more() => {
+                return Err(Refusal::TransactionCursorOpen);
+            }
+            // As for DECLARE, a finished cursor is as good as closed.
+            State::Cursor { .. } | State::Idle => {
+                self.state = State::Transaction(Box::new(db.transaction()?));
+            }
         }
         Ok(self.output.rows_affected(0))
     }
@@ -423,6 +441,7 @@ impl<'a> Shell<'a> {
         if self.store.writer.is_none() {
             return Err(Error::ReadOnlySession.into());
         }
+        self.begun = false;
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Transaction(tx) => how(*tx)?,
             other => {
@@ -480,7 +499,8 @@ impl<'a> Shell<'a> {
         match &mut self.state {
             State::Cursor { name, cursor } if name == without_quotes(&wanted) => {
                 let page = interrupt::with_reader(reader, || cursor.fetch(Some(rows)))?;
-                Ok(self.output.cursor(&page, cursor.has_more()))
+                let printed = self.output.cursor(&page, cursor.has_more());
+                Ok(printed.inspect(|()| self.print_trace(&page)))
             }
             _ => Err(missing(&wanted)),
         }

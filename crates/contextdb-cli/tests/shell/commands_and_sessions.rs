@@ -912,10 +912,7 @@ fn a_wrong_transaction_command_leaves_the_transaction_as_it_was() {
     run_write(&dir, &store, CREATE_NOTES).ok();
     for command in ["BEGIN", "COMMIT", "ROLLBACK"] {
         let sql = match command {
-            "BEGIN" => {
-                "BEGIN tidy;
-                        INSERT INTO notes VALUES (1, 'outside');"
-            }
+            "BEGIN" => "BEGIN tidy;",
             "COMMIT" => {
                 "BEGIN;
                          INSERT INTO notes VALUES (2, 'undone');
@@ -944,7 +941,7 @@ fn a_wrong_transaction_command_leaves_the_transaction_as_it_was() {
     let saved = run_json(&dir, &store, "SELECT id FROM notes ORDER BY id;\n").ok();
     assert_eq!(
         documents(&saved.stdout)[0]["result"]["rows"],
-        json!([{"id":1},{"id":3}])
+        json!([{"id":3}])
     );
 }
 
@@ -1056,7 +1053,6 @@ fn a_comment_past_the_depth_limit_cannot_begin_or_end_a_transaction() {
     let nested = too_deep_comment();
     let sql = format!(
         "BEGIN {nested};
-        INSERT INTO notes VALUES (1, 'outside');
         BEGIN;
         INSERT INTO notes VALUES (2, 'undone');
         COMMIT {nested};
@@ -1071,7 +1067,7 @@ fn a_comment_past_the_depth_limit_cannot_begin_or_end_a_transaction() {
     let saved = run_json(&dir, &store, "SELECT id FROM notes ORDER BY id;\n").ok();
     assert_eq!(
         documents(&saved.stdout)[0]["result"]["rows"],
-        json!([{"id":1},{"id":3}])
+        json!([{"id":3}])
     );
 }
 

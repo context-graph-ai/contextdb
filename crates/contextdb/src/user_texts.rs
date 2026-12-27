@@ -1592,6 +1592,9 @@ sql {
     #[error("a cursor is open and reads committed data only")]
     #[help("CLOSE it first")]
     TransactionCursorOpen,
+    #[error("BEGIN was refused, so no transaction is open; this was not run")]
+    #[help("BEGIN again, or ROLLBACK to go on without a transaction")]
+    NoTransactionBegan,
     #[error("cursor \"{name}\" already exists")]
     #[help("CLOSE it first")]
     CursorAlreadyOpen { name: String },
