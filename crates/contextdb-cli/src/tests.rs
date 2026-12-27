@@ -4,8 +4,8 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 
-use crate::input::{Scan, scan};
-use crate::output::{Output, table};
+use crate::input::{Scan, Scanner};
+use crate::output::Output;
 use crate::shell::{Shell, Store};
 
 mod report {
@@ -74,6 +74,7 @@ const OUTPUT: Output = Output {
 
 #[test]
 fn a_statement_ends_at_the_first_semicolon_outside_quotes_and_comments() {
+    let scan = |text| Scanner::default().scan(text);
     assert_eq!(scan("SELECT 1; SELECT 2;"), Scan::Ends(9));
     assert_eq!(scan("SELECT ';' -- ;\n, \"a;b\" /* ; */ ;"), Scan::Ends(33));
     assert_eq!(scan("SELECT 'it''s; here'"), Scan::Open);
@@ -84,7 +85,44 @@ fn a_statement_ends_at_the_first_semicolon_outside_quotes_and_comments() {
 }
 
 #[test]
+fn a_statement_may_end_on_a_later_line_than_its_quotes_and_comments_began() {
+    for text in [
+        "SELECT 'a\n;\n' ;",
+        "SELECT \"a\n;\n\" ;",
+        "/* a\n; /* b\n*/ ;\n*/ ;",
+    ] {
+        let mut scanner = Scanner::default();
+        let ends = text.match_indices('\n').map(|(at, _)| at + 1);
+        for end in ends {
+            assert_eq!(scanner.scan(&text[..end]), Scan::Open, "{text}");
+        }
+        assert_eq!(scanner.scan(text), Scan::Ends(text.len()), "{text}");
+    }
+}
+
+/// So that a statement of many lines takes no longer than its length. A `;` put where the scanner
+/// has been is not met.
+#[test]
+fn the_lines_of_a_statement_are_read_once() {
+    for (line, same_line) in [
+        ("SELECT 1,\n", "SELECT 1;\n"),
+        ("SELECT 'a,\n", "SELECT ';;\n"),
+        ("/* a */ SELECT\n", "; a */ SELECT\n"),
+    ] {
+        let mut scanner = Scanner::default();
+        assert_eq!(scanner.scan(line), Scan::Open);
+        let more = format!("{same_line}2\n");
+        assert_eq!(scanner.scan(&more), Scan::Open, "{line}");
+    }
+}
+
+#[test]
 fn a_table_is_as_wide_as_its_widest_cell() {
+    let table = |columns: &[String], rows: &[Vec<Value>]| {
+        let mut out = Vec::new();
+        crate::output::table(columns, rows, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
     let columns = ["id".to_owned(), "body".to_owned()];
     let rows = [
         vec![Value::Int64(1), Value::Text("première".to_owned())],
@@ -320,6 +358,18 @@ fn an_interrupt_cancels_the_running_statement_and_a_pipe_ends_the_run() {
         answers, wanted,
         "(ended, marked, rows with 'y') for prompt, piped SELECT, UPDATE"
     );
+}
+
+#[test]
+fn no_line_of_a_script_runs_after_an_interrupt() {
+    let store = store("line-after-interrupt", report::storage(|_| {}));
+    let mut shell = Shell::new(&store, OUTPUT, false, false);
+    crate::interrupt::fire();
+    let line = "INSERT INTO t (id, v) VALUES (300, 'y');";
+    assert!(shell.accept_line(line).is_break());
+    drop(shell);
+    let saved = sql(&store, "SELECT COUNT(*) FROM t WHERE v = 'y'");
+    assert_eq!(saved.rows()[0][0], Value::Int64(0));
 }
 
 #[test]

@@ -41,7 +41,7 @@ pub use reader::{
 };
 pub use settings::parse_size;
 pub use sql::ast::{EdgeDiscard, EdgePropagation, Propagation, Reference, ScopeLabels};
-pub use sql::{block_comment, read_identifier, read_session_answers};
+pub use sql::{BlockComment, block_comment, read_identifier, read_session_answers};
 pub use store::{ChangeSet, StorageBackend, WrapStorage};
 pub use system::Clock;
 pub use types::event::{CommitCause, EventId, PrincipalRef};

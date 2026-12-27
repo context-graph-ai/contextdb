@@ -144,22 +144,40 @@ pub(crate) fn at_line(name: &str, line: u32, error: Error) -> Error {
 /// inside it, `None` when it is not closed, and the refusal of one that holds others too deep.
 #[doc(hidden)]
 pub fn block_comment(text: &str) -> (Option<usize>, Option<Error>) {
-    let (mut at, mut depth, mut deepest) = (0, 0, 0);
-    let mut end = None;
-    while let Some(two) = text.as_bytes().get(at..at + 2) {
-        match two {
-            b"/*" => (at, depth) = (at + 2, depth + 1),
-            b"*/" => (at, depth) = (at + 2, depth - 1),
-            _ => at += 1,
+    let mut comment = BlockComment::default();
+    (comment.end_in(text), comment.too_deep())
+}
+
+/// A block comment read as far as its text has come.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BlockComment {
+    depth: usize,
+    deepest: usize,
+}
+
+impl BlockComment {
+    /// Reads on, and gives where in `text` the comment ends. `None`: it goes on behind `text`.
+    pub fn end_in(&mut self, text: &str) -> Option<usize> {
+        let mut at = 0;
+        while let Some(two) = text.as_bytes().get(at..at + 2) {
+            match two {
+                b"/*" => (at, self.depth) = (at + 2, self.depth + 1),
+                b"*/" => (at, self.depth) = (at + 2, self.depth - 1),
+                _ => at += 1,
+            }
+            if self.depth == 0 {
+                return Some(at);
+            }
+            self.deepest = self.deepest.max(self.depth);
         }
-        if depth == 0 {
-            end = Some(at);
-            break;
-        }
-        deepest = deepest.max(depth);
+        None
     }
-    let too_deep = (deepest > MAX_EXPR_NESTING).then(|| depth_error(deepest));
-    (end, too_deep)
+
+    /// The refusal of a comment that holds others too deep.
+    pub fn too_deep(&self) -> Option<Error> {
+        (self.deepest > MAX_EXPR_NESTING).then(|| depth_error(self.deepest))
+    }
 }
 
 /// The first 63 bytes of an identifier, ending on a whole UTF-8 character.

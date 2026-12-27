@@ -6,7 +6,8 @@ use contextdb::{
     ColumnDefault, Diagnostic, Error, HelpEntry, MemoryHelp, OpenOption, QueryResult, SqlStatement,
     TableMeta, Value,
 };
-use std::io::{Result, Write, stderr, stdout};
+use std::borrow::Cow;
+use std::io::{self, BufWriter, Read, Result, Write, stderr, stdout};
 use std::process::ExitCode;
 /// What a statement or a command ends in: printed, not printed, or refused.
 pub type Outcome = std::result::Result<Result<()>, Refusal>;
@@ -51,7 +52,7 @@ impl Output {
                     .unwrap_or_default()
             )
         } else {
-            write!(stdout(), "{}", table(result.columns(), result.rows()))?;
+            table(result.columns(), result.rows(), stdout().lock())?;
             if let Some(more) = more {
                 writeln!(stdout(), "has_more: {more}")?;
             }
@@ -283,7 +284,7 @@ impl Output {
                     .collect()
             })
             .collect::<Vec<_>>();
-        write!(out, "{}", table(&columns, &rows))
+        table(&columns, &rows, out)
     }
 }
 /// A refusal at a terminal. A syntax of more than four lines is not repeated behind a slip: the
@@ -430,63 +431,65 @@ fn to_json(value: &Value) -> Json {
 }
 
 /// One value as a person reads it in a table.
-fn to_text(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".to_owned(),
+fn to_text(value: &Value) -> Cow<'_, str> {
+    Cow::Owned(match value {
+        Value::Null => return "NULL".into(),
+        Value::Text(value) => return value.as_str().into(),
         Value::Bool(value) => value.to_string(),
         Value::Int64(value) | Value::Timestamp(value) => value.to_string(),
         Value::Float64(value) => value.to_string(),
-        Value::Text(value) => value.clone(),
         Value::Uuid(value) => value.to_string(),
         Value::Json(value) => value.to_string(),
         Value::Vector(value) => format!("{value:?}"),
         Value::TxId(value) => value.get().to_string(),
-    }
+    })
 }
 
-/// The rows as a bordered table with a `(N rows)` line under it, `(1 row)` for one. With no rows only that line
-/// is printed.
-pub fn table(columns: &[String], rows: &[Vec<Value>]) -> String {
-    let footer = match rows.len() {
-        1 => "(1 row)\n".to_owned(),
-        count => format!("({count} rows)\n"),
-    };
-    if rows.is_empty() {
-        return footer;
-    }
-    let rows: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| row.iter().map(to_text).collect())
-        .collect();
-    let mut widths: Vec<usize> = columns.iter().map(|name| name.chars().count()).collect();
-    for row in &rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
+/// Prints the rows as a bordered table with a `(N rows)` line under it, `(1 row)` for one. With no
+/// rows only that line is printed. A row is made as it is printed, so that one wide cell takes its
+/// own memory and not that of every row.
+pub fn table(columns: &[String], rows: &[Vec<Value>], out: impl Write) -> Result<()> {
+    let mut out = BufWriter::new(out);
+    if !rows.is_empty() {
+        let mut widths: Vec<usize> = columns.iter().map(|name| name.chars().count()).collect();
+        for row in rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(to_text(cell).chars().count());
+            }
         }
-    }
-
-    let mut border = String::new();
-    for width in &widths {
-        border.push('+');
-        border.push_str(&"-".repeat(width + 2));
-    }
-    border.push_str("+\n");
-    let line = |cells: &[String]| {
-        let mut line = String::from("|");
-        for (cell, width) in cells.iter().zip(&widths) {
-            // Padded by hand: a formatter refuses a width past 65,535.
-            let pad = " ".repeat(width - cell.chars().count());
-            line.push_str(&format!(" {cell}{pad} |"));
+        // `n` times one character: a formatter refuses a width past 65,535.
+        let repeat = |out: &mut BufWriter<_>, c, n: usize| {
+            io::copy(&mut io::repeat(c).take(n as u64), out).map(drop)
+        };
+        let border = |out: &mut BufWriter<_>| {
+            for width in &widths {
+                write!(out, "+")?;
+                repeat(out, b'-', width + 2)?;
+            }
+            writeln!(out, "+")
+        };
+        let line = |out: &mut BufWriter<_>, cells: &mut dyn Iterator<Item = Cow<'_, str>>| {
+            write!(out, "|")?;
+            for (cell, width) in cells.zip(&widths) {
+                write!(out, " {cell}")?;
+                repeat(out, b' ', width - cell.chars().count())?;
+                write!(out, " |")?;
+            }
+            writeln!(out)
+        };
+        border(&mut out)?;
+        line(&mut out, &mut columns.iter().map(|name| name.into()))?;
+        border(&mut out)?;
+        for row in rows {
+            line(&mut out, &mut row.iter().map(to_text))?;
         }
-        line.push('\n');
-        line
-    };
-
-    let mut out = border.clone() + &line(columns) + &border;
-    for row in &rows {
-        out.push_str(&line(row));
+        border(&mut out)?;
     }
-    out + &border + &footer
+    match rows.len() {
+        1 => writeln!(out, "(1 row)")?,
+        count => writeln!(out, "({count} rows)")?,
+    }
+    out.flush()
 }
 
 fn cell_from_json(v: &Json) -> Value {

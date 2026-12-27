@@ -1,11 +1,11 @@
 //! Ctrl-C cancels the running statement through its session, or wakes a piped run's input.
 use contextdb::{Database, ReadSession};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc::Sender};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc::SyncSender};
 pub enum Target {
     Reader(Arc<ReadSession>),
     Writer(Database),
-    Input(Sender<std::io::Result<String>>),
+    Input(SyncSender<std::io::Result<String>>),
 }
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
 pub static FIRED: AtomicBool = AtomicBool::new(false);
@@ -20,7 +20,10 @@ pub fn fire() {
     match &*target() {
         Some(Target::Reader(reader)) => reader.cancel(),
         Some(Target::Writer(db)) => db.cancel(),
-        Some(Target::Input(wake)) => drop(wake.send(Err(std::io::ErrorKind::Interrupted.into()))),
+        // Where a line waits already, nobody has to be woken: `FIRED` is looked at before it runs.
+        Some(Target::Input(wake)) => {
+            let _ = wake.try_send(Err(std::io::ErrorKind::Interrupted.into()));
+        }
         None => {}
     }
 }

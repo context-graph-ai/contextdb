@@ -1,5 +1,5 @@
 //! Statement collection and dispatch; the library owns reads, cursors and transactions.
-use crate::input::{Scan, scan};
+use crate::input::{Scan, Scanner};
 use crate::interrupt;
 use crate::output::{Json, Outcome, Output, json};
 use crate::user_texts::{Notice, Refusal, ShellCommand, find_help};
@@ -26,6 +26,8 @@ pub struct Shell<'a> {
     /// Where in them the open statement begins, and the text that the library reads of it.
     began: usize,
     read_from: usize,
+    /// How far the open statement is read in search of its `;`.
+    scanner: Scanner,
     refused: bool,
     failed: bool,
     stop_at_first_refusal: bool,
@@ -80,6 +82,7 @@ impl<'a> Shell<'a> {
             typed: String::new(),
             began: 0,
             read_from: 0,
+            scanner: Scanner::default(),
             refused: false,
             failed: false,
             stop_at_first_refusal: stop && !terminal,
@@ -117,9 +120,9 @@ impl<'a> Shell<'a> {
         }
     }
     /// Whether the run succeeded. The lines are read beside the statements, so that Ctrl-C wakes a
-    /// run that waits for one.
+    /// run that waits for one. One line waits at most: a long script is not held in memory.
     fn run_from_pipe(&mut self) -> bool {
-        let (lines, input) = std::sync::mpsc::channel();
+        let (lines, input) = std::sync::mpsc::sync_channel(1);
         let (end, reading) = (Err(io::ErrorKind::UnexpectedEof.into()), lines.clone());
         #[allow(
             clippy::disallowed_methods,
@@ -132,6 +135,10 @@ impl<'a> Shell<'a> {
                 .try_for_each(|l| reading.send(l))
         });
         interrupt::with_target(interrupt::Target::Input(lines), || {
+            // Ctrl-C before this had nobody to wake.
+            if self.take_interrupt() {
+                return false;
+            }
             for line in input {
                 match line {
                     Ok(line) => {
@@ -158,13 +165,22 @@ impl<'a> Shell<'a> {
             succeeded(false, self.refused, self.failed)
         })
     }
+    /// Whether Ctrl-C has ended the script. At a terminal it ends no more than a statement.
+    fn take_interrupt(&mut self) -> bool {
+        self.interrupted |= interrupt::FIRED.swap(false, SeqCst) && !self.terminal;
+        self.interrupted
+    }
     fn clear_typed(&mut self) {
         self.typed.clear();
         self.began = 0;
+        self.scanner = Scanner::default();
     }
     /// One line of input. A command that begins with a dot runs at once where no statement is open;
     /// a statement runs when its `;` has come.
     pub fn accept_line(&mut self, line: &str) -> ControlFlow<()> {
+        if self.take_interrupt() {
+            return ControlFlow::Break(());
+        }
         self.line_number += 1;
         let open = !self.typed.is_empty();
         self.typed.push_str(line);
@@ -187,15 +203,17 @@ impl<'a> Shell<'a> {
         }
         loop {
             // As often as a whole statement stands there. ONE of these three
-            match scan(&self.typed[self.began..]) {
+            match self.scanner.scan(&self.typed[self.began..]) {
                 Scan::Ends(end) => {
+                    self.scanner = Scanner::default();
                     let end = self.began + end;
                     let text = self.typed[self.began..end].to_owned();
                     if self.run_statement(&text).is_break() {
                         return ControlFlow::Break(());
                     }
                     // The lines before the one it ends on are finished with.
-                    let line = self.typed[..end].rfind('\n').map_or(0, |at| at + 1);
+                    let line = self.typed[self.began..end].rfind('\n');
+                    let line = line.map_or(0, |at| self.began + at + 1);
                     let done = self.typed.drain(..line).filter(|c| *c == '\n');
                     self.typed_line_number += done.count() as u64;
                     self.began = end - line;
@@ -210,6 +228,9 @@ impl<'a> Shell<'a> {
         ControlFlow::Continue(())
     }
     fn run_statement(&mut self, text: &str) -> ControlFlow<()> {
+        if self.take_interrupt() {
+            return ControlFlow::Break(());
+        }
         let sql = text.trim().trim_end_matches(';').trim_end();
         if sql.is_empty() {
             return ControlFlow::Continue(());
@@ -279,8 +300,7 @@ impl<'a> Shell<'a> {
                 return ControlFlow::Break(());
             }
         }
-        self.interrupted |= interrupt::FIRED.swap(false, SeqCst) && !self.terminal;
-        if self.interrupted || self.stop_at_first_refusal && self.refused {
+        if self.take_interrupt() || self.stop_at_first_refusal && self.refused {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())

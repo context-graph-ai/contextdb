@@ -1,4 +1,5 @@
 //! Finds where a SQL statement ends in the text typed or piped so far.
+use contextdb::BlockComment;
 
 /// What the text gathered so far holds.
 #[derive(Debug, PartialEq, Eq)]
@@ -12,41 +13,70 @@ pub enum Scan {
     Blank,
 }
 
-/// Looks for the first statement in `text`, as `psql` and `sqlite3` do: a statement ends at the
-/// first `;` that is not inside a quoted string, a quoted name, a `--` comment or a `/* */`
-/// comment, however many lines it spans.
-///
-/// Block comments nest, as in PostgreSQL. A `/*` that is not closed yet is [`Scan::Open`]: the next line continues the comment.
-pub fn scan(text: &str) -> Scan {
-    let mut chars = text.char_indices().peekable();
-    let mut blank = true;
-    let mut refused = false;
-    while let Some((at, c)) = chars.next() {
-        let next = chars.peek().map(|(_, next)| *next);
-        match c {
-            ';' => return Scan::Ends(at + 1),
-            '-' if next == Some('-') => {
-                chars.by_ref().find(|(_, c)| *c == '\n');
+/// Looks for the first statement in a text that comes line by line, as `psql` and `sqlite3` do: a
+/// statement ends at the first `;` that is not inside a quoted string, a quoted name, a `--`
+/// comment or a `/* */` comment, however many lines it spans. Block comments nest, as in
+/// PostgreSQL. What was read is not read again.
+#[derive(Default)]
+pub struct Scanner {
+    /// How far the text is read.
+    at: usize,
+    /// Whether a word or a quote stands there, and a comment that holds others too deep.
+    begun: bool,
+    refused: bool,
+    inside: Inside,
+}
+
+/// What the text is in the middle of, where a line ends.
+#[derive(Default)]
+enum Inside {
+    #[default]
+    Statement,
+    Quotes(char),
+    Comment(BlockComment),
+}
+
+impl Scanner {
+    /// Reads on in `text`, which is the text of the last call with whole lines behind it.
+    pub fn scan(&mut self, text: &str) -> Scan {
+        while let Some(c) = text[self.at..].chars().next() {
+            let rest = &text[self.at..];
+            // ONE of these three
+            let end = match &mut self.inside {
+                Inside::Quotes(quote) => rest.find(*quote).map(|at| at + 1),
+                Inside::Comment(comment) => comment.end_in(rest),
+                Inside::Statement => {
+                    self.at += c.len_utf8();
+                    match c {
+                        ';' => return Scan::Ends(self.at),
+                        '-' if rest.starts_with("--") => {
+                            self.at += rest.find('\n').unwrap_or(rest.len() - 1);
+                        }
+                        '/' if rest.starts_with("/*") => {
+                            self.at -= 1;
+                            self.inside = Inside::Comment(BlockComment::default());
+                        }
+                        // A quote written twice inside its own quotes closes and opens again,
+                        // which reads the same as staying inside.
+                        '\'' | '"' => (self.begun, self.inside) = (true, Inside::Quotes(c)),
+                        _ => self.begun |= !c.is_whitespace(),
+                    }
+                    continue;
+                }
+            };
+            let Some(end) = end else {
+                self.at = text.len();
+                return Scan::Open;
+            };
+            self.at += end;
+            if let Inside::Comment(comment) = std::mem::take(&mut self.inside) {
+                self.refused |= comment.too_deep().is_some();
             }
-            '/' if next == Some('*') => {
-                let (Some(end), too_deep) = contextdb::block_comment(&text[at..]) else {
-                    return Scan::Open;
-                };
-                refused |= too_deep.is_some();
-                while chars.next_if(|(i, _)| *i < at + end).is_some() {}
-            }
-            '\'' | '"' => {
-                blank = false;
-                // A quote written twice inside its own quotes closes and opens again, which
-                // reads the same as staying inside.
-                chars.by_ref().find(|(_, close)| *close == c);
-            }
-            _ => blank &= c.is_whitespace(),
         }
-    }
-    match blank {
-        true if refused => Scan::Ends(text.len()),
-        true => Scan::Blank,
-        false => Scan::Open,
+        match (&self.inside, self.begun) {
+            (Inside::Statement, false) if self.refused => Scan::Ends(text.len()),
+            (Inside::Statement, false) => Scan::Blank,
+            _ => Scan::Open,
+        }
     }
 }
