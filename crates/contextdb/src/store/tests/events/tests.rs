@@ -1298,12 +1298,14 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
             }
             Ok(true)
         };
-        view.events_newest_first(below, &mut lease, &mut each)
+        view.walk_events_newest_first(below, &mut lease, |_| Ok(()), &mut each)
             .expect("the walk");
         assert_eq!((lease.bytes(), quota.used()), (17, used));
         if !seen.is_empty() {
             let canceled =
-                view.events_newest_first(below, &mut lease, &mut |_| Err(Error::QueryCanceled));
+                view.walk_events_newest_first(below, &mut lease, |_| Ok(()), &mut |_| {
+                    Err(Error::QueryCanceled)
+                });
             assert!(matches!(canceled, Err(Error::QueryCanceled)));
             assert_eq!((lease.bytes(), quota.used()), (17, used));
         }

@@ -113,19 +113,9 @@ impl View {
 
     /// Hands `each` the saved events older than `below`, newest first, until `each` answers
     /// false. Each comes with its commit layer, read from its commit's summary. The bytes are
-    /// lent from the page cache; the principal's name is copied once for each commit.
-    pub(crate) fn events_newest_first(
-        &self,
-        below: Option<EventId>,
-        lease: &mut Lease,
-        each: &mut dyn FnMut(Saved<'_>) -> Result<bool>,
-    ) -> Result<()> {
-        self.walk_events_newest_first(below, lease, |_| Ok(()), each)
-    }
-
-    /// Walks the saved events newest first, calling `admit` with the bytes of every traversed
-    /// record, including erased records. The principal's name is held for the duration of the
-    /// walk.
+    /// lent from the page cache; the principal's name is copied once for each commit and held for
+    /// the duration of the walk. `admit` is called with the bytes of every traversed record,
+    /// including erased records.
     pub(crate) fn walk_events_newest_first(
         &self,
         below: Option<EventId>,

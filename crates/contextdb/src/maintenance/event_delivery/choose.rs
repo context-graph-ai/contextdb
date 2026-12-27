@@ -205,7 +205,7 @@ pub(super) fn commit_header(
     let commit = event_id.commit();
     // Read from the last key of the commit, also one that no event may have.
     let below = Some(EventId::new(crate::types::TxId(commit.0 + 1), 0));
-    view.events_newest_first(below, &mut held.split(0), &mut |saved| {
+    view.walk_events_newest_first(below, &mut held.split(0), |_| Ok(()), &mut |saved| {
         if saved.id.commit() == commit {
             header = Some((saved.commit.at(), saved.commit.cause()));
         }
