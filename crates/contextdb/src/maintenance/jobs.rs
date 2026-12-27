@@ -659,11 +659,10 @@ impl Jobs {
             self.state.count(|counts| counts.failure = Some(f.text()));
         }
         if matches!(job, Job::Compaction(_)) {
-            let waits = |w| state.waits().contains(&w);
+            let readers = state.waits().contains(&WaitsFor::Readers);
             self.state.count(|counts| {
-                counts.compaction_waiting_on =
-                    waits(WaitsFor::Readers).then_some(WaitsFor::Readers);
-                counts.compaction_disk_refused = Some(waits(WaitsFor::DiskLimit));
+                counts.compaction_waiting_on = readers.then_some(WaitsFor::Readers);
+                counts.compaction_disk_refused.get_or_insert(false);
             });
         }
         let mut list = ordered(&self.list);
