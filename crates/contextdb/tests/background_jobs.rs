@@ -5,6 +5,7 @@
 //! never waits for a queue of them.
 mod support;
 
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
