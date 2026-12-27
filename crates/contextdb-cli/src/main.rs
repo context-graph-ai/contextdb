@@ -174,18 +174,22 @@ impl Args {
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
-        Err(error) if error.kind() == ErrorKind::DisplayVersion => error.exit(),
         Err(error) => {
             let output = Output {
                 json: std::env::args_os().any(|arg| arg == "--json"),
                 raise_read: "--memory-limit",
                 result_bytes: u64::MAX,
             };
-            if error.kind() != ErrorKind::DisplayHelp {
-                return output.refuse_command_line(&refusal_from_clap(&error));
-            }
-            let printed = output.help(&program_help(&command_in_usage(&error.to_string())));
-            return ExitCode::from(u8::from(printed.is_err()));
+            let printed = match error.kind() {
+                ErrorKind::DisplayVersion => error.print(),
+                ErrorKind::DisplayHelp => {
+                    output.help(&program_help(&command_in_usage(&error.to_string())))
+                }
+                _ => return output.refuse_command_line(&refusal_from_clap(&error)),
+            };
+            return ExitCode::from(u8::from(
+                printed.is_err_and(|e| output.report_unwritten(&e)),
+            ));
         }
     };
     let l = args.limits_for_reading();

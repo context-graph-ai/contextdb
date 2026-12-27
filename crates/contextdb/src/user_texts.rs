@@ -1651,6 +1651,8 @@ io {
     InputNotText { line: u64, reason: String },
     #[error("{reason}")]
     TerminalFailed { reason: String },
+    #[error("the answer was not written: {reason}")]
+    OutputFailed { reason: String },
 }
     } } };
     // A text that has one part is one row: its name, its values and its sentence.

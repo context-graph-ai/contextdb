@@ -293,10 +293,7 @@ impl<'a> Shell<'a> {
                 self.output.error(&e, Some((at, sql)), named.is_some());
             }
             Ok(Err(e)) => {
-                // Whoever read the answers has left, as `head` does: nobody is there to be told.
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    self.fail(&e);
-                }
+                self.failed |= self.output.report_unwritten(&e);
                 return ControlFlow::Break(());
             }
         }
@@ -306,7 +303,7 @@ impl<'a> Shell<'a> {
             ControlFlow::Continue(())
         }
     }
-    /// Says why the terminal, or where the answers go, does not work, and marks the run as failed.
+    /// Says why the terminal does not work, and marks the run as failed.
     fn fail(&mut self, error: &impl ToString) {
         let reason = error.to_string();
         self.output

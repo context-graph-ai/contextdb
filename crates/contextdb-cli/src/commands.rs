@@ -7,6 +7,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Whether the command did its work. One that is done stays done when its answer cannot be
+/// written; the work of `inspect key` is its answer.
 pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refusal> {
     // ONE of these
     let printed = match command {
@@ -38,7 +40,8 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
         Command::Purge { store, table, .. } => purge(store, table, args, output)?,
         Command::Reset { store, .. } => reset(store, args, output)?,
     };
-    Ok(printed.is_ok())
+    let failed = printed.is_err_and(|error| output.report_unwritten(&error));
+    Ok(!failed || !matches!(command, Command::Inspect { .. }))
 }
 
 /// What `--key-json` holds: the first column of the key, its value, and the others.

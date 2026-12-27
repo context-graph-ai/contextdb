@@ -216,6 +216,16 @@ impl Output {
             print_lines(&told, at.map(|at| at.0).filter(|_| !named), stderr().lock())
         };
     }
+    /// Says why an answer could not be written. Where whoever read the answers has left, as `head`
+    /// does, that is no failure and nobody is there to be told. Answers whether it was one.
+    pub fn report_unwritten(self, error: &io::Error) -> bool {
+        let failed = error.kind() != io::ErrorKind::BrokenPipe;
+        if failed {
+            let reason = error.to_string();
+            self.error(&Refusal::OutputFailed { reason }, None, false);
+        }
+        failed
+    }
     /// What refuses the command line itself, which ends the program with status 2.
     pub fn refuse_command_line(self, refusal: &Refusal) -> ExitCode {
         self.error(refusal, None, false);
