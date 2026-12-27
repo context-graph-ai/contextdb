@@ -1863,3 +1863,80 @@ fn a_purge_of_the_row_a_sinks_code_works_on_starts_no_second_call_beside_it() {
         assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
     }
 }
+
+/// Code that never comes back holds up its sink until a user passes over its event. That works
+/// too when a PURGE erased the event: the job report still names it, SKIP EVENT of that name lets
+/// the sink go on, and since the event is gone the skip loses no delivery.
+#[test]
+fn skipping_the_erased_event_a_sinks_code_hangs_on_lets_the_sink_go_on() {
+    let db = open(&folder("skip-of-an-erased-event"));
+    crate::support::declare_out(&db);
+    run(&db, "CREATE ROUTE send EVENT made TO out");
+    let (told, called) = mpsc::channel();
+    let (go, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let _code = db
+        .connect_sink("out", None, move |_, event, answer| {
+            let id = event.values()["id"].clone();
+            let hangs = id == Value::Int64(1);
+            told.send((event.event_id, id, answer)).unwrap();
+            if hangs {
+                held.lock().unwrap().recv().ok();
+            }
+        })
+        .unwrap();
+    run(&db, "INSERT INTO t VALUES (1)");
+    db.step_background_work().unwrap();
+    let (erased, _, late) = called.recv().unwrap();
+    for id in [2, 3] {
+        run(&db, &format!("INSERT INTO t VALUES ({id})"));
+    }
+    let [third, second] = [0, 1].map(|at| shown_event_id(&row_events(&db)[at]));
+    run(&db, "PURGE FROM t WHERE id = 1");
+    let skip = |event: EventId| format!("ALTER SINK out SKIP EVENT '{event}'");
+    // Passing over the next event is one delivery missed, and says nothing of the code that hangs.
+    run(&db, &skip(second));
+    db.step_background_work().unwrap();
+    assert_eq!(
+        response_awaited(&db),
+        [WaitsFor::Response { event_id: erased }],
+        "the code still hangs on row 1, so the sink is given nothing else"
+    );
+    let kept = || {
+        let missed = db.sink_metrics("out").unwrap().missed_deliveries;
+        (missed, watermark(&db), support::saved_events(&db))
+    };
+    let before = kept();
+    assert_eq!(before.0, 1, "row 2 was passed over");
+    run(&db, &skip(erased));
+    assert_eq!(
+        kept(),
+        before,
+        "row 1 was erased already: the skip of its event misses no delivery and saves nothing"
+    );
+    db.step_background_work().unwrap();
+    assert_eq!(
+        response_awaited(&db),
+        [WaitsFor::Response { event_id: third }],
+        "the sink goes on with row 3 while the code still hangs on row 1"
+    );
+    let (at, row, answer) = called.recv().unwrap();
+    assert_eq!((at, row), (third, Value::Int64(3)));
+    let again = refusal(&db, &skip(erased));
+    assert!(
+        matches!(&again, Error::SinkNotAtEvent { event_id, .. } if *event_id == erased),
+        "nothing waits at that event any more: {again:?}"
+    );
+    late.success();
+    drop(go);
+    db.finish_background_work().unwrap();
+    let counts = || {
+        let now = db.sink_metrics("out").unwrap();
+        (now.waiting, now.delivered, now.missed_deliveries)
+    };
+    assert_eq!(counts(), (1, 0, 1), "the late answer is no answer to row 3");
+    answer.success();
+    db.finish_background_work().unwrap();
+    assert_eq!(counts(), (0, 1, 1), "row 3 is delivered");
+    assert!(called.try_recv().is_err(), "no other call was made");
+}
