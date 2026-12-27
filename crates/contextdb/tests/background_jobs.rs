@@ -1265,7 +1265,11 @@ fn a_delete_in_a_full_store_does_not_wait_for_the_interval() {
     all_others_wait();
     run(&db, "DELETE FROM big WHERE id < 150");
     all_others_wait();
-    assert!(data_file(&folder) < full);
+    let left = data_file(&folder);
+    assert!(
+        left < full / 2,
+        "{left} of {full} bytes with a quarter of the rows"
+    );
     close(db);
 }
 
@@ -1332,10 +1336,7 @@ fn a_store_that_a_kept_answer_fills_is_compacted_before_its_interval_is_over() {
     let all = "SELECT body FROM big ORDER BY id + 1";
     let mut answer = reader.open_cursor(all, &params! {}).unwrap();
     answer.fetch(None).unwrap();
-    let [_, Value::Int64(used), _] = rows(&db, "SHOW DISK_LIMIT")[0][..] else {
-        panic!("the bytes in use are the second column");
-    };
-    db.set_disk_limit(used as u64).unwrap();
+    db.set_disk_limit(used_bytes(&db)).unwrap();
     assert!(moved() > Some(0));
 }
 
