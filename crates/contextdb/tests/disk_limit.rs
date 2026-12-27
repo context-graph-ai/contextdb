@@ -680,11 +680,14 @@ fn a_store_folder_that_cannot_be_read_is_told_and_no_saved_event_goes_for_it() {
     support::close(db);
 }
 
-/// Refuses in the hook `refuses` names, with the error it gives, as a plug-in that keeps a disk budget of its own
-/// or writes to a second store may, and counts how often that hook is asked.
+/// Makes the error a plug-in refuses with.
+type Refusal = fn() -> Error;
+
+/// Refuses in the hook `refuses` names, with the error it gives, as a plug-in that keeps a disk
+/// budget of its own or writes to a second store may, and counts how often that hook is asked.
 #[derive(Default)]
 struct OwnBudget {
-    refuses: std::sync::Mutex<Option<(&'static str, fn() -> Error)>>,
+    refuses: std::sync::Mutex<Option<(&'static str, Refusal)>>,
     asked: std::sync::atomic::AtomicU64,
 }
 impl OwnBudget {
@@ -740,9 +743,8 @@ fn a_plugins_own_disk_refusal_is_returned_once_and_retires_no_event() {
         !saved.is_empty(),
         "the declaration and inserts saved events"
     );
-    let on_ddl: fn() -> Error = || second_store_at_its_limit(contextdb::DiskHelp::ReopenStore);
-    let on_commit: fn() -> Error =
-        || second_store_at_its_limit(contextdb::DiskHelp::RaiseOrMaintain);
+    let on_ddl: Refusal = || second_store_at_its_limit(contextdb::DiskHelp::ReopenStore);
+    let on_commit: Refusal = || second_store_at_its_limit(contextdb::DiskHelp::RaiseOrMaintain);
     for (hook, refusal, sql) in [
         ("on_ddl", on_ddl, "CREATE TABLE u (id INTEGER PRIMARY KEY)"),
         ("before_commit", on_commit, "DELETE FROM t WHERE id = 1"),
@@ -792,9 +794,8 @@ fn a_plugins_own_disk_refusal_is_returned_as_given_when_old_events_went_for_the_
         let row = params! {"id" => id, "body" => support::letters(id, 3000)};
         db.execute("INSERT INTO fill VALUES ($id, $body)", &row)
     };
-    let at_limit: fn() -> Error =
-        || second_store_at_its_limit(contextdb::DiskHelp::RaiseOrMaintain);
-    let full_disk: fn() -> Error = || Error::DiskFull {
+    let at_limit: Refusal = || second_store_at_its_limit(contextdb::DiskHelp::RaiseOrMaintain);
+    let full_disk: Refusal = || Error::DiskFull {
         operation: "plug-in",
         current_bytes: 1,
         limit_bytes: None,
