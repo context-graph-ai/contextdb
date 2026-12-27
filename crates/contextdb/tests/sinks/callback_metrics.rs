@@ -150,7 +150,9 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
     let path = folder("callback-uncertainty-after-two-kills");
     close(queue_sizes_on(open(&path), [2 << 20, 8]));
     let mut interrupted = Vec::new();
-    for name in ["large", "retry"] {
+    // The call a kill cut was the event's first, then its second: only the second finds a call
+    // that did not succeed, so only then is the event what the sink is blocked on.
+    for (name, attempts) in [("large", 0), ("retry", 1)] {
         let mut child = Child::start(
             "interrupted_callback_uncertainty_stays_visible_as_calls_recover",
             name,
@@ -163,6 +165,20 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
             .unwrap();
         interrupted.push(id.parse::<EventId>().unwrap());
         child.kill();
+        let blocked = (attempts > 0).then(|| interrupted[0]);
+        let reader = ReadSession::open(&path, Default::default()).unwrap();
+        let status = reader.event_bus_status().unwrap();
+        assert_eq!(
+            status.sinks[0].metrics.blocked_on_event, blocked,
+            "{name}: the status names an event once it is called again after a call cut off"
+        );
+        let row = &shown(&reader, "SHOW SINKS")[0];
+        let named = blocked.map_or(Value::Null, |id| text(&id.to_string()));
+        assert_eq!(
+            (&row["blocked_on_event"], &row["attempts"]),
+            (&named, &Value::Int64(attempts)),
+            "{name}: SHOW SINKS says the same"
+        );
     }
 
     let reader = ReadSession::open(&path, Default::default()).unwrap();
@@ -182,16 +198,16 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
     db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
         .unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (writer, during) = (Arc::downgrade(&db), seen.clone());
+    let blocked = Arc::new(Mutex::new(Vec::new()));
+    let (writer, called, naming) = (Arc::downgrade(&db), seen.clone(), blocked.clone());
     let _connected = db
         .connect_sink("outgoing", None, move |_, event, answer| {
             let writer = writer.upgrade().unwrap();
-            let mut calls = during.lock().unwrap();
+            let mut calls = called.lock().unwrap();
             let first = !calls.iter().any(|(id, _)| *id == event.event_id);
-            calls.push((
-                event.event_id,
-                writer.sink_metrics("outgoing").unwrap().uncertain,
-            ));
+            let during = writer.sink_metrics("outgoing").unwrap();
+            calls.push((event.event_id, during.uncertain));
+            naming.lock().unwrap().push(during.blocked_on_event);
             if event.values()["id"] == Value::Int64(3) && first {
                 answer.failure(contextdb::SinkError::OutcomeUncertain("unknown".into()))
             } else {
@@ -222,6 +238,11 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
     let calls = seen.lock().unwrap();
     assert_eq!(calls[2], calls[3], "retry of a known uncertain outcome");
     assert_eq!(calls[3].1, 2);
+    assert_eq!(
+        *blocked.lock().unwrap(),
+        [Some(interrupted[0]), None, None, Some(calls[3].0)],
+        "each event is named during a repeated call and not during its first"
+    );
     let metrics = db.sink_metrics("outgoing").unwrap();
     assert_eq!((metrics.waiting, metrics.uncertain), (0, 2));
 }
@@ -268,4 +289,142 @@ fn an_uncertain_delivery_settled_after_grant_revocation_still_counts_as_uncertai
     assert!(seen.lock().unwrap().is_empty());
     connection.disconnect();
     close(db);
+}
+
+/// `SHOW SINKS` names the oldest failed event, for the user to give up with `SKIP EVENT`. While
+/// code runs on an event for the first time nothing has failed: the call may just succeed.
+#[test]
+fn a_sink_is_blocked_on_an_event_only_after_a_first_call_did_not_succeed() {
+    let db = delivery_queue(&folder("blocked-from-the-second-call"), 8, 1);
+    let event = shown_event_id(&row_events(&db)[0]);
+    let named = |case: &str, blocked: Option<EventId>| {
+        let (metrics, shown) = (
+            db.sink_metrics("outgoing").unwrap(),
+            sink_row(&db, "outgoing"),
+        );
+        assert_eq!(metrics.blocked_on_event, blocked, "{case}");
+        assert_reported_metrics(&metrics, &shown);
+        assert_eq!(
+            shown["attempts"],
+            Value::Int64(i64::from(blocked.is_some())),
+            "{case}"
+        );
+    };
+    // The code keeps its answer, so the call is out until the answer comes.
+    let connect_slow = || {
+        let (keep, answers) = mpsc::channel();
+        let code = db.connect_sink("outgoing", None, move |_, _, answer| {
+            keep.send(answer).unwrap();
+        });
+        (code.unwrap(), answers)
+    };
+    let (code, answers) = connect_slow();
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
+    let first = answers.try_recv().expect("the first call is out");
+    named("while the first call is out", None);
+    code.disconnect();
+    drop(first);
+    let (code, answers) = connect_slow();
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
+    let second = answers.try_recv().expect("the second call is out");
+    named("while it is called again after a call cut off", Some(event));
+    second.success();
+    db.finish_background_work().unwrap();
+    assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
+    assert_eq!(
+        db.sink_metrics("outgoing").unwrap().blocked_on_event,
+        None,
+        "once it is delivered nothing blocks the sink"
+    );
+    code.disconnect();
+    close(db);
+}
+
+/// Disconnects the sink it holds in the commit that hands the sink an event, before its code runs.
+#[derive(Default)]
+struct DisconnectBeforeTheCall(Mutex<Option<contextdb::SinkConnection>>);
+impl contextdb::DatabasePlugin for DisconnectBeforeTheCall {
+    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        if let Some(code) = self.0.lock().unwrap().take() {
+            code.disconnect();
+        }
+    }
+}
+
+/// A program that disconnects before its code was called has tried nothing: the first call that
+/// does come is the first attempt, and names no event for the user to give up.
+#[test]
+fn a_disconnect_before_the_code_was_called_is_no_attempt() {
+    let path = folder("disconnect-before-the-call");
+    close(delivery_queue(&path, 8, 1));
+    let early = Arc::new(DisconnectBeforeTheCall::default());
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.plugin = Some(early.clone());
+    let db = open_with(&path, options).unwrap();
+    db.finish_background_work().unwrap();
+    let unblocked = |case: &str| {
+        let shown = sink_row(&db, "outgoing");
+        assert_eq!(
+            (&shown["blocked_on_event"], &shown["attempts"]),
+            (&Value::Null, &Value::Int64(0)),
+            "{case}"
+        );
+        assert_reported_metrics(&db.sink_metrics("outgoing").unwrap(), &shown);
+    };
+    let (keep, answers) = mpsc::channel();
+    for time in ["once", "twice"] {
+        let keep = keep.clone();
+        let code = db
+            .connect_sink("outgoing", None, move |_, _, answer| {
+                keep.send(answer).unwrap();
+            })
+            .unwrap();
+        *early.0.lock().unwrap() = Some(code);
+        db.finish_background_work().unwrap();
+        assert!(early.0.lock().unwrap().is_none(), "it was disconnected");
+        assert!(answers.try_recv().is_err(), "its code was not called");
+        unblocked(&format!("disconnected {time} before the call"));
+    }
+    let code = db
+        .connect_sink("outgoing", None, move |_, _, answer| {
+            keep.send(answer).unwrap();
+        })
+        .unwrap();
+    db.finish_background_work().unwrap();
+    let first = answers.try_recv().expect("the first call is out");
+    unblocked("during the first call its code gets");
+    first.success();
+    db.finish_background_work().unwrap();
+    assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
+    code.disconnect();
+    close(db);
+}
+
+/// A commit whose last event key is damaged stops its delivery before the sink's code hears of
+/// it: code that sends an alert must not send it on the word of a damaged log.
+#[test]
+fn a_damaged_event_key_is_told_before_a_sinks_code_is_called() {
+    let path = folder("damaged-key-before-the-call");
+    let db = delivery_queue(&path, 8, 1);
+    let commit = shown_event_id(&row_events(&db)[0]).commit();
+    close(db);
+    let saved = support::raw::saved_event_records(&path);
+    let last = saved.iter().rfind(|(id, _)| id.commit() == commit);
+    // No event may have this index.
+    let reserved = EventId::new(commit, u32::MAX);
+    support::raw::insert_saved_event(&path, reserved, last.expect("the commit's summary").1);
+    let db = open(&path);
+    let kept = connect(&db, "outgoing");
+    db.finish_background_work().unwrap();
+    assert!(
+        kept.events.lock().unwrap().is_empty(),
+        "the sink's code is not called for a commit whose keys are damaged"
+    );
+    // Deleting old events comes on the same damage, so the sink's own job is asked.
+    let told = sink_job(&db, "outgoing").last_failure;
+    assert!(
+        told.as_ref()
+            .is_some_and(|told| told.contains("an invalid event key")),
+        "the damage is told: {told:?}"
+    );
 }
