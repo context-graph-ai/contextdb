@@ -154,7 +154,7 @@ impl OpenStore {
                 || self.maintenance_signal.stopped()
                 || !ordered(&self.disk_jobs).pending(self)
             {
-                return Err(self.no_room_now(usage)?);
+                return Err(no_room(usage, self.choose_disk_help()?));
             }
             events_deleted = guard.events_deleted.get();
             drop(guard);
@@ -175,31 +175,25 @@ impl OpenStore {
         Ok(wait)
     }
 
-    /// The error for a write refused at `usage` that does not wait for maintenance: free space
-    /// is still being found, and maintenance should be run, or else nothing more can be freed.
-    pub(super) fn no_room_now(&self, usage: crate::store::DiskUsage) -> Result<Error> {
-        if ordered(&self.disk_jobs).reopen {
-            return Ok(no_room(usage, DiskHelp::ReopenStore));
-        }
-        if self.store.recovery_state()?.finding.is_some() {
-            return Ok(no_room(usage, DiskHelp::AwaitRecovery));
-        }
-        self.nothing_to_free(usage)
-    }
-
-    /// The error for a write refused at `usage` when nothing more can be freed: open readers
-    /// still use the freed pages, maintenance was refused memory, or nothing is left to delete.
-    fn nothing_to_free(&self, usage: crate::store::DiskUsage) -> Result<Error> {
-        Ok(no_room(
-            usage,
-            if self.store.readers_hold()? {
-                DiskHelp::EndReader
-            } else if ordered(&self.disk_jobs).no_memory {
-                DiskHelp::RaiseMemory
-            } else {
-                DiskHelp::RemoveOrRaise
-            },
-        ))
+    /// What can be done for a write once nothing gives way for it any more: what still holds the
+    /// room, or that nothing is left to free.
+    fn choose_disk_help(&self) -> Result<DiskHelp> {
+        let jobs = ordered(&self.disk_jobs);
+        let (reopen, no_memory, pending) = (jobs.reopen, jobs.no_memory, jobs.pending(self));
+        drop(jobs);
+        Ok(if reopen {
+            DiskHelp::ReopenStore
+        } else if self.store.recovery_state()?.finding.is_some() {
+            DiskHelp::AwaitRecovery
+        } else if self.store.readers_hold()? {
+            DiskHelp::EndReader
+        } else if no_memory {
+            DiskHelp::RaiseMemory
+        } else if pending {
+            DiskHelp::RaiseOrMaintain
+        } else {
+            DiskHelp::RemoveOrRaise
+        })
     }
 
     /// Makes room for a write at the disk limit, under the commit lock. The pages needed are
@@ -448,8 +442,8 @@ impl Guard<'_> {
     }
 
     /// Makes room for a write that `error` refused, once all of it is rolled back: reads end, and
-    /// where none gives room, the oldest events that fill its `missing_pages` go. When something
-    /// gave way the error says so, and to run the write again.
+    /// where none gives room, the oldest events that fill its `missing_pages` go. The error says
+    /// to run the write again when something gave way, and otherwise what can be done.
     pub(super) fn make_room_after_refusal(
         &self,
         error: &mut Error,
@@ -458,7 +452,15 @@ impl Guard<'_> {
         let gave = match missing_pages {
             _ if self.end_reads_after(error)? => DiskHelp::ReadEnded,
             Some(pages) if self.open.delete_old_events_for_room(self, pages)? => DiskHelp::RunAgain,
-            _ => return Ok(false),
+            _ => {
+                // The store names a reader, or that the write needs more than all events take.
+                if let Error::DiskLimitExceeded { help, .. } = error
+                    && matches!(help, DiskHelp::RaiseOrMaintain)
+                {
+                    *help = self.open.choose_disk_help()?;
+                }
+                return Ok(false);
+            }
         };
         if let Error::DiskLimitExceeded { help, .. } = error {
             *help = gave;
@@ -544,7 +546,7 @@ impl Guard<'_> {
         let open = self.open;
         match open.delete_old_events_before_write(&self)? {
             None => Ok(self),
-            Some(usage) => Err(open.no_room_now(usage)?),
+            Some(usage) => Err(no_room(usage, open.choose_disk_help()?)),
         }
     }
 }
