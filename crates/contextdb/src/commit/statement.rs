@@ -142,16 +142,20 @@ impl InSave<'_> {
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let held = self.store()?;
         let open = &held.open;
-        let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-        let refused = plan
-            .admin_only()
-            .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
-        if let Some(operation) = refused {
-            return Err(Error::CallbackReentry {
-                operation: operation.into(),
-            });
-        }
-        self.run_planned(held, &plan, (sql, parsing, form), params)
+        open.run_with_query_hooks(sql, || {
+            let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
+            let refused = plan
+                .admin_only()
+                .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
+            if let Some(operation) = refused {
+                return Err(Error::CallbackReentry {
+                    operation: operation.into(),
+                });
+            }
+            let staged = &mut **self.staged.borrow_mut();
+            let by = (self.reader, held.generation);
+            open.run_or_undo(&plan, (sql, parsing, form), params, staged, by)
+        })
     }
 
     // ==== The SQL function of a trigger
