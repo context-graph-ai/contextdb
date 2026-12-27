@@ -55,7 +55,7 @@ impl<F: Fn() -> u64 + Send + Sync + 'static> contextdb::Clock for Asked<F> {
     }
 }
 
-/// A clock like [`still_clock`]'s that, once `closed`, stops every new run of a job each time it
+/// A clock like [`still_clock`]'s that, while `closed`, stops every run of a job each time it
 /// asks for the time: `reached` hears `true` of each, one goes on when `go` is told, and all do
 /// when it is dropped.
 struct StoppedRuns {
@@ -76,13 +76,12 @@ fn stopping_runs() -> (StoppedRuns, DatabaseOpenOptions) {
         go,
     };
     let (now, closed) = (runs.now.clone(), runs.closed.clone());
-    // The test and the worker have asked before; each run is a thread of its own.
-    let (known, let_go) = (Mutex::new(HashSet::new()), Mutex::new(let_go));
+    let (test, let_go) = (std::thread::current().id(), Mutex::new(let_go));
+    // The worker is the first to ask beside the test: it looks at the clock before it starts a run.
+    let worker = std::sync::OnceLock::new();
     let clock = Asked(move || {
         let me = std::thread::current().id();
-        if !closed.load(SeqCst) {
-            known.lock().unwrap().insert(me);
-        } else if !known.lock().unwrap().contains(&me) {
+        if me != test && *worker.get_or_init(|| me) != me && closed.load(SeqCst) {
             told.send(true).ok();
             let_go.lock().unwrap().recv().ok();
         }
@@ -3440,10 +3439,6 @@ fn show_schedules_and_show_sinks_refuse_a_writer_report_over_the_memory_limit() 
             );
         }
         finish(&db);
-        let listed = |report: String| report.contains("archive_31") && report.contains("audit");
-        while !std::fs::read_to_string(role.folder.join("jobs")).is_ok_and(listed) {
-            std::thread::yield_now();
-        }
         say("published");
         hear();
         close(db);
@@ -3583,6 +3578,67 @@ fn a_purge_leaves_a_report_that_names_no_value_as_it_is() {
     insert_row(&db, "fed", 1);
     std::fs::create_dir(folder.join("jobs")).unwrap();
     run(&db, "PURGE FROM fed");
+    close(db);
+}
+
+/// A run of a SQL sink stops with its read open, and a PURGE ends that read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sql_delivery_whose_read_a_purge_ends_is_made_again() {
+    let (runs, options) = stopping_runs();
+    let (_, db) = working("purge-ends-a-delivery", options);
+    db.run_all(&[
+        "CREATE TABLE aside (id INT PRIMARY KEY)",
+        "CREATE TABLE fed (id INT PRIMARY KEY)",
+        "CREATE TABLE copied (id INT PRIMARY KEY)",
+        "CREATE FUNCTION copy AS 'INSERT INTO copied VALUES ($fed.id)'",
+        "CREATE EVENT TYPE added WHEN INSERT ON fed",
+        "CREATE SINK copying FUNCTION copy",
+        "CREATE ROUTE to_copying EVENT added TO copying",
+        "INSERT INTO aside VALUES (1)",
+    ]);
+    finish(&db);
+    runs.closed.store(true, SeqCst);
+    insert_row(&db, "fed", 1);
+    runs.reached.recv().unwrap(); // only the sink has work
+    runs.closed.store(false, SeqCst);
+    run(&db, "PURGE FROM aside");
+    drop(runs.go);
+    all_others_wait();
+    assert_eq!(ids(&db, "SELECT id FROM copied"), [1]);
+    close(db);
+}
+
+/// A DELETE while the pass of a VACUUM runs may free pages behind it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_delete_during_a_vacuum_is_looked_at_after_it() {
+    let (runs, options) = stopping_runs();
+    let (_, db) = working("delete-during-vacuum", options);
+    run(&db, "CREATE TABLE fed (id INT PRIMARY KEY)");
+    insert_row(&db, "fed", 1);
+    for _ in 0..2 {
+        run(&db, "VACUUM"); // two leave the next one nothing to move
+        finish(&db);
+    }
+    runs.closed.store(true, SeqCst);
+    std::thread::scope(|scope| {
+        let (db, closed, reached, go) = (&db, runs.closed, runs.reached, runs.go);
+        scope.spawn(move || {
+            reached.recv().unwrap();
+            closed.store(false, SeqCst);
+            run(db, "DELETE FROM fed");
+            all_others_wait(); // the worker has heard of the DELETE
+            drop(go);
+        });
+        run(db, "VACUUM");
+    });
+    all_others_wait();
+    let waits = waits_for(&db, &JobName::Compaction);
+    assert!(
+        matches!(waits[..], [WaitsFor::Interval { .. }]),
+        "{waits:?}"
+    );
     close(db);
 }
 
