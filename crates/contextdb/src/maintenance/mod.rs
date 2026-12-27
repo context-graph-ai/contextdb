@@ -31,6 +31,8 @@ pub(crate) struct State {
     last_sweep: Mutex<Option<std::time::Duration>>,
     expiry: Mutex<std::collections::BTreeMap<crate::store::TableId, expired_rows::Scan>>,
     released: AtomicBool,
+    /// The shortest file since compaction began, and the walks since that left it no shorter.
+    walks: Mutex<Option<(u64, u32)>>,
     vacuum: Mutex<compaction::Vacuum>,
     due: Mutex<Vec<(Vec<crate::vector::Work>, crate::memory::Lease)>>,
     counts: test_util::Counts,

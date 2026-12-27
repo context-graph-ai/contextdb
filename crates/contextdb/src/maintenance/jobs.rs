@@ -677,7 +677,7 @@ impl Jobs {
         entry.running = false;
         if matches!(job, Job::Compaction(_)) {
             let mut request = locked(&self.state.vacuum);
-            if matches!(*request, Vacuum::Running { .. })
+            if matches!(*request, Vacuum::Running)
                 && (matches!(state, JobState::Done | JobState::Failed(_))
                     || state.waits().contains(&WaitsFor::Readers))
             {
@@ -898,7 +898,8 @@ impl Jobs {
         if matches!(job, Job::Compaction(_)) {
             let mut request = locked(&self.state.vacuum);
             if matches!(*request, Vacuum::Asked) {
-                *request = Vacuum::Running { walk: None };
+                *request = Vacuum::Running;
+                *locked(&self.state.walks) = None;
             }
         }
         // An interval check leaves the report alone until it saves work.

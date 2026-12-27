@@ -6,7 +6,7 @@ use crate::{
     settings::{CompactionInterval, CompactionStart, CompactionStop, Setting},
     store::Read,
     system::{locked, ordered},
-    types::{Error, Result, TxId},
+    types::{Error, Result},
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -16,9 +16,7 @@ pub(super) enum Vacuum {
     #[default]
     Idle,
     Asked,
-    Running {
-        walk: Option<(u64, TxId, u32)>,
-    },
+    Running,
     Answer(JobState),
 }
 
@@ -36,7 +34,7 @@ impl EngineJob for Compaction {
         let (open, state) = (step.store, step.state);
         let asked = match *locked(&state.vacuum) {
             Vacuum::Asked => return Ok(JobState::Done),
-            Vacuum::Running { .. } => true,
+            Vacuum::Running => true,
             _ => false,
         };
         let next = compact(step, asked)?;
@@ -136,7 +134,11 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let _room = open
         .quota
         .lease(crate::store::COMPACTION_ROOM, "transaction")?;
-    let stop = if running {
+    // Pages that go round without a shorter file are not worth moving: the pass ends here.
+    let spent = matches!(*locked(&state.walks), Some((_, WALKS_WITHOUT_SHRINKING)));
+    let stop = if spent {
+        u64::MAX
+    } else if running {
         (total as f64 * ratio(CompactionStop)).ceil() as u64
     } else {
         0
@@ -147,11 +149,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         *c.compaction_pages_written.get_or_insert(0) += packed.as_ref().map_or(0, |p| p.written);
     });
     // The newest view is read again, so it holds no page the step let go.
-    let commit = {
-        let mut newest = ordered(&open.last_committed_state);
-        newest.view = None;
-        newest.commit
-    };
+    ordered(&open.last_committed_state).view = None;
     let packed = match packed {
         Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => {
             let readers = open.store.readers_hold()?;
@@ -183,34 +181,36 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         }
         packed => packed?,
     };
-    let mut ended = packed.ended;
-    if asked && let Vacuum::Running { walk } = &mut *locked(&state.vacuum) {
-        let (bytes, at, walks) = walk.get_or_insert((disk.used_bytes, commit, 0));
-        if packed.walked {
-            let after = open.store.recovery_state()?.used_bytes;
-            if after < *bytes {
-                *walk = Some((after, commit, 0));
-            } else {
-                // Compaction itself never advances the store's commit number.
-                *walks += 1;
-                ended |= commit != *at && *walks >= WALKS_WITHOUT_SHRINKING;
-            }
-        }
+    if packed.ended {
+        *locked(&state.walks) = None;
+    } else if packed.walked {
+        let after = open.store.recovery_state()?.used_bytes;
+        let mut walks = locked(&state.walks);
+        let (shortest, n) = walks.unwrap_or((disk.used_bytes, 0));
+        *walks = Some(if after < shortest {
+            (after, 0)
+        } else {
+            (shortest, n + 1)
+        });
     }
     // Asked before the lock is given back: the next write's own snapshot is no reader.
     let readers = open.store.readers_hold()?;
+    let retry = if spent {
+        (open.store.compaction_mark()?, 0, true)
+    } else {
+        Default::default()
+    };
     drop(guard);
-    open.store
-        .remember(|refused| refused.retry = Default::default());
+    open.store.remember(|refused| refused.retry = retry);
     if packed.moved > 0 {
         state.released.store(false, Relaxed);
     }
     let more = step.go_on(Saved::Yes, packed.moved);
     state.count(|c| *c.compacted_pages.get_or_insert(0) += packed.moved);
-    if ended {
+    if packed.ended {
         (*window, _) = (Some(now), open.store.surplus());
     }
-    Ok(match readers || ended {
+    Ok(match readers || packed.ended {
         true => at_rest(readers),
         false => more,
     })
