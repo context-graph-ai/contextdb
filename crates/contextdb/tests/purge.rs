@@ -10,7 +10,7 @@ use contextdb::serde_json::json;
 use contextdb::{Database, DatabaseOpenOptions, Error, SinkPayload, Value, params};
 use support::{Run, context, folder, ids, in_contexts, open, open_with, refusal, rows, run};
 
-fn route_to_pending(db: &Database, name: &str, when: &str) {
+fn route_to_pending(db: &impl support::Run, name: &str, when: &str) {
     run(db, &format!("CREATE EVENT TYPE {name} WHEN {when}"));
     run(
         db,
@@ -934,7 +934,8 @@ impl Family {
             0 => format!("{plain}, {told}"),
             _ => format!("{told}, {plain}"),
         };
-        db.run_all(&[
+        let tx = db.transaction().unwrap();
+        tx.run_all(&[
             "SET UNINDEXED_VECTOR_LIMIT 1",
             "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT, n INTEGER) SYNC OFF",
             &format!(
@@ -948,10 +949,11 @@ impl Family {
         for table in ["p", "g"] {
             for when in ["INSERT", "UPDATE", "DELETE"] {
                 let name = format!("{when}_{table}").to_lowercase();
-                route_to_pending(&db, &name, &format!("{when} ON {table}"));
+                route_to_pending(&tx, &name, &format!("{when} ON {table}"));
             }
         }
-        route_to_pending(&db, "purge_g", "PURGE ON g");
+        route_to_pending(&tx, "purge_g", "PURGE ON g");
+        tx.commit().unwrap();
         Family {
             db,
             random: support::Fixed::seeded(seed),
@@ -1217,15 +1219,30 @@ fn check_purges_against_a_plain_list(seeds: std::ops::RangeInclusive<i64>) {
 
 #[test]
 fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_1() {
-    check_purges_against_a_plain_list(1..=20);
+    check_purges_against_a_plain_list(1..=10);
 }
 
 #[test]
 fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_2() {
-    check_purges_against_a_plain_list(21..=40);
+    check_purges_against_a_plain_list(11..=20);
 }
 
 #[test]
 fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_3() {
-    check_purges_against_a_plain_list(41..=60);
+    check_purges_against_a_plain_list(21..=30);
+}
+
+#[test]
+fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_4() {
+    check_purges_against_a_plain_list(31..=40);
+}
+
+#[test]
+fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_5() {
+    check_purges_against_a_plain_list(41..=50);
+}
+
+#[test]
+fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_6() {
+    check_purges_against_a_plain_list(51..=60);
 }
