@@ -37,6 +37,8 @@ enum Call<A> {
     /// Made void before the code began. Its delivery is in this state again.
     NeverBegan(PendingState),
     Unanswered,
+    /// Made void while the code runs. The next call waits until the code has returned.
+    Ending,
     /// The code has returned and kept its response.
     Kept,
     Answered(CallOut, A),
@@ -82,7 +84,11 @@ impl<A> Calls<A> {
             ordered(&self.of).get(job),
             Some((
                 _,
-                Call::HandedOut(_) | Call::Unanswered | Call::Kept | Call::Panicking(_)
+                Call::HandedOut(_)
+                    | Call::Unanswered
+                    | Call::Ending
+                    | Call::Kept
+                    | Call::Panicking(_)
             ))
         )
     }
@@ -129,11 +135,21 @@ impl<A> Calls<A> {
         self.signal.changed();
     }
     pub(crate) fn make_void(&self, job: &str) {
+        self.void(job, false)
+    }
+    /// The call's answer counts no more. One that `runs_on` stays listed until its code returns,
+    /// where nobody gave the code up.
+    pub(crate) fn void(&self, job: &str, runs_on: bool) {
         let mut of = ordered(&self.of);
         if let Some((number, call)) = of.get_mut(job)
             && !call.withdraw(number)
         {
-            of.remove(job);
+            match call {
+                Call::Unanswered | Call::Panicking(_) | Call::Ending if runs_on => {
+                    *call = Call::Ending
+                }
+                _ => drop(of.remove(job)),
+            }
         }
         self.signal.changed();
     }
@@ -164,6 +180,10 @@ impl Calls<SinkAnswer> {
         };
         if *out != number {
             return;
+        }
+        if matches!(state, Call::Ending) {
+            calls.remove(job);
+            return self.signal.changed();
         }
         *state = match std::mem::replace(state, Call::Taken) {
             Call::Unanswered => Call::Kept,
@@ -336,6 +356,7 @@ impl Deliveries {
             && matches!(
                 call,
                 Call::Unanswered
+                    | Call::Ending
                     | Call::Kept
                     | Call::Panicking(..)
                     | Call::Answered(_, SinkAnswer::Failure(_) | SinkAnswer::Panicked(_))
