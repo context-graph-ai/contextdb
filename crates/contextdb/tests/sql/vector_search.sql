@@ -306,7 +306,7 @@ id | distance  (read 3, compared 0)
 
 SELECT id FROM points ORDER BY v <=> '[1,0,0,0]', id DESC LIMIT 1;
 ----
-id  (read 17, compared 9)
+id  (read 17, compared 16)
 2
 
 CREATE TABLE pairs (id INTEGER PRIMARY KEY, a VECTOR(2), b VECTOR(2));

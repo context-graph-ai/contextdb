@@ -400,7 +400,11 @@ impl Source for Search<'_> {
         if further && ties.get().is_none() && tied {
             asked.walk(path, &mut kept, |key, row, bytes, kept| {
                 kept.shrink(bytes);
-                measured(&row).map_or(Ok(true), |d| answer(&key, &Value::Float64(d), lease))
+                let Some(distance) = measured(&row) else {
+                    return Ok(true);
+                };
+                count(1)?;
+                answer(&key, &Value::Float64(distance), lease)
             })?;
             return Ok(());
         }
