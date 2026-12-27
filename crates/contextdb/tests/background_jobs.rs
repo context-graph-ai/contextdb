@@ -1238,6 +1238,77 @@ fn a_delete_leaves_compaction_waiting_for_its_interval() {
     finish(&db);
 }
 
+/// What a DELETE frees in a store at its disk limit is given back at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_delete_in_a_full_store_does_not_wait_for_the_interval() {
+    let (folder, db) = working(
+        "delete-in-a-full-store",
+        clock_options(Arc::<TwoClocks>::default()),
+    );
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 60 SECONDS");
+    run(
+        &db,
+        &format!("CREATE TABLE big (id INT PRIMARY KEY, body TEXT) {NO_VERSIONS}"),
+    );
+    let tx = db.transaction().unwrap();
+    for id in 0..200 {
+        let row = params! { "id" => id, "body" => letters(id, 6_000) };
+        tx.execute("INSERT INTO big VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    run(&db, "VACUUM");
+    let full = data_file(&folder);
+    db.set_disk_limit(full).unwrap();
+    all_others_wait();
+    run(&db, "DELETE FROM big WHERE id < 150");
+    all_others_wait();
+    assert!(data_file(&folder) < full);
+    close(db);
+}
+
+/// A step of compaction that found no room inside the file is tried again once a DELETE frees some.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_delete_after_a_refused_compaction_step_does_not_wait_for_the_poll_interval() {
+    let options = clock_options(Arc::<TwoClocks>::default());
+    let (folder, db) = working("delete-after-a-refused-step", options);
+    // The worker rests after each statement, so its steps come at the same places in every run.
+    let settled = |sql: &str| {
+        run(&db, sql);
+        all_others_wait();
+    };
+    settled("SET MAINTENANCE_POLL_INTERVAL 1 HOURS");
+    settled("CREATE TABLE t (id INT PRIMARY KEY, body TEXT)");
+    // Sixty rows of nearly a page are measured: the few pages that ten of them free are too few
+    // for the step and its own commit.
+    for id in 1..=60 {
+        let row = params! { "id" => id, "body" => letters(id, 3_500) };
+        db.execute("INSERT INTO t VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    all_others_wait();
+    settled("VACUUM");
+    let limit_with_room = data_file(&folder) + (1 << 20);
+    db.set_disk_limit(limit_with_room).unwrap();
+    all_others_wait();
+    for set in [
+        "MIN_INTERVAL 0 SECONDS",
+        "STOP_RATIO 0.0001",
+        "START_RATIO 0.001",
+    ] {
+        settled(&format!("SET STORAGE_COMPACTION {set}"));
+    }
+    settled("DELETE FROM t WHERE id <= 10");
+    let hour = WaitsFor::Interval { ms: 3_600_000 };
+    assert_eq!(waits_for(&db, &JobName::Compaction), [hour], "refused");
+    settled("DELETE FROM t WHERE id <= 20");
+    let state = job(&db, &JobName::Compaction).state;
+    assert!(matches!(state, JobState::Done), "{state:?}");
+    close(db);
+}
+
 /// The rows of an answer that a reader keeps on the disk count against the limit too.
 #[test]
 fn a_store_that_a_kept_answer_fills_is_compacted_before_its_interval_is_over() {
