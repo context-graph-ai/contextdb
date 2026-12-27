@@ -411,9 +411,14 @@ pub(crate) fn check_write_grant_table(
     catalog: &Catalog,
     reader: &Reader,
 ) -> Result<()> {
-    match plan.written_table().and_then(|name| catalog.table(name)) {
+    let check = |name: &String| match catalog.table(name) {
         Some(table) => grant_table(table, catalog, reader).map(drop),
         None => Ok(()),
+    };
+    match plan {
+        // Every table it names. One that follows is checked once a row of it is reached.
+        crate::sql::Plan::Purge(named) => named.iter().try_for_each(|each| check(&each.table)),
+        _ => plan.written_table().map_or(Ok(()), check),
     }
 }
 
