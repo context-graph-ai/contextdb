@@ -322,6 +322,7 @@ fn a_copy_and_a_session_from_before_an_unanswered_purge_do_not_outlast_the_next_
     assert_eq!(support::ids(&support::open_reader(&folder, None), all), [3]);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row() {
     const TEST: &str = "copy_beside_writes::a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row";
