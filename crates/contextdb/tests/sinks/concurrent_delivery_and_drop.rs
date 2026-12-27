@@ -1577,3 +1577,61 @@ fn a_purge_before_the_callback_starts_keeps_the_erased_body_out_of_the_call() {
     let bodies: Vec<_> = seen.iter().map(|e| e.values()["body"].clone()).collect();
     assert_eq!(bodies, [text("kept")]);
 }
+
+/// The call for row 1 is admitted and has not begun. `first` runs, retention deletes the event of
+/// row 1, and a PURGE of the row answers that it is done.
+fn bodies_given_after_a_purge_without_the_event(name: &str, first: &[&str]) -> Vec<Value> {
+    let (pause, options) = paused_commit();
+    let db = open_with(&folder(name), options).unwrap();
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY, body TEXT)");
+    run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    run(&db, "CREATE SINK out TYPE callback");
+    run(&db, "CREATE ROUTE send EVENT made TO out");
+    run(&db, "INSERT INTO t VALUES (1, 'river violet')");
+    db.finish_background_work().unwrap();
+    let event = shown_event_id(&row_events(&db)[0]);
+    let seen = connect(&db, "out").events;
+    pause.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| db.finish_background_work());
+        pause.meet.wait();
+        for sql in first {
+            run(&db, sql);
+        }
+        run(&db, "SET EVENT_RETENTION_SIZE 1");
+        run(&db, "INSERT INTO t VALUES (2, 'kept')");
+        run(&db, "INSERT INTO t VALUES (3, 'kept')");
+        let left = row_events(&db);
+        run(&db, "PURGE FROM t WHERE id = 1");
+        let before = seen.lock().unwrap().len();
+        pause.meet.wait();
+        pass.join().unwrap().unwrap();
+        assert!(
+            left.iter().all(|row| shown_event_id(row) != event),
+            "retention deleted the event before the PURGE: {left:?}"
+        );
+        assert_eq!(before, 0, "the code was not called before the PURGE was done");
+    });
+    db.finish_background_work().unwrap();
+    let seen = seen.lock().unwrap();
+    seen.iter().map(|e| e.values()["body"].clone()).collect()
+}
+
+#[test]
+fn a_purge_keeps_the_erased_body_out_of_a_call_whose_event_retention_deleted() {
+    let given = bodies_given_after_a_purge_without_the_event("purge-after-retention", &[]);
+    assert!(
+        given.iter().all(|body| *body == text("kept")),
+        "the PURGE answered that the row is erased, so nobody is told its text: {given:?}"
+    );
+}
+
+#[test]
+fn a_purge_of_a_deleted_row_keeps_its_body_out_of_a_call_whose_event_retention_deleted() {
+    let delete = ["DELETE FROM t WHERE id = 1"];
+    let given = bodies_given_after_a_purge_without_the_event("purge-deleted-retention", &delete);
+    assert!(
+        given.iter().all(|body| *body == text("kept")),
+        "the PURGE answered that the row is erased, so nobody is told its text: {given:?}"
+    );
+}
