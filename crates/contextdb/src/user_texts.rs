@@ -2324,6 +2324,9 @@ pub enum DiskHelp {
     ReopenStore = "open the store again";
     RaiseMemory =
         "maintenance was refused memory and could free no space; raise the memory limit";
+    KeptForWrites =
+        "the last tenth of the limit, at most 16 MiB, is kept for writes; raise the disk limit, or \
+         read less at once";
     RemoveOrRaise = "nothing is left to free; raise the disk limit or remove data";
     RaiseFurther =
         "saving the higher disk limit needs more room than it gives; raise it further or remove \

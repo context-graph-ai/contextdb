@@ -28,7 +28,7 @@ use super::*;
 use crate::policy::{IfStopped, Kind, Then, if_stopped};
 use crate::system::{self, Opening};
 use crate::types::Damage;
-use crate::user_texts::HeldByRead;
+use crate::user_texts::{DiskHelp, HeldByRead};
 use redb::ReadableTable as _;
 use std::os::unix::fs::FileExt as _;
 use std::sync::{PoisonError, atomic::AtomicU32};
@@ -246,7 +246,7 @@ impl Store {
                 tables,
             })
         })();
-        made.map_err(|e| failure::failed(view.folder(), operation, e))
+        made.map_err(|e| refused(view.folder(), operation, e))
     }
 
     /// Whether it may go on: refused, and closed to writes, once a `PURGE` or a write short of
@@ -461,12 +461,22 @@ impl SpillTable {
     /// and only while no purge has cut the owner's view off.
     fn step<T>(&self, work: impl FnOnce(&mut Rows) -> Stored<T>) -> Result<T> {
         let (store, table) = (&*self.store, TableDefinition::new(&self.table));
-        let failed = |e: Failed| failure::failed(store.view.folder(), self.operation, e);
+        let failed = |e: Failed| refused(store.view.folder(), self.operation, e);
         let _gate = Locked::shared(&self.gate).map_err(|e| failed(e.into()))?;
         store.valid()?;
         let write = &store.store.as_ref().expect("open until dropped").0;
         (|| work(&mut write.open_table(table)?))().map_err(failed)
     }
+}
+
+/// A failure of a file in `spill/`. One that the disk limit refuses says that a part of the limit is
+/// kept for writes, for it can come while the store holds less than its limit.
+fn refused(folder: &Path, operation: &'static str, error: Failed) -> crate::types::Error {
+    let mut error = failure::failed(folder, operation, error);
+    if let crate::types::Error::DiskLimitExceeded { help, .. } = &mut error {
+        *help = DiskHelp::KeptForWrites;
+    }
+    error
 }
 
 /// The form a value's bytes are written in: its type, whole and real numbers one form, and 0

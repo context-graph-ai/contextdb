@@ -201,7 +201,14 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     db.set_disk_limit(limit).unwrap();
     let refused = fetched().map(drop).unwrap_err();
     assert!(
-        matches!(refused, Error::DiskLimitExceeded { limit_bytes, .. } if limit_bytes == limit),
+        matches!(
+            refused,
+            Error::DiskLimitExceeded {
+                limit_bytes,
+                help: contextdb::DiskHelp::KeptForWrites,
+                ..
+            } if limit_bytes == limit
+        ),
         "{refused:?}"
     );
     // Even if the store folder is renamed and another store takes its old path with a different
