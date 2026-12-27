@@ -28,3 +28,27 @@ fn a_damaged_row_in_work_is_refused_and_never_read_on() {
     good.push(0xFF);
     assert_eq!(read(&good), None, "unknown trailing byte");
 }
+
+/// A dropped store that could not have the gate leaves its file and its bytes to a cleanup, which
+/// gives them back; were they given back twice, the folder would count fewer bytes than it holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_dropped_without_the_gate_leaves_its_bytes_to_the_cleanup() {
+    use crate::store::tests::{fresh_folder, opened};
+    use crate::system;
+    let folder = fresh_folder("spill-without-the-gate");
+    let (writer, quota) = opened(&folder);
+    writer.put_disk_limit_in_force(Ceiling::Unlimited);
+    let view = writer.view().unwrap();
+    let counted = || writer.used_bytes_counted().unwrap();
+    let before = counted();
+    let mut lease = quota.lease(0, "sort").unwrap();
+    let mut spill = super::Store::open(&view, false, &mut lease, "write").unwrap();
+    let held = counted();
+    assert!(held > before);
+    spill.gate = system::tests::folder_that_cannot_be_locked(&folder.join("readers"));
+    drop(spill);
+    assert_eq!(counted(), held, "the bytes are still in the folder");
+    writer.recount_if_data_length_differs().unwrap();
+    assert_eq!(counted(), before, "the cleanup gave them back");
+}

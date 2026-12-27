@@ -2,6 +2,8 @@
 //! Scheduling reads time only through `Clock`; a timer wake alone never makes a poll due.
 
 mod launch;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod tests;
 pub(crate) use launch::{Threads, launch, run_at_low_priority};
 
 use crate::types::{Error, StoreId, Uuid, excerpt};
