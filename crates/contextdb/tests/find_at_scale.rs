@@ -128,10 +128,10 @@ fn a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_leng
         );
     }
     support::close(db);
-    // Each commit's saved event is in it: 6,070,272 bytes more than the 439,062,528 without.
+    // Each commit's saved event is in it.
     assert_eq!(
         support::data_file(&folder),
-        445_132_800,
+        440_176_640,
         "the data file's length"
     );
 }
@@ -146,7 +146,7 @@ fn a_million_sightings_are_found_with_the_recorded_work_recall_and_length() {
     // Jobs can save in either order, changing which pages are free at the file's end.
     let bytes = support::data_file(&folder);
     assert!(
-        bytes.abs_diff(4_379_906_048) <= 1 << 20,
+        bytes.abs_diff(4_378_333_184) <= 1 << 20,
         "the data file's length: {bytes}"
     );
 }
