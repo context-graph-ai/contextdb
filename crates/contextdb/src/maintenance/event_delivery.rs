@@ -26,6 +26,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Bound::{Included, Unbounded},
+    sync::atomic::Ordering::SeqCst,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,21 +96,33 @@ fn saved(
     state
 }
 
+/// The store as a step read it, asked again under the commit lock. The view itself is let go
+/// before the wait for that lock: who has it may need room, and takes a view for a reader.
+struct Seen {
+    commit: crate::types::TxId,
+    schema: crate::types::TxId,
+    /// The purges counted before the view was opened.
+    purges: usize,
+}
+
 // The place and declaration must still be the ones read. The caller reads again what a
 // commit that left the log alone can have changed: a grant, or a value of a live row.
 fn current(
+    open: &OpenStore,
     changes: &ChangeSet,
-    snapshot: &ChangeSet,
+    seen: &Seen,
     name: &str,
     position: SinkPosition,
 ) -> Result<Option<SinkPosition>> {
-    if changes.commit() == snapshot.commit() {
+    if changes.commit() == seen.commit {
         return Ok(Some(position));
     }
-    if changes.base().schema_commit()? != snapshot.base().schema_commit()? {
+    if changes.base().schema_commit()? != seen.schema {
         return Ok(None);
     }
-    snapshot.valid()?;
+    if open.maintenance_signal.purges.load(SeqCst) != seen.purges {
+        return Err(Error::AuthoritativeErasure);
+    }
     Ok(changes
         .staged_position(name)?
         .filter(|p| p.still_at(position)))
@@ -189,6 +202,7 @@ impl ProgramSink {
         let open = step.store;
         let name = &self.name;
         let calls = &open.sink_calls;
+        let purges = open.maintenance_signal.purges.load(SeqCst);
         let CommittedState { view, catalog } = open.last_committed_state()?;
         let Some((_, decl)) = catalog.sink(name) else {
             return Ok(JobState::Done);
@@ -220,6 +234,7 @@ impl ProgramSink {
             let first = choose::head(&snapshot, name, &place)?.filter(Delivery::in_flight);
             let Some(delivery) = first else {
                 // Overflow or retention took the delivery. Its code still had to finish.
+                drop(snapshot);
                 let _guard = open.acquire_commit_lock_for_job(step.priority)?;
                 if calls.is_out(name, call) {
                     calls.make_void(name);
@@ -266,7 +281,13 @@ impl ProgramSink {
         } else {
             None
         };
-        self.save(step, decl, snapshot, position, reply, next)
+        let seen = Seen {
+            commit: snapshot.commit(),
+            schema: snapshot.base().schema_commit()?,
+            purges,
+        };
+        drop(snapshot);
+        self.save(step, decl, seen, position, reply, next)
     }
 
     /// Recheck the position and the connection under the commit lock before saving either change.
@@ -274,7 +295,7 @@ impl ProgramSink {
         &self,
         step: &mut StepContext<'_>,
         decl: &crate::types::SinkDecl,
-        snapshot: ChangeSet,
+        seen: Seen,
         position: SinkPosition,
         reply: Option<Reply<'_>>,
         mut next: Option<NextDelivery>,
@@ -296,12 +317,12 @@ impl ProgramSink {
         {
             return Ok(step.go_on(Saved::Overtaken, 0));
         }
-        let Some(mut position) = current(changes, &snapshot, name, position)? else {
+        let Some(mut position) = current(open, changes, &seen, name, position)? else {
             return Ok(step.go_on(Saved::Overtaken, 0));
         };
         if let Some(next) = &mut next
             && !next.reader.is_admin()
-            && changes.commit() != snapshot.commit()
+            && changes.commit() != seen.commit
         {
             next.body = Ok(None);
             next.held = open.quota.lease(0, "delivery")?;
@@ -313,7 +334,6 @@ impl ProgramSink {
                 &mut next.held,
             );
         }
-        drop(snapshot);
         let now = system::now_millis(&*open.clock);
         let mut delivered = false;
         let mut finished = 0;

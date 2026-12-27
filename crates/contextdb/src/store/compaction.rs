@@ -95,8 +95,7 @@ impl Store {
     pub(crate) fn reclaim_freed_pages(&self, pages: u64) {
         let mut last = None;
         // Where a commit finds no room itself, the write that asked is refused.
-        while let Ok((free, _, waiting, ..)) =
-            self.compaction(|t| Ok(t.compaction_space(&mut { 16 })?))
+        while let Ok((free, waiting)) = self.reclaimable_pages()
             && waiting > 0
             && Some(free) > last
             && free + redb::RELEASE_PAGES as u64 <= pages
@@ -104,6 +103,13 @@ impl Store {
         {
             last = Some(free);
         }
+    }
+
+    /// Free pages, and the freed pages that wait for release and no reader holds, counted until
+    /// they are as many as the last commit freed.
+    pub(crate) fn reclaimable_pages(&self) -> Result<(u64, u64)> {
+        let (free, _, waiting, ..) = self.compaction(|t| Ok(t.compaction_space(&mut { 16 })?))?;
+        Ok((free, waiting))
     }
 
     pub(crate) fn compaction_state(&self) -> Result<(u64, u64, u64, bool)> {

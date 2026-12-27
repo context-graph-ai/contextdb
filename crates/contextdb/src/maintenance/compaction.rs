@@ -6,7 +6,7 @@ use crate::{
     settings::{CompactionInterval, CompactionStart, CompactionStop, Setting},
     store::Read,
     system::{locked, ordered},
-    types::{Error, Result, TxId},
+    types::{Error, Result},
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -16,9 +16,7 @@ pub(super) enum Vacuum {
     #[default]
     Idle,
     Asked,
-    Running {
-        walk: Option<(u64, TxId, u32)>,
-    },
+    Running,
     Answer(JobState),
 }
 
@@ -36,7 +34,7 @@ impl EngineJob for Compaction {
         let (open, state) = (step.store, step.state);
         let asked = match *locked(&state.vacuum) {
             Vacuum::Asked => return Ok(JobState::Done),
-            Vacuum::Running { .. } => true,
+            Vacuum::Running => true,
             _ => false,
         };
         let next = compact(step, asked)?;
@@ -57,29 +55,36 @@ impl EngineJob for Compaction {
     }
 }
 
+/// Nothing is worth moving now. What readers hold may be when they have gone.
+fn at_rest(readers: bool) -> JobState {
+    match readers {
+        true => JobState::Waits(vec![WaitsFor::Readers]),
+        false => JobState::Done,
+    }
+}
+
 /// Takes one step of the pass. `Done` says that the pass rests until its interval is over.
 fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (open, state) = (step.store, step.state);
-    let view = open.last_committed_state()?.view;
-    let settings = view.settings()?;
-    let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
-    let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
-    drop(view);
     let now = open.clock.monotonic();
     let guard = open.acquire_commit_lock_for_job(step.priority)?;
+    // Under the lock no write looks for readers while this view is open.
+    let settings = open.last_committed_state()?.view.settings()?;
+    let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
+    let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.
     let disk = open.store.recovery_state()?;
     let left = (disk.limit.bytes()).map(|limit| limit.saturating_sub(disk.used_bytes));
     let forced = asked || left.is_some_and(|left| left < 4096);
-    // With no disk limit a refused step met only the tidy-up's own rule that it never lengthens
-    // the file, which is no disk refusal and asks for no smaller move.
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
-    let refused = |readers: bool| match readers {
-        true => JobState::Waits(vec![WaitsFor::Readers]),
-        false if unlimited => JobState::Done,
-        false => JobState::Waits(vec![WaitsFor::DiskLimit]),
+    // After each commit the newest view is read again, so it holds no page the commit let go.
+    let drop_view = || ordered(&open.last_committed_state).view = None;
+    let reclaim = || {
+        open.store
+            .commit_to_reclaim_freed_pages()
+            .map(|()| drop_view())
     };
     let mark = open.store.compaction_mark()?;
     let (at, k, terminal) = open.store.refused_maintenance().retry;
@@ -89,11 +94,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         (0, false)
     };
     if !asked && (terminal || forced && rested) {
-        return Ok(if terminal {
-            refused(open.store.readers_hold()?)
-        } else {
-            JobState::Done
-        });
+        return Ok(at_rest(open.store.readers_hold()?));
     }
     // A live retry at the same mark goes on with the pass it was admitted to.
     let running = !forced && (k > 0 || open.store.compaction_position()?.is_some());
@@ -108,6 +109,12 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             }
             return Ok(JobState::Done);
         }
+        // The last commit freed more than its rows' pages, so as many that wait are of older
+        // commits: a reader held them, and nothing was written after him.
+        if open.store.reclaimable_pages()?.1 >= freed.max(1) {
+            reclaim()?;
+            return Ok(JobState::MoreToDo);
+        }
         let surplus = open
             .store
             .surplus()
@@ -115,14 +122,18 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             .unwrap_or(free + freed);
         *window = Some(now);
         if rested || (surplus as f64) < total as f64 * ratio(CompactionStart) {
-            return Ok(JobState::Done);
+            return Ok(at_rest(open.store.readers_hold()?));
         }
     }
     state.count(|c| c.compaction_free_ratio = Some(free as f64 / total.max(1) as f64));
     let _room = open
         .quota
         .lease(crate::store::COMPACTION_ROOM, "transaction")?;
-    let stop = if running {
+    // Pages that go round without a shorter file are not worth moving: the pass ends here.
+    let spent = matches!(*locked(&state.walks), Some((_, WALKS_WITHOUT_SHRINKING)));
+    let stop = if spent {
+        u64::MAX
+    } else if running {
         (total as f64 * ratio(CompactionStop)).ceil() as u64
     } else {
         0
@@ -132,12 +143,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         *c.compaction_pages_read.get_or_insert(0) += read;
         *c.compaction_pages_written.get_or_insert(0) += packed.as_ref().map_or(0, |p| p.written);
     });
-    // The newest view is read again, so it holds no page the step let go.
-    let commit = {
-        let mut newest = ordered(&open.last_committed_state);
-        newest.view = None;
-        newest.commit
-    };
+    drop_view();
     let packed = match packed {
         Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => {
             let readers = open.store.readers_hold()?;
@@ -150,7 +156,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             };
             match compaction_refusal_action(seen) {
                 RefusalAction::ReclaimFreedPages => {
-                    open.store.commit_to_reclaim_freed_pages()?;
+                    reclaim()?;
                     state.released.store(true, Relaxed);
                     return Ok(JobState::MoreToDo);
                 }
@@ -159,46 +165,51 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
                     let terminal = terminal || k == u32::MAX;
                     open.store
                         .remember(|refused| refused.retry = (mark, k.saturating_add(1), terminal));
-                    return Ok(match asked && !readers {
-                        true if terminal => JobState::Done,
-                        true => JobState::MoreToDo,
-                        false => refused(readers),
+                    // No page could be moved inside the file, which a step never lengthens. The
+                    // next step tries a smaller move.
+                    state.count(|c| c.compaction_disk_refused = Some(!readers && !unlimited));
+                    let ms = open.interval.load(Relaxed);
+                    return Ok(match readers || terminal {
+                        true => at_rest(readers),
+                        false if asked => JobState::MoreToDo,
+                        false => JobState::Waits(vec![WaitsFor::Interval { ms }]),
                     });
                 }
             }
         }
         packed => packed?,
     };
-    let mut ended = packed.ended;
-    if asked && let Vacuum::Running { walk } = &mut *locked(&state.vacuum) {
-        let (bytes, at, walks) = walk.get_or_insert((disk.used_bytes, commit, 0));
-        if packed.walked {
-            let after = open.store.recovery_state()?.used_bytes;
-            if after < *bytes {
-                *walk = Some((after, commit, 0));
-            } else {
-                // Compaction itself never advances the store's commit number.
-                *walks += 1;
-                ended |= commit != *at && *walks >= WALKS_WITHOUT_SHRINKING;
-            }
-        }
+    if packed.ended {
+        *locked(&state.walks) = None;
+    } else if packed.walked {
+        let after = open.store.recovery_state()?.used_bytes;
+        let mut walks = locked(&state.walks);
+        let (shortest, n) = walks.unwrap_or((disk.used_bytes, 0));
+        *walks = Some(if after < shortest {
+            (after, 0)
+        } else {
+            (shortest, n + 1)
+        });
     }
     // Asked before the lock is given back: the next write's own snapshot is no reader.
     let readers = open.store.readers_hold()?;
+    let retry = if spent {
+        (open.store.compaction_mark()?, 0, true)
+    } else {
+        Default::default()
+    };
     drop(guard);
-    open.store
-        .remember(|refused| refused.retry = Default::default());
+    open.store.remember(|refused| refused.retry = retry);
     if packed.moved > 0 {
         state.released.store(false, Relaxed);
     }
     let more = step.go_on(Saved::Yes, packed.moved);
     state.count(|c| *c.compacted_pages.get_or_insert(0) += packed.moved);
-    if ended {
+    if packed.ended {
         (*window, _) = (Some(now), open.store.surplus());
     }
-    Ok(match readers {
-        true => JobState::Waits(vec![WaitsFor::Readers]),
-        false if ended => JobState::Done,
+    Ok(match readers || packed.ended {
+        true => at_rest(readers),
         false => more,
     })
 }
