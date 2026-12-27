@@ -931,6 +931,42 @@ fn the_statement_record_has_one_line_per_form_and_adds_up_its_runs() {
     assert!(kept <= 1, "LIMIT 1 keeps {kept} forms");
 }
 
+/// How often a statement of the record of statements ran, and the rows it read.
+fn recorded(db: &Database, form: &str) -> Vec<(i64, i64)> {
+    let lines = support::shown(db, "SHOW STATEMENT_STATISTICS");
+    let of_form = lines
+        .iter()
+        .filter(|line| support::word(line, "statement") == form);
+    of_form
+        .map(|line| {
+            (
+                support::whole(line, "calls"),
+                support::whole(line, "rows_examined"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_statement_record_lists_what_a_trigger_and_a_sink_run() {
+    let db = support::open(&support::folder("record-of-functions"));
+    db.run_all(&[
+        "CREATE TABLE a (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO b VALUES (1, 0), (2, 0), (3, 0)",
+        "CREATE FUNCTION bump AS 'UPDATE b SET n = 7'",
+        "CREATE TRIGGER bumps AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION bump()",
+        "CREATE FUNCTION wipe AS 'DELETE FROM b WHERE n = 7'",
+        "CREATE EVENT TYPE made WHEN INSERT ON a",
+        "CREATE SINK wipes FUNCTION wipe",
+        "CREATE ROUTE r EVENT made TO wipes",
+        "INSERT INTO a VALUES (1)",
+    ]);
+    db.finish_background_work().unwrap();
+    assert_eq!(recorded(&db, "UPDATE b SET n = ?"), [(1, 3)]);
+    assert_eq!(recorded(&db, "DELETE FROM b WHERE n = ?"), [(1, 3)]);
+}
+
 /// A JSON value is worked out when the statement runs and no sooner: a bound text that is not
 /// a JSON value answers no row and no error, and a value the statement works out itself answers
 /// as the table without the index does.

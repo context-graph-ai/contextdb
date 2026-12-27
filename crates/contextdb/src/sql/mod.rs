@@ -22,6 +22,8 @@ pub(crate) use planner::{
     inside, inside_mut, only_in_a_search, try_inside, try_inside_mut,
 };
 
+use std::sync::Arc;
+
 use crate::memory::{Lease, Quota};
 use crate::types::excerpt;
 use crate::types::{Definition, Error, Result};
@@ -62,6 +64,8 @@ pub(crate) fn plan(statement: Statement) -> Result<Plan> {
 /// A function's text, planned as the one statement it is.
 pub(crate) struct FunctionBody {
     pub(crate) plan: Plan,
+    /// Its text with each constant as `?`, for the record of statements.
+    pub(crate) form: Arc<str>,
     /// Each `$name` the statement uses, once, in the order written, without the `$`.
     pub(crate) names: Vec<String>,
     /// What planning the text took. Whoever keeps `plan` keeps this with it.
@@ -85,6 +89,7 @@ pub(crate) fn function_body(text: &str, quota: &Quota) -> Result<FunctionBody> {
     }
     Ok(FunctionBody {
         plan: plan(statement)?,
+        form: parser::parse(listed.text)?.1.into(),
         names: listed.parameters,
         held,
     })

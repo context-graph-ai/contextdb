@@ -481,7 +481,8 @@ fn run_function(
 ) -> Result<()> {
     let text = &function.declared.text;
     let parsing = crate::sql::charge(text, &save.staged.borrow().quota)?;
-    let ran = save.run_planned(save.store()?, &function.plan, (text, parsing, None), params);
+    let text = (&**text, parsing, Some(function.form.clone()));
+    let ran = save.run_planned(save.store()?, &function.plan, text, params);
     ran.map(drop)
         .map_err(|error| match error.is_engine_error() {
             true => error,

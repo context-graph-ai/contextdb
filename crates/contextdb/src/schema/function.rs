@@ -70,6 +70,8 @@ impl Table {
 pub(crate) struct Function {
     pub(crate) declared: FunctionDecl,
     pub(crate) plan: Plan,
+    /// What the record of statements keeps a run of it under.
+    pub(crate) form: Arc<str>,
     pub(crate) reads: RowRead,
     /// Those of [`EVENT_VALUES`] that it names.
     pub(crate) event_values: Vec<(&'static str, ColumnType)>,
@@ -114,6 +116,7 @@ impl Function {
         let function = Function {
             declared: declared.clone(),
             plan: body.plan,
+            form: body.form,
             reads,
             event_values,
         };
