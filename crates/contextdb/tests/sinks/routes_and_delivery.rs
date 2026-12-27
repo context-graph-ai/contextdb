@@ -103,6 +103,24 @@ fn alter_sink_seek_sends_a_sink_to_an_event_or_to_the_oldest() {
     close(db);
 }
 
+#[test]
+fn a_sink_sent_back_waits_once_for_each_of_its_own_routes_of_an_event_not_erased() {
+    let db = open(&folder("sinks-seek-counts-routes"));
+    declare_out(&db);
+    db.run_all(&[
+        "CREATE SINK other",
+        "CREATE ROUTE a EVENT made TO out",
+        "CREATE ROUTE b EVENT made TO out",
+        "CREATE ROUTE c EVENT made TO other",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "PURGE FROM t WHERE id = 1",
+        "ALTER SINK out SEEK OLDEST",
+    ]);
+    assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(4));
+    db.verify().unwrap();
+    close(db);
+}
+
 /// A sink is moved at once, not when a transaction commits.
 #[test]
 fn alter_sink_seek_is_refused_in_a_transaction() {

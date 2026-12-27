@@ -899,14 +899,6 @@ impl<'a> StoredEvent<'a> {
             _ => &[],
         })
     }
-
-    /// Every saved route to this sink, including distinct routes from the same event.
-    pub(crate) fn routes_to<'s>(
-        self,
-        sink: &'s str,
-    ) -> impl Iterator<Item = EventRoute<'a>> + use<'a, 's> {
-        self.routes().filter(move |route| route.sink == sink)
-    }
 }
 
 /// A saved event's record, read in place. Its header is read and checked at once; its body is

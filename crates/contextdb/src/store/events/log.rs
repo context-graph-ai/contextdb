@@ -84,26 +84,17 @@ impl View {
         Ok(true)
     }
 
-    /// Routes from a saved row or tick to this sink. Erased events have none.
-    pub(crate) fn routes_to_sink<'a, 's>(
-        &self,
-        bytes: &'a [u8],
-        sink: &'s str,
-    ) -> Result<impl Iterator<Item = EventRoute<'a>> + use<'a, 's>> {
-        Ok(self.read_event(bytes)?.routes_to(sink))
-    }
-
-    /// How many routes of the stored event `bytes` lead to `sink`, by `route` when one is named.
+    /// How many routes of the stored event `bytes` lead to `sink`, by `route` when one is named. An
+    /// erased event has none.
     pub(crate) fn count_routes_to(
         &self,
         bytes: &[u8],
         sink: &str,
         route: Option<&str>,
     ) -> Result<u64> {
-        let routes = self.routes_to_sink(bytes, sink)?;
-        Ok(routes
-            .filter(|r| route.is_none_or(|route| r.route == route))
-            .count() as u64)
+        let routes = self.read_event(bytes)?.routes();
+        let leads = |r: &EventRoute<'_>| r.sink == sink && route.is_none_or(|name| r.route == name);
+        Ok(routes.filter(leads).count() as u64)
     }
 
     /// Hands `each` the saved events from `from` on, oldest first, until `each` answers false
