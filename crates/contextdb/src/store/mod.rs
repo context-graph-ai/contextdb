@@ -965,7 +965,7 @@ impl Store {
                 self.0.store(true, AtomicOrdering::Release);
             }
         }
-        self.refresh_data_size_limit();
+        self.refresh_data_size_limit()?;
         let unfinished = Unfinished(&self.held.state.2.broken);
         let written = write::write(self.data(), changes.borrow_mut(), &self.surplus, || {
             self.cut_off_readers()

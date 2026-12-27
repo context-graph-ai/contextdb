@@ -166,7 +166,9 @@ impl<'a> Guard<'a> {
         reader: &query::Reader,
     ) -> Result<StagedUnderLock<'a>> {
         let mut begun = self.begin_staging_in_memory(reader)?;
-        begun.guard.open.store.through(&mut begun.staged.changes);
+        let store = &begun.guard.open.store;
+        store.refresh_data_size_limit()?;
+        store.through(&mut begun.staged.changes);
         Ok(begun)
     }
 }

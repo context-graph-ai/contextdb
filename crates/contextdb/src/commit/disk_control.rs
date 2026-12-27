@@ -440,6 +440,10 @@ impl Guard<'_> {
             error,
             Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }
         );
+        if for_disk {
+            // Nothing gives way for a count that could not be made.
+            self.open.store.recount_if_data_length_differs()?;
+        }
         Ok(for_disk && self.end_reads(true)?)
     }
 

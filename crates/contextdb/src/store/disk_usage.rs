@@ -51,9 +51,10 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::Store;
+use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::spill::{Sweep, sweep};
-use super::{Store, failure};
 use crate::system::{self, Folder, Opening};
 use crate::types::{Ceiling, Error, Result};
 
@@ -200,7 +201,8 @@ impl Store {
         if let Some(usage) = self.disk_usage.get() {
             usage.set_limit(ceiling.bytes());
         }
-        self.refresh_data_size_limit();
+        // The limit is saved. The next write reads the length again, and returns a failure.
+        let _ = self.refresh_data_size_limit();
     }
 
     /// Puts a higher disk limit in force for this writer's growth of `data` alone, never on the
@@ -210,47 +212,47 @@ impl Store {
         if let Some(usage) = self.disk_usage.get() {
             usage.raise_limit(ceiling);
         }
-        self.refresh_data_size_limit();
+        // As above.
+        let _ = self.refresh_data_size_limit();
     }
 
     /// With no step of any sort running, removes what dead sorts left and counts `used` again
     /// from the files, so a growth a dead sort asked for and never made is let go. A count it
-    /// cannot make leaves the one there.
-    pub(super) fn recount_if_data_length_differs(&self) {
+    /// cannot make leaves the one there and is the error.
+    pub(crate) fn recount_if_data_length_differs(&self) -> Result<()> {
         let Some((usage, backend)) = self.disk_usage.get().zip(self.held.backend.upgrade()) else {
-            return;
+            return Ok(());
         };
-        if !backend.len().is_ok_and(|len| len != usage.numbers().0) {
-            return;
-        }
-        if let Ok(gate) = self.dir.open("readers".as_ref(), Opening::Folder)
-            && let Ok(Ok(alone)) = Locked::try_exclusive(&gate)
-        {
-            if let Ok(left) = sweep(&self.dir.0, Some(usage), Sweep::Dead(Some(&*backend)))
-                && let Ok(now) = backend.len()
-            {
-                usage.set_used_bytes(now + left);
+        let count = || -> Stored<()> {
+            if backend.len()? == usage.numbers().0 {
+                return Ok(());
             }
-            let _ = alone.release();
-        }
+            let gate = self.dir.open("readers".as_ref(), Opening::Folder)?;
+            // While a reader is starting nothing is counted: the next write counts.
+            if let Ok(alone) = Locked::try_exclusive(&gate)? {
+                let left = sweep(&self.dir.0, Some(usage), Sweep::Dead(Some(&*backend)))?;
+                usage.set_used_bytes(backend.len()? + left);
+                alone.release()?;
+            }
+            Ok(())
+        };
+        count().map_err(|e| failure::failed(&self.held.folder, "read", e))
     }
 
     /// Tells the storage library how long `data` may be now: its length and what the store has
     /// left. Also as each write begins, for what a sort in `spill/` gave back can be used again.
-    pub(super) fn refresh_data_size_limit(&self) {
-        let Some((used, limit)) = self.disk_usage.get().map(SharedDiskUsage::numbers) else {
-            return;
+    pub(crate) fn refresh_data_size_limit(&self) -> Result<()> {
+        let Some((usage, backend)) = self.disk_usage.get().zip(self.held.backend.upgrade()) else {
+            return Ok(());
         };
-        let len = self
-            .held
-            .backend
-            .upgrade()
-            .and_then(|b| b.len().ok())
-            .unwrap_or(used);
+        let (used, limit) = usage.numbers();
+        let len = backend.len();
+        let len = len.map_err(|e| failure::failed(&self.held.folder, "read", e))?;
         let left = limit
             .bytes()
             .map(|limit| limit - used.min(limit).saturating_sub(len));
         self.data().set_file_size_limit(left);
+        Ok(())
     }
 
     /// The bytes counted in `disk_usage` now, or `None` before the open has counted them.

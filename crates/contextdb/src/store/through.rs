@@ -12,7 +12,6 @@ pub(super) const ERASED: u8 = 2;
 
 impl Store {
     pub(crate) fn through(&self, changes: &mut ChangeSet) {
-        self.refresh_data_size_limit();
         (changes.data, changes.first) = (Some(self.data().clone()), Some(changes.base.clone()));
     }
 }
