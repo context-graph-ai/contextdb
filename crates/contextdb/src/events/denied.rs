@@ -194,9 +194,6 @@ impl AccessDenials {
             + counts.clone().map(|c| c.target.len()).sum::<usize>();
         let mut copy = caller.counts.held.split(0);
         if let Err(error) = copy.grow(bytes as u64) {
-            if !matches!(error, Error::MemoryLimitExceeded { .. }) {
-                return Err(error);
-            }
             let (hash, caller) = queue.pop();
             queue.push(hash, caller);
             return Err(error);
