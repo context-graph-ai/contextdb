@@ -246,9 +246,10 @@ impl PendingDelivery {
         state: PendingState::Idle,
     };
 
-    /// Whether a delivery was tried or left in flight or uncertain.
+    /// Whether a call for it failed, or was cut off and made again. A first call that is still
+    /// out has not failed.
     pub(crate) fn failed(self) -> bool {
-        self.attempts > 0 || matches!(self.state, PendingState::InFlight | PendingState::Uncertain)
+        self.attempts > 0
     }
 }
 

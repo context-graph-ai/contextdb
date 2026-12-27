@@ -396,8 +396,10 @@ impl ProgramSink {
                         );
                     })?;
                     let mut mark = next.pending.unwrap_or(PendingDelivery::FRESH);
-                    let retry = mark.failed();
                     let previous = mark.state;
+                    // A call that the end of the program cut off counts as an attempt now.
+                    mark.attempts += u64::from(previous == PendingState::InFlight);
+                    let retry = mark.failed();
                     mark.state = PendingState::InFlight;
                     changes.put_pending(next.id.borrowed(), mark)?;
                     launch = Some(Launch {
