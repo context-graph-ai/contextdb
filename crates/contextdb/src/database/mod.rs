@@ -695,6 +695,9 @@ impl<A> Database<A> {
                         Some((sink, crate::events::SinkMovement::Skip)),
                         |changes, catalog| {
                             catalog.require_sink(sink)?;
+                            if open.sink_calls.give_up_erased(sink, *event) {
+                                return Ok(());
+                            }
                             let now = system::now_millis(&*open.clock);
                             maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
                         },
