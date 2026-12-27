@@ -388,12 +388,11 @@ impl ProgramSink {
                     let deliveries = open.deliveries.clone();
                     let calls = std::sync::Arc::downgrade(calls);
                     let sink = name.clone();
-                    let (store, delivery) = (std::sync::Arc::downgrade(open), next.id.clone());
                     let start = user_code::prepare(self, step, move |ticket| {
                         let Some(calls) = calls.upgrade() else { return };
                         let code = {
                             let callbacks = ordered(&deliveries.callbacks);
-                            if !calls.is_out(&sink, &ticket) {
+                            if !calls.begin(&sink, &ticket) {
                                 return;
                             }
                             let Some(code) =
@@ -402,18 +401,6 @@ impl ProgramSink {
                                 calls.make_void(&sink);
                                 return;
                             };
-                            // Retention may have deleted the event before a PURGE, which then
-                            // could not void its call. Unanswered, the sink goes on after it.
-                            let waits = || {
-                                let open = store.upgrade()?;
-                                let view = open.last_committed_state().ok()?.view;
-                                let newest = ChangeSet::new(view, &open.quota).ok()?;
-                                newest.staged_pending(delivery.borrowed()).ok()?
-                            };
-                            if calls.purged(&ticket) && waits().is_none() {
-                                drop(SinkResponse::new(sink.clone(), ticket, &calls));
-                                return;
-                            }
                             code.clone()
                         };
                         let number = ticket.number;

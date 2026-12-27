@@ -147,6 +147,7 @@ impl OpenStore {
                         self.sink_calls.make_void(name);
                         declaration.detached = self.deliveries.forget(name);
                     }
+                    Plan::DropTable(_) => self.sink_calls.void_not_begun(),
                     Plan::DeclareNamed(Sink(d), _) => {
                         locked(&self.routed).changed.insert(d.name.clone());
                     }

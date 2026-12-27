@@ -337,6 +337,7 @@ impl SavedUnderLock<'_> {
         let open = guard.open;
         let purge = staged.erasing == Erasure::Purge;
         if purge {
+            open.sink_calls.void_not_begun();
             (open.maintenance_signal.purges).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let Some(Written { event, wake, disk }) = written else {
