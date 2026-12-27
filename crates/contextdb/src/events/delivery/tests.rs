@@ -25,3 +25,29 @@ fn a_connection_is_compared_through_its_lent_entry_and_never_held() {
     assert_eq!(connected, [true, false, false]);
     assert_eq!(held.strong_count(), 1, "the registry is the only holder");
 }
+
+/// A dropped sink's name leaves the list of calls, whether or not its code had begun: a program
+/// that keeps making and dropping sinks of new names holds no memory for the old ones.
+#[test]
+fn a_call_given_up_leaves_no_entry_whether_or_not_its_code_had_begun() {
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    for begun in [false, true] {
+        let signal = crate::system::Signal::new(quota.notice(1));
+        let calls = Calls::<SinkAnswer>::new(Arc::new(signal));
+        for name in ["one", "two", "three"] {
+            let call = calls.hand_out(name, None, PendingState::Idle);
+            if begun {
+                assert!(calls.begin(name, &call));
+            } else {
+                calls.void_not_begun();
+                assert!(
+                    calls.never_began(name).is_some(),
+                    "its delivery still waits"
+                );
+            }
+            calls.make_void(name); // what DROP SINK does
+        }
+        let left: Vec<_> = ordered(&calls.of).keys().cloned().collect();
+        assert!(left.is_empty(), "begun: {begun}: still listed: {left:?}");
+    }
+}
