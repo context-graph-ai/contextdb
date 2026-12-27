@@ -818,6 +818,92 @@ fn a_statement_whose_trigger_ran_code_is_refused_once_its_reads_are_ended_and_go
     support::close(db);
 }
 
+/// A write with a trigger holds the turn to save. Behind it stand a write that needs the pages it
+/// frees, and then a step of a sink.
+#[test]
+fn a_write_goes_in_ahead_of_a_sink_that_waits_to_save_an_answer() {
+    let clock = Arc::new(Line::default());
+    let (stopped, in_trigger) = mpsc::channel();
+    let (go, held) = mpsc::channel();
+    let held = Mutex::new(held);
+    let mut options = DatabaseOpenOptions::default();
+    options.clock = Some(clock.clone());
+    // One that waits in the line looks at the clock again and again.
+    options.callback_wait = Some(Duration::ZERO);
+    options.trigger("stop", move |_, _| {
+        stopped.send(()).unwrap();
+        held.lock().unwrap().recv().unwrap();
+        Ok(())
+    });
+    let folder = support::folder("write-beside-sink-step");
+    let db = support::open_with(&folder, options).unwrap();
+    support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
+    support::declare_out(&db);
+    support::run(&db, "CREATE ROUTE to_out EVENT made TO out");
+    let kept = format!(
+        "(id INTEGER PRIMARY KEY, body TEXT) {}",
+        support::NO_VERSIONS
+    );
+    support::run(&db, &format!("CREATE TABLE big {kept}"));
+    support::run(&db, &format!("CREATE TABLE next {kept}"));
+    support::run(&db, "CREATE TRIGGER stop ON big WHEN DELETE");
+    let insert = |table: &str| {
+        let row = params! { "body" => support::letters(1, 1 << 20) };
+        db.execute(&format!("INSERT INTO {table} VALUES (1, $body)"), &row)
+            .map(drop)
+    };
+    insert("big").unwrap();
+    let (told, calls) = mpsc::channel();
+    let code = db.connect_sink("out", None, move |_, _, answer| {
+        told.send(answer).unwrap();
+    });
+    let _code = code.unwrap();
+    db.finish_background_work().unwrap();
+    db.set_disk_limit(support::data_file(&folder) + 40 * 4096)
+        .unwrap();
+    let elsewhere = more_than_is_free(&db, &folder) + 40 * 4096;
+    assert!(elsewhere < 1 << 20, "only what `big` holds is room enough");
+    support::run(&db, "INSERT INTO t VALUES (1)");
+    db.finish_background_work().unwrap();
+    let answer = calls.recv().unwrap();
+    support::run(&db, "INSERT INTO t VALUES (2)");
+
+    let (waits, line) = mpsc::channel();
+    let written = std::thread::scope(|scope| {
+        let frees = scope.spawn(|| support::run(&db, "DELETE FROM big"));
+        in_trigger.recv().unwrap();
+        *clock.waits.lock().unwrap() = Some(waits);
+        let write = scope.spawn(|| insert("next"));
+        let ahead = write.thread().id();
+        while line.recv().unwrap() != ahead {}
+        answer.success();
+        let step = scope.spawn(|| db.finish_background_work());
+        // A step itself asks for the time a few times. Who asks a hundred times has read what it
+        // needs, and waits for its turn.
+        let mut asked = std::collections::HashMap::new();
+        for who in line.iter().filter(|who| *who != ahead) {
+            let times: &mut u32 = asked.entry(who).or_default();
+            *times += 1;
+            if *times == 100 {
+                break;
+            }
+        }
+        *clock.waits.lock().unwrap() = None;
+        go.send(()).unwrap();
+        frees.join().unwrap();
+        step.join().unwrap().unwrap();
+        write.join().unwrap()
+    });
+    assert!(
+        written.is_ok(),
+        "the DELETE before it made the room, and nobody reads: {written:?}"
+    );
+    calls
+        .recv()
+        .expect("the sink goes on with its next event")
+        .success();
+}
+
 // ---- when nothing is left that may give way ----
 
 /// A store at its disk limit whose saved events all wait for a sink that is set to refuse writes.
