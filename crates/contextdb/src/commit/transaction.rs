@@ -214,7 +214,10 @@ impl<'a> StagedUnderLock<'a> {
             Err(error) => (None, error),
         };
         let StagedUnderLock { staged, guard } = self;
-        let mut error = disk_control::telling_deleted_events(error, guard.events_deleted.get());
+        // The plug-in's refusal is told as it gave it, whatever it is short of.
+        let vetoed = staged.plug_in_approved == Some(false);
+        let deleted = guard.events_deleted.get() && !vetoed;
+        let mut error = disk_control::telling_deleted_events(error, deleted);
         // The plug-in hears of every commit.
         let code_ran = staged.program_code_ran || value.is_some() && open.plugin.is_some();
         if value.is_some() {
@@ -225,7 +228,7 @@ impl<'a> StagedUnderLock<'a> {
         let missing_pages =
             roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
         drop(overtaken);
-        let made_room = guard.make_room_after_refusal(&mut error, missing_pages)?;
+        let made_room = !vetoed && guard.make_room_after_refusal(&mut error, missing_pages)?;
         Err(Refused {
             error,
             again: (made_room && !code_ran).then(|| Box::new(guard)),
@@ -274,8 +277,10 @@ fn save(
         let (declared, before) = (&staged.declared, open.last_committed_catalog());
         open.check_declarations(declared, &staged.catalog, staged.changes.base(), &before)?;
     }
-    if !staged.plug_in_approved {
-        open.ask_plug_in_about_commit(staged)?;
+    if staged.plug_in_approved.is_none() {
+        let asked = open.ask_plug_in_about_commit(staged);
+        staged.plug_in_approved = Some(asked.is_ok());
+        asked?;
     }
     staged.check_rows(overtaken.as_ref())?;
     drop(overtaken);

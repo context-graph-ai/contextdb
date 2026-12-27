@@ -124,7 +124,7 @@ impl OpenStore {
         // The background worker is not started yet, so room is made without waiting for it.
         let guard = self.acquire_commit_lock()?.make_room_without_waiting()?;
         let mut under_lock = guard.begin_writing_in_parts(&Reader::admin())?;
-        under_lock.staged.plug_in_approved = true;
+        under_lock.staged.plug_in_approved = Some(true);
         // Tried out, so only a refusal for memory, for the disk or by a cancel is left to meet.
         let staging_result = self.stage_definitions(definitions, &mut under_lock.staged, false);
         under_lock.commit_or_roll_back(staging_result.map(drop), CommitKind::User)

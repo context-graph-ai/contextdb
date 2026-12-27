@@ -21,8 +21,9 @@ pub(crate) struct Staged {
     /// The transaction's number; zero for one that runs no statement of a host.
     pub(crate) number: TxId,
     pub(crate) source: CommitSource,
-    /// The plug-in already approved these definitions before any saved event was deleted.
-    pub(super) plug_in_approved: bool,
+    /// The plug-in's answer to these changes, once it was asked. Definitions given at open are put
+    /// to it before any saved event is deleted.
+    pub(super) plug_in_approved: Option<bool>,
     /// A trigger called code of the program: what that did once is not done twice.
     pub(super) program_code_ran: bool,
     /// How much of `changes.rows_read` the handle's total work already has.
@@ -189,7 +190,7 @@ impl Staged {
             quota,
             number: TxId(0),
             source: CommitSource::AutoCommit,
-            plug_in_approved: false,
+            plug_in_approved: None,
             program_code_ran: false,
             counted: 0,
             reader: query::Reader::admin(),
