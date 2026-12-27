@@ -86,6 +86,13 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         true => at_rest(readers),
         false => JobState::Waits(vec![WaitsFor::DiskLimit]),
     };
+    // After each commit the newest view is read again, so it holds no page the commit let go.
+    let drop_view = || ordered(&open.last_committed_state).view = None;
+    let reclaim = || {
+        open.store
+            .commit_to_reclaim_freed_pages()
+            .map(|()| drop_view())
+    };
     let mark = open.store.compaction_mark()?;
     let (at, k, terminal) = open.store.refused_maintenance().retry;
     let (k, terminal) = if at == mark {
@@ -117,7 +124,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         // The last commit freed more than its rows' pages, so as many that wait are of older
         // commits: a reader held them, and nothing was written after him.
         if open.store.reclaimable_pages()?.1 >= freed.max(1) {
-            open.store.commit_to_reclaim_freed_pages()?;
+            reclaim()?;
             return Ok(JobState::MoreToDo);
         }
         let surplus = open
@@ -148,8 +155,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         *c.compaction_pages_read.get_or_insert(0) += read;
         *c.compaction_pages_written.get_or_insert(0) += packed.as_ref().map_or(0, |p| p.written);
     });
-    // The newest view is read again, so it holds no page the step let go.
-    ordered(&open.last_committed_state).view = None;
+    drop_view();
     let packed = match packed {
         Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => {
             let readers = open.store.readers_hold()?;
@@ -162,7 +168,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             };
             match compaction_refusal_action(seen) {
                 RefusalAction::ReclaimFreedPages => {
-                    open.store.commit_to_reclaim_freed_pages()?;
+                    reclaim()?;
                     state.released.store(true, Relaxed);
                     return Ok(JobState::MoreToDo);
                 }
