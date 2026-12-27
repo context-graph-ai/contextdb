@@ -1578,50 +1578,67 @@ fn a_purge_before_the_callback_starts_keeps_the_erased_body_out_of_the_call() {
     assert_eq!(bodies, [text("kept")]);
 }
 
-/// The call for row 1 is admitted and has not begun. `first` runs, retention deletes the event of
-/// row 1, and a PURGE of the row answers that it is done.
-fn bodies_given_after_a_purge_without_the_event(name: &str, first: &[&str]) -> Vec<Value> {
+/// The call for row 1 of `t` is admitted and has not begun when `meanwhile` runs. Gives the store
+/// and the bodies the sink's code was given after that. One failure would suspend the sink.
+fn bodies_given_after<R>(
+    name: &str,
+    meanwhile: impl FnOnce(&Database) -> R,
+) -> (Database, R, Vec<Option<Value>>) {
     let (pause, options) = paused_commit();
     let db = open_with(&folder(name), options).unwrap();
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY, body TEXT)");
+    run(&db, "CREATE TABLE other (id INT PRIMARY KEY)");
+    run(&db, "INSERT INTO other VALUES (5)");
     run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
-    run(&db, "CREATE SINK out TYPE callback");
+    run(&db, "CREATE SINK out TYPE callback SUSPEND_AFTER_FAILURES 1");
     run(&db, "CREATE ROUTE send EVENT made TO out");
     run(&db, "INSERT INTO t VALUES (1, 'river violet')");
     db.finish_background_work().unwrap();
-    let event = shown_event_id(&row_events(&db)[0]);
     let seen = connect(&db, "out").events;
     pause.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    std::thread::scope(|scope| {
+    let done = std::thread::scope(|scope| {
         let pass = scope.spawn(|| db.finish_background_work());
         pause.meet.wait();
-        for sql in first {
-            run(&db, sql);
-        }
-        run(&db, "SET EVENT_RETENTION_SIZE 1");
-        run(&db, "INSERT INTO t VALUES (2, 'kept')");
-        run(&db, "INSERT INTO t VALUES (3, 'kept')");
-        let left = row_events(&db);
-        run(&db, "PURGE FROM t WHERE id = 1");
+        let done = meanwhile(&db);
         let before = seen.lock().unwrap().len();
         pause.meet.wait();
         pass.join().unwrap().unwrap();
-        assert!(
-            left.iter().all(|row| shown_event_id(row) != event),
-            "retention deleted the event before the PURGE: {left:?}"
-        );
-        assert_eq!(before, 0, "the code was not called before the PURGE was done");
+        assert_eq!(before, 0, "the code is called only after all that");
+        done
     });
     db.finish_background_work().unwrap();
-    let seen = seen.lock().unwrap();
-    seen.iter().map(|e| e.values()["body"].clone()).collect()
+    let body = |event: &SinkEvent| event.values().get("body").cloned();
+    let given = seen.lock().unwrap().iter().map(body).collect();
+    (db, done, given)
+}
+
+/// `first` runs, retention deletes the event of row 1, and a PURGE of the row answers that it is
+/// done.
+fn bodies_given_after_a_purge_without_the_event(name: &str, first: &[&str]) -> Vec<Option<Value>> {
+    let (_db, (event, left), given) = bodies_given_after(name, |db| {
+        let event = shown_event_id(&row_events(db)[0]);
+        for sql in first {
+            run(db, sql);
+        }
+        run(db, "SET EVENT_RETENTION_SIZE 1");
+        run(db, "INSERT INTO t VALUES (2, 'kept')");
+        run(db, "INSERT INTO t VALUES (3, 'kept')");
+        let left = row_events(db);
+        run(db, "PURGE FROM t WHERE id = 1");
+        (event, left)
+    });
+    assert!(
+        left.iter().all(|row| shown_event_id(row) != event),
+        "retention deleted the event before the PURGE: {left:?}"
+    );
+    given
 }
 
 #[test]
 fn a_purge_keeps_the_erased_body_out_of_a_call_whose_event_retention_deleted() {
     let given = bodies_given_after_a_purge_without_the_event("purge-after-retention", &[]);
     assert!(
-        given.iter().all(|body| *body == text("kept")),
+        given.iter().all(|body| *body == Some(text("kept"))),
         "the PURGE answered that the row is erased, so nobody is told its text: {given:?}"
     );
 }
@@ -1631,8 +1648,53 @@ fn a_purge_of_a_deleted_row_keeps_its_body_out_of_a_call_whose_event_retention_d
     let delete = ["DELETE FROM t WHERE id = 1"];
     let given = bodies_given_after_a_purge_without_the_event("purge-deleted-retention", &delete);
     assert!(
-        given.iter().all(|body| *body == text("kept")),
+        given.iter().all(|body| *body == Some(text("kept"))),
         "the PURGE answered that the row is erased, so nobody is told its text: {given:?}"
+    );
+}
+
+#[test]
+fn a_call_that_a_purge_of_another_table_cancelled_is_given_again_once_and_in_order() {
+    let (db, (), given) = bodies_given_after("purge-cancels-a-waiting-call", |db| {
+        run(db, "INSERT INTO t VALUES (2, 'kept')");
+        run(db, "PURGE FROM other WHERE id = 5");
+    });
+    assert_eq!(
+        given,
+        [Some(text("river violet")), Some(text("kept"))],
+        "both events are still there, and the code was called for neither before the PURGE"
+    );
+    let sink = sink_row(&db, "out");
+    assert_eq!(sink["waiting"], Value::Int64(0));
+    assert_ne!(
+        sink["state"],
+        text("suspended"),
+        "the code never failed, and one failure is what suspends it"
+    );
+}
+
+#[test]
+fn a_dropped_tables_text_is_kept_out_of_a_call_whose_event_retention_deleted() {
+    let (_db, (event, left), given) = bodies_given_after("drop-table-after-retention", |db| {
+        let event = shown_event_id(&row_events(db)[0]);
+        run(db, "CREATE EVENT TYPE noted WHEN INSERT ON other");
+        run(db, "CREATE ROUTE send_noted EVENT noted TO out");
+        run(db, "SET EVENT_RETENTION_SIZE 1");
+        run(db, "INSERT INTO other VALUES (6)");
+        run(db, "INSERT INTO other VALUES (7)");
+        let left = row_events(db);
+        run(db, "DROP ROUTE send");
+        run(db, "DROP EVENT TYPE made");
+        run(db, "DROP TABLE t");
+        (event, left)
+    });
+    assert!(
+        left.iter().all(|row| shown_event_id(row) != event),
+        "retention deleted the event before the DROP: {left:?}"
+    );
+    assert!(
+        given.iter().all(Option::is_none),
+        "DROP TABLE answered that the table is gone, so nobody is told a row of it: {given:?}"
     );
 }
 
