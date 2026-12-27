@@ -30,7 +30,7 @@ pub(crate) fn execute_in_transaction(
         effect = Some(plan.effect());
         let _stage = crate::memory::Place::<0>::take();
         let mut begun = transaction.borrow_mut();
-        begun.run_or_undo(open, &plan, (sql, parsing, form), params, by)
+        open.run_or_undo(&plan, (sql, parsing, form), params, &mut begun.staged, by)
     });
     match effect {
         Some(Effect::Reads) => {

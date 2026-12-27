@@ -8,7 +8,6 @@
 
 use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
-use super::statement::{Params, Text};
 use super::*;
 use crate::policy::RUNS_AGAIN;
 use crate::store::DiskMeasurement;
@@ -17,28 +16,25 @@ use crate::types::event::{CommitCause, PrincipalRef};
 
 // ==== BEGIN .. COMMIT
 
-/// `BEGIN`: a transaction on the last committed state, held in memory until it commits.
+/// `BEGIN`: a transaction on the last committed state, with a number, held in memory until it
+/// commits. `count` counts it as open until its commit or drop.
 pub(crate) fn begin_transaction(
     open: &OpenStore,
     reader: &query::Reader,
     count: bool,
 ) -> Result<OpenTransaction> {
-    OpenTransaction::begin(open, reader, count)
+    let mut staged = Staged::on_last_committed_state(open)?;
+    staged.number = open.next_transaction_number(staged.changes.base())?;
+    staged.source = CommitSource::User;
+    staged.reader = reader.clone();
+    Ok(OpenTransaction {
+        staged,
+        _counted: count.then(|| open.transactions.clone()),
+        next: None,
+    })
 }
 
 impl OpenTransaction {
-    /// Runs one statement on what is staged so far. Refused, only this statement is undone.
-    pub(super) fn run_or_undo(
-        &mut self,
-        open: &OpenStore,
-        plan: &Plan,
-        text: Text<'_>,
-        params: &Params,
-        by: (&query::Reader, u64),
-    ) -> Result<QueryResult> {
-        open.run_or_undo(plan, text, params, &mut self.staged, by)
-    }
-
     /// `COMMIT`: takes the commit lock, then checks and saves the work, or rolls it back.
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
         let OpenTransaction {

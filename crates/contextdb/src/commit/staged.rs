@@ -89,21 +89,6 @@ impl std::ops::Deref for OpenTransaction {
     }
 }
 
-impl OpenTransaction {
-    /// Begins for `reader`, with a number. `count` counts it as open until its commit or drop.
-    pub(super) fn begin(open: &OpenStore, reader: &query::Reader, count: bool) -> Result<Self> {
-        let mut staged = Staged::on_last_committed_state(open)?;
-        staged.number = open.next_transaction_number(staged.changes.base())?;
-        staged.source = CommitSource::User;
-        staged.reader = reader.clone();
-        Ok(OpenTransaction {
-            staged,
-            _counted: count.then(|| open.transactions.clone()),
-            next: None,
-        })
-    }
-}
-
 /// Work staged under the commit lock, to be committed under that lock alone. It lends out its
 /// parts, never the work as a whole. The work comes first: its snapshot is let go before the lock.
 pub(crate) struct StagedUnderLock<'a> {
