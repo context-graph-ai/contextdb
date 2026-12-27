@@ -27,7 +27,7 @@ const DEFAULT_MAX_DEPTH: u32 = 10;
 
 /// The notes of the steps, under the follower table: reference (0) or edge (1), its place, then
 /// the values that find the rows.
-const STEP: u8 = b'P';
+const STEP: u8 = b'S';
 
 impl Rules<'_> {
     /// Queues a step for each rule by which rows follow this row's change from `old` to `row`:
