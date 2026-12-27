@@ -1032,6 +1032,51 @@ fn a_memory_limit_given_to_the_open_goes_before_a_definitions() {
 }
 
 #[test]
+fn a_plug_in_hears_each_set_that_changes_something_in_the_order_of_the_file() {
+    let path = folder("definitions-set-heard");
+    close(with_file(&path, "SET CASCADE_DEPTH_LIMIT 5;").unwrap());
+    let heard = Arc::new(Heard::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(heard.clone());
+    let text = "SET DISK_LIMIT 1G; SET CASCADE_DEPTH_LIMIT 5; CREATE SINK s ; \
+                SET EVENT_RETENTION_AGE '1 day';";
+    options.definition("settings.sql", text);
+    let _db = open_with(&path, options).unwrap();
+    let heard = heard.0.lock().unwrap();
+    let order = [
+        "query SET DISK_LIMIT",
+        "query CREATE SINK",
+        "ddl CREATE SINK s",
+        "query SET EVENT_RETENTION_AGE",
+    ];
+    assert_eq!(*heard, order);
+}
+
+/// A plug-in that keeps every statement it is told has succeeded.
+#[derive(Default)]
+struct Succeeded(Mutex<Vec<String>>);
+
+impl DatabasePlugin for Succeeded {
+    fn post_query(&self, sql: &str, _: std::time::Duration, outcome: &contextdb::QueryOutcome) {
+        if matches!(outcome, contextdb::QueryOutcome::Success { .. }) {
+            self.0.lock().unwrap().push(sql.to_owned());
+        }
+    }
+}
+
+#[test]
+fn a_plug_in_hears_no_success_for_a_set_that_the_open_refuses() {
+    let succeeded = Arc::new(Succeeded::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(succeeded.clone());
+    // Above the default start ratio, so refused beside it.
+    options.definition("ratio.sql", "SET STORAGE_COMPACTION STOP_RATIO 0.60;");
+    let refused = open_with(&folder("definitions-set-no-success"), options);
+    assert!(refused.is_err());
+    assert_eq!(*succeeded.0.lock().unwrap(), [""; 0]);
+}
+
+#[test]
 fn a_memory_limit_in_a_definition_holds_from_the_start_of_its_open() {
     let path = folder("definitions-memory-first");
     let refused = with_file(&path, "SET MEMORY_LIMIT 2M;").err();
