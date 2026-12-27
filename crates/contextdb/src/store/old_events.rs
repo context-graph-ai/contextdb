@@ -124,11 +124,7 @@ impl Retention {
             .filter(|run| run.first <= id || run.after.protected == Some(id))
         {
             self.pinned_bytes -= run.bytes;
-            if at == 0 {
-                self.pinned.pop_front();
-            } else {
-                self.pinned.remove(at);
-            }
+            self.pinned.remove(at);
         }
         // The record may be missing a settled event that a scan already passed, so the
         // earliest time and the place to go on from are no longer known.
