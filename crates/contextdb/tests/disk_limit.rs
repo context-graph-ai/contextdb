@@ -434,6 +434,25 @@ fn growing_writes_at_a_spent_disk_limit_are_refused_only_once_every_saved_event_
     support::run(&db, "CREATE TABLE g (id INTEGER PRIMARY KEY, body TEXT)");
     let refused = support::fill_until_refused(&db, "g", 200, 100_000);
     support::assert_log_exhausted(&db, refused);
+    // The user does what the refusal advises. No event is left, and once maintenance has no work
+    // left either, waiting for it frees nothing.
+    let values = |id| format!("(-{id}, '{}')", support::letters(id, 900));
+    let rows: Vec<_> = (1..=100).map(values).collect();
+    let insert = format!("INSERT INTO g VALUES {}", rows.join(", "));
+    let mut advice = Vec::new();
+    for _ in 0..2 {
+        let work = db.finish_background_work().unwrap();
+        assert_eq!(work.work_remaining, Some(false), "maintenance has no work");
+        let refused = support::refusal(&db, &insert);
+        let Error::DiskLimitExceeded { help, .. } = refused else {
+            panic!("a full store has no room for 100 rows more: {refused:?}");
+        };
+        advice.push(help.to_string());
+    }
+    assert_eq!(
+        advice, ["nothing is left to free; raise the disk limit or remove data"; 2],
+        "the first refusal says what is true, and the next one says the same"
+    );
     support::close(db);
 }
 
@@ -548,62 +567,241 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
     support::close(db);
 }
 
-/// Refuses each declaration for room while its switch is on, as a plug-in that keeps a disk
-/// budget of its own may, and counts the declarations it is told of.
+#[test]
+fn an_open_refused_for_disk_room_says_what_helps() {
+    // The store is full, has no saved event and no work left that frees a page. A definition that
+    // the open carries out finds no room: to wait for maintenance would never help, so each open
+    // says what does, as the same declaration says on the open store.
+    let folder = support::folder("open-refused-for-room");
+    let db = support::filled(&folder, &[]);
+    db.finish_background_work().unwrap();
+    assert!(support::saved_events(&db).is_empty());
+    support::close(db);
+    let sql = "CREATE TABLE extra (id INTEGER PRIMARY KEY)";
+    let helps = |refused: &Error| {
+        matches!(
+            refused,
+            Error::DiskLimitExceeded {
+                help: contextdb::DiskHelp::RemoveOrRaise,
+                ..
+            }
+        )
+    };
+    for open in ["first", "second"] {
+        let mut options = DatabaseOpenOptions::default();
+        options.definition("schema.sql", &format!("{sql};"));
+        let refused = support::open_with(&folder, options).map(drop).unwrap_err();
+        assert!(helps(&refused), "the {open} open: {refused:?}");
+    }
+    let db = support::open(&folder);
+    let work = db.finish_background_work().unwrap();
+    assert_eq!(
+        (work.work_remaining, work.reclaimed_bytes),
+        (Some(false), Some(0)),
+        "maintenance had nothing to free"
+    );
+    let refused = support::refusal(&db, sql);
+    assert!(helps(&refused), "on the open store: {refused:?}");
+    support::close(db);
+}
+
+#[test]
+fn a_purge_the_handle_may_not_run_deletes_no_saved_event_for_its_room() {
+    // A write deletes the oldest saved events only for the room it needs itself, and a refused
+    // purge needs none. The handle names no principal and `notes` asks for one. Rows of a page
+    // each take the room of every saved event, and after each row the purges are refused.
+    let folder = support::folder("refused-purge-keeps-events");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    db.run_all(&[
+        support::GRANTS,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, ctx UUID CONTEXT_ID, \
+         acl_id UUID ACL REFERENCES acl_grants(acl_id))",
+        "CREATE TABLE open_notes (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)",
+    ]);
+    for n in 0..800 {
+        support::run(&db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+    }
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
+    let scoped = support::in_contexts(&db, &[1]);
+    let mut id = 0;
+    let full = loop {
+        id += 1;
+        assert!(
+            id < 1000,
+            "the rows take the room of every event in the end"
+        );
+        let row = params! {"id" => id, "body" => support::letters(id, 3000)};
+        if let Err(full) = db.execute("INSERT INTO fill VALUES ($id, $body)", &row) {
+            break full;
+        }
+        for sql in ["PURGE FROM notes", "PURGE FROM open_notes, notes"] {
+            let before = support::saved_events(&db);
+            let refused = support::refusal(&scoped, sql);
+            assert!(
+                matches!(&refused, Error::PrincipalRequired { table } if table == "notes"),
+                "{sql}: {refused:?}"
+            );
+            let gone = before.len() - support::saved_events(&db).len();
+            assert_eq!(
+                gone, 0,
+                "{sql}, after row {id}: it was refused, so no saved event goes"
+            );
+        }
+    };
+    support::assert_log_exhausted(&db, full);
+    drop(scoped);
+    support::close(db);
+}
+
+#[test]
+fn a_store_folder_that_cannot_be_read_is_told_and_no_saved_event_goes_for_it() {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    // `disk_usage` still counts what a sort that is gone had asked for, so none of the 16 MiB
+    // under the limit seems to be left. The count is made again from the folder before anything
+    // gives way, and a folder that cannot be read is what the user has to mend, not a full store.
+    let folder = support::folder("unreadable-folder");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
+    for n in 0..800 {
+        support::run(&db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+    }
+    let limit = support::data_file(&folder) + (16 << 20);
+    db.set_disk_limit(limit).unwrap();
+    let page = std::fs::OpenOptions::new()
+        .write(true)
+        .open(folder.join("disk_usage"))
+        .unwrap();
+    page.write_all_at(&limit.to_ne_bytes(), 16).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let put = |id: i64| {
+        let row = params! {"id" => id, "body" => support::letters(id, 3000)};
+        db.execute("INSERT INTO fill VALUES ($id, $body)", &row)
+    };
+    let before = support::saved_events(&db);
+    mode(0o000);
+    // Rows go into the free pages, which need no count, until one needs more.
+    let mut id = 0;
+    let refused = loop {
+        id += 1;
+        let put = put(id);
+        if put.is_err() || id == 1000 || !support::still_saved(&db, before[0]) {
+            break put;
+        }
+    };
+    mode(0o755);
+    assert!(
+        support::saved_events(&db).starts_with(&before),
+        "no saved event was deleted for a count that could not be made"
+    );
+    assert!(id > 1, "a row that has its room is saved");
+    let refused = refused.unwrap_err();
+    let told = format!("store I/O failed during read at {}: ", folder.display());
+    let told = refused.to_string().starts_with(&told);
+    assert!(
+        told && refused.to_string().contains("Permission denied"),
+        "the error names the folder and its fault, not the disk limit: {refused}"
+    );
+    put(id).expect("with the folder readable again the room is found");
+    assert!(
+        support::saved_events(&db).starts_with(&before),
+        "and it was there without deleting an event"
+    );
+    support::close(db);
+}
+
+/// Refuses for room in the hook `refuses` names, as a plug-in that keeps a disk budget of its own
+/// or writes to a second store may, and counts how often that hook is asked.
 #[derive(Default)]
-struct OwnBudget(AtomicBool, std::sync::atomic::AtomicU64);
-/// What `OwnBudget` says when it refuses.
-const OWN_BUDGET: contextdb::DiskHelp = contextdb::DiskHelp::ReopenStore;
+struct OwnBudget {
+    refuses: std::sync::Mutex<Option<(&'static str, contextdb::DiskHelp)>>,
+    asked: std::sync::atomic::AtomicU64,
+}
+impl OwnBudget {
+    fn answer(&self, hook: &str) -> contextdb::Result<()> {
+        match *self.refuses.lock().unwrap() {
+            Some((refusing, help)) if refusing == hook => {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                Err(Error::DiskLimitExceeded {
+                    operation: "plug-in",
+                    current_bytes: 1,
+                    limit_bytes: 0,
+                    help,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
 impl contextdb::DatabasePlugin for OwnBudget {
     fn on_ddl(&self, _: &str) -> contextdb::Result<()> {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        match self.0.load(Ordering::SeqCst) {
-            true => Err(Error::DiskLimitExceeded {
-                operation: "plug-in",
-                current_bytes: 1,
-                limit_bytes: 0,
-                help: OWN_BUDGET,
-            }),
-            false => Ok(()),
-        }
+        self.answer("on_ddl")
+    }
+    fn before_commit(
+        &self,
+        _: &contextdb::ChangeSet,
+        _: contextdb::CommitSource,
+    ) -> contextdb::Result<()> {
+        self.answer("before_commit")
     }
 }
 
 #[test]
 fn a_plugins_own_disk_refusal_is_returned_once_and_retires_no_event() {
     // A refusal for room that a plug-in returns is the plug-in's answer, not the store's: on a
-    // store with no disk limit it comes back as given, the hook is asked once, and no saved
-    // event is deleted for it (README: `on_ddl` observes submitted statements; only the
-    // store's own write refused for room deletes events).
+    // store with no disk limit it comes back as given, advice included, the hook is asked once,
+    // and no saved event is deleted for it (`DatabasePlugin`: a veto returns its original error;
+    // README: only the store's own write refused for room deletes events).
     let budget = std::sync::Arc::new(OwnBudget::default());
     let mut options = DatabaseOpenOptions::default();
     options.plugin = Some(budget.clone());
     let db = support::open_with(&support::folder("plugin-own-refusal"), options).unwrap();
     support::declare(&db);
     support::insert(&db, 1..=3);
+    // This store has nothing left to free, so any advice of its own differs from the plug-in's.
+    db.finish_background_work().unwrap();
     let saved = support::rows(&db, "SHOW EVENTS LIMIT 1000000");
     assert!(
         !saved.is_empty(),
         "the declaration and inserts saved events"
     );
-    budget.0.store(true, Ordering::SeqCst);
-    let asked = budget.1.load(Ordering::SeqCst);
-    let refused = db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", &params! {});
-    assert!(
-        matches!(&refused, Err(Error::DiskLimitExceeded { help, .. }) if *help == OWN_BUDGET),
-        "the plug-in's refusal comes back as it gave it: {refused:?}"
-    );
-    assert_eq!(
-        budget.1.load(Ordering::SeqCst) - asked,
-        1,
-        "the hook is asked once: the statement is not run again"
-    );
-    budget.0.store(false, Ordering::SeqCst);
-    assert_eq!(
-        support::rows(&db, "SHOW EVENTS LIMIT 1000000"),
-        saved,
-        "every saved event is kept"
-    );
+    for (hook, help, sql) in [
+        (
+            "on_ddl",
+            contextdb::DiskHelp::ReopenStore,
+            "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        ),
+        (
+            "before_commit",
+            contextdb::DiskHelp::RaiseOrMaintain,
+            "DELETE FROM t WHERE id = 1",
+        ),
+    ] {
+        budget.asked.store(0, Ordering::SeqCst);
+        *budget.refuses.lock().unwrap() = Some((hook, help));
+        let refused = support::refusal(&db, sql);
+        *budget.refuses.lock().unwrap() = None;
+        assert!(
+            matches!(&refused, Error::DiskLimitExceeded { operation: "plug-in", help: told, .. } if *told == help),
+            "{hook}: the plug-in's refusal comes back as it gave it: {refused:?}"
+        );
+        assert_eq!(
+            budget.asked.load(Ordering::SeqCst),
+            1,
+            "{hook}: asked once, the statement is not run again"
+        );
+        assert_eq!(
+            support::rows(&db, "SHOW EVENTS LIMIT 1000000"),
+            saved,
+            "{hook}: every saved event is kept"
+        );
+    }
     support::close(db);
 }
 
