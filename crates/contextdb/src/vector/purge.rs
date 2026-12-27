@@ -64,7 +64,7 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
                 let mut held = quota.lease(0, "purge vectors")?;
                 let mut partitions = Vec::new();
                 partition::for_each(&*changes, column, after.as_ref(), &mut |tuple, p| {
-                    held.room(&mut partitions, 128)?;
+                    held.reserve_at_most(&mut partitions, 128)?;
                     held.grow(tuple.as_bytes().len() as u64)?;
                     partitions.push((tuple.clone(), p));
                     Ok(partitions.len() < 128)
@@ -123,7 +123,7 @@ fn take_departed_keys(
         };
         if chosen == key {
             changes.delete_vector(VectorRecord::Departed(id, partition, &key))?;
-            held.room(keys, usize::MAX)?;
+            held.reserve(keys)?;
             held.grow(key.as_bytes().len() as u64)?;
             keys.push(key);
             if keys.len() as u64 == build::STEP_SLOTS {
@@ -178,7 +178,7 @@ fn blank_slots(
                 let ungrouped =
                     under == p.number && (p.ungrouped_start..p.ungrouped_end).contains(&block);
                 if ungrouped || g.is_some_and(|g| g.number == under && block < g.blocks) {
-                    room.room(&mut slots, usize::MAX)?;
+                    room.reserve(&mut slots)?;
                     slots.push((ungrouped, under, block, slot, at));
                 }
             }

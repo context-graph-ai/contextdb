@@ -53,7 +53,7 @@ impl OwnerReadCancellation {
         let mut state = locked(&self.0);
         let (closing, wakes, held) = &mut *state;
         let bytes = (2 * size_of::<usize>() + size_of_val(&wake)) as u64;
-        held.room(wakes, usize::MAX)?;
+        held.reserve(wakes)?;
         held.grow(bytes)?;
         let wake: Wake = Arc::new(wake);
         let listener = CancellationListener(self.clone(), wake.clone(), bytes);

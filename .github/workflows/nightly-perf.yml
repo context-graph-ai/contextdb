@@ -1,15 +1,22 @@
 name: Nightly Perf
 
+# What takes too long to wait for: it runs beside the check of a push, and at night on dev.
 on:
+  push:
+    branches: [dev, v2]
   schedule:
     - cron: '30 3 * * *'
   workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Branch or commit since which the changed lines are mutated
+        default: v2
 
 permissions:
   contents: read
 
 concurrency:
-  group: nightly-perf-${{ github.ref }}
+  group: nightly-perf-${{ github.event_name }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 env:
@@ -22,20 +29,61 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cargo-nextest@0.9.138
-      - run: cargo nextest run --workspace --locked --cargo-profile release --profile nightly
+      - run: cargo nextest run --workspace --locked --cargo-profile release --no-fail-fast --ignore-default-filter -E 'not default()'
 
-  scale:
+  mutations:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      max-parallel: 4 # so that the check of the next push finds free machines
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
-          tool: cargo-nextest@0.9.138
-      - run: cargo nextest run --locked --cargo-profile release --profile release --test find_at_scale -E 'test(=a_million_sightings_are_found_with_the_recorded_work_recall_and_length)'
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.138
+      - name: Mutate the lines this push changed
+        env:
+          BASE: ${{ inputs.base_ref || github.event.before }}
+          NEXTEST_PROFILE: mutants
+        run: |
+          mkdir -p "$RUNNER_TEMP/mutants"
+          ls -d crates/contextdb/src crates/contextdb-cli/src
+          git fetch origin "$BASE"
+          git diff FETCH_HEAD HEAD -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/pushed.diff"
+          code=0
+          if test -s "$RUNNER_TEMP/pushed.diff"; then
+            cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
+          else
+            echo "No source lines changed; nothing to mutate."
+          fi
+          test "$code" -eq 0 || ls "$RUNNER_TEMP/mutants/mutants.out/missed.txt" "$RUNNER_TEMP/mutants/mutants.out/timeout.txt"
+          case "$code" in 0 | 2 | 3) touch "$RUNNER_TEMP/mutants/finished" ;; esac
+          # cargo mutants ends with 3 when time ran out for a mistake, also when no test noticed another.
+          test "$code" -eq 0 || test "$code" -eq 3
+          test ! -s "$RUNNER_TEMP/mutants/mutants.out/missed.txt"
+      - name: Name the mistakes that no test noticed or that ran out of time
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/mutants"
+          for outcome in missed timeout; do
+            if test -s "mutants.out/$outcome.txt"; then printf '\n%s:\n\n' "$outcome"; sed 's/^/- /' "mutants.out/$outcome.txt"; fi
+          done >> "$GITHUB_STEP_SUMMARY"
+          test -e finished || { printf '\nThis part was stopped before its end; what it had not tried yet is not listed.\n' >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+      - name: Keep caught, missed and timed-out outcomes separately
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutation-results-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mutants

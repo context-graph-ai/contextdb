@@ -190,9 +190,7 @@ pub(super) fn commit_bookkeeping(
     if let Some((sink, SinkMovement::Seek)) = moved {
         work.changes.void_sinks.insert(sink.into());
     }
-    staged
-        .commit_or_roll_back(result, Bookkeeping)
-        .map_err(|r| r.into_error())?;
+    staged.commit_or_roll_back(result, Bookkeeping)?;
     if let Some((sink, movement)) = moved {
         open.deliveries.sink_moved(sink, movement);
         open.sink_changed(sink);

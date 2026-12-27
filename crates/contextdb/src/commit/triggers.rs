@@ -459,6 +459,7 @@ pub(super) fn fire(open: &OpenStore, staged: &mut Staged) -> Result<()> {
 fn run_code(open: &OpenStore, save: &InSave<'_>, context: TriggerContext) -> Result<()> {
     let callback = open.triggers.trigger_callback(&context.trigger_name)?;
     set_firing(open, Some(context.trigger_name.clone()));
+    save.staged.borrow_mut().program_code_ran = true;
     let _locks = crate::memory::OuterLocks::take();
     catch_unwind(AssertUnwindSafe(|| callback(save, &context))).map_err(|payload| {
         let text = crate::system::panic_text(&*payload);
@@ -660,7 +661,7 @@ impl<'c> Dispatch<'c> {
                     0 => &mut self.initial,
                     _ => &mut self.pending,
                 };
-                self.held.room(queue, usize::MAX)?;
+                self.held.reserve(queue)?;
                 queue.push_back(fired);
             }
         }

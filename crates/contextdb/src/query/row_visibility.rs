@@ -144,6 +144,7 @@ impl<'a> Gateway<'a> {
         // A cancel is observed on the next row. Progress is reported every 1024.
         if total / 1024 != before / 1024 {
             self.breaker.report_progress(self.measurements);
+            self.breaker.look()?;
         }
         self.breaker.check_not_canceled()
     }
@@ -172,10 +173,18 @@ impl<'a> Gateway<'a> {
         Ok(())
     }
 
-    /// Keeps the first index a path left unused, with why.
-    pub(super) fn left_unused(self, index: Option<(String, WhyUnused)>) {
+    /// Keeps the first index a path left unused, with why; `index` is asked while none is kept.
+    pub(super) fn left_unused(
+        self,
+        index: impl FnOnce() -> Result<Option<(String, WhyUnused)>>,
+    ) -> Result<()> {
         let unused = &self.measurements.unused;
-        unused.set(unused.take().or(index));
+        if unused.get().is_none()
+            && let Some(index) = index()?
+        {
+            let _ = unused.set(index);
+        }
+        Ok(())
     }
 }
 
@@ -277,12 +286,6 @@ impl<'a> Visible<'a> {
         for column in [context, label, access].into_iter().flatten() {
             read[column] = true;
         }
-    }
-
-    /// `None` for a row the reader may see, and otherwise the refusal of the rule that hides
-    /// it.
-    pub(crate) fn hidden(&mut self, row: &[Value], read: &dyn Read) -> Result<Option<Error>> {
-        self.refusal(|column| row.get(column), read, false)
     }
 
     /// Refuses a new or changed row the reader may not write.
@@ -481,9 +484,7 @@ impl Grants<'_> {
         let ctx = EvalContext::new(&self.params, 0, &kept);
         let source = Source::granting(Some(&self.filter), &ctx, read, seen)
             .reading(self.filtered.clone(), &self.filtered);
-        let mut path = source.choose(&[], &[])?;
-        // A grant row the reader may not see is no grant, however the lookup names it.
-        path.hidden_is_error = false;
+        let path = source.choose(&[], &[])?;
         let mut found = false;
         source.walk(&path, self.lease, |_, _, bytes, lease| {
             lease.shrink(bytes);

@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contextdb::{
     Database, DatabaseOpenOptions, DiskLimit, Error, JobName, JobState, MaintenanceJob, ReadLimits,
-    ReadSession, SinkError, SinkEvent, SinkPayload, SinkResponse, Value, WaitsFor, WrapStorage,
-    params,
+    ReadSession, SinkError, SinkEvent, SinkPayload, SinkResponse, Transaction, Value, WaitsFor,
+    WrapStorage, params,
 };
 use support::*;
 
@@ -443,7 +443,7 @@ fn an_answer_counts_once() {
         "one event of a sink is out at a time"
     );
 
-    // The answer finds no room to be saved: a reader holds every free page under the limit.
+    // The answer finds no room to be saved: a transaction holds every free page under the limit.
     let reader = no_room_on_disk(&db, &folder);
     response.success();
     finish(&db);
@@ -1339,10 +1339,10 @@ fn disconnect_wakes_a_failed_sink_before_its_retry_is_due() {
     assert_eq!(waits_for(&db, &sink("asked")), [WaitsFor::Code]);
 }
 
-/// Holds a reader that keeps every page freed from now on, at a disk limit that leaves no room
+/// Opens a transaction that keeps every page freed from now on, at a disk limit that leaves no room
 /// for the smallest save. To save the limit makes the file grow once more: one-letter rows use
 /// up what that leaves.
-fn no_room_on_disk(db: &Database, folder: &std::path::Path) -> ReadSession {
+fn no_room_on_disk<'a>(db: &'a Database, folder: &std::path::Path) -> Transaction<'a> {
     run(db, "CREATE TABLE small (id INT PRIMARY KEY, body TEXT)");
     let reader = pinned_at_the_limit(db, folder);
     let refused = fill_until_refused(db, "small", 1, 1025);
@@ -2982,11 +2982,11 @@ fn a_write_without_room_is_answered() {
     let refused = db.execute("INSERT INTO t VALUES (1, $body)", &row);
     assert!(
         matches!(&refused, Err(Error::DiskLimitExceeded { help, .. }) if help.to_string().contains("reader")),
-        "no job can free what a reader holds, and the answer says so: {refused:?}"
+        "no job can free what an open transaction reads, and the answer says so: {refused:?}"
     );
     drop(reader);
     db.execute("INSERT INTO t VALUES (1, $body)", &row)
-        .expect("the reader has ended");
+        .expect("the transaction has ended");
 }
 
 /// A hundred sinks, a schedule, a removal and an index build with too little memory, and with

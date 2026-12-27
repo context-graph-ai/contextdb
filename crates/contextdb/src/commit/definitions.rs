@@ -127,9 +127,7 @@ impl OpenStore {
         under_lock.staged.plug_in_approved = true;
         // Tried out, so only a refusal for memory, for the disk or by a cancel is left to meet.
         let staging_result = self.stage_definitions(definitions, &mut under_lock.staged, false);
-        under_lock
-            .commit_or_roll_back(staging_result.map(drop), CommitKind::User)
-            .map_err(|refusal| refusal.into_error())
+        under_lock.commit_or_roll_back(staging_result.map(drop), CommitKind::User)
     }
 
     /// Declares into `staged` each statement that differs from the catalog as staged so far, as
@@ -211,7 +209,8 @@ impl OpenStore {
                 }
                 let parsing = sql::charge(text, &staged.quota)?;
                 let (text, none) = ((text, parsing, None), HashMap::new());
-                self.run_without_undo(&plan, text, &none, staged, (&reader, generation))
+                let by = (&reader, generation);
+                self.run_without_undo(&plan, text, &none, staged, by).0
             };
             let result = match rehearsal {
                 false => run(),

@@ -1193,3 +1193,100 @@ fn refused_event(role: &support::Role) {
         cursor.fetch(None)
     });
 }
+
+/// Keeps the bytes this process had allocated when the last commit began.
+#[derive(Default)]
+struct AtCommit(AtomicUsize);
+impl contextdb::DatabasePlugin for AtCommit {
+    fn before_commit(
+        &self,
+        _: &contextdb::ChangeSet,
+        _: contextdb::CommitSource,
+    ) -> contextdb::Result<()> {
+        let now = ALLOCATED.now.load(Ordering::Relaxed);
+        self.0.store(now, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// The text of the definition files is let go once what they declare is saved: neither the memory
+/// the store says it uses after the open nor what the process has allocated holds it. The second
+/// is read at the open's last commit, which saves a disk limit lower than the store's, and
+/// which the store's plug-in hears.
+#[test]
+fn an_open_lets_go_of_the_text_of_its_definition_files() {
+    const TEXT: usize = 8 << 20;
+    if let Some(role) = support::role() {
+        let mut text = "CREATE TABLE sites (id INTEGER PRIMARY KEY);\n".to_owned();
+        while text.len() < role.number("text") as usize {
+            text.push_str("-- What this site is, in words that declare nothing to the store.\n");
+        }
+        let commit = std::sync::Arc::new(AtCommit::default());
+        let before = ALLOCATED.now.load(Ordering::Relaxed);
+        let mut options = DatabaseOpenOptions::default();
+        options.definition("site.sql", &text);
+        options.disk_limit = Some(contextdb::DiskLimit::Bytes(role.number("limit")));
+        options.plugin = Some(commit.clone());
+        let db = support::open_with(&role.folder, options).unwrap();
+        let at_commit = commit.0.load(Ordering::Relaxed);
+        support::say(format!("allocated {}", at_commit.saturating_sub(before)));
+        support::say(format!("used {}", support::used(&db)));
+        support::close(db);
+        return;
+    }
+    let folder = support::folder("definition-text-let-go");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE sites (id INTEGER PRIMARY KEY)");
+    db.set_disk_limit(4_u64 << 30).unwrap();
+    support::close(db);
+    // The same open twice, under a limit lower each time: with the statement alone, then with
+    // the text beside it.
+    let [alone, beside] = [(0, 3_u64 << 30), (TEXT, 2 << 30)].map(|(text, limit)| {
+        let role = format!("opener text={text} limit={limit}");
+        let test = "an_open_lets_go_of_the_text_of_its_definition_files";
+        support::Child::start(test, &role, &folder).end()
+    });
+    for (key, what) in [
+        (
+            "allocated",
+            "the process has allocated at the open's last commit",
+        ),
+        ("used", "the store says it uses after the open"),
+    ] {
+        let of = |lines| support::last_number(lines, key).unwrap();
+        let (alone, beside) = (of(&alone), of(&beside));
+        assert!(alone > 0, "{key} is measured");
+        assert!(
+            beside < alone + TEXT as u64 / 2,
+            "{TEXT} bytes of definition text are let go once saved, but what {what} is {beside} \
+             bytes, and {alone} without the text"
+        );
+    }
+}
+
+/// The texts of a UNION's first SELECT are in the statement once: a second SELECT beside it adds
+/// what it needs itself, and no copy of the first.
+#[test]
+fn the_first_select_of_a_union_is_not_copied() {
+    if let Some(role) = support::role() {
+        let db = support::open(&role.folder);
+        support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+        let texts: Vec<String> = (0..10_000).map(|n| format!("'{n:0>100}'")).collect();
+        let one = format!("SELECT id FROM t WHERE name IN ({})", texts.join(", "));
+        let two = format!("{one} UNION ALL SELECT id FROM t WHERE id < 0");
+        for (name, sql) in [("one_", &one), ("two_", &two)] {
+            support::run(&db, sql);
+            measured(name, || db.execute(sql, &params! {}));
+        }
+        return;
+    }
+    let test = "the_first_select_of_a_union_is_not_copied";
+    let lines = support::Child::start(test, "union", &support::folder("union-not-copied")).end();
+    let [one, two] = ["one_rise", "two_rise"]
+        .map(|key| support::last_number(&lines, key).expect("the child announces it"));
+    assert!(
+        two < one + 200_000,
+        "the first SELECT has 1,000,000 bytes of texts, and beside a second it takes {two} bytes, \
+         {one} alone"
+    );
+}

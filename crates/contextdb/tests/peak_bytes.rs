@@ -5,6 +5,9 @@
 mod support;
 
 use contextdb::params;
+use support::Run;
+
+const MIB: usize = 1 << 20;
 
 #[test]
 fn a_statements_peak_bytes_do_not_grow_with_the_store() {
@@ -168,5 +171,91 @@ fn a_filtered_finds_peak_bytes_do_not_grow_with_the_rows_it_passes_over() {
     assert!(
         peaks[1] <= peaks[0] + allowed,
         "10x the rows holds {peaks:?}: the peak grows by at most {allowed} bytes"
+    );
+}
+
+/// One row of each table, found by a repeating text of 1 MiB, so that its stored record is small.
+/// The searched row, the row that it finds and the copy of that row for the formula are there
+/// together.
+#[test]
+fn a_rank_counts_the_row_it_has_chosen() {
+    let db = support::open(&support::folder("peak-bytes-rank"));
+    db.run_all(&[
+        "CREATE TABLE tags (id INTEGER PRIMARY KEY, body TEXT, w REAL)",
+        "CREATE INDEX tags_body ON tags (body)",
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT, v VECTOR(2) RANK_POLICY \
+         (JOIN tags ON body, FORMULA '{vector_score} + {w}', SORT_KEY s))",
+    ]);
+    let text = params! { "body" => "x".repeat(MIB) };
+    for sql in [
+        "INSERT INTO tags VALUES (1, $body, 0.5)",
+        "INSERT INTO docs VALUES (1, $body, [1.0, 0.0])",
+    ] {
+        db.execute(sql, &text).unwrap();
+    }
+    let ranked = support::run(
+        &db,
+        "SELECT id FROM docs ORDER BY v <=> [1.0, 0.0] USE RANK s LIMIT 1",
+    );
+    assert_eq!(ranked.rows(), [[contextdb::Value::Int64(1)]]);
+    let peak = ranked.peak_bytes().expect("a whole handle");
+    assert!(
+        peak >= 3 * MIB as u64,
+        "the text of 1 MiB is held three times, and {peak} bytes are told"
+    );
+}
+
+/// The far node of the one edge has three repeating texts of 1 MiB. Each is taken out of the
+/// node's row, and when all three are there, the row of the match is copied from them.
+#[test]
+fn a_graph_pattern_counts_the_copy_of_a_property() {
+    let db = support::open(&support::folder("peak-bytes-property"));
+    db.run_all(&[
+        "CREATE TABLE nodes (id UUID PRIMARY KEY, body TEXT, c TEXT, d TEXT)",
+        "CREATE TABLE edges (id INTEGER PRIMARY KEY, source_id UUID, target_id UUID, \
+         edge_type TEXT)",
+    ]);
+    let ends = params! {
+        "a" => support::context(1), "b" => support::context(2), "body" => "x".repeat(MIB),
+    };
+    for sql in [
+        "INSERT INTO nodes VALUES ($a, 'near', '', ''), ($b, $body, $body, $body)",
+        "INSERT INTO edges VALUES (1, $a, $b, 'x')",
+    ] {
+        db.execute(sql, &ends).unwrap();
+    }
+    let counted = support::run(
+        &db,
+        "SELECT COUNT(body), COUNT(c), COUNT(d) FROM GRAPH_TABLE(edges MATCH (a)-[:x]->(b) \
+         COLUMNS (b.body AS body, b.c AS c, b.d AS d))",
+    );
+    assert_eq!(counted.rows(), [vec![contextdb::Value::Int64(1); 3]]);
+    let peak = counted.peak_bytes().expect("a whole handle");
+    assert!(
+        peak >= 6 * MIB as u64,
+        "three texts of 1 MiB are held twice, and {peak} bytes are told"
+    );
+}
+
+/// The report sorts a list with a pointer to each line, also where it then shows none of them.
+#[test]
+fn the_list_that_the_report_sorts_is_counted() {
+    let db = support::open_with_rows(&support::folder("peak-bytes-report"), 1..=1);
+    let ran = |from: usize, to: usize| {
+        (from..to).for_each(|n| drop(support::run(&db, &format!("SELECT id AS a{n} FROM t"))));
+    };
+    let peak = || {
+        let report = support::run(&db, "SHOW STATEMENT_STATISTICS LIMIT 0");
+        assert!(report.rows().is_empty(), "LIMIT 0 shows no line");
+        report.peak_bytes().expect("a whole handle")
+    };
+    let _ = peak();
+    ran(0, 10);
+    let few = peak();
+    ran(10, 1_010);
+    assert_eq!(
+        peak(),
+        few + 1_000 * size_of::<&()>() as u64,
+        "1,000 lines more are 1,000 pointers more in the list that is sorted"
     );
 }

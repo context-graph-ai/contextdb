@@ -1,5 +1,5 @@
 //! The table source: the one place a statement's rows come from. A narrowed reader that names a
-//! hidden row whole is told which rule hid it, a list of keys and an `IS NULL` over an index
+//! hidden row whole is answered as for a key no row has, a list of keys and an `IS NULL` over an index
 //! read only the rows they return, and a large value no statement asked for is never loaded.
 
 mod support;
@@ -9,7 +9,7 @@ use contextdb::{Error, Uuid, Value, params};
 use support::{acl, context, context_set, label_set};
 
 #[test]
-fn a_narrowed_reader_naming_a_hidden_row_by_its_key_is_refused_by_the_rule_that_hid_it() {
+fn a_narrowed_reader_naming_a_hidden_row_by_its_key_gets_no_row_and_no_error() {
     let folder = support::folder("table-source-hidden-row-by-key");
     let db = support::open(&folder);
 
@@ -73,22 +73,16 @@ fn a_narrowed_reader_naming_a_hidden_row_by_its_key_is_refused_by_the_rule_that_
         // The row in view is returned, and a key no row has is an empty answer, not a refusal.
         let shown = format!("SELECT payload FROM {table} WHERE id = 1");
         assert_eq!(support::rows(reader, &shown), kept, "{shown}");
-        let absent = format!("SELECT payload FROM {table} WHERE id = 99");
-        assert_eq!(
-            support::rows(reader, &absent),
-            Vec::<Vec<Value>>::new(),
-            "{absent}"
-        );
+        let by_key = |id: i64| format!("SELECT payload FROM {table} WHERE id = {id}");
+        let absent = support::run(reader, &by_key(99));
+        assert!(absent.rows().is_empty(), "{table}: {absent:?}");
 
-        let hidden = format!("SELECT payload FROM {table} WHERE id = 2");
-        let refused = support::refusal(reader, &hidden);
-        let named = match (table, &refused) {
-            ("placed", Error::ContextScopeViolation { table }) => table,
-            ("labelled", Error::ScopeLabelViolation { table }) => table,
-            ("guarded", Error::AclDenied { table }) => table,
-            _ => panic!("{hidden}\nwas refused with {refused:?}, not by the rule of {table}"),
-        };
-        assert_eq!(named, table, "{hidden}");
+        let hidden = by_key(2);
+        assert_eq!(
+            format!("{:?}", support::run(reader, &hidden)),
+            format!("{absent:?}"),
+            "{hidden}: a hidden row is answered as the key no row has, its counts too"
+        );
         // To a reader not narrowed the row is there.
         assert_eq!(support::rows(&db, &hidden), kept, "{hidden}, not narrowed");
     }
@@ -284,8 +278,7 @@ fn a_join_by_key_casts_nothing_of_a_left_row_that_an_earlier_condition_excludes(
     support::run(&db, "CREATE TABLE r (u UUID PRIMARY KEY)");
     let case = case_id(1);
     let doc = contextdb::serde_json::json!({
-        "case": case.to_string(),
-        "pad": "x".repeat(1_200_000),
+        "case": [case.to_string(), "x".repeat(1_200_000)],
     });
     db.execute(
         "INSERT INTO l (k, doc) VALUES (1, $doc)",
@@ -294,7 +287,7 @@ fn a_join_by_key_casts_nothing_of_a_left_row_that_an_earlier_condition_excludes(
     .expect("insert a large document");
     db.execute("INSERT INTO r (u) VALUES ($u)", &params! { "u" => case })
         .expect("insert its case");
-    // Room for the row, and not for reading a field of its document.
+    // Room for the row, and not for the text of the large field its cast reads.
     let limits = contextdb::ReadLimits {
         memory: contextdb::MemoryLimit::Bytes(24 << 20),
         ..Default::default()

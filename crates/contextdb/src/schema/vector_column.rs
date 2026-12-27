@@ -1,6 +1,7 @@
 //! A VECTOR column as declared: what each clause may say, and what holds when it says nothing.
 
 use super::Quantization;
+use crate::policy::search;
 use crate::sql::ast::{self, CompactionClause};
 use crate::store::VectorId;
 use crate::types::{
@@ -52,16 +53,6 @@ pub(crate) enum Compaction {
     },
 }
 
-/// INDEXING_THRESHOLD of a column that declares none: a comparison of every vector of this many
-/// takes about a hundredth of a second on one core, and past it the IVFs are worth using.
-const DEFAULT_INDEXING_THRESHOLD: u64 = 100_000;
-/// A partition is given its first IVF when it holds this share of INDEXING_THRESHOLD: one in
-/// a hundred, so that the IVFs of a store spread over many partitions are in place before
-/// AUTO begins to use them.
-const GROUPED_SHARE: u64 = 100;
-/// CHANGE_PERCENT and TOMBSTONE_PERCENT of a column that declares none.
-const DEFAULT_COMPACTION: (u8, u8) = (20, 10);
-
 impl VectorColumn {
     /// The most partitions the column may have: what was declared, 256 when a PARTITION_KEY
     /// was declared with no MAX_PARTITIONS, and `None` for a column with no PARTITION_KEY,
@@ -80,19 +71,19 @@ impl VectorColumn {
     /// selected partitions together from which AUTO uses their IVFs.
     pub(crate) fn effective_indexing_threshold(&self) -> u64 {
         self.indexing_threshold
-            .unwrap_or(DEFAULT_INDEXING_THRESHOLD)
+            .unwrap_or(search::INDEXING_THRESHOLD)
     }
 
     /// How many slots a partition's ungrouped blocks hold when its first IVF is due: a hundredth
     /// of INDEXING_THRESHOLD in force and one at least, so 1,000 where nothing is declared.
     pub(crate) fn grouped_from(&self) -> u64 {
-        (self.effective_indexing_threshold() / GROUPED_SHARE).max(1)
+        search::first_index_from(self.effective_indexing_threshold())
     }
 
     /// CHANGE_PERCENT and TOMBSTONE_PERCENT in force, 20 and 10 where none was declared;
     /// `None` under `COMPACTION NONE`.
     pub(crate) fn effective_compaction(&self) -> Option<(u8, u8)> {
-        let (change, tombstone) = DEFAULT_COMPACTION;
+        let (change, tombstone) = search::COMPACTION;
         match self.compaction {
             None => Some((change, tombstone)),
             Some(Compaction::None) => None,

@@ -11,6 +11,7 @@ use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
 use super::{Gateway, Visible, aggregate, join, subquery_values::List, union};
 use crate::memory::{Lease, Quota};
+use crate::policy::Kind;
 use crate::schema::Catalog;
 use crate::sql::ast::{OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
@@ -233,8 +234,8 @@ fn frame<R>(
     if !select.union.is_empty() {
         return union::after(select, depth, given, pass, then);
     }
-
-    let outer: Vec<_> = relations(select).collect();
+    let around = given.ctx.outer.iter().copied();
+    let outer: Vec<_> = relations(select).chain(around).collect();
     let values = values(&subqueries(select), &outer, depth, given, pass, false)?;
     let taken = pass.lease.bytes() - start;
     let given = Given {
@@ -290,7 +291,7 @@ fn raises_instead(query: &Select) -> bool {
         }
 }
 
-/// Works out each SELECT of `found`, written inside a statement whose relations FROM names
+/// Works out each SELECT of `found`, written inside statements whose relations FROM names
 /// `outer`, `depth` statements deep: its values, under the place its text begins.
 pub(super) fn values(
     found: &[(&Select, Purpose)],
@@ -339,6 +340,7 @@ pub(super) fn values(
             Ok(found)
         };
         let mut given = Given { ..*given };
+        given.ctx.outer = outer;
         given.ctx.membership = (purpose == Purpose::Membership && given.ctx.disk.is_some())
             .then_some((query.at.0, &one));
         let result = {
@@ -358,9 +360,9 @@ pub(super) fn values(
         let found = match result {
             Ok(found) => SubqueryResult::Values(found),
             Err(Error::Raised { message }) => SubqueryResult::Raised { message },
-            Err(refused) => return Err(around(outer, query, refused)),
+            Err(refused) => return Err(refused),
         };
-        pass.lease.room(&mut values, usize::MAX)?;
+        pass.lease.reserve(&mut values)?;
         values.push(Subquery {
             at: query.at.0,
             column_type,
@@ -386,7 +388,7 @@ impl Writing<'_> {
     /// and held in `held`.
     pub(crate) fn written(self, plan: &Plan, read: &dyn Read, held: &mut Lease) -> Result<Values> {
         let mut ctx = EvalContext::new(self.params, self.now, self.kept);
-        let room = StatementSpill::new(read.committed());
+        let room = StatementSpill::of(Kind::Write, read.committed());
         ctx.disk = Some(&room);
         let given = Given {
             params: self.params,
@@ -675,7 +677,7 @@ fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
     own.count() + inner.map(|select| reads(select, 0, name)).sum::<usize>()
 }
 
-/// The names FROM gives the relations of a SELECT.
+/// The names FROM gives the relations of a SELECT that is no UNION.
 fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
     let items = select.from.iter();
     let items = items.chain(select.joins.iter().map(|join| &join.item));
@@ -683,20 +685,6 @@ fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
         FromItem::Table { name, alias } => Some(alias.as_ref().unwrap_or(name)),
         FromItem::Graph(_) => None,
     })
-}
-
-/// The refusal of a subquery `inner` of a statement whose relations are `outer`: a column it
-/// could not find under a name that only the statement around it gives a relation is a read of
-/// the outer row, which no version does, and is refused by that name.
-fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
-    match &refused {
-        Error::ColumnNotFound { table, .. }
-            if outer.contains(&table) && !relations(inner).any(|name| name == table) =>
-        {
-            Error::CorrelatedSubqueryNotSupported
-        }
-        _ => refused,
-    }
 }
 
 /// The columns a SELECT gives a statement that reads it, for the select list `list` over

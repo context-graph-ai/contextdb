@@ -198,9 +198,6 @@ macro_rules! user_texts {
     ExplainNotSupported,
     #[error("this statement gives no rows to read")]
     StatementGivesNoRows,
-    #[error("a sort, a group or a set that does not fit in memory cannot have values of two types \
-             in one place of its key, or a VECTOR with NaN, in this version of the library")]
-    MixedKeyNotSupported,
     #[error("a VECTOR column has used up its 4,294,967,296 partition numbers")]
     PartitionNumbersUsedUp,
     // A statement that reads as SQL and cannot run as written.
@@ -279,7 +276,7 @@ macro_rules! user_texts {
     TooManyColumnAliases,
     #[error("a SELECT inside an expression gives one column")]
     SubqueryColumnCount,
-    #[error("a SELECT that stands for one value gives one row")]
+    #[error("more than one row returned by a subquery used as an expression")]
     SubqueryRowCount,
     #[error("a subquery has values only where its statement runs it")]
     SubqueryNotRun,
@@ -946,17 +943,15 @@ macro_rules! user_texts {
     /// `Principal::try_from`; no host acts as the engine.
     #[error("the engine's own principal, `system`, cannot be given to a handle, reader or sink")]
     PrincipalSystem,
-    /// A handle narrowed to some Contexts named, by its key, a row of another Context, or
-    /// wrote a row outside them.
+    /// A handle narrowed to some Contexts wrote a row outside them.
     #[error("context scope violation: this row of {table} is outside the Contexts this handle was \
              given")]
     ContextScopeViolation { table: String },
-    /// A handle narrowed by scope labels named, by its key, a row its labels do not allow, or
-    /// wrote one.
+    /// A handle narrowed by scope labels wrote a row its labels do not allow.
     #[error("scope label violation: this row of {table} is outside the labels this handle was \
              given")]
     ScopeLabelViolation { table: String },
-    /// A handle's principal holds no grant for the row it named by its key.
+    /// A handle wrote a row that its principal holds no grant for.
     #[error("access denied: this handle's principal holds no grant for this row of {table}")]
     AclDenied { table: String },
     /// A table with an `ACL REFERENCES` column was read through a narrowed handle that names
@@ -983,9 +978,15 @@ macro_rules! user_texts {
     #[error("canceling statement due to user request")]
     QueryCanceled,
     /// A purge cut off this held view before it could publish its answer.
-    #[error("a PURGE erased rows while this read was open, so the read was stopped")]
+    #[error("a PURGE began while this read was open, so the read was stopped")]
     #[help("run it again; reopen a cursor or a one-moment session")]
     AuthoritativeErasure,
+    /// A write found no room on the disk while this read held some that it needed. What can be
+    /// done again gives way to what would be lost.
+    #[error("this read was ended: a write needed the disk space that {held} took")]
+    #[help("run it again for fewer rows, with WHERE or LIMIT, or first make room: raise \
+            DISK_LIMIT, or free space on this disk")]
+    ReadEndedForWrite { held: HeldByRead },
     // Asking the program that writes the store.
     #[error("a request handler is already connected")]
     #[help("disconnect it first")]
@@ -1167,11 +1168,19 @@ io {
     },
     /// The store's disk limit allowed a file of the store, `data` or a temporary file in `spill/`,
     /// to grow, but the disk it is on had no room. The file is back at its old length, committed
-    /// work is intact and the handle stays usable.
-    #[error("disk full during {operation}: the store holds {current_bytes} bytes and the disk has \
-             no room for it to grow")]
+    /// work is intact and the handle stays usable. `limit_bytes` is the disk limit, when there is
+    /// one, `current_bytes` what the store's files hold together, `free_bytes` what this disk had
+    /// left once the growth was refused, and `events` what became of the saved events before it.
+    #[error("disk full during {operation}: {}; nothing was saved and {events}",
+            full_disk(&limit_bytes, &current_bytes, &free_bytes))]
     #[help("free space on this disk, then run the statement again")]
-    DiskFull { operation: &'static str, current_bytes: u64 },
+    DiskFull {
+        operation: &'static str,
+        current_bytes: u64,
+        limit_bytes: Option<u64>,
+        free_bytes: u64,
+        events: EventsForRoom,
+    },
     /// Memory that grows with data would have passed the declared memory limit. Nothing was
     /// taken, committed work is intact, and the handle stays usable. Returned by an open whose
     /// limit is too small to open with, by any `execute` or commit, and by
@@ -1465,7 +1474,7 @@ io {
     ReadStatementTimeoutMs = "--read-statement-timeout-ms",
     #[usage("--read-memory size | unlimited | default")]
     #[does("Limits the memory of the reads of this run; what needs more goes to disk or is refused.")]
-    #[note("16M without it; with --write it comes on top of --memory-limit")]
+    #[note("16M without it, or a quarter of a saved MEMORY_LIMIT under 64M; with --write it comes on top of --memory-limit")]
     ReadMemory = "--read-memory",
     #[usage("--read-cache-share percent")]
     #[does("Says how much of the memory of the reads is kept for what was read before, from 0 to 100 percent.")]
@@ -1536,6 +1545,8 @@ io {
         "a program writes the store again; reading commit {commit}";
     StillReading { ms: u64, rows: u64, bytes: u64, work: u64 } =
         "still reading: {ms} ms, {rows} rows, {bytes} bytes, {work} rows read and vectors compared";
+    CopyStartsOver { times: u64 } =
+        "the copy starts over: a PURGE erased rows it was copying (times so far: {times})";
     StoreAboveDiskLimit = "the store already holds more than this limit. It will not grow.";
     DiskShorterThanLimit { available: u64 } =
         "only {available} bytes more fit on this disk. The store will run out of disk before it \
@@ -1892,6 +1903,24 @@ impl GapValue for Option<SqlStatement> {
     }
 }
 
+/// A number that is not there is told as nothing.
+impl GapValue for Option<u64> {
+    fn text(&self, _: OptionName) -> Cow<'_, str> {
+        self.map_or("".into(), |number| number.to_string().into())
+    }
+}
+
+/// What a store was promised of its disk, when it was, and what the disk has.
+pub(crate) fn full_disk(limit: &str, used: &str, free: &str) -> String {
+    let left = format!("the disk has {free} bytes left");
+    match limit {
+        "" => left,
+        limit => {
+            format!("DISK_LIMIT gives this store {limit} bytes and it takes {used}, but {left}")
+        }
+    }
+}
+
 /// What a value may be, joined by "or".
 impl GapValue for Vec<Takes> {
     fn text(&self, name: OptionName) -> Cow<'_, str> {
@@ -2244,6 +2273,7 @@ pub enum DiskHelp {
          limit";
     RaiseOnly =
         "the write needs more room than deleting every saved event makes; raise the disk limit";
+    ReadEnded = "a read that held the room it missed was ended; run it again";
     RunAgain = "the oldest saved events were deleted to free the room it missed; run it again";
     AwaitRecovery = "free space is being found; try again when recovery finishes";
     ReopenStore = "open the store again";
@@ -2265,6 +2295,28 @@ pub enum KeyHelp {
         "for the other key, DELETE the row and INSERT it again, which makes it another row; if \
          other rows reference it, change those in the same transaction";
     LeaveOutOfSet = "leave the key out of the SET: the row that is there keeps the one it has";
+}
+}
+
+user_texts! {
+/// What a write that a full disk refused had deleted before, to make room under `DISK_LIMIT`.
+#[derive(Copy, Eq)]
+#[non_exhaustive]
+pub enum EventsForRoom {
+    Kept = "nothing was deleted";
+    OldestDeleted = "the oldest saved events were deleted to make room under DISK_LIMIT";
+}
+}
+
+user_texts! {
+/// What a read held of the disk when a write needed it.
+#[derive(Copy, Eq)]
+#[non_exhaustive]
+pub enum HeldByRead {
+    /// The rows it had moved to `spill/`, for a sort, a join or a `GROUP BY`.
+    TemporaryFiles = "its temporary files";
+    /// Rows changed or deleted since it began.
+    OldRows = "the old versions of rows it kept";
 }
 }
 

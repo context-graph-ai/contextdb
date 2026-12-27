@@ -25,9 +25,6 @@ pub(super) struct Reading<'f> {
     pub(super) cases: Vec<Case>,
     /// Each `$name` with no value that an `=` or `IN` compares a column with, and the column.
     pub(super) unbound: Vec<(usize, String)>,
-    /// Equalities shared by every alternative, for a hidden-row check only. They must
-    /// never narrow a walk that needs to evaluate the whole predicate in order.
-    pub(super) named: Option<Box<Reading<'f>>>,
 }
 
 pub(super) struct Part<'f> {
@@ -74,30 +71,10 @@ pub(super) fn read<'f>(
             columns: Vec::new(),
             kept,
         }];
-        let mut named = None;
-        if columns.table.is_some() {
-            let mut cases = said(expr, columns, ctx, &mut Vec::new(), &mut None)?.into_iter();
-            let mut shared = cases.next().unwrap_or_default();
-            shared.retain(|(_, fact)| matches!(fact, Fact::Among { one: true, .. }));
-            for case in cases {
-                shared.retain(|fact| case.contains(fact));
-            }
-            if !shared.is_empty() {
-                let cases = vec![shared];
-                charge(&cases, ctx)?;
-                named = Some(Box::new(Reading {
-                    parts: Vec::new(),
-                    cases,
-                    unbound: Vec::new(),
-                    named: None,
-                }));
-            }
-        }
         return Ok(Reading {
             parts,
             cases: vec![Vec::new()],
             unbound: Vec::new(),
-            named,
         });
     }
     let (mut top, mut parts) = (Vec::from_iter(filter), Vec::new());
@@ -134,7 +111,6 @@ pub(super) fn read<'f>(
         parts: read,
         cases,
         unbound,
-        named: None,
     })
 }
 

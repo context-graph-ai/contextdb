@@ -1,5 +1,6 @@
 //! Cursor lifetime and admission, sharing the session's query sources and work record.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicU64;
@@ -8,11 +9,11 @@ use std::time::Duration;
 
 use super::ReadSession;
 use super::session::{WriterSinks, check_purge_finished, check_still_readable};
-use crate::commit::{CommittedState, KeptCommittedState};
+use crate::commit::CommittedState;
 use crate::memory::Quota;
 use crate::query::{self, QueryResult, ReadLimits, ReadProgressObserver, Statements};
 use crate::store::{Health, ReadStore, Stamp, Viewing};
-use crate::system::{self, Clock, locked};
+use crate::system::{self, Clock};
 use crate::types::{Error, Result, Value};
 use crate::user_texts::OpenOption;
 
@@ -51,16 +52,21 @@ impl Cursor {
         sql: &str,
         params: &HashMap<String, Value>,
     ) -> Result<Self> {
+        let seen = OnceCell::new();
         let work = query::Work::new(
             &session.reader,
             &session.limits,
             &*session.clock,
             query::Stop::from_now(&session.stop),
             session.observer.as_deref(),
-        );
+        )
+        .of(&seen);
         let sinks = WriterSinks::new(session.live.as_ref());
         let connected = sinks.connected();
-        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
+        let reports = sinks.reports(
+            (&session.statements, &session.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let now = system::now_millis(&*session.clock);
         let opened = system::monotonic_millis(&*session.clock);
         let mut form = None;
@@ -75,28 +81,18 @@ impl Cursor {
             // A frozen session's moment, protected again for this cursor alone; otherwise the
             // newest commit, with a file of the cursor's own.
             let CommittedState { view, catalog } = match &session.pinned {
-                Some(moment) => {
-                    let CommittedState { view, catalog } =
-                        moment.clone().newest(&**store, quota)?;
-                    CommittedState {
-                        view: view.held_again(store)?,
-                        catalog,
-                    }
-                }
-                None => KeptCommittedState::load(
-                    store.view_on(quota, true)?,
-                    &mut locked(&session.catalog),
-                    quota,
-                )?
-                .newest(&**store, quota)?,
+                Some(moment) => moment.held_again(store)?.newest(&**store, quota)?,
+                None => session
+                    .state_of(store.view_on(quota, true)?)?
+                    .newest(&**store, quota)?,
             };
             writer.map_or(Ok(()), Health::valid)?;
             check_purge_finished(store, &view)?;
+            let _ = seen.set(view.clone());
             session.admit(&plan, Some(&catalog))?;
             query::CursorRows::open(
                 (plan, parsing),
                 params,
-                sql.len(),
                 (view, catalog, quota.clone(), now),
                 (&work, &reports),
             )
@@ -157,6 +153,7 @@ impl Cursor {
         let rows = rows.map_or(page, |rows| rows.get() as u64);
         query::check_read_limit(OpenOption::ResultRows, rows, self.limits.result_rows)?;
         let now = system::monotonic_millis(&*self.clock);
+        let seen = OnceCell::from(at.view.clone());
         let work = query::Work::new(
             &self.reader,
             &self.limits,
@@ -164,10 +161,14 @@ impl Cursor {
             query::Stop::from_now(&self.stop),
             self.observer.as_deref(),
         )
-        .paged(store.page_cache_counts());
+        .paged(store.page_cache_counts())
+        .of(&seen);
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
-        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
+        let reports = sinks.reports(
+            (&self.counted.0, &self.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let result = (|| {
             check_still_readable((store, writer), &at.view)?;
             query::check_read_limit(
@@ -195,7 +196,8 @@ impl Cursor {
         let (due, _) = Self::deadline(&self.limits, self.opened, self.touched);
         let result = check_still_readable((store, writer), &at.view).and(result);
         let next = (result.is_ok() && at.has_more()).then_some(Stamp::WriteDeadline(due));
-        let result = at.view.stamp(next.unwrap_or(Stamp::Inspect)).and(result);
+        let stamped = at.view.stamp(next.unwrap_or(Stamp::Inspect));
+        let result = result.and_then(|page| stamped.map(|_| page));
         let (statements, form, so_far) = &mut self.counted;
         let page = cost.counts();
         *so_far = std::array::from_fn(|at| so_far[at] + page[at]);

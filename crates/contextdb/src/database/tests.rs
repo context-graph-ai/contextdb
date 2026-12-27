@@ -375,6 +375,42 @@ fn a_kept_plan_is_returned_without_parsing_its_text_again() {
         crate::sql::Plan::Select(_)
     ));
 }
+/// The cache keeps at most 1,024 statements, and no more than the memory set aside for it holds:
+/// 128 bytes for each byte of a statement's text, beside the list of 1,024 places. For a new
+/// statement the oldest go, and no more of them than it needs.
+#[test]
+fn the_statement_cache_drops_the_oldest_at_1024_statements_and_at_its_memory() {
+    let quota = crate::memory::Quota::new(Ceiling::Unlimited).unwrap();
+    // Short statements under the most memory a cache is given reach the count. Statements of
+    // 1,000 letters under the least of it, 1 MiB, reach the memory.
+    for (limit, letters) in [(Some(1 << 30), 0), (None, 1000)] {
+        let plans = super::KeptPlans::new(&quota, limit).unwrap();
+        let text = |n: usize| format!("SELECT {:0>letters$}", n + 1000);
+        let room = crate::memory::statement_plan_cache_bytes(limit);
+        let ran = 1500;
+        for n in 0..ran {
+            plans.planned(&text(n), &quota).unwrap();
+        }
+        let guard = super::locked(&plans.0);
+        let kept = &guard.0;
+        let places = 1024 * size_of_val(&kept[0]) as u64;
+        let held = 128 * text(0).len() as u64;
+        let fit = 1024.min((room - places) / held) as usize;
+        assert_eq!(
+            fit == 1024,
+            letters == 0,
+            "each limit is met by one of the two: {fit}"
+        );
+        let texts: Vec<_> = kept.iter().map(|(text, ..)| text.to_string()).collect();
+        let newest: Vec<_> = (ran - fit..ran).map(text).collect();
+        assert!(
+            texts == newest,
+            "it keeps the newest {fit} of {ran} statements of {} bytes in {room} bytes, not {}",
+            text(0).len(),
+            texts.len()
+        );
+    }
+}
 #[test]
 fn a_declaration_whose_answer_is_refused_keeps_nothing() {
     use crate::{commit::Staging, memory::Quota};

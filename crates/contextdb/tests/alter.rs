@@ -1135,10 +1135,13 @@ fn an_alter_or_a_drop_in_a_transaction_takes_hold_when_it_commits() {
         "ALTER TABLE t DROP COLUMN c",
         "DROP TABLE t",
         "ALTER TABLE t SET SYNC OFF",
+        // Its Rust code is not registered either, which registering would not help here.
+        "CREATE TRIGGER other ON t WHEN INSERT",
     ] {
+        let refusal = support::refusal(&tx, sql);
         assert!(
-            matches!(support::refusal(&tx, sql), Error::MixedSchemaAndRowWrite),
-            "{sql}"
+            matches!(refusal, Error::MixedSchemaAndRowWrite),
+            "{sql}\nwas refused as {refusal:?}: a transaction that wrote a row declares nothing"
         );
     }
     tx.commit().expect("commit the row");

@@ -128,6 +128,14 @@ impl Args {
         options.disk_limit = self.disk_limit;
         options
     }
+    /// What prints how a read of this session goes, while it goes.
+    fn printer(&self, output: Output) -> Arc<progress::Printer> {
+        Arc::new(progress::Printer {
+            output,
+            interval_ms: self.read_hydration_notice_ms,
+            next: std::sync::atomic::AtomicU64::new(self.read_hydration_notice_ms),
+        })
+    }
     /// How a store is opened for reading: with the limits that the flags give a read.
     fn options_for_reading(&self) -> ReadSessionOptions {
         let mut options = ReadSessionOptions::default();
@@ -209,7 +217,7 @@ fn main() -> ExitCode {
     ExitCode::from(match result {
         Ok(code) => code,
         Err(error) => {
-            output.error(&error, None);
+            output.error(&error, None, false);
             1
         }
     })
@@ -337,11 +345,7 @@ fn open_and_run_shell(
     } else {
         None
     };
-    let observer = Arc::new(progress::Printer {
-        output,
-        interval_ms: args.read_hydration_notice_ms,
-        next: std::sync::atomic::AtomicU64::new(args.read_hydration_notice_ms),
-    });
+    let observer = args.printer(output);
     // ONE of these two: with --write the reads go through the store that is open already.
     let reader = Arc::new(match &writer {
         Some(db) => db.read_session_with_progress(args.limits_for_reading(), observer)?,

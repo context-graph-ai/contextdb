@@ -4,11 +4,11 @@
 #
 #     ./scripts/numbers.sh
 #
-# Run it on a machine that is doing nothing else. It measures and never passes or fails, and
-# nothing in the check runs it. A number it could not take is printed as `unavailable`. It
-# builds in release mode, works in a folder of its own under $TMPDIR and removes that folder
-# when it is done. Packages cargo has downloaded before are not downloaded again, so the two
-# build times leave the download out.
+# Run it on a machine that is doing nothing else. It measures and judges no number, and nothing
+# in the check runs it. It ends with an error when a folder it counts is missing. A number it
+# could not take is printed as `unavailable`. It builds in release mode, works in a folder of
+# its own under $TMPDIR and removes that folder when it is done. Packages cargo has downloaded
+# before are not downloaded again, so the two build times leave the download out.
 #
 # Four groups of lines are taken on data the script is given, each in a variable of the
 # environment, and are printed as `unavailable` without it:
@@ -42,11 +42,12 @@ trap 'rm -rf -- "$scratch"' EXIT
 minutes() { awk -v seconds="$1" 'BEGIN { printf "%.1f", seconds / 60 }'; }
 
 # What the tree holds, counted the way the check counts it.
+ls -d crates/contextdb/{src,tests/sql} crates/contextdb-cli/{src,tests} > /dev/null || exit 1
 shipped=$(find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)')
 echo "shipped_lines $shipped lines"
 test_lines=$(find crates/*/tests crates/*/src -type f \( -name '*.rs' -o -name '*.sql' \) \( -path '*/tests/*' -o -name tests.rs \) -exec cat {} + | grep -cvE '^[[:space:]]*(//|--|$)')
 echo "test_lines $test_lines lines"
-if listed=$(cargo nextest list --workspace --locked -T oneline 2>/dev/null); then
+if listed=$(cargo nextest list --workspace --locked --ignore-default-filter -T oneline 2>/dev/null); then
   # A test is one the runner lists, or one script file.
   echo "tests_listed $(($(printf '%s\n' "$listed" | grep -c .) + $(find crates/contextdb/tests/sql -name '*.sql' | wc -l))) tests"
 else

@@ -37,12 +37,12 @@ pub(crate) fn stage_row_events(
     };
     let (mut routed, mut access_kept) = (Vec::new(), Vec::new());
     for table in changes.changed_tables().filter(listens) {
-        held.room(&mut routed, usize::MAX)?;
+        held.reserve(&mut routed)?;
         routed.push(table.id);
         // When no INSERT wrote the table, each of its updated rows is the row its key held.
         let fixed = catalog.by_id(table.id).is_some_and(access_fixed);
         if fixed && !table.written_by.may_include(Insert) {
-            held.room(&mut access_kept, usize::MAX)?;
+            held.reserve(&mut access_kept)?;
             access_kept.push(table.id);
         }
     }
@@ -55,7 +55,7 @@ pub(crate) fn stage_row_events(
     for (table, key, values, new_key) in changes.rows_changed() {
         if is_routed(table) {
             held.grow(key.as_bytes().len() as u64 + 64)?;
-            held.room(&mut staged, usize::MAX)?;
+            held.reserve(&mut staged)?;
             staged.push((table, key.clone(), values.is_some(), new_key));
         }
     }
@@ -225,11 +225,9 @@ fn access_values<T>(
     table: &Table,
     mut read: impl FnMut(usize) -> Result<T>,
 ) -> Result<[Option<T>; 3]> {
-    let rules = &table.rules;
-    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
-    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
+    let [context, label, grant] = table.rules.access_columns();
     Ok([
-        rules.context_column.map(&mut read).transpose()?,
+        context.map(&mut read).transpose()?,
         label.map(&mut read).transpose()?,
         grant.map(read).transpose()?,
     ])
@@ -242,10 +240,7 @@ fn access_values<T>(
 fn access_fixed(table: &Table) -> bool {
     let rules = &table.rules;
     let fixed = |at: &usize| rules.immutable_columns.contains(at);
-    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
-    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
-    let access = [rules.context_column, label, grant];
-    table.meta.immutable || access.iter().flatten().all(fixed)
+    table.meta.immutable || rules.access_columns().iter().flatten().all(fixed)
 }
 
 /// Builds the event header from the row's context, scope label and grant, borrowing the label.
@@ -462,7 +457,7 @@ fn select_routes<'c>(
     chosen.clear();
     always.clear();
     for &at in &table.key {
-        held.room(always, usize::MAX)?;
+        held.reserve(always)?;
         always.push(at);
     }
     for listening in row_routes(catalog, row.table, Some(row.operation)) {
@@ -517,7 +512,7 @@ fn select_routes<'c>(
 
 fn keep_column(at: usize, always: &mut Vec<usize>, held: &mut Lease) -> Result<()> {
     if !always.contains(&at) {
-        held.room(always, usize::MAX)?;
+        held.reserve(always)?;
         always.push(at);
     }
     Ok(())
@@ -528,7 +523,7 @@ fn choose<'a>(
     listening: ListeningRoute<'a>,
     held: &mut Lease,
 ) -> Result<()> {
-    held.room(chosen, usize::MAX)?;
+    held.reserve(chosen)?;
     // Both delivery and overflow take siblings in route-name order.
     let at = chosen.partition_point(|r| r.route < listening.route.name.as_str());
     chosen.insert(

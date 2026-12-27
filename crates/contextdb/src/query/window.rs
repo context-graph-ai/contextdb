@@ -148,7 +148,7 @@ impl Source for Numbers<'_, '_> {
             let most = most.map(|key| most_bytes(&key.expr, scope, &row, ctx));
             let most = most.sum::<u64>();
             lease.grow(most)?;
-            lease.room(&mut row, usize::MAX)?;
+            lease.reserve(&mut row)?;
             let values = partition
                 .iter()
                 .map(|key| eval(&key.expr, scope, &row, ctx).map(std::borrow::Cow::into_owned))

@@ -12,7 +12,7 @@ pub(crate) mod plan;
 mod planner;
 
 pub(crate) use ast::{Expr, Statement, Statement as Plan};
-pub(crate) use parser::{MAX_EXPR_NESTING, depth_error, recognize};
+pub(crate) use parser::{MAX_EXPR_NESTING, balanced, depth_error, recognize};
 pub use parser::{read_identifier, read_session_answers};
 pub(crate) use plan::Effect;
 pub(crate) use planner::{

@@ -1,7 +1,7 @@
 //! Who may see and write a row. A handle narrowed to Contexts, to scope labels or to a principal
-//! reads the rows it may and no others, changes none it may not see, is refused a row it names
-//! by its key by the rule that hid it, and is told nothing of what it may not see: not by a
-//! count, not by a search, not by the words of a refusal.
+//! reads the rows it may and no others, and changes none it may not see. A row it may not see is
+//! not there for it, also when it names the row by its key: no answer, count, search, plan or
+//! refusal tells of it. A row it writes outside its reach is refused.
 
 mod support;
 
@@ -265,3 +265,5 @@ fn a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see() 
 include!("visibility/labels_and_writes.rs");
 
 include!("visibility/bounds_and_query_forms.rs");
+
+include!("visibility/never_written.rs");

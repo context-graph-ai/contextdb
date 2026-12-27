@@ -182,10 +182,11 @@ fn partitioning_never_changes_the_contexts_a_caller_may_read() {
             assert!(flat == keyed && flat.len() == rows, "{contexts:?} {tail}");
         }
     }
-    // A hidden row named whole is refused where the find has Contexts of the reader's to
-    // search and the whole WHERE holds for it, its distance bound too; a find left none of them,
-    // as a reader given none is, finds nothing. INDEXED's own refusals come first.
+    // A search whose filter names a hidden row whole finds nothing, its distance bound held or
+    // not, where a handle that sees the row finds it. INDEXED keeps its own refusals, which
+    // tell of the declaration and not of the row.
     let (handle, none) = (in_contexts(&db, &[1]), in_contexts(&db, &[]));
+    let whole = db.scoped_with_constraints(None, None, None);
     let d = support::run(&db, "SELECT v <=> [1.0, 0.0, 0.0] FROM keyed WHERE id = 2");
     let values = params! { "c" => context(3), "d" => d.rows()[0][0].clone() };
     let every = "AUTO EXACT INDEXED";
@@ -193,9 +194,11 @@ fn partitioning_never_changes_the_contexts_a_caller_may_read() {
     let (at_most, under) = (within("<="), within("<"));
     let other = "id = 2 AND k.context_id = $c";
     for (reader, table, modes, filter, wanted) in [
-        (&handle, "keyed", every, "id = 2", "refused"),
-        (&handle, "keyed", every, "s = 2", "refused"),
-        (&handle, "keyed", every, &at_most, "refused"),
+        (&whole, "keyed", every, at_most.as_str(), "found"),
+        (&whole, "keyed", every, &under, "empty"),
+        (&handle, "keyed", every, "id = 2", "empty"),
+        (&handle, "keyed", every, "s = 2", "empty"),
+        (&handle, "keyed", every, &at_most, "empty"),
         (&handle, "keyed", every, &under, "empty"),
         (&handle, "keyed", every, other, "empty"),
         (&handle, "flat", "AUTO EXACT", other, "empty"),
@@ -211,9 +214,9 @@ fn partitioning_never_changes_the_contexts_a_caller_may_read() {
             let found = reader.execute(&sql, &values);
             let got = match &found {
                 Ok(answer) if answer.rows().is_empty() => "empty",
+                Ok(answer) if answer.rows() == [[Value::Int64(2)]] => "found",
                 Err(Error::VectorIndexedNarrowed { .. }) => "narrowed",
                 Err(Error::VectorIndexedRouteUnavailable { .. }) => "behind",
-                Err(Error::ContextScopeViolation { .. }) => "refused",
                 _ => "other",
             };
             assert_eq!(got, wanted, "{sql}: {found:?}");

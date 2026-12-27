@@ -10,10 +10,10 @@ use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
 use super::statement::{Params, Text};
 use super::*;
+use crate::policy::RUNS_AGAIN;
 use crate::store::DiskMeasurement;
 use crate::types::event::{CommitCause, PrincipalRef};
 use crate::types::{Kind, Principal};
-use crate::user_texts::DiskHelp;
 
 // ==== BEGIN .. COMMIT
 
@@ -64,14 +64,15 @@ impl Guard<'_> {
 // ==== One statement, in its own transaction
 
 /// Checks the statement, takes the commit lock before the statement reads anything, so that no
-/// other commit gets in between, and commits what `stage` staged, or rolls it back. The code of a
-/// sink that a `DROP SINK` disconnected goes to `dropped_sink_code`.
+/// other commit gets in between, and commits what `stage` staged, or rolls it back. `stage` is
+/// called again when the statement found no room on the disk, see [`Guard::run_until_it_fits`]. The
+/// code of a sink that a `DROP SINK` disconnected goes to `dropped_sink_code`.
 pub(super) fn run_in_own_transaction(
     open: &OpenStore,
     plan: &Plan,
     sql: &str,
     (reader, generation): (&query::Reader, u64),
-    stage: impl FnOnce(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
+    mut stage: impl FnMut(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
     after_purge: impl FnOnce() -> Result<()>,
     dropped_sink_code: &mut Detached,
 ) -> Result<QueryResult> {
@@ -87,12 +88,14 @@ pub(super) fn run_in_own_transaction(
     }
     let guard =
         open.acquire_commit_lock_with_room(&|| open.check_may_run_on_its_own(plan, &work))?;
-    let mut staged = begin_statement(guard, plan, reader)?;
-    let staging_result = stage(&mut staged);
-    let quota = staged.quota.clone();
-    let saved =
-        staged.save_or_roll_back(staging_result, CommitKind::User, OpenStore::commit_to_store);
-    let (result, mut saved) = saved.map_err(Refusal::into_error)?;
+    let (quota, (result, mut saved)) = guard.run_until_it_fits(|guard| {
+        let mut staged = begin_statement(guard, plan, reader)?;
+        let staging_result = stage(&mut staged);
+        let quota = staged.quota.clone();
+        let to_store = OpenStore::commit_to_store;
+        let saved = staged.save_or_roll_back(staging_result, CommitKind::User, to_store)?;
+        Ok((quota, saved))
+    })?;
     if let Plan::DropNamed {
         kind: Kind::Sink, ..
     } = plan
@@ -123,10 +126,29 @@ pub(crate) fn begin_statement<'a>(
 
 // ==== The common part: every way in goes on here, holding the commit lock
 
+impl<'a> Guard<'a> {
+    /// Runs `work`, which stages and saves, under this hold of the lock. Refused for want of disk,
+    /// it runs again from its beginning when something gave way for it and it may run again: at
+    /// most once for each thing that can give way. No other write comes between.
+    pub(super) fn run_until_it_fits<T>(
+        mut self,
+        mut work: impl FnMut(Self) -> std::result::Result<T, Refused<'a>>,
+    ) -> Result<T> {
+        for _ in 0..RUNS_AGAIN {
+            match work(self) {
+                Err(Refused {
+                    again: Some(guard), ..
+                }) => self = *guard,
+                done => return done.map_err(|refused| refused.error),
+            }
+        }
+        work(self).map_err(|refused| refused.error)
+    }
+}
+
 impl<'a> StagedUnderLock<'a> {
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
         self.commit_or_roll_back(Ok(()), kind)
-            .map_err(Refusal::into_error)
     }
 
     /// Commits what the caller's code staged, or rolls it back when that code or the commit
@@ -135,9 +157,9 @@ impl<'a> StagedUnderLock<'a> {
         self,
         staging_result: Result<T>,
         kind: CommitKind<'_>,
-    ) -> std::result::Result<T, Refusal> {
-        let (value, saved) =
-            self.save_or_roll_back(staging_result, kind, OpenStore::commit_to_store)?;
+    ) -> Result<T> {
+        let saved = self.save_or_roll_back(staging_result, kind, OpenStore::commit_to_store);
+        let (value, saved) = saved.map_err(|refused| refused.error)?;
         saved.finish_commit()?;
         Ok(value)
     }
@@ -149,7 +171,7 @@ impl<'a> StagedUnderLock<'a> {
         publish: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
         let saved = self.save_or_roll_back(Ok(()), kind, OpenStore::commit_to_store);
-        let ((), saved) = saved.map_err(Refusal::into_error)?;
+        let ((), saved) = saved.map_err(|refused| refused.error)?;
         if saved.written.is_none() {
             return Ok(None);
         }
@@ -158,27 +180,20 @@ impl<'a> StagedUnderLock<'a> {
         Ok(Some(answer))
     }
 
-    /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
-    /// the commit left them. Both are measured while no reader can start.
-    pub(super) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
-        let to_store = OpenStore::commit_measuring_disk;
-        let saved = self.save_or_roll_back(Ok(()), CommitKind::User, to_store);
-        saved.map_err(Refusal::into_error)?.1.finish_commit()
-    }
-
     /// Saves the work. If anything refuses it, all of it is rolled back, and the plug-in is told
-    /// when it was the commit that was refused.
-    fn save_or_roll_back<T>(
+    /// when it was the commit that was refused. Only then is room made for work that the disk
+    /// refused.
+    pub(super) fn save_or_roll_back<T>(
         mut self,
         staging_result: Result<T>,
         kind: CommitKind<'_>,
         to_store: ToStore,
-    ) -> std::result::Result<(T, SavedUnderLock<'a>), Refusal> {
-        let (open, staged) = (self.guard.open, &mut self.staged);
+    ) -> std::result::Result<(T, SavedUnderLock<'a>), Refused<'a>> {
+        let (guard, open, staged) = (&self.guard, self.guard.open, &mut self.staged);
         let mut overtaken = None;
         let saved = staging_result.map(|value| {
             let written = settle_rows(open, staged, &mut overtaken).and_then(|()| {
-                let written = save(open, staged, overtaken.take(), kind, to_store);
+                let written = save(guard, staged, overtaken.take(), kind, to_store);
                 open.count_rows_read(staged);
                 written
             });
@@ -199,16 +214,22 @@ impl<'a> StagedUnderLock<'a> {
             Err(error) => (None, error),
         };
         let StagedUnderLock { staged, guard } = self;
+        let mut error = disk_control::telling_deleted_events(error, guard.events_deleted.get());
+        // The plug-in hears of every commit.
+        let code_ran = staged.program_code_ran || value.is_some() && open.plugin.is_some();
         if value.is_some() {
             open.tell_plug_in_commit_failed(&staged, &error);
         }
-        // First the rollback: its storage transaction holds the pages that old events would free.
+        // Nothing may stay of it: its storage transaction and its views hold the pages that reads
+        // and old events would free.
         let missing_pages =
             roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
-        let deleted = missing_pages.map(|pages| open.delete_old_events_for_room(&guard, pages));
-        // After the rollback, and before the commit lock: the next writer must find its memory free.
         drop(overtaken);
-        Err(Refusal::new(error, deleted))
+        let made_room = guard.make_room_after_refusal(&mut error, missing_pages)?;
+        Err(Refused {
+            error,
+            again: (made_room && !code_ran).then(|| Box::new(guard)),
+        })
     }
 }
 
@@ -229,13 +250,13 @@ fn settle_rows(open: &OpenStore, staged: &mut Staged, overtaken: &mut Option<Vie
 /// Checks the work, stages what follows from it, and saves it all at once. Answers nothing when
 /// there was nothing to save.
 fn save(
-    open: &OpenStore,
+    guard: &Guard<'_>,
     staged: &mut Staged,
     overtaken: Option<View>,
     kind: CommitKind<'_>,
     to_store: ToStore,
 ) -> Result<Option<Written>> {
-    let purge = staged.erasing == Erasure::Purge;
+    let (open, purge) = (guard.open, staged.erasing == Erasure::Purge);
     if let CommitKind::Run { schedule, next } = kind {
         // The catalog may have been replaced while the schedule's code ran.
         staged.work().save_due(schedule, next)?;
@@ -283,12 +304,15 @@ fn save(
     if events.summary_saved {
         open.stage_deletion_of_old_events_past_retention(staged, &mut events.scan)?;
     }
-    let StoreCommit { commit, disk } = save::to_disk(open, staged, to_store)?;
+    let StoreCommit { commit, disk } = save::to_disk(guard, staged, to_store)?;
     // It is on the disk. A call that is out for a sink that moved counts no more.
     for sink in &staged.changes.void_sinks {
         open.sink_calls.make_void(sink);
     }
     let before = open.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
+    if let Some(last) = staged.changes.purged {
+        open.store.cut_off_views(last);
+    }
     *locked(&open.old_event_scan) = events.scan;
     open.void_calls_of_changed_declarations(staged, &before);
     events.event.commit = commit;
@@ -303,7 +327,7 @@ fn save(
 impl SavedUnderLock<'_> {
     /// Finishes a `PURGE`, wakes the jobs, lets go of the commit lock, and only then tells the
     /// plug-in and the subscribers and deletes the old events that are left.
-    fn finish_commit(self) -> Result<Option<DiskMeasurement>> {
+    pub(super) fn finish_commit(self) -> Result<Option<DiskMeasurement>> {
         // Whatever ends this early, the work is let go before the commit lock.
         let SavedUnderLock {
             guard,
@@ -341,7 +365,7 @@ impl SavedUnderLock<'_> {
 }
 
 /// Saved work, or work with nothing to save, still holding the commit lock.
-struct SavedUnderLock<'a> {
+pub(super) struct SavedUnderLock<'a> {
     staged: Staged,
     guard: Guard<'a>,
     written: Option<Written>,
@@ -392,40 +416,15 @@ impl<'a> CommitKind<'a> {
     }
 }
 
-/// A refused write's own error, and the errors of cleaning up after it, each kept apart.
-pub(crate) struct Refusal {
-    /// What refused the write.
-    pub(crate) error: Error,
-    /// Deleting old events for the room the write missed failed with this.
-    pub(crate) deleting_old_events: Option<Box<Error>>,
+/// A refused write, all of it rolled back.
+pub(super) struct Refused<'a> {
+    error: Error,
+    /// The commit lock, still held, when something gave way for the write and it can run again.
+    again: Option<Box<Guard<'a>>>,
 }
 
-impl From<Error> for Refusal {
+impl From<Error> for Refused<'_> {
     fn from(error: Error) -> Self {
-        Self {
-            error,
-            deleting_old_events: None,
-        }
-    }
-}
-
-impl Refusal {
-    /// `deleted` says whether old events were deleted for room, so that a second try can work.
-    fn new(mut error: Error, deleted: Option<Result<bool>>) -> Self {
-        if let (Some(Ok(true)), Error::DiskLimitExceeded { help, .. }) = (&deleted, &mut error) {
-            *help = DiskHelp::RunAgain;
-        }
-        Refusal {
-            error,
-            deleting_old_events: deleted.and_then(Result::err).map(Box::new),
-        }
-    }
-
-    /// The error returned to the caller. If cleaning up after the refused write failed, that
-    /// failure is returned, because the store may now be in a worse state than the write's own
-    /// error suggests. Otherwise the write's own error is returned.
-    pub(crate) fn into_error(self) -> Error {
-        self.deleting_old_events
-            .map_or(self.error, |cleanup| *cleanup)
+        Refused { error, again: None }
     }
 }

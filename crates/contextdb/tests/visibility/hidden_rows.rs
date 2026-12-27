@@ -104,15 +104,23 @@ fn ledger_rows(of: &[i64]) -> Vec<Vec<Value>> {
         .collect()
 }
 
-/// A hidden row named whole (by its key, by its one UNIQUE column, by every column of the
-/// composite UNIQUE rule) is refused by the rule that hid it; every other read leaves it out
-/// and says nothing.
-fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate) {
+/// Asserts that a statement which names a hidden row is answered as for a key no row has: with
+/// no error and no row. That its counts are the same too is
+/// `a_store_with_hidden_rows_tells_a_reader_what_one_without_them_tells`.
+fn assert_nothing_there(on: &impl Run, sql: &str, values: &HashMap<String, Value>) {
+    match on.run(sql, values) {
+        Ok(answer) => assert!(answer.rows().is_empty(), "{sql}\ngave a hidden row: {answer:?}"),
+        Err(refusal) => panic!("{sql}\nis refused, which tells of the row: {refusal:?}"),
+    }
+}
+
+/// A hidden row is not there for the handle however a read names it: whole (by its key, by its
+/// one UNIQUE column, by every column of the composite UNIQUE rule) or in a list.
+fn a_hidden_row_is_not_there_however_a_read_names_it(gate: Gate) {
     let db = gate.store("visibility-anchor");
     // An index that fixes more columns than the UNIQUE rule does not hide what the rule names.
     support::run(&db, "CREATE INDEX ledger_sp ON ledger (slug, payload)");
     let handle = gate.handle(&db);
-    let rule = gate.rule();
 
     for sql in [
         "SELECT payload FROM ledger WHERE id = 2",
@@ -127,7 +135,7 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         "SELECT payload FROM ledger WHERE (a, b) = (1, 2)",
         "SELECT payload FROM ledger WHERE id = 2 OR id = 2",
         "SELECT payload FROM ledger WHERE id = 2 AND (payload = 'a' OR slug = 'shut-two')",
-        // RAISE keeps the filter whole for evaluation, including when it names a hidden row.
+        // RAISE keeps the filter whole for evaluation, and is asked of no hidden row.
         "SELECT payload FROM ledger WHERE id = 2 AND COALESCE(TRUE, RAISE('unused'))",
         "SELECT payload FROM ledger WHERE COALESCE(TRUE, RAISE('unused')) AND slug = 'shut-two'",
         "SELECT payload FROM ledger WHERE (a, b) = (1, 2) AND COALESCE(TRUE, RAISE('unused'))",
@@ -138,10 +146,10 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         "SELECT payload FROM ledger WHERE slug = 'shut-two' AND id IN (2, 3)",
         "SELECT payload FROM ledger WHERE slug = 'shut-two' AND payload = 'secret-two'",
         "SELECT payload FROM ledger WHERE slug = 'shut-two' AND payload > 'a'",
-        // A `(SELECT ...)` in a join is a SELECT of its own, refused by its own name.
+        // A `(SELECT ...)` in a join is a SELECT of its own, whose hidden row makes it NULL.
         "SELECT y.payload FROM ledger x JOIN ledger y ON y.id = x.id          WHERE y.id = (SELECT id FROM ledger WHERE slug = 'shut-two')",
     ] {
-        refused(&handle, sql, rule, "ledger");
+        assert_nothing_there(&handle, sql, &params! {});
     }
     // The same when the key is a bound value.
     let bound: [(&str, HashMap<String, Value>); 3] = [
@@ -159,9 +167,9 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         ),
     ];
     for (sql, values) in &bound {
-        refused_with(&handle, sql, values, rule, "ledger");
+        assert_nothing_there(&handle, sql, values);
         let guarded = format!("{sql} AND COALESCE(TRUE, RAISE('unused'))");
-        refused_with(&handle, &guarded, values, rule, "ledger");
+        assert_nothing_there(&handle, &guarded, values);
     }
 
     // The same shapes over a row within reach answer with it, and over no row with nothing.
@@ -182,8 +190,8 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         "SELECT payload FROM ledger WHERE id = 99",
         "SELECT payload FROM ledger WHERE slug = 'no-such'",
         "SELECT payload FROM ledger WHERE a = 9 AND b = 9",
-        // A hidden row the rest of the filter does not pass, or cannot be worked out for, is not
-        // there; a row in reach keeps the error.
+        // No condition is worked out on a hidden row, one that fails or raises on it included; a
+        // row in reach keeps the error.
         "SELECT payload FROM ledger WHERE id = 2 AND (payload = 'a' OR slug = 'b')",
         "SELECT payload FROM ledger WHERE id = 2 AND 1 / (b - 2) = 0",
         "SELECT payload FROM ledger WHERE id = 2 AND RAISE('hidden')",
@@ -249,7 +257,7 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         ["secret-four"]
     );
 
-    // A window read by partition names a row by the SELECT's own filter only.
+    // A window read by partition leaves the hidden row out, one its filter names whole too.
     let numbered = |filter: &str| {
         format!(
             "WITH n AS (SELECT id, b, ROW_NUMBER() OVER (PARTITION BY b ORDER BY id) AS rn \
@@ -257,7 +265,8 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         )
     };
     assert!(ids(&handle, &numbered("a = 1")).is_empty(), "{gate:?}");
-    refused(&handle, &numbered("a = 1 AND b = 2"), rule, "ledger");
+    assert_nothing_there(&handle, &numbered("a = 1 AND b = 2"), &params! {});
+    assert_eq!(ids(&db, &numbered("a = 1 AND b = 2")), [2], "{gate:?}");
     // A value longer than an index entry keeps names the row that holds it whole; one that
     // differs in its last byte is an ordinary miss.
     let long = |n: i64| format!("{}-{n}", "x".repeat(300));
@@ -268,25 +277,26 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
     }
     let by = |n| format!("SELECT payload FROM ledger WHERE slug = '{}'", long(n));
     assert_eq!(texts(&handle, &by(1)), ["seen-one"], "{gate:?}");
-    refused(&handle, &by(2), rule, "ledger");
+    assert_nothing_there(&handle, &by(2), &params! {});
     let guarded = format!("{} AND COALESCE(TRUE, RAISE('unused'))", by(2));
-    refused(&handle, &guarded, rule, "ledger");
+    assert_nothing_there(&handle, &guarded, &params! {});
+    assert_eq!(texts(&db, &guarded), ["secret-two"], "{gate:?}");
     assert!(texts(&handle, &by(3)).is_empty(), "{gate:?}");
 }
 
 #[test]
-fn a_row_of_another_context_named_by_key_is_a_context_refusal_and_a_list_read_leaves_it_out() {
-    a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(Gate::Context);
+fn a_row_of_another_context_is_not_there_however_a_read_names_it() {
+    a_hidden_row_is_not_there_however_a_read_names_it(Gate::Context);
 }
 
 #[test]
-fn a_row_under_another_label_named_by_key_is_a_label_refusal_and_a_list_read_leaves_it_out() {
-    a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(Gate::Label);
+fn a_row_under_another_label_is_not_there_however_a_read_names_it() {
+    a_hidden_row_is_not_there_however_a_read_names_it(Gate::Label);
 }
 
 #[test]
-fn a_row_with_no_grant_named_by_key_is_an_access_refusal_and_a_list_read_leaves_it_out() {
-    a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(Gate::Grant);
+fn a_row_with_no_grant_is_not_there_however_a_read_names_it() {
+    a_hidden_row_is_not_there_however_a_read_names_it(Gate::Grant);
 }
 
 #[test]

@@ -25,6 +25,13 @@
 //!   refused with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit
 //!   itself. So a statement refused for the disk still leaves a commit room. With no limit there is
 //!   no reserve.
+//! - **Reads give way.** When a write finds too little left, or the machine's disk was full for it,
+//!   the stores of reads in `spill/` are cut to nothing and their bytes given back, under the lock
+//!   on `readers/` held alone. The next step of such a read is refused with `ReadEndedForWrite`. It
+//!   is refused too when that lock could not be had in time: the read is told, its store stays.
+//!   The store of a statement that writes says so in its `lock` file and stays. It happens before
+//!   a write begins or once a refused one is rolled back, never as `data` grows: see
+//!   `commit::disk_control`.
 //! - **Raising the limit.** The new limit is saved by a commit, under the commit lock, which no
 //!   other commit shares. Once plug-ins have accepted that commit, a higher limit is put in force
 //!   for the writer's own growth of `data` alone, never on the page of `disk_usage`, so a store

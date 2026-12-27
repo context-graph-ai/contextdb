@@ -44,7 +44,7 @@ impl ExpiredRows {
     fn batch(&self, step: &mut StepContext<'_>, scan: &mut Scan, limit: u64) -> Result<JobState> {
         let open = step.store;
         let now = system::now_millis(&*open.clock);
-        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
         let catalog = staged.catalog.clone();
         let Some(table) = catalog
             .tables()
@@ -79,7 +79,7 @@ impl ExpiredRows {
                 }
                 step.memory.grow(key.as_bytes().len() as u64 + 64)?;
                 place = Some(query::index_place(&entry, &key, step.memory)?);
-                step.memory.room(&mut keys, 1024)?;
+                step.memory.reserve_at_most(&mut keys, 1024)?;
                 keys.push(key);
             }
             if keys.is_empty() {

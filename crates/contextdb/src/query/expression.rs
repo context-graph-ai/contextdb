@@ -16,7 +16,7 @@ use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
 use crate::sql::{Expr, Plan, holds};
 use crate::types::{
     ColumnDef, ColumnType, Error, Result, Uuid, Value, excerpt, heap_bytes, json_bytes,
-    timestamp_millis, vector_numbers,
+    json_heap_bytes, timestamp_millis, vector_numbers,
 };
 
 #[cfg(test)]
@@ -87,8 +87,10 @@ impl<'a> Scope<'a> {
     }
 
     /// As `find`, for binding: where the statement's own names can clash, a name that more than
-    /// one column in reach answers to is refused, as Postgres refuses it.
-    pub(super) fn one(&self, column: &ColumnRef) -> Result<(usize, ColumnType)> {
+    /// one column in reach answers to is refused, as Postgres refuses it. A name qualified with
+    /// one that only `outer`, the relations of the statements around, has is a read of an outer
+    /// row, which no version does, and is refused as that.
+    pub(super) fn one(&self, column: &ColumnRef, outer: &[&String]) -> Result<(usize, ColumnType)> {
         let (table, name) = (column.table.as_deref(), &column.column);
         let reached = self.relations.iter();
         let reached = reached.filter(|(at, _)| table.is_none_or(|table| table == *at));
@@ -98,7 +100,14 @@ impl<'a> Scope<'a> {
                 column: excerpt(name),
             });
         }
-        self.find(column)
+        self.find(column).map_err(|refused| {
+            let read = |at: &str| table == Some(at);
+            let own = self.relations.iter().any(|(at, _)| read(at));
+            match !own && outer.iter().any(|at| read(at)) {
+                true => Error::CorrelatedSubqueryNotSupported,
+                false => refused,
+            }
+        })
     }
 
     /// The refusal of a column that is not in reach, under the qualifier it was written with or
@@ -173,6 +182,7 @@ impl Kept {
 pub(crate) struct Bindings<'a> {
     pub(super) params: &'a HashMap<String, Value>,
     subqueries: &'a [Subquery],
+    pub(super) outer: &'a [&'a String],
 }
 
 impl<'a> Bindings<'a> {
@@ -186,6 +196,7 @@ impl<'a> From<&'a HashMap<String, Value>> for Bindings<'a> {
         Self {
             params,
             subqueries: &[],
+            outer: &[],
         }
     }
 }
@@ -195,6 +206,7 @@ impl<'a> From<&EvalContext<'a>> for Bindings<'a> {
         Self {
             params: ctx.params,
             subqueries: ctx.subqueries,
+            outer: ctx.outer,
         }
     }
 }
@@ -207,6 +219,8 @@ impl<'a> From<&EvalContext<'a>> for Bindings<'a> {
 pub(crate) struct EvalContext<'a> {
     pub(super) params: &'a HashMap<String, Value>,
     subqueries: &'a [Subquery],
+    /// The names FROM gives the relations of the statements around, for a subquery.
+    pub(super) outer: &'a [&'a String],
     pub(super) kept: &'a Kept,
     now: i64,
     pub(super) said: Option<&'a RefCell<Vec<String>>>,
@@ -224,6 +238,7 @@ impl<'a> EvalContext<'a> {
         EvalContext {
             params,
             subqueries: &[],
+            outer: &[],
             kept,
             now,
             said: None,
@@ -500,20 +515,12 @@ fn worked<'a>(
         Expr::Cast { expr, to } => cast(&*value(expr)?, *to)?,
         Expr::Field { json, key, as_text } => {
             let (json, key) = (value(json)?, value(key)?);
-            let field = match (json.as_ref(), key.as_ref()) {
-                (Value::Json(json), Value::Text(key)) => json.get(key.as_str()),
-                (Value::Json(json), Value::Int64(at)) => {
-                    usize::try_from(*at).ok().and_then(|at| json.get(at))
-                }
-                _ => None,
-            };
-            match field {
+            match field_of(&json, &key) {
                 None => Value::Null,
                 Some(Json::Null) if *as_text => Value::Null,
                 Some(field) => {
                     if intermediate {
-                        ctx.kept
-                            .cover(heap_bytes(&json) * if *as_text { 18 } else { 1 })?;
+                        ctx.kept.cover(field_bytes(field, *as_text))?;
                     }
                     match (field, as_text) {
                         (Json::String(text), true) => Value::Text(text.clone()),
@@ -718,12 +725,36 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
             };
             first.map_or(0, heap_bytes)
         }
-        // A field is no larger than the JSON value it is taken from.
-        Expr::Field { json, as_text, .. } => {
-            most_bytes(json, scope, row, ctx).saturating_mul(if *as_text { 18 } else { 1 })
-        }
+        Expr::Field { json, key, as_text } => match (&**json, &**key) {
+            (Expr::Column(column), Expr::Literal(key)) => {
+                let at = scope.find(column).ok();
+                let field = at.and_then(|(at, _)| field_of(row.get(at)?, key));
+                field.map_or(0, |field| field_bytes(field, *as_text))
+            }
+            // A field is no larger than the JSON value it is taken from.
+            _ => most_bytes(json, scope, row, ctx).saturating_mul(if *as_text { 18 } else { 1 }),
+        },
         // Everything else gives a number, a truth, a time or NULL.
         _ => 0,
+    }
+}
+
+/// The part of a JSON value that `->` and `->>` name.
+fn field_of<'v>(json: &'v Value, key: &Value) -> Option<&'v Json> {
+    match (json, key) {
+        (Value::Json(json), Value::Text(key)) => json.get(key.as_str()),
+        (Value::Json(json), Value::Int64(at)) => json.get(usize::try_from(*at).ok()?),
+        _ => None,
+    }
+}
+
+/// The most memory that taking this field out needs: a copy of it, or with `->>` its text. A
+/// byte is written as up to six, and text that grows is there three times over while it moves.
+fn field_bytes(field: &Json, as_text: bool) -> u64 {
+    match field {
+        Json::String(text) if as_text => text.len() as u64,
+        _ if as_text => 18 * (size_of::<Json>() as u64 + json_heap_bytes(field)),
+        _ => json_heap_bytes(field),
     }
 }
 
@@ -757,33 +788,6 @@ pub(super) fn unbound(name: &str) -> Error {
     Error::ParameterNotBound {
         name: excerpt(name),
     }
-}
-
-/// Whether the values of a row alone brought [`eval`] to refuse: a memory limit, a cancel or
-/// damage is no such refusal.
-pub(super) fn of_values(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Raised { .. }
-            | Error::AggregateMisplaced { .. }
-            | Error::ArithmeticNeedsNumbers
-            | Error::CannotCast { .. }
-            | Error::DistanceNeedsVectors
-            | Error::DivisionByZero
-            | Error::FunctionNotSupported { .. }
-            | Error::IntegerOutOfRange
-            | Error::InvalidUuid { .. }
-            | Error::NegateNeedsNumber
-            | Error::ParameterNotBound { .. }
-            | Error::RemainderOfReal
-            | Error::RowValueLengthsDiffer
-            | Error::RowValueMisplaced
-            | Error::SubqueryNotRun
-            | Error::TextComparedWithJson
-            | Error::TextIsNotJson
-            | Error::VectorLengthsDiffer
-            | Error::VectorNotFinite
-    )
 }
 
 /// The refusal of a call [`eval`] does not work out.

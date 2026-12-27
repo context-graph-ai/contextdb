@@ -2,15 +2,13 @@
 use super::jobs::*;
 use crate::{
     commit::CommittedState,
+    policy::background::WALKS_WITHOUT_SHRINKING,
     settings::{CompactionInterval, CompactionStart, CompactionStop, Setting},
     store::Read,
     system::{locked, ordered},
     types::{Error, Result, TxId},
 };
 use std::sync::atomic::Ordering::Relaxed;
-
-// A walk may free pages only later walks can use. Bound the wait under continuous writes.
-const WALKS_WITHOUT_SHRINKING: u32 = 32;
 
 /// A request belongs to the next run. Keep its answer across later runs.
 #[derive(Default)]
@@ -68,7 +66,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);
     let now = open.clock.monotonic();
-    let guard = open.acquire_commit_lock_for_job()?;
+    let guard = open.acquire_commit_lock_for_job(step.priority)?;
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.

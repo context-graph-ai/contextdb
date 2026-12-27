@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 
 use super::expression::{Scope, column_index, compare, eval, reads};
+use super::row_overhead;
 use super::row_visibility::Visible;
 use super::select::Given;
 use super::table::Source;
@@ -13,7 +14,7 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
-use crate::types::{ColumnDef, Result, Value};
+use crate::types::{ColumnDef, Result, Value, heap_bytes};
 
 /// A rank policy ready to rank rows.
 pub(super) struct Rank<'a> {
@@ -84,22 +85,28 @@ impl<'a> Rank<'a> {
         given: &Given,
         lease: &mut Lease,
     ) -> Result<Value> {
-        let (mut lowest, mut joined) = (None, vec![Value::Null; self.width]);
+        // The joined row found so far stays counted until the score is worked out.
+        let (mut lowest, mut joined, mut held) = (None, vec![Value::Null; self.width], 0);
         let path = (self.lookup).given(&[(self.on, Some(&row[self.anchor]))], &[], &[])?;
         // A value that is no key of the joined column, NULL among them, finds no row.
         if path.pinned > 0 {
             self.lookup
                 .walk(&path, lease, |key, values, bytes, lease| {
-                    lease.shrink(bytes);
+                    let mut dropped = bytes;
                     // An index entry of a long text stands for every text with its digest.
                     let equal =
                         compare(&values[self.on], &row[self.anchor]) == Some(Ordering::Equal);
                     if equal && lowest.as_ref().is_none_or(|lowest| key < *lowest) {
-                        (lowest, joined) = (Some(key), values);
+                        (lowest, joined, dropped) = (Some(key), values, held);
+                        held = bytes;
                     }
+                    lease.shrink(dropped);
                     Ok(true)
                 })?;
         }
+        let copied =
+            row_overhead(row.len() + joined.len() + 1) + row.iter().map(heap_bytes).sum::<u64>();
+        lease.grow(copied)?;
         let values = row.iter().cloned().chain(joined);
         let values = values.chain([Value::Float64(1.0 - distance)]);
         let values: Vec<Value> = values
@@ -108,10 +115,13 @@ impl<'a> Rank<'a> {
                 value => value,
             })
             .collect();
-        let score = eval(&self.formula, &self.scope, &values, &given.ctx)?;
-        Ok(match *score {
-            Value::Int64(_) | Value::Float64(_) => score.into_owned(),
+        let score = match *eval(&self.formula, &self.scope, &values, &given.ctx)? {
+            Value::Int64(whole) => Value::Int64(whole),
+            Value::Float64(real) => Value::Float64(real),
             _ => Value::Null,
-        })
+        };
+        drop(values);
+        lease.shrink(held + copied);
+        Ok(score)
     }
 }

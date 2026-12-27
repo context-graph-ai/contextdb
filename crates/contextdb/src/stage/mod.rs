@@ -637,7 +637,7 @@ impl<'a> Rules<'a> {
                         return changes.queue(b'L', table.id, &key);
                     };
                     reserved.grow(bytes(&row) + key.as_bytes().len() as u64)?;
-                    reserved.room(&mut lifted, usize::MAX)?;
+                    reserved.reserve(&mut lifted)?;
                     lifted.push((key, row, inserted));
                 }
                 Err(other) => return Err(other),
@@ -888,7 +888,7 @@ impl<'a> Rules<'a> {
             if let Some(reduced) = Reduced::of(vector) {
                 row[at] = Value::Vector(reduced.numbers());
                 let (scale, codes) = (reduced.scale, reduced.codes);
-                held.room(&mut compact, usize::MAX)?;
+                held.reserve(&mut compact)?;
                 compact.push(Compact { at, scale, codes });
             }
         }

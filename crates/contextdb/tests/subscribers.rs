@@ -352,3 +352,89 @@ fn a_ddl_veto_only_hears_declarations_the_transaction_can_run() {
     assert_eq!(calls.load(SeqCst), 3);
     assert_eq!(*veto.0.lock().unwrap(), [allowed]);
 }
+
+/// Sends a statement to its own store from each hook that a statement reaches.
+#[derive(Default)]
+struct CallsBack {
+    store: Mutex<Option<contextdb::Database<contextdb::Scoped>>>,
+    answers: Mutex<Vec<(&'static str, Result<contextdb::QueryResult>)>>,
+}
+impl CallsBack {
+    fn call(&self, hook: &'static str) {
+        if let Some(db) = &*self.store.lock().unwrap() {
+            let answer = db.execute("SELECT COUNT(*) FROM t", &Default::default());
+            self.answers.lock().unwrap().push((hook, answer));
+        }
+    }
+}
+impl DatabasePlugin for CallsBack {
+    fn on_query(&self, _: &str) -> Result<()> {
+        self.call("on_query");
+        Ok(())
+    }
+    fn on_ddl(&self, _: &str) -> Result<()> {
+        self.call("on_ddl");
+        Ok(())
+    }
+    fn before_commit(&self, _: &ChangeSet, _: CommitSource) -> Result<()> {
+        self.call("before_commit");
+        Ok(())
+    }
+    fn after_commit(&self, _: &ChangeSet, _: CommitSource) {
+        self.call("after_commit");
+    }
+    fn post_query(&self, _: &str, _: std::time::Duration, _: &contextdb::QueryOutcome) {
+        self.call("post_query");
+    }
+}
+
+#[test]
+fn a_statement_sent_from_a_plug_in_hook_is_refused() {
+    let plugin = Arc::new(CallsBack::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(plugin.clone());
+    let db = open_with(&folder("plug-in-calls-back"), options).unwrap();
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    *plugin.store.lock().unwrap() = Some(db.scoped_with_constraints(None, None, None));
+    run(&db, "CREATE TABLE u (id INT PRIMARY KEY)");
+    run(&db, "INSERT INTO t VALUES (1)");
+    plugin.store.lock().unwrap().take();
+    let answers = plugin.answers.lock().unwrap();
+    for hook in [
+        "on_query",
+        "on_ddl",
+        "before_commit",
+        "after_commit",
+        "post_query",
+    ] {
+        assert!(
+            answers.iter().any(|(called, _)| *called == hook),
+            "{hook} was not called"
+        );
+    }
+    for (hook, answer) in answers.iter() {
+        assert!(
+            matches!(answer, Err(Error::ControlInCallback)),
+            "{hook}: {answer:?}"
+        );
+    }
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM t"), 1);
+}
+
+#[test]
+fn another_thread_may_use_the_store_while_a_plug_in_hook_runs() {
+    let (paused, options) = paused_commit();
+    let db = open_with(&folder("store-used-beside-a-hook"), options).unwrap();
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    paused.armed.store(true, SeqCst);
+    std::thread::scope(|scope| {
+        let held = scope.spawn(|| run(&db, "INSERT INTO t VALUES (1)"));
+        paused.meet.wait();
+        let written = db.execute("INSERT INTO t VALUES (2)", &Default::default());
+        let read = db.execute("SELECT id FROM t ORDER BY id", &Default::default());
+        paused.meet.wait();
+        held.join().unwrap();
+        assert_eq!(written.unwrap().rows_affected(), 1);
+        assert_eq!(read.unwrap().rows().len(), 2);
+    });
+}

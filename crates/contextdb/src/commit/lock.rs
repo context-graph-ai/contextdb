@@ -1,6 +1,7 @@
 //! The commit lock. A store commits one write at a time.
 
 use super::*;
+use crate::policy::{IfStopped, Kind, Priority, Then, if_stopped};
 
 /// Writers and at most one job queue in arrival order. Each departing job lets one more join.
 #[derive(Default)]
@@ -32,7 +33,15 @@ impl Queue {
 }
 
 impl Lock {
-    fn acquire(open: &OpenStore, job: bool) -> Result<Guard<'_>> {
+    /// Takes the lock for work of this kind, which goes to the line that `policy` gives it.
+    fn acquire(open: &OpenStore, kind: Kind) -> Result<Guard<'_>> {
+        let job = matches!(
+            if_stopped(kind),
+            IfStopped::CanBeDoneAgain {
+                line_for_saving: Then::Waits,
+                ..
+            }
+        );
         let place = crate::memory::Place::take();
         let this = &open.commit_lock;
         let mut taken = locked(&this.0);
@@ -86,9 +95,14 @@ impl Lock {
             };
             taken = system::wait_at_most(&this.1, taken, left);
         }
+        drop(taken);
         Ok(Guard {
             open,
             number: mine,
+            ends_reads: !job,
+            waits_until: Default::default(),
+            events_deleted: Default::default(),
+            ran: Default::default(),
             _place: place,
         })
     }
@@ -99,11 +113,23 @@ impl Lock {
 pub(crate) struct Guard<'a> {
     pub(super) open: &'a OpenStore,
     number: u64,
+    /// Whether reads end when this work is short of disk: not for a job, which waits.
+    pub(super) ends_reads: bool,
+    /// When the waits for the reads that it ends are over, all of them together: `callback_wait`
+    /// after the first began.
+    pub(super) waits_until: std::cell::OnceCell<std::time::SystemTime>,
+    /// Whether old events were deleted for the room of this work.
+    pub(super) events_deleted: std::cell::Cell<bool>,
+    /// The statement that ran under this lock, for the record of statements.
+    pub(super) ran: std::cell::Cell<Option<super::statement::Ran>>,
     _place: crate::memory::Place<1>,
 }
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
+        if let Some(ran) = self.ran.take() {
+            self.open.recorded(((), ran));
+        }
         locked(&self.open.commit_lock.0).leave(self.number);
         self.open.commit_lock.1.notify_all();
     }
@@ -112,7 +138,7 @@ impl Drop for Guard<'_> {
 impl OpenStore {
     /// Takes the commit lock, first finishing a `PURGE` that is not finished yet.
     pub(crate) fn acquire_commit_lock(&self) -> Result<Guard<'_>> {
-        let guard = Lock::acquire(self, false)?;
+        let guard = Lock::acquire(self, Kind::Write)?;
         self.finish_purge(&guard)?;
         Ok(guard)
     }
@@ -131,8 +157,8 @@ impl OpenStore {
         self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))
     }
 
-    pub(crate) fn acquire_commit_lock_for_job(&self) -> Result<Guard<'_>> {
-        let guard = Lock::acquire(self, true)?;
+    pub(crate) fn acquire_commit_lock_for_job(&self, priority: Priority) -> Result<Guard<'_>> {
+        let guard = Lock::acquire(self, Kind::Background(priority))?;
         self.finish_purge(&guard)?;
         Ok(guard)
     }

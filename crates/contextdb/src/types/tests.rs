@@ -176,6 +176,11 @@ mod examples {
         word: "Tulip"
     }]);
     sample!(MemoryHelp, |_at, _field| MemoryHelp::OpenWithLimit);
+    sample!(Option<u64>, |at, _field| Some(7500 + at as u64));
+    sample!(crate::HeldByRead, |_at, _field| crate::HeldByRead::OldRows);
+    sample!(crate::EventsForRoom, |_at, _field| {
+        crate::EventsForRoom::Kept
+    });
     sample!(DiskHelp, |_at, _field| DiskHelp::EndReader);
     sample!(KeyHelp, |_at, _field| KeyHelp::DeleteAndInsert);
     sample!(OpenOption, |_at, _field| OpenOption::ResultRows);
@@ -261,7 +266,6 @@ mod examples {
                 DistanceInWriteNotSupported,
                 ExplainNotSupported,
                 StatementGivesNoRows,
-                MixedKeyNotSupported,
                 PartitionNumbersUsedUp,
                 AggregateMisplaced { function },
                 RowValueMisplaced,
@@ -486,6 +490,7 @@ mod examples {
                 StatementTimeout,
                 QueryCanceled,
                 AuthoritativeErasure,
+                ReadEndedForWrite { held },
                 HandlerConnected,
                 DatabaseOpenInThisProcess { path },
                 OpenCancelled { path },
@@ -527,7 +532,7 @@ mod examples {
                 DataIsNotAFile,
                 DiskUsageNotCounted,
                 DiskLimitExceeded { operation, current_bytes, limit_bytes, help },
-                DiskFull { operation, current_bytes },
+                DiskFull { operation, current_bytes, limit_bytes, free_bytes, events },
                 MemoryLimitExceeded { operation, requested_bytes, available_bytes, limit_bytes, help },
             }
         }

@@ -111,7 +111,7 @@ pub(super) fn declaration(table: &Table) -> String {
         let counts = match counts {
             KeptCounts::None => "NONE".to_owned(),
             KeptCounts::AllPrefixes => "ALL PREFIXES".to_owned(),
-            KeptCounts::Lists(lists) => list(lists, |columns| format!("({})", sorted(columns))),
+            KeptCounts::Lists(lists) => counted(lists),
         };
         format!("MAINTAIN COUNT {counts}")
     }));
@@ -275,6 +275,11 @@ fn limits(rule: &Propagation) -> String {
         ""
     };
     depth.unwrap_or_default() + abort
+}
+
+/// The lists of columns that a table keeps counts over.
+pub(crate) fn counted(lists: &[Vec<(String, SortDirection)>]) -> String {
+    list(lists, |columns| format!("({})", sorted(columns)))
 }
 
 /// Columns with the direction of each, as an index or a maintained count lists them.

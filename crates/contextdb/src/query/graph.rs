@@ -14,8 +14,9 @@ use std::sync::LazyLock;
 use super::expression::{EvalContext, Kept, Scope, eval, mark, reads};
 use super::expression_check::bind;
 use super::filter::{Columns, Fact, read};
-use super::row_bytes;
+use super::row_overhead;
 use super::row_visibility::Visible;
+use super::rows_for_write::Asked;
 use super::select::{self, Each, Given};
 use super::spill::{Keyed, Rows as Frontier};
 use super::table::{Source, equal};
@@ -24,7 +25,9 @@ use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{EdgeDirection, EdgeStep, GraphTable, NodePattern};
-use crate::types::{ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt};
+use crate::types::{
+    ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt, heap_bytes,
+};
 use crate::user_texts::PlanLine;
 
 /// The columns that hold the two ends of an edge: where it leaves, then where it arrives.
@@ -83,19 +86,15 @@ pub(super) struct Graph<'a> {
     /// The nodes the pattern's filter names for its first node, in the order it names them.
     /// `None` when it names none: then every node is a start.
     starts: Option<Vec<Uuid>>,
-    /// True when they are the one node an `=` names: one the reader may not see is then the
-    /// refusal of the rule that hides it, where a hidden node of a list is left out.
-    one: bool,
     /// A single hop whose filter names its second node and not its first is matched from the
     /// second: the edges at a node are read from there, the other way round.
     reversed: bool,
-    /// The tables that can hide a node from the reader: those with an `id UUID` column whose
-    /// rows the reader's filter is asked about.
-    nodes: Vec<&'a Table>,
-    /// The tables with an `id UUID` column whose rows need a grant, for a reader with no
-    /// principal that can hold one, each without that rule: a row of one that carries a node
-    /// and that the reader's other rules let through is `PrincipalRequired`.
-    closed: Vec<Table>,
+    /// The tables that can hide a node from the reader, each with the place of its `id UUID`:
+    /// those whose rows the reader's filter is asked about.
+    nodes: Vec<(&'a Table, usize)>,
+    /// The tables that hide every node they carry: their rows need a grant, and the reader has
+    /// no principal that can hold one.
+    closed: Vec<(&'a Table, usize)>,
     /// Each node property COLUMNS names, read as `hidden` reads: its node among `named`, tables.
     props: Vec<(usize, Vec<Carried<'a>>)>,
     /// The columns of a match before COLUMNS: `REACHED`, then the id of each node the
@@ -148,7 +147,7 @@ impl<'a> Graph<'a> {
             }
         }
         let bytes = catalog.table_count() * (size_of::<&Table>() + size_of::<Visible>());
-        let mut held = quota.lease(bytes as u64, "graph planning")?;
+        let held = quota.lease(bytes as u64, "graph planning")?;
         let mut seeing = quota.lease(0, "query")?;
         Visible::new(edges, gateway, &mut seeing)?;
 
@@ -186,12 +185,9 @@ impl<'a> Graph<'a> {
                 continue;
             }
             if needs_principal {
-                held.grow(table.heap)?;
-                let mut open = table.clone();
-                open.rules.acl = None;
-                closed.push(open);
+                closed.push((table, id));
             } else {
-                nodes.push(table);
+                nodes.push((table, id));
             }
         }
 
@@ -301,8 +297,7 @@ impl<'a> Graph<'a> {
             ends: [source, target],
             typed,
             steps: &pattern.steps,
-            one: starts.as_ref().is_some_and(|(_, one)| *one),
-            starts: starts.map(|(starts, _)| starts),
+            starts,
             reversed,
             nodes,
             closed,
@@ -488,7 +483,7 @@ impl<'a> Graph<'a> {
             let (Value::Uuid(near), Value::Uuid(far)) = ends else {
                 return Ok(true);
             };
-            let seen = self.sees(*near, false, lease)? && self.sees(*far, false, lease)?;
+            let seen = self.sees(*near, lease)? && self.sees(*far, lease)?;
             Ok(!seen || each(*near, *far, lease)?)
         };
         let Some(node) = near else {
@@ -502,7 +497,8 @@ impl<'a> Graph<'a> {
                 Ok(true)
             };
             let every = at_end(self.edges, [self.ends[0], self.typed], None, step);
-            return self.read(self.edges, every.as_ref(), &self.ends, lease, either);
+            let (more, _) = self.read(self.edges, every.as_ref(), &self.ends, lease, either)?;
+            return Ok(more);
         };
         for (turn, way) in ways.iter().enumerate() {
             let at = at_end(self.edges, [self.ends[*way], self.typed], Some(node), step);
@@ -511,7 +507,8 @@ impl<'a> Graph<'a> {
                 let own = row[self.ends[0]] == row[self.ends[1]];
                 Ok((turn == 1 && own) || give(row, *way, lease)?)
             };
-            if !self.read(self.edges, at.as_ref(), &self.ends, lease, row)? {
+            let (more, _) = self.read(self.edges, at.as_ref(), &self.ends, lease, row)?;
+            if !more {
                 return Ok(false);
             }
         }
@@ -519,9 +516,8 @@ impl<'a> Graph<'a> {
     }
 
     /// Whether the reader may see a node, looked up when the node is first met and remembered
-    /// from then on, asked of `lease` before it is. A node that is hidden and `named` by
-    /// the pattern's filter is the refusal of the rule that hides it.
-    fn sees(&self, node: Uuid, named: bool, lease: &mut Lease) -> Result<bool> {
+    /// from then on, asked of `lease` before it is.
+    fn sees(&self, node: Uuid, lease: &mut Lease) -> Result<bool> {
         if self.nodes.is_empty() && self.closed.is_empty() {
             return Ok(true);
         }
@@ -529,53 +525,46 @@ impl<'a> Graph<'a> {
             return Ok(*seen);
         }
         lease.grow(NODE)?;
-        match self.hidden(node, lease)? {
-            Some(refusal) if named => Err(refusal),
-            hidden => {
-                self.seen.borrow_mut().insert(node, hidden.is_none());
-                Ok(hidden.is_none())
-            }
-        }
+        let seen = !self.hidden(node, lease)?;
+        self.seen.borrow_mut().insert(node, seen);
+        Ok(seen)
     }
 
-    /// The refusal of the rule that hides a node from the reader: some table that can hide a
-    /// node has a row with the node's id that the reader may not see. `None` for a node the
-    /// reader may see, as one that no row carries is.
-    fn hidden(&self, node: Uuid, lease: &mut Lease) -> Result<Option<Error>> {
-        let open = self.nodes.iter().map(|table| (*table, false));
-        for (table, closed) in open.chain(self.closed.iter().map(|table| (table, true))) {
-            let id = table
-                .meta
-                .columns
-                .iter()
-                .position(|column| column.name == "id");
-            let carries = equal(table, &[id.expect("a node's id")], &[Value::Uuid(node)]);
-            let mut carried = false;
-            let row: &mut Rows<'_> = &mut |_, _| {
-                carried = true;
-                Ok(true)
+    /// Whether some table that can hide a node from the reader has a row with the node's id that
+    /// the reader may not see. A node that no row carries is not hidden.
+    fn hidden(&self, node: Uuid, lease: &mut Lease) -> Result<bool> {
+        let given = self.given;
+        for &(table, id) in &self.closed {
+            let (filter, bound) = equal(table, &[id], &[Value::Uuid(node)]);
+            let kept = Kept::new(given.quota.peak_lease("expression evaluation")?);
+            let asked = Asked {
+                table,
+                filter: Some(&filter),
+                keys: None,
+                assigned: &[],
+                needed: &vec![false; table.meta.columns.len()],
+                gateway: given.gateway,
+                ctx: EvalContext::new(&bound, 0, &kept),
             };
-            match self.read(table, Some(&carries), &[], lease, row) {
-                Err(
-                    refusal @ (Error::ContextScopeViolation { .. }
-                    | Error::ScopeLabelViolation { .. }
-                    | Error::AclDenied { .. }),
-                ) => return Ok(Some(refusal)),
-                read => read?,
-            };
-            if closed && carried {
-                let table = table.name.clone();
-                return Err(Error::PrincipalRequired { table });
+            if asked.raw().rows(None, given.read, given.quota)?.is_some() {
+                return Ok(true);
             }
         }
-        Ok(None)
+        for &(table, id) in &self.nodes {
+            let carries = equal(table, &[id], &[Value::Uuid(node)]);
+            let row: &mut Rows<'_> = &mut |_, _| Ok(true);
+            let (_, hidden) = self.read(table, Some(&carries), &[], lease, row)?;
+            if hidden {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Reads through the table source the rows of `table` that `filter` passes, with its
     /// parameters bound, and hands `each` every one the reader may see, with its `wanted`
-    /// columns. With no column wanted the rows are those that carry one node, and one the
-    /// reader may not see is the refusal of the rule that hides it. Answers false once `each`
-    /// wants no more.
+    /// columns. Answers whether `each` wants more, and whether a row was left out because the
+    /// reader may not see it.
     fn read(
         &self,
         table: &Table,
@@ -583,7 +572,7 @@ impl<'a> Graph<'a> {
         wanted: &[usize],
         lease: &mut Lease,
         each: &mut Rows<'_>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, bool)> {
         let none = HashMap::new();
         let (filter, params) =
             filter.map_or((None, &none), |(filter, bound)| (Some(filter), bound));
@@ -603,15 +592,14 @@ impl<'a> Graph<'a> {
         let mut seeing = given.quota.lease(0, "query")?;
         let visible = Visible::new(table, given.gateway, &mut seeing)?;
         let source = Source::new(filter, &ctx, given.read, visible).reading(filtered, &taken);
-        let mut path = source.choose(&[], &[])?;
-        path.hidden_is_error = wanted.is_empty();
+        let path = source.choose(&[], &[])?;
         let mut more = true;
         source.walk(&path, lease, |_, row, bytes, lease| {
             more = each(&row, lease)?;
             lease.shrink(bytes);
             Ok(more)
         })?;
-        Ok(more)
+        Ok((more, source.hid.get()))
     }
 }
 
@@ -646,14 +634,10 @@ fn listed(allowed: Option<&BTreeSet<String>>, table: &str) -> bool {
 }
 
 impl select::Source for Graph<'_> {
-    /// A row for every match the pattern's filter passes: what COLUMNS names. The one start an
-    /// `=` names, when the reader may not see it, is the refusal of the rule that hides it.
+    /// A row for every match the pattern's filter passes: what COLUMNS names.
     fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
-        let starts = self.starts.iter().flatten();
-        for start in starts.clone() {
-            lease.grow(NODE)?;
-            self.sees(*start, self.one, lease)?;
-        }
+        let starts = self.starts.iter().flatten().count();
+        lease.grow(NODE * starts as u64)?;
         let matched: &mut Match<'_> = &mut |path, depth, lease| {
             let mut row = vec![
                 Value::Uuid(path[path.len() - 1]),
@@ -666,23 +650,30 @@ impl select::Source for Graph<'_> {
                 return Ok(true);
             }
             self.passed.set(self.passed.get() + 1);
+            let mut copied = 0;
             for (node, tables) in &self.props {
                 let (node, mut value) = (Value::Uuid(path[self.named[*node]]), Value::Null);
                 for &(table, id, at) in tables {
                     let carries = equal(table, &[id], std::slice::from_ref(&node));
-                    let found: &mut Rows<'_> = &mut |found, _| {
+                    let found: &mut Rows<'_> = &mut |found, lease| {
+                        let bytes = heap_bytes(&found[at]);
+                        lease.grow(bytes)?;
+                        copied += bytes;
                         value = found[at].clone();
                         Ok(false)
                     };
-                    if !self.read(table, Some(&carries), &[at], lease, found)? {
+                    let (more, _) = self.read(table, Some(&carries), &[at], lease, found)?;
+                    if !more {
                         break;
                     }
                 }
                 row.push(value);
             }
-            row = self.picks.iter().map(|at| row[*at].clone()).collect();
-            let bytes = row_bytes(&row);
+            let picks = self.picks.iter().map(|at| &row[*at]);
+            let bytes = row_overhead(picks.len()) + picks.clone().map(heap_bytes).sum::<u64>();
             lease.grow(bytes)?;
+            row = picks.cloned().collect();
+            lease.shrink(copied);
             each(row, bytes, lease)
         };
         match self.steps {
@@ -710,20 +701,19 @@ impl select::Source for Graph<'_> {
             }
         }
         let seen = std::mem::take(&mut *self.seen.borrow_mut());
-        lease.shrink(NODE * (seen.len() + starts.count()) as u64);
+        lease.shrink(NODE * (seen.len() + starts) as u64);
         Ok(())
     }
 }
 
-/// The nodes a filter names for the node of a pattern called `alias`, each once, and whether
-/// they are the one an `=` names: the values every case of the filter gives `alias.id`. `None`
-/// when a case gives it none.
+/// The nodes a filter names for the node of a pattern called `alias`, each once: the values
+/// every case of the filter gives `alias.id`. `None` when a case gives it none.
 fn named_by(
     filter: &Expr,
     alias: &str,
     scope: &Scope,
     ctx: &EvalContext,
-) -> Result<Option<(Vec<Uuid>, bool)>> {
+) -> Result<Option<Vec<Uuid>>> {
     let id = ColumnRef {
         table: Some(alias.to_owned()),
         column: "id".to_owned(),
@@ -742,12 +732,5 @@ fn named_by(
         });
         nodes.extend(ids.filter(|node| once.insert(*node)));
     }
-    // Every case names the same node by `=`.
-    let one = nodes.len() == 1
-        && (reading.cases.iter()).all(|case| {
-            case.iter().any(|(column, fact)| {
-                *column == at && matches!(fact, Fact::Among { one: true, .. })
-            })
-        });
-    Ok(Some((nodes, one)))
+    Ok(Some(nodes))
 }

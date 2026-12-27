@@ -325,7 +325,7 @@ impl Sorted<'_> {
                 .put(&key, &row, bytes)
                 .map(|()| lease.shrink(bytes + beside)),
             Kept::Memory(heap) => {
-                self.lease.room(heap, usize::MAX)?;
+                self.lease.reserve(heap)?;
                 heap.push(Key(key, self.how.0, (row, bytes, beside)));
                 self.take_charge(lease, bytes + beside)
             }
@@ -358,7 +358,7 @@ impl<E: Formed> Rows<'_, E> {
                     .map(|()| lease.shrink(bytes))
             }
             Kept::Memory(rows) => {
-                self.lease.room(rows, usize::MAX)?;
+                self.lease.reserve(rows)?;
                 rows.push((row, bytes));
                 self.take_charge(lease, bytes)
             }
@@ -516,12 +516,12 @@ impl<K: Ord + Clone + Form, E: Formed> Keyed<'_, K, E> {
 
 /// A store a move opened, or `None` with the entries left in memory: when opening it did not fit
 /// in the memory left, or when it was refused for any other cause, which `refused` keeps to be
-/// told if memory then runs out. A view a `PURGE` cut is refused at once.
+/// told if memory then runs out. A read that a `PURGE` or a write ended is refused at once.
 pub(super) fn opened<T>(made: Result<T>, refused: &mut Option<Error>) -> Result<Option<T>> {
     match made {
         Ok(made) => Ok(Some(made)),
         Err(Error::MemoryLimitExceeded { .. }) => Ok(None),
-        Err(Error::AuthoritativeErasure) => Err(Error::AuthoritativeErasure),
+        Err(ended @ (Error::AuthoritativeErasure | Error::ReadEndedForWrite { .. })) => Err(ended),
         Err(e) => {
             *refused = Some(e);
             Ok(None)

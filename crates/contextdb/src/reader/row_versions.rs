@@ -58,8 +58,8 @@ pub(crate) fn row_versions(
         for (at, _) in needed.iter().enumerate().filter(|(_, used)| **used) {
             values[at + 1] = load(at)?;
         }
-        if let Some(refusal) = visible.hidden(&values[1..], view)? {
-            return Err(refusal);
+        if !visible.sees(view, |column| values.get(column + 1))? {
+            continue;
         }
         if rows.len() == limit {
             more = true;
@@ -68,7 +68,7 @@ pub(crate) fn row_versions(
         for (at, _) in needed.iter().enumerate().filter(|(_, used)| !**used) {
             values[at + 1] = load(at)?;
         }
-        held.room(&mut rows, usize::MAX)?;
+        held.reserve(&mut rows)?;
         let bytes = decoded.bytes();
         decoded.give(&mut held, bytes);
         rows.push(values);

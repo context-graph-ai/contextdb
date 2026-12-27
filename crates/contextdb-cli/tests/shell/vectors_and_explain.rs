@@ -134,15 +134,19 @@ fn an_indexed_search_runs_through_the_program() {
     }
 
     // Two vectors outside any IVF under INDEXING_THRESHOLD 1: the index is behind its writes,
-    // and INDEXED is refused by name rather than answered as an exact scan.
+    // and INDEXED is refused by name rather than answered as an exact scan. The program that
+    // writes them does no work in the background, so that nothing brings the index up to date.
     let behind = dir.join("behind");
-    run_write(
-        &dir,
-        &behind,
-        "CREATE TABLE behind (id INTEGER PRIMARY KEY, v VECTOR(3) INDEXING_THRESHOLD 1);\n\
-         INSERT INTO behind (id, v) VALUES (1, [1.0, 0.0, 0.0]), (2, [0.0, 1.0, 0.0]);\n",
-    )
-    .ok();
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.hold_background_work();
+    let writer = Database::open_with_options(&behind, options).unwrap();
+    for sql in [
+        "CREATE TABLE behind (id INTEGER PRIMARY KEY, v VECTOR(3) INDEXING_THRESHOLD 1)",
+        "INSERT INTO behind (id, v) VALUES (1, [1.0, 0.0, 0.0]), (2, [0.0, 1.0, 0.0])",
+    ] {
+        run_sql(&writer, sql);
+    }
+    writer.close().unwrap();
     let run = run_json(
         &dir,
         &behind,

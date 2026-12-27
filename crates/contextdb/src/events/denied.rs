@@ -67,7 +67,7 @@ impl<T> Fifo<T> {
         let retained = INDEX_BYTES + bytes;
         self.held.grow(retained)?;
         self.held
-            .room(&mut self.entries, usize::MAX)
+            .reserve(&mut self.entries)
             .inspect_err(|_| self.held.shrink(retained))
     }
 

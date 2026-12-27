@@ -1,6 +1,7 @@
 //! Writes a commit to the disk.
 
 use super::*;
+use crate::policy::READS_GIVE;
 use crate::store::DiskMeasurement;
 
 /// Writes the commit to `data` with `to_store`, with the limits it changes in force around it,
@@ -9,13 +10,28 @@ use crate::store::DiskMeasurement;
 /// A raised disk limit is in force for this writer during its own commit, so a store that is full
 /// at the saved limit can still save the raise. Other programs see it only once it is saved. A
 /// lower memory limit holds the memory in use while it commits.
+///
+/// Work held in memory is whole here: where the disk refuses it and reads give way, it is written
+/// again as it is, and none of the program's code runs twice. Work written in parts is gone with
+/// its storage transaction and runs again as a whole, see `Guard::run_until_it_fits`.
 pub(super) fn to_disk(
-    open: &OpenStore,
+    guard: &Guard<'_>,
     staged: &mut Staged,
     to_store: ToStore,
 ) -> Result<StoreCommit> {
+    let open = guard.open;
     let limits = settings::use_new_limits_during_save(open, staged)?;
     let mut written = to_store(open, &mut staged.changes);
+    for _ in READS_GIVE {
+        match &written {
+            Err(refused) if !staged.changes.streaming() && guard.end_reads_after(refused)? => {
+                staged.changes.missing_pages = None;
+                drop(staged.changes.rebase(open.last_committed_state()?.view));
+                written = to_store(open, &mut staged.changes);
+            }
+            _ => break,
+        }
+    }
     if staged.raised_disk_limit.is_some() && matches!(written, Err(Error::DiskLimitExceeded { .. }))
     {
         // No saved event is deleted to make room for a higher limit.

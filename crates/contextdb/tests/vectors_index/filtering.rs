@@ -304,7 +304,7 @@ fn a_find_over_unsealed_vectors_reads_no_more_rows_than_after_sealing() {
 }
 
 #[test]
-fn an_indexed_search_that_takes_every_group_does_the_exact_evaluations() {
+fn an_indexed_search_saves_work_for_ten_rows_and_costs_more_for_every_row() {
     let (_, db) = support::built("every-group-evaluations", DIMENSION, GROUPED, 2000);
     let stored = support::stored(&db, support::DOCS);
     let query = question(6);

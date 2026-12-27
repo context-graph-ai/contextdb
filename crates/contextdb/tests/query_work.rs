@@ -160,15 +160,15 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
         Ok(cursor)
     };
     let before = used(&db);
-    let spilled = fetched().unwrap();
+    let mut spilled = fetched().unwrap();
     let with_spill = used(&db);
     let limit = with_spill + (1 << 20);
     assert!(
         limit > before + (2 << 20),
         "the cursor holds a store in spill/: {before}, {limit}"
     );
-    // A writer commit refused while a spilled cursor is live reports data + spill/ in
-    // current_bytes.
+    // Under a limit that data + spill/ fill, a write is not refused for a spilled cursor: it
+    // takes the cursor's store, whose bytes leave the count, and the cursor says so.
     db.set_disk_limit(with_spill).unwrap();
     let mut raw = Vec::with_capacity(250_000);
     let mut seed = 0x1234_5678_9abc_def0_u64;
@@ -176,24 +176,28 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         raw.push(b'a' + ((seed >> 56) as u8 % 26));
     }
-    let write_refused = db
-        .execute(
-            "INSERT INTO big (id, body) VALUES (999, $body)",
-            &params! { "body" => Value::Text(String::from_utf8(raw).unwrap()) },
-        )
-        .unwrap_err();
+    db.execute(
+        "INSERT INTO big (id, body) VALUES (999, $body)",
+        &params! { "body" => Value::Text(String::from_utf8(raw).unwrap()) },
+    )
+    .expect("a read can be done again, so its store in spill/ gives way to a write");
+    assert_eq!(
+        used(&db),
+        support::data_file(folder),
+        "what the cursor held in spill/ counts no longer"
+    );
+    let ended = spilled.fetch(None).unwrap_err();
     assert!(
         matches!(
-            write_refused,
-            Error::DiskLimitExceeded {
-                current_bytes,
-                limit_bytes,
-                ..
-            } if current_bytes >= with_spill && limit_bytes == with_spill
+            ended,
+            Error::ReadEndedForWrite {
+                held: contextdb::HeldByRead::TemporaryFiles
+            }
         ),
-        "{write_refused:?}"
+        "the cursor says what took its rows, and gives no page as if it were at its end: {ended:?}"
     );
     drop(spilled);
+    support::run(&db, "DELETE FROM big WHERE id = 999");
     db.set_disk_limit(limit).unwrap();
     let refused = fetched().map(drop).unwrap_err();
     assert!(
@@ -244,8 +248,7 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     drop(reader);
     db.set_disk_limit(u64::MAX).unwrap();
     // A COALESCE that gives text in the first rows and UUIDs in the later ones, the UUIDs through
-    // a COALESCE of a number, has no order on disk: the sort stays in memory and is refused for
-    // it, never part way through on disk.
+    // a COALESCE of a number, is sorted on disk as in memory: text before UUIDs, each in order.
     support::run(
         &db,
         "CREATE TABLE mix (id INTEGER PRIMARY KEY, t TEXT, u UUID, x INTEGER, b TEXT)",
@@ -268,7 +271,11 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     }
     for key in ["COALESCE(t, u)", "COALESCE(COALESCE(x, u), t)"] {
         let sql = format!("SELECT id FROM mix ORDER BY {key}, b LIMIT 40");
-        assert_refused_by_the_memory_limit(&db, &sql);
+        assert_eq!(
+            support::ids(&db, &sql),
+            (1..=40).collect::<Vec<i64>>(),
+            "a sort of texts and UUIDs that does not fit in memory is made on disk: {sql}"
+        );
     }
     // The 24 MiB of `more` are the right side of a join no index serves, held on disk under
     // the values ON says equal, so each left row reads only the rows its value meets.
@@ -683,11 +690,48 @@ fn union_arms_and_with_names_in_a_long_statement_are_read_or_refused_on_a_small_
     });
 }
 
+/// A long AND is a run of conditions and no depth: a JOIN and a search answer it as a SELECT of
+/// one table does. In a child, for a stack that overflows takes the whole program with it.
+#[test]
+fn twenty_thousand_conditions_in_a_join_and_a_search_are_answered() {
+    let test = "twenty_thousand_conditions_in_a_join_and_a_search_are_answered";
+    if let Some(role) = support::role() {
+        if role.name == "join" {
+            on_a_small_stack("ands-in-a-join", |db| {
+                let ands = " AND a.id > -1".repeat(20_000);
+                let sql = format!(
+                    "SELECT a.id FROM t AS a JOIN t AS b ON b.id = a.id WHERE b.id = 1{ands}"
+                );
+                assert_eq!(support::rows(db, &sql), [[Value::Int64(1)]]);
+                Vec::new()
+            });
+        } else {
+            on_a_small_stack("ands-beside-a-search", |db| {
+                support::run(db, "CREATE TABLE v (id INTEGER PRIMARY KEY, at VECTOR(2))");
+                support::run(db, "INSERT INTO v (id, at) VALUES (1, [1.0, 0.0])");
+                let ands = " AND id > -1".repeat(20_000);
+                let sql = format!(
+                    "SELECT id FROM v WHERE id > 0{ands} ORDER BY at <=> [1.0, 0.0] LIMIT 1"
+                );
+                assert_eq!(support::rows(db, &sql), [[Value::Int64(1)]]);
+                Vec::new()
+            });
+        }
+        return support::say(format!("answered {}", role.name));
+    }
+    for role in ["join", "search"] {
+        let folder = support::folder(&format!("ands-{role}"));
+        let mut child = support::Child::start(test, role, &folder);
+        child.expect(&format!("answered {role}"));
+        child.end();
+    }
+}
+
 #[test]
 fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_equal() {
     // One reader holds every row in memory, the other moves them to `spill/`. TEXT that reads as
     // a UUID or a VECTOR equals it in SQL but is written apart on disk: the reader on disk gives
-    // the answer the reader in memory gives, or refuses, and never another answer.
+    // the answer the reader in memory gives, and never another answer.
     let folder = support::folder("equal-across-types");
     let db = support::open(&folder);
     let pad = |n: i64| support::letters(n, MIB / 2);
@@ -750,6 +794,39 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
             db.execute(&text, &params! { "id" => n, "t" => t }).unwrap();
         }
     }
+    // JSON objects of 20 MiB together, and three to look for: the fifth with its members in another
+    // order, the fifth but for one member inside, and the sixth.
+    support::run(&db, "CREATE TABLE o (id INTEGER PRIMARY KEY, d JSON)");
+    support::run(&db, "CREATE TABLE p (id INTEGER PRIMARY KEY, d JSON)");
+    let json = |text: &str| Value::Json(serde_json::from_str(text).expect("JSON"));
+    let object = |n: i64, k: i64| {
+        let pad = pad(n);
+        json(&format!(
+            r#"{{"at": {{"n": {k}, "m": [null]}}, "pad": "{pad}"}}"#
+        ))
+    };
+    let turned = format!(r#"{{"pad": "{}", "at": {{"m": [null], "n": 5}}}}"#, pad(5));
+    let objects = (1..=41_i64).map(|n| ("o", n, object(n, n)));
+    let looked_for = [
+        ("p", 1, json(&turned)),
+        ("p", 2, object(5, 6)),
+        ("p", 3, object(6, 6)),
+    ];
+    for (table, id, d) in objects.chain(looked_for) {
+        let sql = format!("INSERT INTO {table} (id, d) VALUES ($id, $d)");
+        db.execute(&sql, &params! { "id" => id, "d" => d }).unwrap();
+    }
+    // Twenty vectors of 16 KiB and a NULL: with each row of `r` they are 20 MiB.
+    support::run(
+        &db,
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, v VECTOR(4096))",
+    );
+    for n in 1..=20_i64 {
+        let row = params! { "id" => n, "v" => support::vector(n, 4096) };
+        db.execute("INSERT INTO w (id, v) VALUES ($id, $v)", &row)
+            .unwrap();
+    }
+    support::run(&db, "INSERT INTO w (id) VALUES (21)");
     // Two rows whose keys differ only after a NaN, which come once the groups are on disk.
     support::run(
         &db,
@@ -765,19 +842,10 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
         support::open_reader(&folder, Some(16 << 20)),
     ];
     let on = "ON COALESCE(l.n, l.t) = COALESCE(r.n, r.u) AND r.pad <> ''";
-    // What each reader gives: two numbers, or a refusal that says this. A reader on disk refuses
-    // a key whose values the bytes there do not find as SQL does.
-    let (both, refused) = (
-        |n| [Ok(n), Ok(n)],
-        |n| {
-            [
-                Ok(n),
-                Err(
-                    "cannot have values of two types in one place of its key, or a VECTOR with NaN",
-                ),
-            ]
-        },
-    );
+    // What each reader gives: two numbers, or a refusal that says this.
+    let both = |n| [Ok(n), Ok(n)];
+    let listed = "SELECT COALESCE(w.v, $wide) FROM w JOIN r ON r.id > 0 WHERE w.id <> 7";
+    let vectors = "SELECT COUNT(*), MAX(id) FROM w WHERE (id = 6 OR id = 7 OR id = 21)";
     let cases = [
         (
             format!("SELECT COUNT(*), MAX(r.id) FROM l JOIN r {on}"),
@@ -797,7 +865,7 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
             "WITH w AS (SELECT COALESCE(n, t, v) AS k, id FROM g) \
              SELECT COUNT(*) AS c, MIN(id) AS m FROM w GROUP BY k ORDER BY c DESC, m LIMIT 1"
                 .to_owned(),
-            refused([1, 1]),
+            both([1, 1]),
         ),
         (
             "SELECT COUNT(*), MAX(id) FROM l WHERE t IN (SELECT COALESCE(t, d) FROM k)".to_owned(),
@@ -816,15 +884,51 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
             "SELECT COUNT(*), MAX(id) FROM l WHERE t IN (SELECT COALESCE(t, d) FROM m)".to_owned(),
             both([1, 1]),
         ),
-        // A vector with NaN has no order on disk: the reader there refuses to group by it.
+        // A vector with NaN equals none, and has its place in the order all the same.
         (
             "WITH w AS (SELECT COALESCE(n, $nan) AS k, t, id FROM h) \
              SELECT COUNT(*) AS c, MIN(id) AS m FROM w GROUP BY k, t ORDER BY c DESC, m LIMIT 1"
                 .to_owned(),
-            refused([1, 1]),
+            both([1, 1]),
+        ),
+        // The 41 values of `k` are all different, and `m` adds the one text that `k` has not.
+        (
+            "WITH w AS (SELECT DISTINCT COALESCE(t, d) AS c FROM k) SELECT COUNT(*), COUNT(c) FROM w"
+                .to_owned(),
+            both([41, 41]),
+        ),
+        (
+            "WITH w AS (SELECT COALESCE(t, d) AS c FROM k UNION SELECT COALESCE(t, d) FROM m) \
+             SELECT COUNT(*), COUNT(c) FROM w"
+                .to_owned(),
+            both([42, 42]),
+        ),
+        (
+            "WITH w AS (SELECT COUNT(*) AS n FROM k GROUP BY COALESCE(t, d)) \
+             SELECT COUNT(*), MAX(n) FROM w"
+                .to_owned(),
+            both([41, 1]),
+        ),
+        // Equal JSON objects are found, whatever the order of their members, and no others.
+        (
+            "SELECT COUNT(*), MAX(id) FROM p WHERE d IN (SELECT d FROM o)".to_owned(),
+            both([2, 3]),
+        ),
+        // Beside a vector with NaN in the list the others are found, and row 7, which is not in
+        // it, is not.
+        (
+            format!("{vectors} AND v NOT IN ({listed})"),
+            both([1, 7]),
+        ),
+        // The vector with NaN of row 21 equals none, not even itself.
+        (
+            format!("{vectors} AND COALESCE(v, $wide) IN ({listed})"),
+            both([1, 6]),
         ),
     ];
-    let nan = params! { "nan" => Value::Vector(vec![f32::NAN]) };
+    let mut wide = vec![1.0; 4096];
+    wide[4095] = f32::NAN;
+    let nan = params! { "nan" => Value::Vector(vec![f32::NAN]), "wide" => Value::Vector(wide) };
     for (sql, expected) in cases {
         for (reader, expected) in readers.iter().zip(expected) {
             let answer = reader.execute(&sql, &nan);
@@ -835,6 +939,49 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
                 (answer, expected) => panic!("{sql}: {answer:?}, not {expected:?}"),
             }
         }
+    }
+    // The order over values of two types, up and down, with keys that all differ: on disk it is
+    // the one in memory, and down is up read from its end.
+    let ids = |reader: &contextdb::ReadSession, sql: &str| -> Vec<Vec<Value>> {
+        let answer = reader.execute(sql, &nan);
+        let answer = answer.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        answer.rows().to_vec()
+    };
+    for (table, key, rows) in [
+        ("k", ["COALESCE(t, d)", "COALESCE(t, d) DESC"], 41),
+        ("g", ["COALESCE(n, t, v)", "COALESCE(n, t, v) DESC"], 42),
+        (
+            "h",
+            ["COALESCE(n, $nan), t", "COALESCE(n, $nan) DESC, t DESC"],
+            42,
+        ),
+    ] {
+        let [up, down] = key.map(|key| {
+            let sql = format!("SELECT id FROM {table} ORDER BY {key}");
+            let [in_memory, on_disk] = [0, 1].map(|at| ids(&readers[at], &sql));
+            assert_eq!(
+                on_disk, in_memory,
+                "a sort on disk has the order of one in memory: {sql}"
+            );
+            assert_eq!(on_disk.len(), rows, "each row once: {sql}");
+            on_disk
+        });
+        assert!(
+            up.iter().eq(down.iter().rev()),
+            "{table}: DESC is the order of ASC from its end, whatever types the key has"
+        );
+    }
+    // Whether a vector with NaN is NOT IN a list that has one is answered on disk as in memory.
+    let not_in = format!("SELECT id FROM w WHERE id = 21 AND COALESCE(v, $wide) NOT IN ({listed})");
+    let [in_memory, on_disk] = [0, 1].map(|at| ids(&readers[at], &not_in));
+    assert_eq!(on_disk, in_memory, "{not_in}");
+    // A key that a subquery gives says nothing of its type before it runs. It is one value for
+    // every row, so the key after it orders them as it does alone.
+    let alone = ids(&readers[0], "SELECT id FROM r ORDER BY pad");
+    assert_eq!(alone.len(), 64);
+    let by_subquery = "SELECT id FROM r ORDER BY (SELECT MAX(id) FROM l), pad";
+    for reader in &readers {
+        assert_eq!(ids(reader, by_subquery), alone, "{by_subquery}");
     }
 }
 

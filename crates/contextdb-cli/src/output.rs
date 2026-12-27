@@ -162,6 +162,7 @@ impl Output {
             Notice::OpenedPastDamage { .. } | Notice::NewestCommitDropped => "opened_past_damage",
             Notice::WriterStopped { .. } | Notice::WriterBack { .. } => "writer",
             Notice::StillReading { .. } => "statement_progress",
+            Notice::CopyStartsOver { .. } => "copy_starts_over",
             Notice::StoreAboveDiskLimit | Notice::DiskShorterThanLimit { .. } => "disk_limit",
             Notice::AlreadyInTransaction | Notice::NoTransaction => "warning",
             Notice::StatementNotEnded => "statement_not_ended",
@@ -209,8 +210,9 @@ impl Output {
         self.print(kind, json!(value))
     }
     /// Prints a refusal: each part of it on a line of its own, or all of them as one JSON document.
-    /// `at` is the line that it stands at and what was typed there.
-    pub fn error(self, refusal: &Refusal, at: Option<(u64, &str)>) {
+    /// `at` is the line that it stands at, which `named` says the refusal names itself, and what
+    /// was typed there.
+    pub fn error(self, refusal: &Refusal, at: Option<(u64, &str)>, named: bool) {
         let mut told = refusal.diagnostic_with(OpenOption::flag);
         if let Refusal::Engine {
             error:
@@ -234,12 +236,12 @@ impl Output {
             }
             writeln!(stderr().lock(), "{}", json!({ "error": error }))
         } else {
-            print_lines(&told, at.map(|at| at.0), stderr().lock())
+            print_lines(&told, at.map(|at| at.0).filter(|_| !named), stderr().lock())
         };
     }
     /// What refuses the command line itself, which ends the program with status 2.
     pub fn refuse_command_line(self, refusal: &Refusal) -> ExitCode {
-        self.error(refusal, None);
+        self.error(refusal, None, false);
         ExitCode::from(2)
     }
 
@@ -376,8 +378,15 @@ fn detail(refusal: &Refusal, typed: Option<&str>) -> Json {
             put("available_bytes", json!(available_bytes));
             put("limit_bytes", json!(limit_bytes));
         }
-        Error::DiskFull { current_bytes, .. } => {
+        Error::DiskFull {
+            current_bytes,
+            limit_bytes,
+            free_bytes,
+            ..
+        } => {
             put("current_bytes", json!(current_bytes));
+            put("limit_bytes", json!(limit_bytes));
+            put("free_bytes", json!(free_bytes));
         }
         Error::DiskLimitExceeded {
             current_bytes,

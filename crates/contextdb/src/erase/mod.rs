@@ -228,7 +228,7 @@ fn rowless(
     let work = given.gateway.breaker();
     let mut passes = |changes: &mut ChangeSet, row: &[Value], undecidable: bool| {
         work.passed(1, row.iter().map(crate::types::heap_bytes).sum())?;
-        if visible.hidden(row, first)?.is_some() {
+        if !visible.sees(first, |column| row.get(column))? {
             return Ok(None);
         }
         let mut sure = !undecidable

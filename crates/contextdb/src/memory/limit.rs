@@ -1,5 +1,6 @@
 //! Wake the worker on returned memory only while a job needs it. No job runs here.
 use super::{Arc, Quota, SeqCst};
+use crate::policy::background;
 use std::sync::{Condvar, Mutex, atomic::AtomicU64};
 thread_local! {
     static ENGINE: std::cell::Cell<(*const Notice,bool)> = const { std::cell::Cell::new((std::ptr::null(), false)) };
@@ -73,17 +74,10 @@ impl Notice {
     pub(crate) fn running_here(&self) -> bool {
         self.here() && ENGINE.get().1
     }
-    /// What runs may fill the quota up to. They leave the program half of what the limit leaves
-    /// above the opening. A step too large for that goes further, alone, so that a small limit
-    /// does not stop its work.
+    /// What runs may fill the quota up to.
     fn share(&self, limit: u64, whole: bool) -> u64 {
         let room = limit.saturating_sub(self.baseline);
-        limit
-            - if whole {
-                (room / 16).min(super::MIB)
-            } else {
-                room / 2
-            }
+        limit - room + background::may_fill(room, whole)
     }
     pub(super) fn available_limit(&self, limit: u64) -> u64 {
         if self.running_here() {

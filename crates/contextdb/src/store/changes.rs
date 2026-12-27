@@ -45,6 +45,8 @@ pub struct ChangeSet {
     pub(crate) erasing: bool,
     /// A PURGE: every dropped range goes in its commit too.
     pub(crate) purging: bool,
+    /// Of a saved PURGE: the newest moment before it, up to which every view shows erased rows.
+    pub(crate) purged: Option<u64>,
     /// The row guards, in the order they were staged.
     pub(super) guards: Vec<RowGuard>,
     /// The number the transaction took when it began; zero when it took none.
@@ -255,6 +257,7 @@ impl ChangeSet {
             keeps: BTreeMap::new(),
             erasing: false,
             purging: false,
+            purged: None,
             guards: Vec::new(),
             number: TxId(0),
             reclaim: None,
@@ -288,7 +291,7 @@ impl ChangeSet {
     }
 
     pub(super) fn write_room(&mut self, bytes: u64) -> Result<()> {
-        self.undo.room(&mut self.calls, usize::MAX)?;
+        self.undo.reserve(&mut self.calls)?;
         self.reserved.grow(bytes + self.drain_due())?;
         self.drain = true;
         Ok(())
