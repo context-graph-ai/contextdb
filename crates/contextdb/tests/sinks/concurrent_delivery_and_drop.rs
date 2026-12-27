@@ -898,12 +898,14 @@ fn rotation(
 ) -> (Database, Vec<Pass>) {
     let (now, opts) = sink_clock();
     let db = open_with(&folder(name), opts).unwrap();
-    run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
-    run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    let tx = db.transaction().unwrap();
+    run(&tx, "CREATE TABLE t (id INT PRIMARY KEY)");
+    run(&tx, "CREATE EVENT TYPE made WHEN INSERT ON t");
     for sink in sinks {
-        run(&db, &format!("CREATE SINK {sink} TYPE callback"));
-        run(&db, &format!("CREATE ROUTE r_{sink} EVENT made TO {sink}"));
+        run(&tx, &format!("CREATE SINK {sink} TYPE callback"));
+        run(&tx, &format!("CREATE ROUTE r_{sink} EVENT made TO {sink}"));
     }
+    tx.commit().unwrap();
     insert_rows(&db, 1..rows + 1);
     let calls: Arc<Mutex<Vec<(String, i64)>>> = Arc::default();
     let codes: Vec<SinkConnection> = (sinks.iter())
@@ -949,10 +951,9 @@ fn insert_rows(db: &Database, ids: std::ops::Range<i64>) {
     run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
 }
 
-/// A failed callback stops only its sink. Recovery retries the failed row before later
-/// rows, and other sinks can all drain their backlogs.
+/// A failed callback stops its sink there. Recovery retries the failed row before later rows.
 #[test]
-fn a_failure_stops_only_its_sink_and_the_retry_comes_first() {
+fn a_failure_stops_its_sink_and_the_retry_comes_first() {
     let out = ["out".to_owned()];
     let ready = |_: &str, id: i64, before: usize| id != 1 || before > 0;
     let (db, made) = rotation("resume-within-sink", (&out, 257), ready, (3, |_, _| {}));
@@ -969,7 +970,12 @@ fn a_failure_stops_only_its_sink_and_the_retry_comes_first() {
     assert!(made[2].1.is_empty());
     assert_eq!(db.sink_metrics("out").unwrap().waiting, 0);
     close(db);
+}
 
+/// A failed callback stops only its sink: the last of 257 sinks is sent its row though every other
+/// one failed before it.
+#[test]
+fn a_failure_of_every_other_sink_does_not_stop_the_last() {
     let sinks: Vec<String> = (0..257).map(|at| format!("s{at:03}")).collect();
     let ready = |sink: &str, _: i64, _: usize| sink == "s256";
     let (db, made) = rotation("resume-across-sinks", (&sinks, 1), ready, (2, |_, _| {}));
@@ -979,7 +985,11 @@ fn a_failure_stops_only_its_sink_and_the_retry_comes_first() {
     let s256 = db.sink_metrics("s256").unwrap();
     assert_eq!((s256.delivered, s256.waiting), (1, 0));
     close(db);
+}
 
+/// One cycle drains the backlogs of all sinks, each in the order its rows were saved.
+#[test]
+fn one_cycle_drains_every_sinks_backlog_in_order() {
     let sinks = ["a", "b", "c"].map(str::to_owned);
     let ready = |_: &str, _: i64, _: usize| true;
     let (db, made) = rotation("resume-each-sink", (&sinks, 100), ready, (2, |_, _| {}));
@@ -995,7 +1005,12 @@ fn a_failure_stops_only_its_sink_and_the_retry_comes_first() {
     assert_eq!(made[1].0.0, Some(0));
     assert_eq!(db.sink_metrics("b").unwrap().delivered, 100);
     close(db);
+}
 
+/// While one sink waits to try a failed row again, another drains its backlog; the retry then comes
+/// before the rows saved since.
+#[test]
+fn a_retry_comes_before_newer_rows_while_another_sink_drains() {
     let sinks = ["a", "b"].map(str::to_owned);
     let ready = |sink: &str, id: i64, before: usize| (sink, id) != ("a", 1) || before > 0;
     let more = |db: &Database, pass: usize| {
