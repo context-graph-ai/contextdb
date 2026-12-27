@@ -137,11 +137,8 @@ fn doctor_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
     let ready = opening::reader_ready_limit(&store, 0).to_string();
     let tight = shell(&dir, &["doctor", arg(&store), "--read-memory", &ready], "");
     let said = tight.stderr;
-    assert_ne!(tight.code, Some(0), "{said}");
-    assert!(
-        said.contains("memory_limit") || said.contains("memory"),
-        "{said}"
-    );
+    assert_eq!(tight.code, Some(1), "{said}");
+    assert!(said.contains("memory limit reached"), "{said}");
     assert!(
         !said.contains("corrupt") && !said.contains("reads cleanly"),
         "{said}"
@@ -216,13 +213,30 @@ fn doctor_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
 fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_prints() {
     let dir = folder("help-matches-usage");
     for (command, usage) in [
-        ("purge", "store --table table --force"),
-        ("reset", "store --force"),
-        ("doctor", "store"),
-        ("snapshot export", "store copy"),
+        (
+            "purge",
+            "store --table table --force [--memory-limit size] [--write --disk-limit size]",
+        ),
+        (
+            "reset",
+            "store --force [--memory-limit size] [--write --disk-limit size]",
+        ),
+        (
+            "doctor",
+            "store [--memory-limit size] [--read-memory size] [--read-cache-share percent] \
+             [--read-work n] [--read-statement-timeout-ms n] [--read-result-bytes n] \
+             [--read-hydration-notice-ms n]",
+        ),
+        (
+            "snapshot export",
+            "store copy [--memory-limit size] [--read-memory size] [--read-cache-share percent]",
+        ),
         (
             "inspect key",
-            "store --table table --key-json json [--column column ...]",
+            "store --table table --key-json json [--column column ...] [--memory-limit size] \
+             [--read-memory size] [--read-cache-share percent] [--read-work n] \
+             [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n] \
+             [--read-hydration-notice-ms n]",
         ),
         ("inspect blob", "store --hash hash"),
         ("inspect sync-apply-state", "store"),

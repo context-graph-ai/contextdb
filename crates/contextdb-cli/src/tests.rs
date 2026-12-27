@@ -460,7 +460,8 @@ fn every_flag_has_an_entry_and_every_entry_a_flag() {
                     assert!(tail.contains(&format!("-{short}")), "{flag}");
                 }
                 assert!(!entry.does.trim().is_empty(), "{flag}");
-                if name != "contextdb" && !matches!(word, "json" | "help" | "version") {
+                let own = !arg.is_global_set() && !matches!(word, "help" | "version");
+                if name != "contextdb" && own {
                     let command = ProgramCommand::help_entries()
                         .find(|e| e.name == name)
                         .unwrap();

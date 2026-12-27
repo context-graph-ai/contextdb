@@ -1402,14 +1402,14 @@ io {
     #[note("without a folder it takes the one in CONTEXTDB_DB_PATH; it ends with 0 when all went well, 1 when something was \
             refused or the store failed, 2 when these words are wrong, 130 when it was interrupted")]
     Shell = "contextdb",
-    #[usage("contextdb purge store --table table --force")]
+    #[usage("contextdb purge store --table table --force [--memory-limit size] [--write --disk-limit size]")]
     #[does("Erases every row of a table for good, as PURGE FROM does.")]
     Purge = "contextdb purge",
-    #[usage("contextdb snapshot export store copy")]
+    #[usage("contextdb snapshot export store copy [--memory-limit size] [--read-memory size] [--read-cache-share percent]")]
     #[does("Copies a store into a new folder, also while another program writes it.")]
     #[note("the copy has an id of its own")]
     SnapshotExport = "contextdb snapshot export",
-    #[usage("contextdb inspect key store --table table --key-json json [--column column ...]")]
+    #[usage("contextdb inspect key store --table table --key-json json [--column column ...] [--memory-limit size] [--read-memory size] [--read-cache-share percent] [--read-work n] [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n] [--read-hydration-notice-ms n]")]
     #[does("Shows one row by its key, with its earlier versions.")]
     InspectKey = "contextdb inspect key",
     #[usage("contextdb inspect blob store --hash hash")]
@@ -1418,10 +1418,10 @@ io {
     #[usage("contextdb inspect sync-apply-state store")]
     #[does("Is refused: this version has no sync.")]
     InspectSyncApplyState = "contextdb inspect sync-apply-state",
-    #[usage("contextdb doctor store")]
+    #[usage("contextdb doctor store [--memory-limit size] [--read-memory size] [--read-cache-share percent] [--read-work n] [--read-statement-timeout-ms n] [--read-result-bytes n] [--read-hydration-notice-ms n]")]
     #[does("Reads and checks the whole store, and changes nothing.")]
     Doctor = "contextdb doctor",
-    #[usage("contextdb reset store --force")]
+    #[usage("contextdb reset store --force [--memory-limit size] [--write --disk-limit size]")]
     #[does("Puts a new, empty store in the place of this one; everything in it is lost.")]
     Reset = "contextdb reset",
     } }
@@ -1450,7 +1450,7 @@ io {
     #[usage("--maintenance-poll-ms n")]
     #[does("Sets how many milliseconds maintenance waits before it looks for work again, and saves it as \
             SET MAINTENANCE_POLL_INTERVAL does.")]
-    #[note("needs --write; a command such as purge passes over it")]
+    #[note("needs --write")]
     MaintenancePollMs = "--maintenance-poll-ms",
     #[usage("--stop-at-first-refusal")]
     #[does("Ends a run from a pipe at the first statement or command that is refused.")]
@@ -1616,6 +1616,12 @@ command {
     #[error("no store is named, and there is no server here")]
     #[help("give the path of a store; a folder called server is ./server")]
     NoStoreNamed,
+    #[error("{command} would not apply {flags}; nothing was done")]
+    #[help("leave {flags} out")]
+    FlagsNotApplied { command: String, flags: String },
+    #[error("{command} would not apply --definition; nothing was done")]
+    #[help("run {command} first, then open the store with --definition")]
+    DefinitionNotApplied { command: String },
     #[error("'{typed}' is not one table name; nothing was done")]
     #[help("a name with a space in it is written --table '\"My Table\"'")]
     NotATableName { typed: String },

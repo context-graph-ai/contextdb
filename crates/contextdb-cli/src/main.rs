@@ -10,7 +10,8 @@ mod tests;
 mod user_texts;
 
 use clap::error::{ContextKind, ErrorKind};
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use contextdb::{
     Database, DatabaseOpenOptions, Diagnostic, DiskLimit, Error, MemoryLimit, Quantity, ReadLimits,
     ReadSession, ReadSessionOptions, Takes,
@@ -26,6 +27,8 @@ use std::{
 };
 use user_texts::{Flag, Notice, ProgramCommand, Refusal, program_help};
 
+/// A flag that some command goes by is `global`: it stands in front of the command or behind it.
+/// Which command goes by which is told in its line of usage, see [`flags_not_applied`].
 #[derive(Parser)]
 #[command(name = "contextdb", version)]
 struct Args {
@@ -33,13 +36,13 @@ struct Args {
     store: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     write: bool,
     #[arg(long, global = true)]
     json: bool,
-    #[arg(long, default_value = "default", value_parser = memory_limit)]
+    #[arg(long, global = true, default_value = "default", value_parser = memory_limit)]
     memory_limit: MemoryLimit,
-    #[arg(long, requires = "write")]
+    #[arg(long, global = true, requires = "write")]
     disk_limit: Option<DiskLimit>,
     #[arg(long, requires = "write")]
     definition: Vec<PathBuf>,
@@ -47,17 +50,17 @@ struct Args {
     maintenance_poll_ms: Option<u64>,
     #[arg(long)]
     stop_at_first_refusal: bool,
-    #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long, global = true, value_parser=clap::value_parser!(u64).range(1..))]
     read_result_rows: Option<u64>,
-    #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long, global = true, value_parser=clap::value_parser!(u64).range(1..))]
     read_result_bytes: Option<u64>,
-    #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long, global = true, value_parser=clap::value_parser!(u64).range(1..))]
     read_work: Option<u64>,
-    #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long, global = true, value_parser=clap::value_parser!(u64).range(1..))]
     read_statement_timeout_ms: Option<u64>,
-    #[arg(long, default_value = "default", value_parser = memory_limit)]
+    #[arg(long, global = true, default_value = "default", value_parser = memory_limit)]
     read_memory: MemoryLimit,
-    #[arg(long, value_parser=clap::value_parser!(u64).range(0..=100))]
+    #[arg(long, global = true, value_parser=clap::value_parser!(u64).range(0..=100))]
     read_cache_share: Option<u64>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
     read_cursor_page_rows: Option<u64>,
@@ -67,7 +70,7 @@ struct Args {
     read_cursor_idle_ms: Option<u64>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
     read_cursor_lifetime_ms: Option<u64>,
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, global = true, default_value_t = 1000)]
     read_hydration_notice_ms: u64,
 }
 #[derive(Subcommand)]
@@ -172,8 +175,10 @@ impl Args {
 }
 /// Reads what was typed, does it, and ends with the status.
 fn main() -> ExitCode {
-    let args = match Args::try_parse() {
-        Ok(args) => args,
+    let typed = Args::command().try_get_matches();
+    let read = typed.and_then(|typed| Ok((Args::from_arg_matches(&typed)?, typed)));
+    let (args, typed) = match read {
+        Ok(read) => read,
         Err(error) => {
             let output = Output {
                 json: std::env::args_os().any(|arg| arg == "--json"),
@@ -207,6 +212,9 @@ fn main() -> ExitCode {
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
         return output.refuse_command_line(&Refusal::NoStoreNamed);
     }
+    if let Some(refusal) = flags_not_applied(&typed) {
+        return output.refuse_command_line(&refusal);
+    }
     let definitions = match read_definition_files(&args.definition) {
         Ok(definitions) => definitions,
         Err(refusal) => return output.refuse_command_line(&refusal),
@@ -223,6 +231,35 @@ fn main() -> ExitCode {
             1
         }
     })
+}
+/// The refusal of the flags typed beside a command that it does not go by: those that its line of
+/// usage does not name. `--json` says how it prints, and every command goes by it.
+fn flags_not_applied(typed: &ArgMatches) -> Option<Refusal> {
+    typed.subcommand()?;
+    let mut command = ProgramCommand::Shell.help_entry().name.to_owned();
+    let mut behind = typed.subcommand();
+    while let Some((name, matches)) = behind {
+        command = format!("{command} {name}");
+        behind = matches.subcommand();
+    }
+    let named = ProgramCommand::help_entries().find(|entry| entry.name == command)?;
+    let given = |id: &&clap::Id| typed.value_source(id.as_str()) == Some(ValueSource::CommandLine);
+    let given = typed.ids().filter(given);
+    let given = given.map(|id| format!("--{}", id.as_str().replace('_', "-")));
+    let is_flag = |given: &String| Flag::help_entries().any(|flag| flag.name == given);
+    let flags =
+        given.filter(|flag| is_flag(flag) && flag != "--json" && !named.usage.contains(flag));
+    let flags: Vec<String> = flags.collect();
+    match &flags[..] {
+        [] => None,
+        all if all.iter().any(|flag| flag == "--definition") => {
+            Some(Refusal::DefinitionNotApplied { command })
+        }
+        all => {
+            let flags = all.join(" and ");
+            Some(Refusal::FlagsNotApplied { command, flags })
+        }
+    }
 }
 /// A memory limit as its flag takes it. In no memory at all nothing can be read.
 fn memory_limit(text: &str) -> contextdb::Result<MemoryLimit> {

@@ -128,10 +128,18 @@ fn help_for_a_program_command_opens_no_store() {
         entries,
         help_entries(shell(&dir, &["--json", "help", "purge"], ""))
     );
-    assert_eq!(entries.len(), 4);
-    for word in ["--table", "--force", "--json"] {
-        assert!(entries.iter().any(|e| e["name"] == word), "{entries:?}");
-    }
+    let names: Vec<_> = entries.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    let flags = [
+        "--table",
+        "--force",
+        "--json",
+        "--write",
+        "--memory-limit",
+        "--disk-limit",
+    ];
+    assert_eq!(names[0], "contextdb purge");
+    assert_eq!(names.len(), 1 + flags.len(), "{names:?}");
+    assert!(flags.iter().all(|flag| names.contains(flag)), "{names:?}");
     assert!(listing(&dir).is_empty());
 }
 
