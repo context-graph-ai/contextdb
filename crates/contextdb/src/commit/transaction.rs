@@ -44,7 +44,9 @@ impl OpenTransaction {
         let OpenTransaction {
             staged, _counted, ..
         } = self;
-        let guard = open.acquire_commit_lock_for_staged(&staged)?;
+        let guard = open
+            .acquire_commit_lock_for_staged(&staged)
+            .inspect_err(|error| open.tell_plug_in_commit_failed(&staged, error))?;
         StagedUnderLock { staged, guard }.commit(CommitKind::User)
     }
 }

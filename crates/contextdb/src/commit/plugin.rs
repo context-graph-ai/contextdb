@@ -26,7 +26,8 @@ pub trait DatabasePlugin: Send + Sync {
     /// Receives the saved changes synchronously after the commit is durable on
     /// disk and other writers can proceed. This hook cannot undo the commit.
     fn after_commit(&self, _changes: &ChangeSet, _source: CommitSource) {}
-    /// Reports a failed commit attempt with its changes and refusal.
+    /// Reports a refused commit with its changes and refusal, also a `COMMIT` that was refused
+    /// while it waited for its turn to write.
     fn commit_failed(&self, _changes: &ChangeSet, _source: CommitSource, _error: &Error) {}
     /// May refuse opening the store.
     fn on_open(&self) -> Result<()> {

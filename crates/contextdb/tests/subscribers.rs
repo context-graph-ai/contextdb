@@ -438,3 +438,22 @@ fn another_thread_may_use_the_store_while_a_plug_in_hook_runs() {
         assert_eq!(read.unwrap().rows().len(), 2);
     });
 }
+
+#[test]
+fn the_plug_in_hears_of_a_commit_refused_before_it_could_write() {
+    let probe = Arc::new(Probe(
+        Mutex::new("commit"),
+        Mutex::default(),
+        AtomicU64::new(0),
+        Mutex::default(),
+    ));
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(probe.clone());
+    let db = open_with(&folder("refused-before-writing"), options).unwrap();
+    run(&db, "CREATE TABLE notes (id INT PRIMARY KEY)");
+    let tx = db.transaction().unwrap();
+    run(&tx, "INSERT INTO notes VALUES (1)");
+    run(&db, "CREATE TABLE other (id INT PRIMARY KEY)");
+    let refused = tx.commit().unwrap_err();
+    assert_eq!(*probe.3.lock().unwrap(), [refused.to_string()]);
+}
