@@ -32,7 +32,8 @@ pub(crate) enum SinkAnswer {
     Panicked(String),
 }
 enum Call<A> {
-    Unanswered,
+    /// The event of a sink's call.
+    Unanswered(Option<EventId>),
     /// The code has returned and kept its response.
     Kept,
     Answered(CallOut, A),
@@ -57,7 +58,7 @@ impl<A> Calls<A> {
 
     pub(crate) fn hand_out(&self, job: &str, event: Option<EventId>) -> CallOut {
         let number = self.next.fetch_add(1, Relaxed);
-        ordered(&self.of).insert(job.into(), (number, Call::Unanswered));
+        ordered(&self.of).insert(job.into(), (number, Call::Unanswered(event)));
         let purges = self.signal.purges.load(Relaxed);
         CallOut {
             number,
@@ -71,13 +72,20 @@ impl<A> Calls<A> {
     pub(crate) fn unanswered(&self, job: &str) -> bool {
         matches!(
             ordered(&self.of).get(job),
-            Some((_, Call::Unanswered | Call::Kept | Call::Panicking(_)))
+            Some((_, Call::Unanswered(_) | Call::Kept | Call::Panicking(_)))
         )
+    }
+    /// The event of the call that this sink's code has not answered yet.
+    pub(crate) fn event_out(&self, sink: &str) -> Option<EventId> {
+        match ordered(&self.of).get(sink)? {
+            (_, Call::Unanswered(event)) => *event,
+            _ => None,
+        }
     }
     pub(crate) fn put_answer(&self, job: &str, call: CallOut, answer: A) {
         if let Some((out, state)) = ordered(&self.of).get_mut(job)
             && *out == call.number
-            && matches!(state, Call::Taken | Call::Unanswered | Call::Kept)
+            && matches!(state, Call::Taken | Call::Unanswered(_) | Call::Kept)
         {
             *state = Call::Answered(call, answer);
             self.signal.changed();
@@ -115,7 +123,7 @@ impl Calls<SinkAnswer> {
             return;
         }
         *state = match std::mem::replace(state, Call::Taken) {
-            Call::Unanswered => Call::Kept,
+            Call::Unanswered(_) => Call::Kept,
             Call::Panicking(call) => {
                 let dropped = || SinkError::OutcomeUncertain(RESPONSE_DROPPED.into());
                 let answer = panic.map(SinkAnswer::Panicked);
@@ -168,7 +176,7 @@ impl Drop for SinkResponse {
         if std::thread::panicking()
             && self.thread == std::thread::current().id()
             && let Some(calls) = self.calls.upgrade()
-            && let Some((out, state @ Call::Unanswered)) = ordered(&calls.of).get_mut(&self.sink)
+            && let Some((out, state @ Call::Unanswered(_))) = ordered(&calls.of).get_mut(&self.sink)
             && let Some(call) = self.call.take_if(|call| *out == call.number)
         {
             *state = Call::Panicking(call);
@@ -284,7 +292,7 @@ impl Deliveries {
             out.get(name),
             Some((
                 _,
-                Call::Unanswered
+                Call::Unanswered(_)
                     | Call::Kept
                     | Call::Panicking(..)
                     | Call::Answered(_, SinkAnswer::Failure(_) | SinkAnswer::Panicked(_))

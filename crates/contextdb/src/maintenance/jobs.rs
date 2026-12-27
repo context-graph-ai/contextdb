@@ -256,10 +256,20 @@ impl Job {
     pub(super) fn is_sink(&self) -> bool {
         matches!(self, Job::SqlSink(_) | Job::ProgramSink(_))
     }
-    /// `None` when what the job works on is gone: no report names the key of a purged partition.
+    /// The partition of an index build is not there any more: no report names the key of a purged
+    /// partition.
+    fn is_gone(&self, view: &View, catalog: &Catalog) -> bool {
+        let Job::IndexBuild(IndexBuild { work }) = self else {
+            return false;
+        };
+        let find = |(_, column)| vector::partition::find(view, column, &work.tuple);
+        matches!(catalog.vector(work.vector).map(find),
+            Some(Ok(part)) if part.is_none_or(|part| part.number != work.number))
+    }
+    /// `None` when what the job works on is gone.
     #[deny(clippy::wildcard_enum_match_arm)]
     #[deny(clippy::match_wildcard_for_single_variants)]
-    fn name(&self, view: &View, catalog: &Catalog) -> Option<JobName> {
+    fn name(&self, catalog: &Catalog) -> Option<JobName> {
         use JobName::*;
         let column = |id| {
             catalog
@@ -296,12 +306,6 @@ impl Job {
                 WaitingVectors { table, column }
             }
             Job::IndexBuild(i) => {
-                let (_, declared) = catalog.vector(i.work.vector)?;
-                if let Ok(part) = vector::partition::find(view, declared, &i.work.tuple)
-                    && part.is_none_or(|part| part.number != i.work.number)
-                {
-                    return None;
-                }
                 let (table, column) = column(i.work.vector)?;
                 Index {
                     table,
@@ -658,11 +662,10 @@ impl Jobs {
             self.state.count(|counts| counts.failure = Some(f.text()));
         }
         if matches!(job, Job::Compaction(_)) {
-            let waits = |w| state.waits().contains(&w);
+            let readers = state.waits().contains(&WaitsFor::Readers);
             self.state.count(|counts| {
-                counts.compaction_waiting_on =
-                    waits(WaitsFor::Readers).then_some(WaitsFor::Readers);
-                counts.compaction_disk_refused = Some(waits(WaitsFor::DiskLimit));
+                counts.compaction_waiting_on = readers.then_some(WaitsFor::Readers);
+                counts.compaction_disk_refused.get_or_insert(false);
             });
         }
         let mut list = ordered(&self.list);
@@ -1158,18 +1161,34 @@ impl MaintenanceJob {
 
 impl Jobs {
     pub(crate) fn report(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<MaintenanceJob>> {
-        let CommittedState { view, catalog } = open.last_committed_state()?;
-        let mut rows = vec![];
+        let mut listed = vec![];
         for s in ordered(&self.list).iter() {
-            held.reserve(&mut rows)?;
+            held.reserve(&mut listed)?;
             held.grow(s.counts.failure.as_ref().map_or(0, |t| t.len() as u64 * 2) + 128)?;
-            if let Some(job) = s.job.name(&view, &catalog) {
+            let (failure, finished) = (s.counts.failure.clone(), s.counts.finished);
+            let counts = (s.counts.overtaken, failure, finished);
+            listed.push((s.job.clone(), s.state.clone(), counts));
+        }
+        // Only a build asks the store for its partition. A write or a VACUUM that needs room
+        // meanwhile takes this view for a reader.
+        if listed
+            .iter()
+            .any(|(job, ..)| matches!(job, Job::IndexBuild(_)))
+        {
+            let CommittedState { view, catalog } = open.last_committed_state()?;
+            listed.retain(|(job, ..)| !job.is_gone(&view, &catalog));
+        }
+        let catalog = ordered(&open.last_committed_state).catalog.clone();
+        let mut rows = vec![];
+        for (job, state, (overtaken, last_failure, finished)) in listed {
+            held.reserve(&mut rows)?;
+            if let Some(job) = job.name(&catalog) {
                 rows.push(MaintenanceJob {
                     job,
-                    state: s.state.clone(),
-                    overtaken: s.counts.overtaken,
-                    last_failure: s.counts.failure.clone(),
-                    finished: s.counts.finished,
+                    state,
+                    overtaken,
+                    last_failure,
+                    finished,
                 });
             }
         }

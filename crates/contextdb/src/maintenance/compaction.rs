@@ -66,11 +66,9 @@ fn at_rest(readers: bool) -> JobState {
 /// Takes one step of the pass. `Done` says that the pass rests until its interval is over.
 fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (open, state) = (step.store, step.state);
-    let view = open.last_committed_state()?.view;
-    let settings = view.settings()?;
+    let settings = open.last_committed_state()?.view.settings()?;
     let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
-    drop(view);
     let now = open.clock.monotonic();
     let guard = open.acquire_commit_lock_for_job(step.priority)?;
     let mut window = locked(&state.last_sweep);
@@ -79,13 +77,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let disk = open.store.recovery_state()?;
     let left = (disk.limit.bytes()).map(|limit| limit.saturating_sub(disk.used_bytes));
     let forced = asked || left.is_some_and(|left| left < 4096);
-    // With no disk limit a refused step met only the tidy-up's own rule that it never lengthens
-    // the file, which is no disk refusal and asks for no smaller move.
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
-    let refused = |readers: bool| match readers || unlimited {
-        true => at_rest(readers),
-        false => JobState::Waits(vec![WaitsFor::DiskLimit]),
-    };
     // After each commit the newest view is read again, so it holds no page the commit let go.
     let drop_view = || ordered(&open.last_committed_state).view = None;
     let reclaim = || {
@@ -101,12 +93,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         (0, false)
     };
     if !asked && (terminal || forced && rested) {
-        let readers = open.store.readers_hold()?;
-        return Ok(if terminal {
-            refused(readers)
-        } else {
-            at_rest(readers)
-        });
+        return Ok(at_rest(open.store.readers_hold()?));
     }
     // A live retry at the same mark goes on with the pass it was admitted to.
     let running = !forced && (k > 0 || open.store.compaction_position()?.is_some());
@@ -177,10 +164,14 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
                     let terminal = terminal || k == u32::MAX;
                     open.store
                         .remember(|refused| refused.retry = (mark, k.saturating_add(1), terminal));
-                    return Ok(match asked && !readers {
-                        true if terminal => JobState::Done,
-                        true => JobState::MoreToDo,
-                        false => refused(readers),
+                    // No page could be moved inside the file, which a step never lengthens. The
+                    // next step tries a smaller move.
+                    state.count(|c| c.compaction_disk_refused = Some(!readers && !unlimited));
+                    let ms = open.interval.load(Relaxed);
+                    return Ok(match readers || terminal {
+                        true => at_rest(readers),
+                        false if asked => JobState::MoreToDo,
+                        false => JobState::Waits(vec![WaitsFor::Interval { ms }]),
                     });
                 }
             }
