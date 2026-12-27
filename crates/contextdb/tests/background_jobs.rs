@@ -2431,8 +2431,13 @@ fn a_compaction_that_waits_for_a_build_has_work_left() {
     let left = std::thread::scope(|s| {
         let first = s.spawn(|| db.finish_background_work().unwrap());
         all_others_wait();
-        assert_eq!(waits_for(&db, &JobName::Compaction), [WaitsFor::Readers]);
+        let state = job(&db, &JobName::Compaction).state;
+        // The build goes on before anything is asserted: a failure here must end, not hang.
         block.go.send(()).unwrap();
+        assert!(
+            matches!(&state, JobState::Waits(on) if on[..] == [WaitsFor::Readers]),
+            "the build still reads the pages: {state:?}"
+        );
         first.join().unwrap().work_remaining
     });
     no_page_is_moved_once_no_work_is_left(&db, left);
@@ -2450,10 +2455,113 @@ fn a_compaction_that_waits_for_a_transaction_has_work_left() {
     finish(&db);
     let reader = db.transaction().unwrap();
     run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
-    let left = db.finish_background_work().unwrap().work_remaining;
-    assert_eq!(left, Some(true));
+    let mut left = None;
+    for look in 1..=3 {
+        left = db.finish_background_work().unwrap().work_remaining;
+        assert_eq!(left, Some(true));
+        assert_eq!(
+            waits_for(&db, &JobName::Compaction),
+            [WaitsFor::Readers],
+            "the transaction still holds the pages at look {look}, and ending it is what helps"
+        );
+    }
     drop(reader);
     no_page_is_moved_once_no_work_is_left(&db, left);
+}
+
+/// The transaction holds the pages of rows that are deleted after it began. Small commits follow
+/// the deletion before it ends, so the last commit is not the one that made the room.
+#[test]
+fn the_room_a_transaction_held_comes_back_once_it_ends_though_rows_were_written_meanwhile() {
+    let (folder, db) = held("room-after-a-transaction", still_clock().1);
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
+    for table in ["big", "kept"] {
+        run(
+            &db,
+            &format!("CREATE TABLE {table} (id INT PRIMARY KEY, body TEXT) {NO_VERSIONS}"),
+        );
+        fill_table(&db, table);
+    }
+    finish(&db);
+    let full = data_file(&folder);
+    let reader = db.transaction().unwrap();
+    run(&db, "DELETE FROM big");
+    for id in 1001..=1005 {
+        run(&db, &format!("INSERT INTO kept VALUES ({id}, 'small')"));
+        finish(&db);
+    }
+    drop(reader);
+    finish(&db);
+    let left = data_file(&folder);
+    assert!(
+        left < full * 3 / 4,
+        "one of two equal tables is empty and nobody reads its old rows: {left} bytes of {full} are left"
+    );
+    let state = job(&db, &JobName::Compaction).state;
+    assert!(matches!(state, JobState::Done), "{state:?}");
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM kept"), 405);
+}
+
+#[test]
+fn compaction_is_done_when_the_reader_has_gone_and_too_little_is_free() {
+    let (_, db) = held("too-little-is-free", still_clock().1);
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
+    run(&db, "SET STORAGE_COMPACTION START_RATIO 0.95");
+    let kept = format!("CREATE TABLE kept (id INT PRIMARY KEY, body TEXT) {NO_VERSIONS}");
+    run(&db, &kept);
+    fill_table(&db, "kept");
+    finish(&db);
+    let reader = db.transaction().unwrap();
+    for id in 1..=8 {
+        run(&db, &format!("DELETE FROM kept WHERE id = {id}"));
+    }
+    finish(&db);
+    assert_eq!(waits_for(&db, &JobName::Compaction), [WaitsFor::Readers]);
+    drop(reader);
+    for look in 1..=3 {
+        finish(&db);
+        let state = job(&db, &JobName::Compaction).state;
+        assert!(
+            matches!(state, JobState::Done),
+            "at look {look} nobody reads, and eight rows of 400 are not worth a pass: {state:?}"
+        );
+    }
+}
+
+/// With MIN_INTERVAL 0 and a START_RATIO of next to nothing, every write makes a pass due.
+#[test]
+fn a_pass_that_makes_the_file_no_shorter_ends_and_the_next_write_starts_another() {
+    let (_, db) = held("pass-for-nothing", still_clock().1);
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
+    run(&db, "SET STORAGE_COMPACTION STOP_RATIO 0");
+    run(&db, "SET STORAGE_COMPACTION START_RATIO 0.001");
+    run(&db, "CREATE TABLE kept (id INT PRIMARY KEY, body TEXT)");
+    fill_table(&db, "kept");
+    run(&db, "DELETE FROM kept WHERE id <= 200");
+    let look = || db.step_background_work().unwrap();
+    let comes_to_rest = || {
+        let mut n = 0;
+        while look().work_remaining == Some(true) {
+            n += 1;
+            assert!(
+                n < 2000,
+                "400 rows are moved in far fewer steps: compaction goes on for nothing"
+            );
+        }
+        let idle = look();
+        let read = (idle.compaction_pages_read, idle.compacted_pages);
+        assert_eq!(read, (Some(0), Some(0)), "a store left alone is not read");
+        let state = job(&db, &JobName::Compaction).state;
+        assert!(matches!(state, JobState::Done), "{state:?}");
+    };
+    comes_to_rest();
+    run(&db, "DELETE FROM kept WHERE id <= 300");
+    let moved = look().compaction_pages_read;
+    assert!(
+        moved > Some(0),
+        "a write is a reason to look again: {moved:?}"
+    );
+    comes_to_rest();
 }
 
 fn no_page_is_moved_once_no_work_is_left(db: &Database, mut left: Option<bool>) {

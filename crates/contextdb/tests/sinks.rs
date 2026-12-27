@@ -7,8 +7,8 @@ mod support;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 
 use contextdb::{
-    CommitCause, Database, Error, EventId, ReadSession, RowOperation, SinkConnection, SinkEvent,
-    SinkMetrics, SinkPayload, Value, params,
+    CommitCause, Database, Error, EventId, JobName, JobState, ReadSession, RowOperation,
+    SinkConnection, SinkEvent, SinkMetrics, SinkPayload, Value, WaitsFor, params,
 };
 use support::*;
 

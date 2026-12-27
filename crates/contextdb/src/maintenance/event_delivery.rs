@@ -401,7 +401,7 @@ impl ProgramSink {
                         let Some(calls) = calls.upgrade() else { return };
                         let code = {
                             let callbacks = ordered(&deliveries.callbacks);
-                            if !calls.is_out(&sink, &ticket) {
+                            if !calls.begin(&sink, &ticket) {
                                 return;
                             }
                             let Some(code) =

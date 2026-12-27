@@ -1,7 +1,9 @@
 #[path = "disk_limit/reads_give_way.rs"]
 mod reads_give_way;
 mod support;
-use contextdb::{DatabaseOpenOptions, DiskLimit, Error, Value, params};
+use contextdb::{
+    DatabaseOpenOptions, DiskLimit, Error, JobName, JobState, Value, WaitsFor, params,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use support::Child;
@@ -897,6 +899,15 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
             report.compaction_disk_refused == Some(true),
             report.compacted_pages,
         );
+        let jobs = db.maintenance_jobs().unwrap();
+        for job in jobs.iter().filter(|job| job.job == JobName::Compaction) {
+            assert!(
+                !matches!(&job.state, JobState::Waits(on) if on.contains(&WaitsFor::DiskLimit)),
+                "it tries a smaller move by itself, and a higher limit is not what it needs: {:?}",
+                job.state
+            );
+        }
+        drop(jobs);
         support::close(db);
         // The file is written only once a step is refused: none means no retry is pending.
         opens.push((did, retry(&folder), support::data_file(&folder)));

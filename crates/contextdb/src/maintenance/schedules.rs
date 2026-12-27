@@ -158,7 +158,7 @@ impl CallbackJob for ScheduleCallback {
         let calls = Arc::downgrade(&open.schedule_calls);
         let job = name.clone();
         let start = user_code::prepare(self, step, move |call| {
-            if calls.upgrade().is_some_and(|c| c.is_out(&job, &call)) {
+            if calls.upgrade().is_some_and(|c| c.begin(&job, &call)) {
                 let answer = draft.schedule(gate, next, &*code);
                 if let Some(calls) = calls.upgrade() {
                     calls.put_answer(&job, call, answer);

@@ -32,6 +32,8 @@ pub(crate) enum SinkAnswer {
     Panicked(String),
 }
 enum Call<A> {
+    /// The code has not begun.
+    HandedOut,
     Unanswered,
     /// The code has returned and kept its response.
     Kept,
@@ -57,7 +59,7 @@ impl<A> Calls<A> {
 
     pub(crate) fn hand_out(&self, job: &str, event: Option<EventId>) -> CallOut {
         let number = self.next.fetch_add(1, Relaxed);
-        ordered(&self.of).insert(job.into(), (number, Call::Unanswered));
+        ordered(&self.of).insert(job.into(), (number, Call::HandedOut));
         let purges = self.signal.purges.load(Relaxed);
         CallOut {
             number,
@@ -71,7 +73,10 @@ impl<A> Calls<A> {
     pub(crate) fn unanswered(&self, job: &str) -> bool {
         matches!(
             ordered(&self.of).get(job),
-            Some((_, Call::Unanswered | Call::Kept | Call::Panicking(_)))
+            Some((
+                _,
+                Call::HandedOut | Call::Unanswered | Call::Kept | Call::Panicking(_)
+            ))
         )
     }
     pub(crate) fn put_answer(&self, job: &str, call: CallOut, answer: A) {
@@ -98,6 +103,21 @@ impl<A> Calls<A> {
         ordered(&self.of)
             .get(job)
             .is_some_and(|(out, _)| *out == call.number)
+    }
+    /// The code begins now, unless the call was made void.
+    pub(crate) fn begin(&self, job: &str, call: &CallOut) -> bool {
+        match ordered(&self.of).get_mut(job) {
+            Some((out, state)) if *out == call.number => {
+                *state = Call::Unanswered;
+                true
+            }
+            _ => false,
+        }
+    }
+    /// An erased row may be in what these calls would give. The next step chooses again.
+    pub(crate) fn void_not_begun(&self) {
+        ordered(&self.of).retain(|_, (_, call)| !matches!(call, Call::HandedOut));
+        self.signal.changed();
     }
     pub(crate) fn make_void(&self, job: &str) {
         ordered(&self.of).remove(job);
@@ -287,7 +307,8 @@ impl Deliveries {
             out.get(name),
             Some((
                 _,
-                Call::Unanswered
+                Call::HandedOut
+                    | Call::Unanswered
                     | Call::Kept
                     | Call::Panicking(..)
                     | Call::Answered(_, SinkAnswer::Failure(_) | SinkAnswer::Panicked(_))

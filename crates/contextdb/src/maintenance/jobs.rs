@@ -15,7 +15,7 @@ use crate::{
     },
     schema::Catalog,
     sql::ast::NamedDeclaration,
-    store::JobRow,
+    store::{JobRow, View},
     system::{self, Ordered, locked, ordered},
     types::{
         Error, Result, ScheduleDecl, ScheduleKind, SinkDecl, SinkType, Value,
@@ -256,12 +256,15 @@ impl Job {
     pub(super) fn is_sink(&self) -> bool {
         matches!(self, Job::SqlSink(_) | Job::ProgramSink(_))
     }
-    /// The partition that an index build works on.
-    fn build(&self) -> Option<vector::Work> {
-        match self {
-            Job::IndexBuild(build) => Some(build.work.clone()),
-            _ => None,
-        }
+    /// The partition of an index build is not there any more: no report names the key of a purged
+    /// partition.
+    fn is_gone(&self, view: &View, catalog: &Catalog) -> bool {
+        let Job::IndexBuild(IndexBuild { work }) = self else {
+            return false;
+        };
+        let find = |(_, column)| vector::partition::find(view, column, &work.tuple);
+        matches!(catalog.vector(work.vector).map(find),
+            Some(Ok(part)) if part.is_none_or(|part| part.number != work.number))
     }
     /// `None` when what the job works on is gone.
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -1158,33 +1161,34 @@ impl MaintenanceJob {
 
 impl Jobs {
     pub(crate) fn report(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<MaintenanceJob>> {
-        // Only a build asks the store for its partition. That view goes before the rows are made:
-        // a write or a VACUUM that needs room meanwhile takes it for a reader.
-        let mut live: Vec<_> = ordered(&self.list)
+        let mut listed = vec![];
+        for s in ordered(&self.list).iter() {
+            held.reserve(&mut listed)?;
+            held.grow(s.counts.failure.as_ref().map_or(0, |t| t.len() as u64 * 2) + 128)?;
+            let (failure, finished) = (s.counts.failure.clone(), s.counts.finished);
+            let counts = (s.counts.overtaken, failure, finished);
+            listed.push((s.job.clone(), s.state.clone(), counts));
+        }
+        // Only a build asks the store for its partition. A write or a VACUUM that needs room
+        // meanwhile takes this view for a reader.
+        if listed
             .iter()
-            .filter_map(|s| s.job.build())
-            .collect();
-        if !live.is_empty() {
+            .any(|(job, ..)| matches!(job, Job::IndexBuild(_)))
+        {
             let CommittedState { view, catalog } = open.last_committed_state()?;
-            live.retain(|work| {
-                let column = catalog.vector(work.vector);
-                let find = |(_, column)| vector::partition::find(&view, column, &work.tuple);
-                !matches!(column.map(find), Some(Ok(part)) if part.is_none_or(|p| p.number != work.number))
-            });
+            listed.retain(|(job, ..)| !job.is_gone(&view, &catalog));
         }
         let catalog = ordered(&open.last_committed_state).catalog.clone();
         let mut rows = vec![];
-        for s in ordered(&self.list).iter() {
+        for (job, state, (overtaken, last_failure, finished)) in listed {
             held.reserve(&mut rows)?;
-            held.grow(s.counts.failure.as_ref().map_or(0, |t| t.len() as u64 * 2) + 128)?;
-            let gone = s.job.build().is_some_and(|work| !live.contains(&work));
-            if !gone && let Some(job) = s.job.name(&catalog) {
+            if let Some(job) = job.name(&catalog) {
                 rows.push(MaintenanceJob {
                     job,
-                    state: s.state.clone(),
-                    overtaken: s.counts.overtaken,
-                    last_failure: s.counts.failure.clone(),
-                    finished: s.counts.finished,
+                    state,
+                    overtaken,
+                    last_failure,
+                    finished,
                 });
             }
         }
