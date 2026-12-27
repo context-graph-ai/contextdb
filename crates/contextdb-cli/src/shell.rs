@@ -212,9 +212,7 @@ impl<'a> Shell<'a> {
                     self.scanner = Scanner::default();
                     let end = self.began + end;
                     let text = self.typed[self.began..end].to_owned();
-                    if self.run_statement(&text).is_break() {
-                        return ControlFlow::Break(());
-                    }
+                    self.run_statement(&text)?;
                     // The lines before the one it ends on are finished with.
                     let line = self.typed[self.began..end].rfind('\n');
                     let line = line.map_or(0, |at| self.began + at + 1);
@@ -499,7 +497,7 @@ impl<'a> Shell<'a> {
         match &mut self.state {
             State::Cursor { name, cursor } if name == without_quotes(&wanted) => {
                 let page = interrupt::with_reader(reader, || cursor.fetch(Some(rows)))?;
-                let printed = self.output.cursor(&page, cursor.has_more());
+                let printed = self.output.rows("cursor", &page, Some(cursor.has_more()));
                 Ok(printed.inspect(|()| self.print_trace(&page)))
             }
             _ => Err(missing(&wanted)),

@@ -173,9 +173,6 @@ impl Output {
             self.notice(&Notice::DiskShorterThanLimit { available: free });
         }
     }
-    pub fn cursor(self, r: &QueryResult, more: bool) -> Result<()> {
-        self.rows("cursor", r, Some(more))
-    }
     /// A statement's tag, as PostgreSQL prints it: `DECLARE CURSOR`, `CLOSE CURSOR`.
     pub fn tag(self, tag: &str) -> Result<()> {
         self.print("command", json!(tag))
