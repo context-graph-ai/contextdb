@@ -1195,9 +1195,8 @@ impl Family {
 /// used again, each PURGE by a name or a key takes the row it names and the rows under it: every
 /// other row, version, event and living vector is there, as a plain list of the rows that were
 /// tells it.
-#[test]
-fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes() {
-    for seed in 1..=60 {
+fn check_purges_against_a_plain_list(seeds: std::ops::RangeInclusive<i64>) {
+    for seed in seeds {
         let mut family = Family::new(seed);
         for _ in 0..150 {
             match family.below(34) {
@@ -1214,4 +1213,19 @@ fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes() {
         family.compare();
         family.db.verify().expect("the store agrees with itself");
     }
+}
+
+#[test]
+fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_1() {
+    check_purges_against_a_plain_list(1..=20);
+}
+
+#[test]
+fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_2() {
+    check_purges_against_a_plain_list(21..=40);
+}
+
+#[test]
+fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes_part_3() {
+    check_purges_against_a_plain_list(41..=60);
 }
