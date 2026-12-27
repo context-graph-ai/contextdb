@@ -24,7 +24,7 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{CommitKind, CommittedState, Erasure, OpenStore, Sent, StagedUnderLock};
+use crate::commit::{CommitKind, CommittedState, OpenStore, Sent, StagedUnderLock};
 use crate::commit::{execute_in_own_transaction, execute_in_transaction};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
@@ -610,9 +610,9 @@ impl<A> Database<A> {
             |staged: &mut StagedUnderLock<'_>,
              plan: &Plan,
              (parsing, form): (&mut crate::memory::Lease, Option<Arc<str>>)| {
-                let (selections, mode) = match plan {
-                    Plan::Purge(selections) => (selections.as_slice(), Erasure::Purge),
-                    Plan::Delete(delete) => (std::slice::from_ref(delete), Erasure::Delete),
+                let (selections, purge) = match plan {
+                    Plan::Purge(selections) => (selections.as_slice(), true),
+                    Plan::Delete(delete) => (std::slice::from_ref(delete), false),
                     _ => unreachable!("only these two are handed here"),
                 };
                 let quota = staged.quota.clone();
@@ -624,7 +624,7 @@ impl<A> Database<A> {
                     let gateway = work.gateway(&catalog);
                     let work = staged.work();
                     let result =
-                        crate::erase::stage(&open, selections, mode, params, work, now, gateway)
+                        crate::erase::stage(&open, selections, purge, params, work, now, gateway)
                             .map(QueryResult::affected);
                     let read = staged.changes.rows_read.get();
                     *staged.work().counted = read;

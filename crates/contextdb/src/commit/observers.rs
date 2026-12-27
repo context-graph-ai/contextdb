@@ -118,7 +118,7 @@ impl OpenStore {
         if changes.versions_dropped {
             wake |= DROPPED;
         }
-        if staged.erasing == Erasure::Purge
+        if changes.erasing
             || changes.reclaim.is_some()
             || changes
                 .changed_tables()

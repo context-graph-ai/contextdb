@@ -262,7 +262,7 @@ fn save(
     kind: CommitKind<'_>,
     to_store: ToStore,
 ) -> Result<Option<Written>> {
-    let (open, purge) = (guard.open, staged.erasing == Erasure::Purge);
+    let (open, purge) = (guard.open, staged.changes.erasing);
     if let CommitKind::Run { schedule, next } = kind {
         // The catalog may have been replaced while the schedule's code ran.
         staged.work().save_due(schedule, next)?;
@@ -348,7 +348,7 @@ impl SavedUnderLock<'_> {
         let open = guard.open;
         // Let go when this returns, with the commit lock let go before.
         let _disconnected_code: Vec<_> = staged.disconnected_code().collect();
-        let purge = staged.erasing == Erasure::Purge;
+        let purge = staged.changes.erasing;
         if purge {
             open.sink_calls.void_not_begun();
             (open.maintenance_signal.purges).fetch_add(1, std::sync::atomic::Ordering::SeqCst);

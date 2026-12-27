@@ -372,7 +372,7 @@ pub(super) fn fire(open: &OpenStore, staged: &mut Staged) -> Result<()> {
         })
     };
     use RowOperation::{Delete, Insert, Update};
-    if staged.erasing == super::Erasure::Purge || ![Insert, Update, Delete].into_iter().any(fires) {
+    if changes.erasing || ![Insert, Update, Delete].into_iter().any(fires) {
         return Ok(());
     }
     let quota = staged.quota.clone();

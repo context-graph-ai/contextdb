@@ -24,7 +24,7 @@ pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, is_in_plug_in_call};
 use save::ToStore;
 pub(crate) use staged::{
-    CatalogEffect, Declaration, Erasure, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
+    CatalogEffect, Declaration, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
 };
 pub(crate) use state::{CommittedState, KeptCommittedState};
 pub(crate) use statement::{execute_in_own_transaction, execute_in_transaction};

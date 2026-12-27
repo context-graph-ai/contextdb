@@ -5,7 +5,6 @@ use super::*;
 /// What one transaction has staged.
 pub(crate) struct Staged {
     pub(crate) kind: Staging,
-    pub(crate) erasing: Erasure,
     pub(crate) passes: Option<vector::StagedTotals>,
     pub(crate) quota: Quota,
     pub(crate) reader: query::Reader,
@@ -41,15 +40,6 @@ pub(crate) enum Staging {
     Empty,
     Schema,
     Rows,
-}
-
-/// The removal a transaction stages: none, a DELETE, or a PURGE, which removes the dropped
-/// records that are left even when it matches no row.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Erasure {
-    Normal,
-    Delete,
-    Purge,
 }
 
 /// One declaration a transaction ran. It is kept so that a commit another commit overtook can
@@ -189,7 +179,6 @@ impl Staged {
         let quota = open.quota.for_statement();
         Ok(Staged {
             kind: Staging::Empty,
-            erasing: Erasure::Normal,
             passes: None,
             changes: ChangeSet::new(view, &quota)?,
             catalog,
@@ -213,7 +202,6 @@ impl Staged {
             catalog: &mut self.catalog,
             passes: &mut self.passes,
             partitions: &mut self.partitions,
-            erasing: &mut self.erasing,
             counted: &mut self.counted,
             quota: &self.quota,
             number: self.number,
@@ -273,7 +261,6 @@ pub(crate) struct Work<'a> {
     pub(crate) catalog: &'a mut Arc<Catalog>,
     pub(crate) passes: &'a mut Option<vector::StagedTotals>,
     pub(crate) partitions: &'a mut PartitionLimit,
-    pub(crate) erasing: &'a mut Erasure,
     pub(crate) counted: &'a mut u64,
     pub(crate) quota: &'a Quota,
     pub(crate) number: TxId,

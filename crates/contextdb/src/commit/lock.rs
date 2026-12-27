@@ -148,10 +148,7 @@ impl OpenStore {
     /// before any old event is deleted for room. One that staged nothing can still change the
     /// catalog when it runs again.
     pub(super) fn acquire_commit_lock_for_staged(&self, staged: &Staged) -> Result<Guard<'_>> {
-        if staged.changes.is_empty()
-            && staged.declared.is_empty()
-            && staged.erasing != Erasure::Purge
-        {
+        if staged.changes.is_empty() && staged.declared.is_empty() {
             return self.acquire_commit_lock();
         }
         self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))

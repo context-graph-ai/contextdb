@@ -38,7 +38,7 @@ impl OpenStore {
                 });
             events::save_statements(changes, commit, declared)?;
         }
-        let mut routed = if staged.erasing == Erasure::Purge {
+        let mut routed = if changes.erasing {
             events::save_purges(changes, commit, catalog, quota)?
         } else if event.row_count != 0 {
             let inline = changes

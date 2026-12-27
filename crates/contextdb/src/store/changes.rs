@@ -41,7 +41,7 @@ pub struct ChangeSet {
     pub(super) dropped_before: Vec<Dropped>,
     /// Tables whose replaced rows are versions, true when a removed row's is too (no RETAIN).
     pub(super) keeps: BTreeMap<u32, bool>,
-    /// A PURGE or an expiry: a removed row's versions go with it.
+    /// A PURGE: the versions of a removed row go with it.
     pub(crate) erasing: bool,
     /// A PURGE: every dropped range goes in its commit too.
     pub(crate) purging: bool,
