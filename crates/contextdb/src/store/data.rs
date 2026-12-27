@@ -82,10 +82,7 @@ impl redb::StorageBackend for DataFile {
     }
 
     fn admit_growth(&self, len: u64) -> Backed<()> {
-        self.1
-            .0
-            .lock()
-            .unwrap()
+        crate::system::locked(&self.1.0)
             .cover(super::writer_file_index_bytes(len))
             .map_err(io::Error::other)?;
         Ok(sound(&self.1)?)
