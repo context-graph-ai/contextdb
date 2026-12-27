@@ -571,17 +571,34 @@ fn each_way_a_request_fails_has_its_kind() {
     let blocked = folder.join("blocked-channel");
     std::fs::write(&blocked, b"a file, not a directory").unwrap();
     let mut options = DatabaseOpenOptions::default();
-    options.channel_dir = Some(blocked);
+    options.channel_dir = Some(blocked.clone());
     let db = support::open_with(&folder, options).expect("channel failure leaves the store usable");
     assert!(matches!(
         channel_support::register(&db),
-        Err(contextdb::Error::StoreIo { .. })
+        Err(contextdb::Error::StoreIo { path, .. }) if path == blocked
     ));
     let before = support::int(&db, "SELECT COUNT(*) FROM t");
     support::assert_rows_are(&db, 1..=before);
     support::insert(&db, before + 1..=before + 1);
     support::assert_rows_are(&db, 1..=before + 1);
     support::close(db);
+}
+#[test]
+fn a_request_that_cannot_reach_a_running_writer_says_why() {
+    let folder = support::folder("channel-unreachable");
+    let (store, channel) = (folder.join("store"), folder.join("channel"));
+    let mut options = DatabaseOpenOptions::default();
+    options.channel_dir = Some(channel.clone());
+    let db = support::open_with(&store, options).unwrap();
+    let _connected = db.serve_requests(NAMESPACE, answering("reached")).unwrap();
+    // A file is where the folder of the socket was.
+    std::fs::rename(&channel, folder.join("aside")).unwrap();
+    std::fs::write(&channel, "").unwrap();
+    let error = request(&store, PAYLOAD).unwrap_err();
+    assert!(
+        matches!(&error, Error::StoreIo { path, .. } if *path == store),
+        "{error:?}"
+    );
 }
 #[test]
 fn a_two_hundred_character_store_path_reaches_the_writer() {

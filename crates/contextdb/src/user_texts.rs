@@ -1142,7 +1142,7 @@ io {
     /// was written or flushed. Any call that touches the store can return it. `operation` is
     /// `"open"`, `"read"`, `"commit"`, `"close"`, `"purge"` or `"export"`; `"recovery"`, `"compaction"`,
     /// `"readers_hold"` or `"release"` for a step that finds or gives back free space; or
-    /// `"channel"`, with an empty path when the channel starts. `reason` is the operating
+    /// `"channel"`, with the folder of the store or of the socket. `reason` is the operating
     /// system's.
     #[error("store I/O failed during {operation} at {path}: {reason}")]
     StoreIo { operation: &'static str, path: PathBuf, reason: String },

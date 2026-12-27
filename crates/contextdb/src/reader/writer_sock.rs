@@ -153,14 +153,17 @@ fn address_in(directory: &Path, name: &str, temp: &Path) -> std::io::Result<Path
     }
     Ok(address)
 }
-fn io(error: std::io::Error) -> Error {
-    error
-        .downcast::<Error>()
-        .unwrap_or_else(|error| Error::StoreIo {
-            operation: "channel",
-            path: PathBuf::new(),
-            reason: excerpt(error),
-        })
+/// An error of the channel, with the folder that the failed step was about.
+fn io(at: &Path) -> impl Fn(std::io::Error) -> Error {
+    move |error| {
+        error
+            .downcast::<Error>()
+            .unwrap_or_else(|error| Error::StoreIo {
+                operation: "channel",
+                path: at.into(),
+                reason: excerpt(error),
+            })
+    }
 }
 /// Refuses a part of a request, or an answer, that is longer than `most` bytes.
 fn check_length(part: &'static str, bytes: usize, most: u64) -> Result<()> {
@@ -367,17 +370,18 @@ impl Channel {
         retirements: &Arc<Retirements>,
     ) -> Result<Self> {
         check_length("namespace", namespace.len(), u16::MAX.into())?;
+        let failed = io(directory);
         let mut made = std::fs::DirBuilder::new();
         made.recursive(true)
             .mode(0o700)
             .create(directory)
-            .map_err(io)?;
-        let endpoint = Endpoint::new(directory, folder).map_err(io)?;
-        crate::store::remove_stale_socket(&endpoint.address).map_err(io)?;
+            .map_err(&failed)?;
+        let endpoint = Endpoint::new(directory, folder).map_err(&failed)?;
+        crate::store::remove_stale_socket(&endpoint.address).map_err(&failed)?;
         let namespace_held = charge(quota, namespace.len())?;
         let cancel = (false, Vec::new(), charge(quota, 0)?);
-        let (stopped, stop) = std::io::pipe().map_err(io)?;
-        let listener = UnixListener::bind(&endpoint.address).map_err(io)?;
+        let (stopped, stop) = std::io::pipe().map_err(&failed)?;
+        let listener = UnixListener::bind(&endpoint.address).map_err(&failed)?;
         // From the bind on, a failure unlinks the socket, whatever fails next.
         Ok(Self {
             listener,
@@ -398,11 +402,12 @@ impl Channel {
         })
     }
     fn listen(&mut self) -> Result<()> {
+        let failed = io(&self.endpoint.directory);
         let address = &self.endpoint.address;
-        std::fs::set_permissions(address, Permissions::from_mode(0o600)).map_err(io)?;
-        self.listener.set_nonblocking(true).map_err(io)?;
+        std::fs::set_permissions(address, Permissions::from_mode(0o600)).map_err(&failed)?;
+        self.listener.set_nonblocking(true).map_err(&failed)?;
         for slot in 0..4 {
-            let listener = self.listener.try_clone().map_err(io)?;
+            let listener = self.listener.try_clone().map_err(&failed)?;
             let (pool, store) = (self.pool.clone(), self.retirements.clone());
             let run = move || {
                 LISTENING.with_borrow_mut(|stores| stores.push(store.clone()));
@@ -411,9 +416,11 @@ impl Channel {
                 // A listener that drained its own channel ends its retirement only now.
                 drop(RETIRING.take());
             };
-            self.threads.push(system::launch(None, run).map_err(io)?);
+            self.threads
+                .push(system::launch(None, run).map_err(&failed)?);
         }
-        crate::store::link_writer_sock(&self.folder, &self.endpoint.directory).map_err(io)
+        crate::store::link_writer_sock(&self.folder, &self.endpoint.directory)
+            .map_err(io(&self.folder))
     }
     /// Stops new connections, removes the endpoint and the folder's link to it, and counts the
     /// channel's retirement. It runs no host code and joins nothing, so a new channel may bind
@@ -637,7 +644,8 @@ fn handle(stream: &mut UnixStream, pool: &Pool) -> Result<Vec<u8>> {
     Ok(answer)
 }
 /// Sends opaque bytes to the writer found through the store path, under this request's limits.
-/// No writer returns `OwnerNotRunning`; a cut connection returns `OwnerDisconnected`.
+/// No writer returns `OwnerNotRunning`, a writer that cannot be reached `StoreIo`, and a cut
+/// connection `OwnerDisconnected`.
 pub fn request_owner(
     path: impl AsRef<Path>,
     namespace: &str,
@@ -655,8 +663,14 @@ pub fn request_owner(
     let quota = Quota::for_request(memory);
     let _request = charge(&quota, size)?;
     let directory = crate::store::writer_sock_directory(path.as_ref());
-    let endpoint = Endpoint::new(&directory, path.as_ref()).map_err(|_| Error::OwnerNotRunning)?;
-    let stream = endpoint.connect().map_err(|_| Error::OwnerNotRunning)?;
+    let stream = Endpoint::new(&directory, path.as_ref()).and_then(|at| at.connect());
+    let stream = stream.map_err(|error| match error.kind() {
+        // No store, no socket, or a socket that nobody listens on.
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+            Error::OwnerNotRunning
+        }
+        _ => io(path.as_ref())(error),
+    })?;
     exchange(stream, namespace, bytes, limits, memory, &quota)
 }
 fn exchange(
