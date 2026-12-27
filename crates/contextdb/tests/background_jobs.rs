@@ -1215,6 +1215,30 @@ fn the_worker_checks_compaction_on_time_after_the_clock_is_set_back() {
     finish(&db);
 }
 
+/// The space a DELETE frees is looked at when the interval is over.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_delete_leaves_compaction_waiting_for_its_interval() {
+    let clock = Arc::new(TwoClocks::default());
+    let (_, db) = working("delete-at-rest", clock_options(clock.clone()));
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 60 SECONDS");
+    feed(&db, &["asked"]);
+    insert_row(&db, "fed", 1);
+    finish(&db);
+    clock.elapsed.store(30_000, SeqCst);
+    run(&db, "DELETE FROM fed");
+    let calls = asking(&db, "asked");
+    let (_, response) = call_for(&calls, 1, "the worker has looked at the jobs");
+    all_others_wait();
+    assert_eq!(
+        waits_for(&db, &JobName::Compaction),
+        [WaitsFor::Interval { ms: 60_000 }],
+        "as the last pass left it"
+    );
+    response.success();
+    finish(&db);
+}
+
 #[test]
 fn a_failed_delivery_waits_one_poll_interval_by_elapsed_time() {
     let clock = Arc::new(TwoClocks::default());

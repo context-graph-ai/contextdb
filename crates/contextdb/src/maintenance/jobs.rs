@@ -612,6 +612,7 @@ impl Jobs {
                     0
                 }
                 Job::DroppedRecords(_) => commit::DROPPED,
+                Job::Compaction(_) if work & commit::FREED != 0 && rests(open, &s.state) => 0,
                 Job::Compaction(_) => commit::FREED,
                 Job::OldEvents(_) => commit::RETIRE,
                 Job::RefusedWriteCounts(_) => commit::REFUSED,
@@ -1219,7 +1220,7 @@ impl Jobs {
 }
 
 impl JobState {
-    fn waits(&self) -> &[WaitsFor] {
+    pub(super) fn waits(&self) -> &[WaitsFor] {
         match self {
             JobState::Waits(on) => on,
             _ => &[],

@@ -39,6 +39,14 @@ pub(crate) struct DiskState {
     pub(crate) limit: Ceiling,
 }
 
+impl DiskState {
+    /// Whether no page of room is left under the limit.
+    pub(crate) fn is_full(&self) -> bool {
+        let left = (self.limit.bytes()).map(|limit| limit.saturating_sub(self.used_bytes));
+        left.is_some_and(|left| left < 4096)
+    }
+}
+
 /// The room a write has under the disk limit.
 pub(crate) struct DiskRoom {
     /// The disk usage when the write must wait for maintenance to free pages; `None` when it
