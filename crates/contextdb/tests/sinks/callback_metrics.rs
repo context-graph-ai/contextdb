@@ -351,6 +351,63 @@ impl contextdb::DatabasePlugin for DisconnectBeforeTheCall {
     }
 }
 
+/// Ends another program in its call for the first event of the `delivery_queue` at `path`.
+fn end_in_the_first_call(path: &std::path::Path) {
+    // The child is called with that event and waits there to be killed.
+    let mut child = Child::start(
+        "interrupted_callback_uncertainty_stays_visible_as_calls_recover",
+        "cut",
+        path,
+    );
+    child.until("inside callback");
+    child.kill();
+}
+
+/// The store at `path`, and what disconnects the code it is given before the call.
+fn open_with_early_disconnect(path: &std::path::Path) -> (Database, Arc<DisconnectBeforeTheCall>) {
+    let early = Arc::new(DisconnectBeforeTheCall::default());
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.plugin = Some(early.clone());
+    let db = open_with(path, options).unwrap();
+    db.finish_background_work().unwrap();
+    (db, early)
+}
+
+/// A call that the end of a program cut off may have done its work or not. `uncertain` counts it
+/// once, whatever programs that disconnect before their call, and the next call itself, do after.
+#[test]
+fn a_call_cut_off_by_the_end_of_a_program_is_counted_uncertain_once() {
+    for (disconnects, panics) in [(0, false), (1, false), (3, true)] {
+        let what = format!("{disconnects} early disconnects, then a call that panics: {panics}");
+        let path = folder(&format!("cut-off-counted-once-{disconnects}"));
+        close(delivery_queue(&path, 8, 1));
+        end_in_the_first_call(&path);
+        let (db, early) = open_with_early_disconnect(&path);
+        for _ in 0..disconnects {
+            let code = db.connect_sink("outgoing", None, |_, _, _| panic!("it was called"));
+            *early.0.lock().unwrap() = Some(code.unwrap());
+            db.finish_background_work().unwrap();
+            assert!(early.0.lock().unwrap().is_none(), "{what}: disconnected");
+        }
+        // No later try comes: the first failure suspends the sink.
+        run(
+            &db,
+            "CREATE OR REPLACE SINK outgoing TYPE callback SUSPEND_AFTER_FAILURES 1",
+        );
+        let _code = db
+            .connect_sink("outgoing", None, move |_, _, answer| {
+                assert!(!panics, "on purpose");
+                answer.failure(contextdb::SinkError::Transient("later".into()));
+            })
+            .unwrap();
+        db.finish_background_work().unwrap();
+        let shown = sink_row(&db, "outgoing");
+        assert_eq!(shown["state"], text("suspended"), "{what}: it was called");
+        let counted = db.sink_metrics("outgoing").unwrap().uncertain;
+        assert_eq!(counted, 1, "{what}: one call was cut off");
+    }
+}
+
 /// A program that disconnects before its code was called has tried nothing. So the first call that
 /// does come names no event for the user to give up; where an earlier program ended in a call,
 /// that call is the one attempt, however often a program disconnected since.
@@ -362,20 +419,9 @@ fn a_disconnect_before_the_code_was_called_is_no_attempt() {
         let event = shown_event_id(&row_events(&db)[0]);
         close(db);
         if tried > 0 {
-            // Its child is called with the first event and waits there to be killed.
-            let mut child = Child::start(
-                "interrupted_callback_uncertainty_stays_visible_as_calls_recover",
-                "cut",
-                &path,
-            );
-            child.until("inside callback");
-            child.kill();
+            end_in_the_first_call(&path);
         }
-        let early = Arc::new(DisconnectBeforeTheCall::default());
-        let mut options = contextdb::DatabaseOpenOptions::default();
-        options.plugin = Some(early.clone());
-        let db = open_with(&path, options).unwrap();
-        db.finish_background_work().unwrap();
+        let (db, early) = open_with_early_disconnect(&path);
         let (keep, answers) = mpsc::channel();
         let connect_slow = || {
             let keep = keep.clone();
