@@ -286,8 +286,9 @@ impl OpenStore {
 
     /// Deletes the oldest eligible events in one commit until they fill `bytes`. The scan reads
     /// at most `DELETE_ROOM_KEYS` events at a time; when every event it reads must be kept,
-    /// it moves on to the next ones without writing a commit. Answers the bytes deleted, zero
-    /// when no event can be deleted.
+    /// it moves on to the next ones without writing a commit. Only a sink that refuses writes
+    /// past its backlog limit keeps the events still waiting for it from deletion. Answers the
+    /// bytes deleted, zero when no event can be deleted.
     fn delete_oldest_events(
         &self,
         guard: &Guard<'_>,
@@ -296,34 +297,17 @@ impl OpenStore {
     ) -> Result<u64> {
         let retained = self.last_committed_state()?.view.saved_event_bytes()?;
         let keep = Ceiling::Bytes(retained.saturating_sub(bytes));
-        if !self.delete_oldest_batch_for_room(guard, keep, scan)? {
+        let deleted =
+            guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, DiskShort, scan);
+        if deleted.map_err(|error| telling_deleted_events(error, guard.events_deleted.get()))? == 0
+        {
             return Ok(0);
         }
+        guard.events_deleted.set(true);
+        // Deleting for room can remove events that ordinary retention keeps for a sink, so what
+        // the retention cache recorded about them is no longer true.
+        *locked(&self.old_event_scan) = Retention::default();
         Ok(retained - self.last_committed_state()?.view.saved_event_bytes()?)
-    }
-
-    /// Deletes one batch of the oldest saved events to make room for a write at the disk limit,
-    /// as `commit_oldest_events_batch` does, reading at most `DELETE_ROOM_KEYS` events. Only a
-    /// sink that refuses writes past its backlog limit keeps the events still waiting for it from
-    /// deletion. Answers false when there was nothing to delete.
-    fn delete_oldest_batch_for_room(
-        &self,
-        guard: &Guard<'_>,
-        keep: Ceiling,
-        scan: &mut Retention,
-    ) -> Result<bool> {
-        let why = DiskShort;
-        let deleted =
-            guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, why, scan);
-        let deleted =
-            deleted.map_err(|error| telling_deleted_events(error, guard.events_deleted.get()))? > 0;
-        if deleted {
-            guard.events_deleted.set(true);
-            // Deleting for room can remove events that ordinary retention keeps for a sink, so
-            // what the retention cache recorded about them is no longer true.
-            *locked(&self.old_event_scan) = Retention::default();
-        }
-        Ok(deleted)
     }
 
     /// Once the write `commit` has let the lock go, retires up to `left` more events, as many as
