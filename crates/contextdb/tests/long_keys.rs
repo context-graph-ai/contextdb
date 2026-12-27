@@ -100,20 +100,24 @@ fn a_key_of_2704_bytes_is_stored_and_one_of_2705_is_refused_by_name() {
         2705,
         "a key of 2,705 bytes inside a transaction",
     );
-    // A change of a key is held to the same length.
-    key_too_long(
-        tx.execute(
-            "UPDATE names SET name = $name WHERE n = 4",
-            &params! { "name" => "s".repeat(2702) },
-        ),
-        "names",
-        2705,
-        "an UPDATE to a key of 2,705 bytes",
+    // No UPDATE changes a key, so its length is never the reason given.
+    let changed = tx.execute(
+        "UPDATE names SET name = $name WHERE n = 4",
+        &params! { "name" => "s".repeat(2702) },
+    );
+    assert!(
+        matches!(&changed, Err(Error::ImmutablePrimaryKey { table, .. }) if table == "names"),
+        "an UPDATE to a key of 2,705 bytes is refused for changing the key: {changed:?}"
     );
     tx.commit().expect("commit");
     assert_eq!(
         support::rows(&db, "SELECT n FROM names ORDER BY n"),
         [1_i64, 2, 4].map(|n| [Value::Int64(n)])
+    );
+    assert_eq!(
+        support::int(&db, "SELECT n FROM names WHERE name = 'short'"),
+        4,
+        "the refused UPDATE left the row its key"
     );
 
     // The longest key is found by its value and reads one row. A value longer than any key

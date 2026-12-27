@@ -1263,3 +1263,30 @@ fn an_open_lets_go_of_the_text_of_its_definition_files() {
         );
     }
 }
+
+/// The texts of a UNION's first SELECT are in the statement once: a second SELECT beside it adds
+/// what it needs itself, and no copy of the first.
+#[test]
+fn the_first_select_of_a_union_is_not_copied() {
+    if let Some(role) = support::role() {
+        let db = support::open(&role.folder);
+        support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+        let texts: Vec<String> = (0..10_000).map(|n| format!("'{n:0>100}'")).collect();
+        let one = format!("SELECT id FROM t WHERE name IN ({})", texts.join(", "));
+        let two = format!("{one} UNION ALL SELECT id FROM t WHERE id < 0");
+        for (name, sql) in [("one_", &one), ("two_", &two)] {
+            support::run(&db, sql);
+            measured(name, || db.execute(sql, &params! {}));
+        }
+        return;
+    }
+    let test = "the_first_select_of_a_union_is_not_copied";
+    let lines = support::Child::start(test, "union", &support::folder("union-not-copied")).end();
+    let [one, two] = ["one_rise", "two_rise"]
+        .map(|key| support::last_number(&lines, key).expect("the child announces it"));
+    assert!(
+        two < one + 200_000,
+        "the first SELECT has 1,000,000 bytes of texts, and beside a second it takes {two} bytes, \
+         {one} alone"
+    );
+}

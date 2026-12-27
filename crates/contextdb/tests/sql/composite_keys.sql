@@ -65,21 +65,26 @@ DELETE FROM metric_windows WHERE machine_id = 'm1' AND sensor_id = 's1' AND metr
 ----
 rows affected: 1  (read 1, compared 0)
 
-# A column of the key may be assigned: the row moves to the new tuple, unless a row is there.
+# No column of the key changes, whether a row has the new tuple or not. Setting the value it has
+# goes through.
 UPDATE metric_windows SET window_start = 20 WHERE machine_id = 'm1' AND sensor_id = 's1' AND metric = 'temp' AND window_start = 10;
 ----
-error: UniqueViolation
+error: ImmutablePrimaryKey
 
 UPDATE metric_windows SET window_start = 40 WHERE machine_id = 'm1' AND sensor_id = 's1' AND metric = 'temp' AND window_start = 10;
+----
+error: ImmutablePrimaryKey
+
+UPDATE metric_windows SET window_start = 10 WHERE machine_id = 'm1' AND sensor_id = 's1' AND metric = 'temp' AND window_start = 10;
 ----
 rows affected: 1  (read 1, compared 0)
 
 SELECT machine_id, sensor_id, metric, window_start, value FROM metric_windows ORDER BY machine_id, sensor_id, metric, window_start;
 ----
 machine_id | sensor_id | metric | window_start | value  (read 5, compared 0)
+m1 | s1 | temp | 10 | 1
 m1 | s1 | temp | 20 | 20
 m1 | s1 | temp | 30 | 5
-m1 | s1 | temp | 40 | 1
 m1 | s2 | temp | 10 | 3
 m2 | s1 | temp | 10 | 4
 

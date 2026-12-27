@@ -819,3 +819,21 @@ fn a_scan_forward_is_the_same_scan_backward_reversed_with_staged_rows_on_every_s
     tx.commit().expect("commit");
     scans_agree(&db, &model, "after the commit");
 }
+
+#[test]
+fn mixing_a_declaration_with_rows_is_refused_before_missing_code_is_named() {
+    let folder = support::folder("mixing-before-missing-code");
+    let mut options = DatabaseOpenOptions::default();
+    options.trigger("on_t", |_, _| Ok(()));
+    let db = support::open_with(&folder, options).expect("open with the code");
+    support::declare(&db);
+    support::run(&db, "CREATE TRIGGER on_t ON t WHEN INSERT");
+    support::close(db);
+    let mut without = DatabaseOpenOptions::default();
+    without.without_code();
+    let db = support::open_with(&folder, without).expect("open without the code");
+    let tx = db.transaction().expect("begin");
+    support::run(&tx, "CREATE TABLE more (id INTEGER PRIMARY KEY)");
+    let error = support::refusal(&tx, "DELETE FROM t WHERE id = 1");
+    assert!(matches!(error, Error::MixedSchemaAndRowWrite), "{error}");
+}

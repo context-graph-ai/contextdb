@@ -2,12 +2,12 @@
 
 /// A declaration or a write is planned as it was written: `schema` and `write` judge every
 /// clause of it.
-pub use super::ast::{
+pub(crate) use super::ast::{
     CreateIndex as CreateIndexPlan, CreateTable as CreateTablePlan, Insert as InsertPlan,
 };
 /// A SELECT, a select item, a sort key and a table or graph pattern of FROM are planned as
 /// they were written too.
-pub use super::ast::{
+pub(crate) use super::ast::{
     EdgeDirection, EdgeStep, FromItem, GraphTable, NodePattern, OrderByItem as SortKey,
     Select as SelectPlan, SelectColumn as ProjectColumn,
 };
@@ -54,7 +54,7 @@ impl Report {
             Self::VectorIndexes => ("SHOW VECTOR_INDEXES", true, [false; 3]),
             Self::VectorPartitions => ("SHOW VECTOR_PARTITIONS", true, [true, false, true]),
             Self::ContentSize => ("SHOW CONTENT_SIZE", true, [false; 3]),
-            Self::StatementStatistics => ("SHOW STATEMENT_STATISTICS", true, [true, false, true]),
+            Self::StatementStatistics => ("SHOW STATEMENT_STATISTICS", true, [false, false, true]),
             Self::ReadCacheShare => ("SHOW READ_CACHE_SHARE", false, [false; 3]),
             Self::Events => ("SHOW EVENTS", true, [false, true, true]),
             Self::Sinks => ("SHOW SINKS", true, [false; 3]),

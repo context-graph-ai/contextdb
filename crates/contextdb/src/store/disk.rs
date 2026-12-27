@@ -641,15 +641,17 @@ impl View {
             .map_err(|e| failed(self.folder(), "read", e))
     }
 
+    /// The versions of a row that were left at commit `through` or before, the newest first.
     pub(crate) fn versions<'a>(
         &self,
         table: TableId,
         key: &Key,
+        through: TxId,
         cover: &'a mut PeakLease,
     ) -> Result<impl Iterator<Item = Result<(TxId, Row)>> + use<'a>> {
         let span = (
             [&key.0[..], &[0; 8]].concat(),
-            [&key.0[..], &[0xFF; 9]].concat(),
+            [&key.version_key(through).0[..], &[0xFF]].concat(),
         );
         let m = &*self.tables;
         // A version at or below the mark of a dropped range of its table or its key is gone to
@@ -666,16 +668,33 @@ impl View {
         Ok(read.filter(move |v| v.as_ref().map_or(true, |(commit, _)| commit.0 > gone)))
     }
 
+    /// The keys under which a row ended, once for each version that says so.
     pub(crate) fn versioned(
         &self,
         table: TableId,
     ) -> Result<impl Iterator<Item = Result<Key>> + use<>> {
         let m = &*self.tables;
         let all = keys::span(Bound::Unbounded, Bound::Unbounded);
-        m.scan(&m.versions, table.0, &all, false, |key, _| {
+        let keys = m.scan(&m.versions, table.0, &all, false, |key, version| {
             let length = key.len().checked_sub(8).ok_or(Damage::Record)?;
-            Ok(Key(key[..length].to_vec()))
-        })
+            Ok(record::row_ended(version).then(|| Key(key[..length].to_vec())))
+        })?;
+        Ok(keys.filter_map(Result::transpose))
+    }
+
+    /// The key of the first version of this row that was left at commit `from` or later.
+    pub(crate) fn next_version(
+        &self,
+        table: TableId,
+        key: &Key,
+        from: TxId,
+    ) -> Result<Option<Key>> {
+        let gone = self.retired(&table.0.to_be_bytes(), &stored(table.0, &key.0))?;
+        let from = key.version_key(TxId(from.0.max(gone.map_or(0, |gone| gone + 1))));
+        let (m, span) = (&*self.tables, (from.0, [&key.0[..], &[0xFF; 9]].concat()));
+        let whole = |key: &[u8], _: &[u8]| Ok(Key(key.to_vec()));
+        let mut found = m.scan(&m.versions, table.0, &span, false, whole)?;
+        found.next().transpose()
     }
 
     /// The bound of the dropped range `source` names at `named`, when one is marked.

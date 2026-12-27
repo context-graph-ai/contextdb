@@ -3,7 +3,10 @@ use crate::commit::{Erasure, OpenStore, Work};
 use crate::memory::Lease;
 use crate::query::{self, Gateway, Visible};
 use crate::schema::{Catalog, Reference, Table};
-use crate::sql::{Expr, Plan, ast::Delete};
+use crate::sql::{
+    Expr, Plan,
+    ast::{BinOp, Delete},
+};
 use crate::stage::{self, Given, Rules};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, View};
 use crate::types::excerpt;
@@ -110,10 +113,10 @@ pub(crate) fn stage(
             rules.remove(changes, None, &mut visible, &key, cells)?;
             changes.add_to_row_count(table.id, -1)?;
             if let Some((row, _held)) = copy {
-                take(changes, &given, table, &key, &row, b'N')?;
+                take(changes, &given, table, &key, Some(&row), b'N')?;
                 if history {
                     let mut cover = given.quota.peak_lease("purge version")?;
-                    let versions = first.versions(table.id, &key, &mut cover)?;
+                    let versions = first.versions(table.id, &key, TxId::MAX, &mut cover)?;
                     follow_versions(changes, &given, table, &named, versions)?;
                 }
             }
@@ -165,39 +168,34 @@ pub(crate) fn stage(
         let taken = rowless(open, changes, &given, &first, table, rules, filter)?;
         count.set(count.get() + taken);
     }
-    // A search code holds no value to test, so a reader who sees every row clears, in each
-    // table reached, every one whose row is gone.
-    let mut rows = rows.expect("purge");
-    for &table in tables.iter().filter(|t| !t.vectors.is_empty()) {
-        // Every named or reached table has already passed this check in walk. A follower
-        // never reached may require a principal, so this reader cannot clear all its codes.
-        let visible = match rules.remove(&table.id).unwrap().1.unwrap() {
-            Err(Error::PrincipalRequired { .. }) => continue,
-            visible => visible?,
-        };
-        let mut limited = vec![false; table.meta.columns.len()];
-        visible.reads(&mut limited);
-        if limited.contains(&true) {
-            continue;
-        }
+    // Nobody reads the vector that a deleted or changed row left in a block, and nothing there tells
+    // whose it was, so all such go in each table reached, whoever asks. Only under a key in use may
+    // one stay: with the version its row left.
+    for &table in &tables {
         crate::vector::for_each_departed_key(&first, table, &mut |key| {
             given.gateway.breaker().passed(1, 0)?;
-            match first.row(table.id, key, &mut rows)? {
-                Some(_) => Ok(()),
-                None => changes.note(b'V', table.id, key),
+            if table.keeps_deleted()
+                && first.contains(table.id, key)?
+                && first.next_version(table.id, key, TxId(0))?.is_some()
+            {
+                return Ok(());
             }
+            changes.note(b'V', table.id, key)
         })?;
     }
     given.gateway.breaker().last_look()?;
     Ok(count.get())
 }
 
-/// Takes the keys of `table` with no row in the first view whose copy is selected: by `filter`
+/// Takes what rows that ended before the first view left behind and that is selected: by `filter`
 /// when the statement names the table, or by meeting the values a parent taken left for it. Each
-/// key is tested by its newest kept version. A key with no version left is tested by each saved
-/// event of its row, one at a time. A visible saved copy is selected if it matches or omits a
-/// column the condition needs. Selected copies must be writable. Only the columns that
-/// visibility, the condition and the references read are loaded. Returns how many keys it took.
+/// such row is tested by its last kept version, also when another row has its key now; a row that
+/// was only changed is tested by what it is now. When no row has the key and its newest version is
+/// selected, all that the key left goes. A row with no version left is tested by each of its saved
+/// events, one at a time. A visible saved copy is selected if it matches, or if it omits a
+/// column the condition needs and what it tells does not make the condition untrue. Selected
+/// copies must be writable. Only the columns that visibility, the condition and the references
+/// read are loaded. Returns how many rows it took.
 fn rowless(
     open: &OpenStore,
     changes: &mut ChangeSet,
@@ -211,12 +209,11 @@ fn rowless(
     let asked = rules.asked(filter.flatten(), given.params, &[], &[]);
     let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = Visible::new(table, given.gateway, &mut seeing)?;
-    let _masks = quota.lease(3 * width as u64, "purge columns")?;
+    let _masks = quota.lease(4 * width as u64, "purge columns")?;
     let mut condition = vec![false; width];
     if let Some(f) = filter.flatten() {
         query::reads(f, &query::scope(table), given.params, &mut condition)?;
     }
-    // A missing condition column selects a visible saved copy for erasure.
     let mut parents = vec![false; width];
     let history =
         followed(given.gateway.policy(), table, &mut parents)?.then_some(parents.as_slice());
@@ -232,30 +229,49 @@ fn rowless(
     }
     let follows = references.clone().next().is_some() && changes.has_note(b'M', table.id, quota)?;
     let work = given.gateway.breaker();
-    let mut passes = |changes: &mut ChangeSet, row: &[Value], undecidable| {
+    // A condition is untrue for a copy that tells only some of its columns when a part of its AND
+    // reads told ones alone and is not true.
+    let untrue = |f: &Expr, row: &[Value], missing: &[bool]| -> Result<bool> {
+        let (mut parts, scope) = (Vec::new(), query::scope(table));
+        query::split_into_terms(f, BinOp::And, &mut parts);
+        for part in parts {
+            let mut reads = vec![false; width];
+            query::reads(part, &scope, given.params, &mut reads)?;
+            let told = !reads
+                .iter()
+                .zip(missing)
+                .any(|(reads, gone)| *reads && *gone);
+            if told
+                && query::eval(part, &scope, row, &asked.ctx).is_ok_and(|v| *v != Value::Bool(true))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut passes = |changes: &mut ChangeSet, row: &[Value], missing: &[bool], doubt_goes| {
         work.passed(1, row.iter().map(crate::types::heap_bytes).sum())?;
         if !visible.sees(first, |column| row.get(column))? {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut chosen = undecidable
-            || match filter {
-                Some(Some(f)) => {
-                    *query::eval(f, &query::scope(table), row, &asked.ctx)? == Value::Bool(true)
-                }
-                Some(None) => true,
-                None => false,
-            };
+        let (mut sure, mut doubt) = (filter.is_some(), false);
+        if let Some(Some(f)) = filter {
+            let whole = !missing.contains(&true);
+            sure = whole
+                && *query::eval(f, &query::scope(table), row, &asked.ctx)? == Value::Bool(true);
+            doubt = doubt_goes && !whole && !untrue(f, row, missing)?;
+        }
         for (at, r) in references.clone() {
             let values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
             let named = follower(at, &values)?;
-            chosen = chosen
+            sure = sure
                 || !values.contains(&Value::Null)
                     && changes.noted(b'M', table.id, &named, quota)?;
         }
-        if chosen {
+        if sure || doubt {
             visible.may_write(row, first)?;
         }
-        Ok(chosen)
+        Ok((sure || doubt).then_some(sure))
     };
     let mut held = quota.lease(0, "purge versions")?;
     let named = match filter.flatten() {
@@ -270,29 +286,44 @@ fn rowless(
     for key in keys {
         let key = key?;
         work.passed(1, 0)?;
-        if last.as_ref() == Some(&key) || first.contains(table.id, &key)? {
+        // The versions of a key that this statement took go with it.
+        if last.as_ref() == Some(&key) || changes.noted(b'N', table.id, &key, quota)? {
             continue;
         }
-        let mut versions = first.versions(table.id, &key, &mut cover)?;
-        let newest = versions.next().transpose()?;
-        last = Some(key);
-        let (Some((_, row)), Some(key)) = (newest, &last) else {
-            continue;
-        };
-        let mut decoded = quota.lease(row.bytes, "purge version")?;
-        let cell = |at| table.cell(&row, at).into_owned();
-        let values = loaded(first, &wanted, cell, &mut decoded)?;
-        if passes(changes, &values, false)? {
-            changes.operation = None;
-            if take(changes, given, table, key, &values, b'N')? {
-                changes.delete_row(table.id, key)?;
-                if let Some(wanted) = history {
-                    follow_versions(changes, given, table, wanted, versions)?;
+        let key: &Key = last.insert(key);
+        let mut versions = first.versions(table.id, key, TxId::MAX, &mut cover)?;
+        let (mut free, mut goes) = (!first.contains(table.id, key)?, false);
+        while let Some((commit, row)) = versions.next().transpose()? {
+            work.passed(1, 0)?;
+            if row.row_ended || goes {
+                let mut decoded = quota.lease(row.bytes, "purge version")?;
+                let cell = |at| table.cell(&row, at).into_owned();
+                let values = loaded(first, &wanted, cell, &mut decoded)?;
+                if row.row_ended {
+                    goes = passes(changes, &values, &[], false)?.is_some();
                 }
-                taken += 1;
+                if goes && free {
+                    changes.operation = None;
+                    take(changes, given, table, key, Some(&values), b'N')?;
+                    changes.delete_row(table.id, key)?;
+                    if let Some(wanted) = history {
+                        follow_versions(changes, given, table, wanted, versions)?;
+                    }
+                    taken += 1;
+                    break;
+                }
+                let version = key.version_key(commit);
+                if goes && !changes.noted(b'E', table.id, &version, quota)? {
+                    taken += u64::from(row.row_ended);
+                    changes.note(b'E', table.id, &version)?;
+                    changes.note(b'V', table.id, key)?;
+                    follow(changes, given, table, &values)?;
+                }
             }
-            changes.part_full(given.part)?;
+            // The newest version alone decides for all that a key no row has left.
+            free = false;
         }
+        changes.part_full(given.part)?;
     }
     let gone = crate::events::erase_gone(
         (given.gateway.policy(), table),
@@ -320,9 +351,10 @@ fn rowless(
 }
 
 /// Notes `key` of `table` taken, once (`kind` `N` for a key with a row or a kept version, `V`
-/// for one with only saved row events), and leaves, for each reference by which a child
-/// follows its erase, the values this copy of it names, once each whichever copy names them:
-/// queued for the live children and noted for the copies of children with no row to meet.
+/// for one of which only saved row events were taken), and leaves, for each reference by which a
+/// child follows its erase, the values this copy of it names, once each whichever copy names
+/// them: queued for the live children and noted for the copies of children with no row to meet.
+/// A copy taken on doubt gives no `row`: its children are not known to be meant.
 /// NULL values follow nothing, nor values a row not taken holds now, in any context. False
 /// when the key was taken before.
 fn take(
@@ -330,16 +362,18 @@ fn take(
     given: &Given,
     table: &Table,
     key: &Key,
-    row: &[Value],
+    row: Option<&[Value]>,
     kind: u8,
 ) -> Result<bool> {
     let quota = given.quota;
     let first = !changes.noted(b'N', table.id, key, quota)?
-        && !changes.noted(b'V', table.id, key, quota)?;
+        && (kind == b'N' || !changes.noted(b'V', table.id, key, quota)?);
     if first {
         changes.note(kind, table.id, key)?;
     }
-    follow(changes, given, table, row)?;
+    if let Some(row) = row {
+        follow(changes, given, table, row)?;
+    }
     Ok(first)
 }
 

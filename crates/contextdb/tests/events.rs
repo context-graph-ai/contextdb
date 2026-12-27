@@ -18,14 +18,12 @@ const RECORDS: [&str; 3] = ["entities", "incidents", "notifications"];
 fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
     for event in [RowOperation::Insert, RowOperation::Update] {
         let updating = event == RowOperation::Update;
-        let outcomes = "commit rollback refused narrowed reentry panic control rewind self streaming overtaken swap key_swap reuse";
+        let outcomes = "commit rollback refused narrowed reentry panic control rewind self streaming overtaken swap";
         for outcome in outcomes.split_whitespace() {
-            let swap = matches!(outcome, "swap" | "key_swap");
-            let probe = swap || outcome == "reuse";
-            if (matches!(outcome, "overtaken" | "streaming") && !updating) || (probe && updating) {
+            let swap = outcome == "swap";
+            if (matches!(outcome, "overtaken" | "streaming") && !updating) || (swap && updating) {
                 continue;
             }
-            let moved = 2 * i64::from(updating && outcome == "commit");
             let folder = folder(&format!("trigger-{event:?}-{outcome}"));
             let payload = large_text(Kind::Scattered, 1, 2048);
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -39,7 +37,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             let callback = move |host: &InSave<'_>, ctx: &TriggerContext| {
                 let id = ctx.values["id"].clone();
                 observed.lock().unwrap().push((ctx.tx, id, ctx.operation));
-                if ctx.table != "notes" || ctx.trigger_name != "derive" || probe {
+                if ctx.table != "notes" || ctx.trigger_name != "derive" || swap {
                     return Ok(());
                 }
                 assert_eq!(ctx.operation, expected_event);
@@ -163,64 +161,32 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             assert_eq!(refused.to_string(), words);
             run(&db, "DELETE FROM notes WHERE id = 99");
             assert!(seen.lock().unwrap().is_empty());
-            if probe {
+            if swap {
                 run(&db, "ALTER TABLE notes ADD COLUMN slug TEXT UNIQUE");
-                let (first, second, last) = if swap {
-                    let update = if outcome == "key_swap" {
-                        "UPDATE notes SET id = 3 - id"
-                    } else {
-                        "UPDATE notes SET slug = $s ->> id"
-                    };
-                    (
-                        "INSERT INTO notes (id, slug) VALUES (2, 'beta')",
-                        "INSERT INTO notes (id, slug) VALUES (1, 'alpha')",
-                        update,
-                    )
-                } else {
-                    (
-                        "INSERT INTO notes (id) VALUES (1)",
-                        "UPDATE notes SET id = 2 WHERE id = 1",
-                        "INSERT INTO notes (id) VALUES (1)",
-                    )
-                };
-                run(&db, first);
+                run(&db, "INSERT INTO notes (id, slug) VALUES (2, 'beta')");
                 seen.lock().unwrap().clear();
                 let tx = db.transaction().unwrap();
-                run(&tx, second);
-                if outcome == "swap" {
-                    let p = params! { "s" => serde_json::json!([null, "beta", "alpha"]) };
-                    tx.execute(last, &p).unwrap();
-                } else {
-                    run(&tx, last);
-                }
+                run(&tx, "INSERT INTO notes (id, slug) VALUES (1, 'alpha')");
+                let p = params! { "s" => serde_json::json!([null, "beta", "alpha"]) };
+                tx.execute("UPDATE notes SET slug = $s ->> id", &p).unwrap();
                 tx.commit().unwrap();
-                if swap {
-                    assert_eq!(
-                        rows(&db, "SELECT id, slug FROM notes ORDER BY id"),
-                        vec![
-                            vec![Value::Int64(1), text("beta")],
-                            vec![Value::Int64(2), text("alpha")]
-                        ]
-                    );
-                }
+                assert_eq!(
+                    rows(&db, "SELECT id, slug FROM notes ORDER BY id"),
+                    vec![
+                        vec![Value::Int64(1), text("beta")],
+                        vec![Value::Int64(2), text("alpha")]
+                    ]
+                );
                 let calls = seen.lock().unwrap();
-                let counts = |id, op| calls.iter().filter(|c| c.1 == id && c.2 == op).count();
-                let counts = [Value::Int64(1), Value::Int64(2)]
-                    .map(|id| [counts(id.clone(), event), counts(id, RowOperation::Update)]);
-                let swap = usize::from(swap);
-                assert_eq!(counts, [[1, swap], [0, 1]]);
-                assert_eq!(calls.len(), 2 + swap);
-                if outcome == "swap" {
-                    let order: Vec<_> = calls.iter().map(|(_, id, op)| (id, *op)).collect();
-                    assert_eq!(
-                        order,
-                        [
-                            (&Value::Int64(1), RowOperation::Insert),
-                            (&Value::Int64(2), RowOperation::Update),
-                            (&Value::Int64(1), RowOperation::Update),
-                        ]
-                    );
-                }
+                let order: Vec<_> = calls.iter().map(|(_, id, op)| (id, *op)).collect();
+                assert_eq!(
+                    order,
+                    [
+                        (&Value::Int64(1), RowOperation::Insert),
+                        (&Value::Int64(2), RowOperation::Update),
+                        (&Value::Int64(1), RowOperation::Update),
+                    ]
+                );
                 continue;
             }
             let before = rows(&db, "SELECT * FROM notes ORDER BY id");
@@ -251,9 +217,6 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                 }
                 if !updating && matches!(outcome, "commit" | "rewind") {
                     run(&tx, "DELETE FROM notes");
-                }
-                if moved > 0 {
-                    run(&tx, "UPDATE notes SET id = id + 2");
                 }
                 run(&tx, sql);
                 assert!(seen.lock().unwrap().is_empty(), "only fires at commit");
@@ -330,7 +293,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                     assert!(primary.iter().any(|call| call.1 == Value::Int64(2)));
                 }
             }
-            let v = |n| Value::Int64(n + moved);
+            let v = |n| Value::Int64(n);
             let mut expected = if committed {
                 vec![vec![v(1), v(11)], vec![v(2), v(12)]]
             } else {
@@ -361,7 +324,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                 run(&db, "CREATE TRIGGER derive ON tags WHEN UPDATE");
                 for ddl in ["DROP TRIGGER derive", "DROP TABLE tags"] {
                     let before = seen.lock().unwrap().len();
-                    run(&db, "UPDATE tags SET id = id + 1");
+                    run(&db, "UPDATE tags SET id = id");
                     assert_eq!(seen.lock().unwrap().len(), before + 1);
                     let tx = db.transaction().unwrap();
                     run(&tx, ddl);
@@ -1422,8 +1385,8 @@ fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
     }
     let db = open_with(&folder("trigger-delete"), options).unwrap();
     db.run_all(&[
-        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
-        "INSERT INTO notes VALUES (1, 'one'), (2, 'two'), (6, 'six'), (9, 'nine')",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, place INTEGER UNIQUE)",
+        "INSERT INTO notes VALUES (1, 'one', 1), (2, 'two', 2), (6, 'six', 6), (9, 'nine', 9)",
         "ALTER TABLE notes ADD COLUMN lane TEXT DEFAULT 'a'",
         "CREATE TRIGGER gone ON notes WHEN DELETE",
         "CREATE TRIGGER added ON notes WHEN INSERT",
@@ -1435,9 +1398,10 @@ fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
         tx.run_all(stmts);
         tx.commit().unwrap();
     };
-    let check = |want: &[(RowOperation, i64, &str)]| {
-        let row =
-            |&(op, id, b): &_| format!("{op:?} body=Text({b:?}) id=Int64({id}) lane=Text(\"a\")");
+    let check = |want: &[(RowOperation, i64, &str, i64)]| {
+        let row = |&(op, id, b, at): &_| {
+            format!("{op:?} body=Text({b:?}) id=Int64({id}) lane=Text(\"a\") place=Int64({at})")
+        };
         assert_eq!(
             std::mem::take(&mut *fired.lock().unwrap()),
             want.iter().map(row).collect::<Vec<_>>()
@@ -1451,32 +1415,28 @@ fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
         "DELETE FROM notes WHERE id = 2",
         "INSERT INTO notes (id, body) VALUES (3, 'brief')",
         "DELETE FROM notes WHERE id = 3",
-        "INSERT INTO notes (id, body) VALUES (3, 'kept'), (4, 'brief')",
+        "INSERT INTO notes (id, body, place) VALUES (3, 'kept', 3), (4, 'brief', 4)",
         "DELETE FROM notes WHERE id = 4",
     ]);
     run(&db, "PURGE FROM notes WHERE id = 3");
-    check(&[(D, 1, "one"), (D, 2, "edited"), (I, 3, "kept")]);
-    // Keys 5 and 9 must wait for their destinations to be vacated. Only 6 and 9 existed.
+    check(&[(D, 1, "one", 1), (D, 2, "edited", 2), (I, 3, "kept", 3)]);
+    // Rows 5 and 9 wait for the places 6 and 10 to be left. Only 6 and 9 existed.
     commit(&[
-        "INSERT INTO notes (id, body) VALUES (5, 'brief'), (10, 'brief')",
-        "UPDATE notes SET id = id + 1, body = 'moved' WHERE id >= 5",
+        "INSERT INTO notes (id, body, place) VALUES (5, 'brief', 5), (10, 'brief', 10)",
+        "UPDATE notes SET place = place + 1, body = 'moved' WHERE id >= 5",
         "DELETE FROM notes WHERE id >= 5",
     ]);
-    check(&[(D, 7, "moved"), (D, 10, "moved")]);
-    // Reusing a key vacated by a lifted primary-key move must not fire stale triggers.
-    commit(&["INSERT INTO notes (id, body) VALUES (15, 'five'), (16, 'six')"]);
+    check(&[(D, 6, "moved", 7), (D, 9, "moved", 10)]);
+    // A row that takes a place another left fires as its own row, once.
+    commit(&["INSERT INTO notes (id, body, place) VALUES (15, 'five', 15), (16, 'six', 16)"]);
     fired.lock().unwrap().clear();
     commit(&[
-        "UPDATE notes SET id = id + 1 WHERE id >= 15",
-        "INSERT INTO notes (id, body) VALUES (15, 'fresh')",
+        "UPDATE notes SET place = place + 1 WHERE id >= 15",
+        "INSERT INTO notes (id, body, place) VALUES (17, 'fresh', 15)",
     ]);
-    check(&[(U, 17, "six"), (U, 16, "five"), (I, 15, "fresh")]);
-    run(&db, "DELETE FROM notes WHERE id = 15");
-    fired.lock().unwrap().clear();
-    commit(&[
-        "INSERT INTO notes (id, body) VALUES (15, 'temp')",
-        "UPDATE notes SET id = id + 1 WHERE id >= 15",
-        "UPDATE notes SET id = 15 WHERE id = 18",
+    check(&[
+        (U, 16, "six", 17),
+        (U, 15, "five", 16),
+        (I, 17, "fresh", 15),
     ]);
-    check(&[(U, 16, "temp"), (U, 17, "five"), (U, 15, "six")]);
 }

@@ -499,11 +499,12 @@ pub(crate) fn stage_step(
     Ok(step.done)
 }
 
-/// Stages the removal of a build [`Build::of`] finds damaged: the record and every record
-/// numbered for the build, found by scanning; the partition then builds none, and the notes
-/// of slots in the build's blocks are let go of as the next build writes their rows. A build
-/// whose IVF is in force has departed records to remove yet: it is answered with their removal
-/// begun again, from the IVF's first block, and the rest of its records are the IVF's.
+/// Stages the removal of a build [`Build::of`] finds damaged, or of one a PURGE stops whose IVF is
+/// in force: the record and every record numbered for the build, found by scanning; the partition
+/// then builds none, and the notes of slots in the build's blocks are let go of as the next build
+/// writes their rows. A build whose IVF is in force has departed records to remove yet: it is
+/// answered with their removal begun again, from the IVF's first block, and the rest of its
+/// records are the IVF's.
 pub(in crate::vector) fn discard_damaged_build(
     changes: &mut ChangeSet,
     vector: VectorId,
@@ -516,7 +517,8 @@ pub(in crate::vector) fn discard_damaged_build(
     if let Some(ivf) = partition.ivf.filter(|ivf| ivf.number == n) {
         let build = Build {
             number: n,
-            steps: 0,
+            // More than any step staged so far, so that none worked out before goes on.
+            steps: changes.commit_number().0,
             from: None,
             ungrouped: (0, 0),
             slots: ivf.slots,

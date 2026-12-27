@@ -11,6 +11,8 @@ mod expr;
 mod graph;
 mod select;
 
+pub(crate) use expr::balanced;
+
 use crate::settings::{CompactionInterval, CompactionStart};
 use std::str::FromStr;
 

@@ -452,7 +452,9 @@ CREATE TABLE chunks (
 - **Keys.** `PRIMARY KEY` is written on one column or as a table element over several, and
   `UNIQUE` the same. A table may declare no primary key: it keeps its rows under a hidden key,
   made of the number of the transaction that wrote the row and a count within it, which is not a
-  column and which no statement can name. A key, a `UNIQUE` rule or an index has a limit on the
+  column and which no statement can name. The primary key of a row cannot be changed: an `UPDATE`
+  or an upsert that would give the row another one is refused (`ImmutablePrimaryKey`), and one that
+  sets the value it already has goes through. A key, a `UNIQUE` rule or an index has a limit on the
   columns it may name, and a row key a limit on its length; a declaration or a write past
   either is refused (`IndexTooWide`, `KeyTooLong`). An index entry is never refused for a long
   value: it keeps the first 256 bytes of a long text and a digest of the whole, and a read checks the
@@ -466,8 +468,9 @@ CREATE TABLE chunks (
   it is set when the row is inserted and never changed.
 - **`STATE MACHINE (column: from -> [to, ...])`**: an `UPDATE` may move the column only along a
   listed arrow. A state with no list is a state a row cannot leave. A new row may start in any
-  state. A state machine over a column that is `IMMUTABLE`, or on a table that is, is refused
-  when the table is declared, since no update could ever move the state.
+  state. A state machine over a column that is `IMMUTABLE` or part of the `PRIMARY KEY`, or on a
+  table that is `IMMUTABLE`, is refused when the table is declared, since no update could ever
+  move the state.
 - **`DAG ('edge_type', ...)`** is for a table of edges, one with `source_id UUID`,
   `target_id UUID` and `edge_type TEXT`: an edge of a listed type that would close a cycle is
   refused, by the statement that writes it and again at commit.
@@ -512,10 +515,11 @@ Error: foreign key violation: docs is still referenced by chunks (doc_id) = (1)
 
 **If you know Postgres.** A reference is checked when the transaction commits, not when the
 statement ends, as if every one were `DEFERRABLE INITIALLY DEFERRED`; in the shell, where a
-statement is its own transaction, the two come to the same. A primary key is judged when the
-statement ends, as the SQL standard says: an `UPDATE` that swaps two keys or shifts a run of
-them succeeds, where Postgres decides by the order it visits the rows unless the key is
-declared `DEFERRABLE`; two rows left under one key are still refused, by that key. An index
+statement is its own transaction, the two come to the same. Postgres changes a primary key and
+contextdb refuses to: `DELETE` the row and `INSERT` it again. A `UNIQUE` rule is judged when the
+statement ends, as the SQL standard says: an `UPDATE` that swaps two values or shifts a run of
+them succeeds, where Postgres decides by the order it visits the rows unless the rule is
+declared `DEFERRABLE`; two rows left with one value are still refused. An index
 name that begins `__pk_`,
 `__unique_`, `__fk_`, `__graph_` or `__retain_` is the engine's, and is refused for an index of yours
 (`ReservedIndexName`).
@@ -832,15 +836,25 @@ such as encryption at rest with key erasure. Backups held by the operator requir
 commit's own events. A reference declared `FOLLOWS PARENT PURGE`, after a column's
 `REFERENCES table (column)` or a table's `FOREIGN KEY`, makes a `PURGE` of a parent row also
 purge the child rows that name it, through every generation, rows deleted earlier included.
-A `PURGE` tests a row deleted earlier by its newest kept version or, with no version left, by
-each of its saved row events, and erases only the events that match. It never erases what a row
-its handle may not see left behind. If a saved event of a row deleted earlier omits a column the
-purge condition names (left out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column),
-`PURGE` fails closed and erases that visible historical copy rather than guessing the missing
-value or leaving a potentially matching trace behind.
+A `PURGE` tests a row deleted earlier by its last kept version or, with no version left, by each
+of its saved row events, and erases only the events that match. A new row under the key of the
+deleted one changes nothing in that: what the deleted row left goes, and the new row stays, with
+what is its own, when the condition does not select it. A row that was only changed is tested by
+what it is now, not by its earlier versions. The numbers of a vector stay in the index after its
+row was deleted or changed, until the index is built anew. No query answers with them. Every
+`PURGE`, whatever its condition and whichever handle runs it, erases all of them in each table
+that it names or that follows one of these; only under a key that a row has now do they stay while
+the table keeps versions of that key. Its count does not include them. Of anything else, a `PURGE`
+never erases what a row its handle may not see left behind, except under a key whose own row it
+erases. If a saved event of a row deleted earlier omits a column the purge condition names (left
+out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column), and none of the parts that AND
+joins in the condition is untrue by what the event tells, `PURGE` fails closed and erases that
+visible historical copy rather than guessing the missing value or leaving a potentially matching
+trace behind. What it erases on such a doubt takes no child rows with it.
 `CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for each erased
 row, including children that follow its erase. The event carries only the key and the table
-name. A purge route takes no `WHERE`.
+name. A purge route takes no `WHERE`. For an earlier row of a
+key that a new row has now no such event is saved, as it would name the new row.
 <!-- enforced by: a_purge_erases_what_rows_deleted_earlier_left_behind_that_it_selects, a_purge_follows_every_generation_and_every_clause, a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names, a_purge_is_refused_inside_a_sink, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, every_script_gives_its_expected_output -->
 
 `EVENT_RETENTION_SIZE` defaults to 64 MiB and `EVENT_RETENTION_AGE` to 7 days. The log removes

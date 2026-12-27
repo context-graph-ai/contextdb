@@ -194,6 +194,9 @@ pub(super) fn write(
             }
         }
     }
+    if changes.purging {
+        remove_versions(&write, &mut changes.reserved.peak_lease())?;
+    }
     write.delete_table(super::through::NOTES)?;
     if number(&write.open_table(NUMBERS)?, PURGE_UNFINISHED)? != 0 {
         write.reserve(128)?;
@@ -203,6 +206,34 @@ pub(super) fn write(
     write.commit()?;
     changes.purged = purge.map(|(_, last)| last);
     Ok(changes.commit_number().0)
+}
+
+/// Removes the versions a `PURGE` noted, those of earlier rows of keys in use, each with the large
+/// values that the version after it does not hold. No row holds a value of a row before it.
+fn remove_versions(write: &redb::WriteTransaction, cover: &mut PeakLease) -> Stored<()> {
+    let (mut versions, mut beside) = (write.open_table(VERSIONS)?, write.open_table(BESIDE)?);
+    let notes = write.open_table(super::through::NOTES)?;
+    for note in notes.range(&[NOTE, b'E'][..]..&[NOTE, b'F'][..])? {
+        let (key, _) = note?;
+        let at = &key.value()[2..];
+        let mut besides = |version: Option<redb::AccessGuard<'_, &[u8]>>| -> Stored<Vec<Beside>> {
+            let version = version.map(|v| record::decode_record(v.value(), cover));
+            Ok(version
+                .transpose()?
+                .into_iter()
+                .flat_map(Row::besides)
+                .collect())
+        };
+        let gone = besides(versions.remove(at)?)?;
+        let end = [&at[..at.len() - 8], &[0xFF; 8]].concat();
+        let next = versions.range(at..=end.as_slice())?.next().transpose()?;
+        let held = besides(next.map(|(_, version)| version))?;
+        for kept in unheld(&gone, &held) {
+            remove_slices(&mut beside, kept, write)?;
+        }
+        checkpoint(write)?;
+    }
+    Ok(())
 }
 
 pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::WriteTransaction> {
@@ -275,6 +306,14 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                     changes.tally.entry(TableId(*table)).or_default().0 += 1;
                 }
                 let at = [key.as_slice(), &commit.to_be_bytes()].concat();
+                let ends = row.values.is_none() || row.after_another;
+                let mark = |versions: &mut ByteTable<'_>| -> Stored<()> {
+                    let version = versions.get(at.as_slice())?;
+                    if let Some(marked) = version.map(|v| record::version(v.value(), ends)) {
+                        versions.insert_discard(at.as_slice(), marked.as_slice())?;
+                    }
+                    Ok(())
+                };
                 match rows.get(key.as_slice())? {
                     // The transaction's own earlier write: the first decided the version, so
                     // only the slices neither it nor the new row holds are given back.
@@ -288,13 +327,19 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                         for gone in old.besides().filter(|slice| !kept.contains(slice)) {
                             remove_slices(&mut beside, &gone, write)?;
                         }
+                        if ends {
+                            mark(&mut versions)?;
+                        }
                     }
+                    // An earlier part took the row out, and it is put back: it did not end.
+                    None if again && !ends && !row.new_key => mark(&mut versions)?,
                     Some(old)
                         if keeps.is_some_and(|removed| {
                             *removed || row.values.is_some() || notes.is_some()
                         }) =>
                     {
-                        versions.insert_discard(at.as_slice(), old.value())?;
+                        let version = record::version(old.value(), ends);
+                        versions.insert_discard(at.as_slice(), version.as_slice())?;
                     }
                     // An erased key whose row was deleted earlier still has versions to release.
                     old if old.is_some() || changes.erasing => {

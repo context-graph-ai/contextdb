@@ -605,3 +605,64 @@ fn each_search_names_its_table_and_column_before_its_mode() {
     let help = format!("help: {advice}");
     assert!(blocks[1].ends_with(&[&refusal, &help]), "{text}");
 }
+
+/// EXPLAIN names the statement that would let the table keep a count, so a user can run it as it
+/// stands: it is accepted, serves the count he asked for, and goes on serving the earlier ones.
+#[test]
+fn the_kept_count_that_explain_advises_is_declared_by_its_own_words() {
+    let mut wrong = Vec::new();
+    // The columns of two indexes; the table keeps the first list, and a user counts by the second.
+    for (first, second) in [
+        ("a DESC", "b"),
+        ("a DESC, c", "b, c"),
+        ("a, c DESC", "b"),
+        ("a", "b DESC"),
+        ("a DESC, c", "b DESC, c"),
+    ] {
+        let plain = |list: &str| list.replace(" DESC", "");
+        let grouped = |list: &str| {
+            let columns = plain(list);
+            format!(r#"SELECT {columns}, COUNT(*) FROM "Days" GROUP BY {columns}"#)
+        };
+        let filtered = |list: &str| {
+            let filter = plain(list).replace(", ", " = 1 AND ");
+            format!(r#"SELECT COUNT(*) FROM "Days" WHERE {filter} = 1"#)
+        };
+        for asked in [grouped(second), filtered(second)] {
+            let db = support::open(&support::folder("explain-kept-count-advice"));
+            for sql in [
+                r#"CREATE TABLE "Days" (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER)"#,
+                &format!(r#"CREATE INDEX first ON "Days" ({first})"#),
+                &format!(r#"CREATE INDEX second ON "Days" ({second})"#),
+                &format!(r#"ALTER TABLE "Days" SET MAINTAIN COUNT ({first})"#),
+            ] {
+                support::run(&db, sql);
+            }
+            let case = format!("keeps ({first}), index ({second}): {asked}");
+            let before = explained(&db, &asked);
+            let advice = before.lines().find_map(|line| {
+                let line = line.strip_prefix("maintained count: not declared — ")?;
+                line.strip_suffix(" makes this O(1)")
+            });
+            let Some(advice) = advice else {
+                // Over a descending index it may name none: a grouped count is not read from one.
+                if second.contains("DESC") {
+                    continue;
+                }
+                wrong.push(format!("{case}\nno statement is named:\n{before}"));
+                continue;
+            };
+            if let Err(error) = db.execute(advice, &params! {}) {
+                wrong.push(format!("{case}\n{advice}\nis refused: {error}"));
+                continue;
+            }
+            for sql in [asked, filtered(first)] {
+                let after = explained(&db, &sql);
+                if !after.contains("maintained count: used (") {
+                    wrong.push(format!("{case}\nafter {advice}\n{sql}\n{after}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}

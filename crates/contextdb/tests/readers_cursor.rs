@@ -82,6 +82,37 @@ fn a_cursor_page_reads_its_own_rows() {
         let words =
             "only a SELECT or a SHOW reads through a cursor; run this statement without a cursor";
         assert_eq!(explained.to_string(), words);
+        // Whose name `x` is, a cursor, `execute` and `explain` say alike. The innermost SELECT has
+        // an `x` of its own, without such a column; and a UNION's ORDER BY reads what the UNION
+        // gives, so that the only `x` it can mean is the statement's around it.
+        for (sql, name) in [
+            (
+                "SELECT (SELECT (SELECT x.nope FROM t x) FROM t UNION ALL SELECT x.id FROM t x) \
+                 FROM t x",
+                "ColumnNotFound",
+            ),
+            (
+                "SELECT (SELECT id FROM t x UNION ALL SELECT id FROM t ORDER BY x.id) FROM t x",
+                "CorrelatedSubqueryNotSupported",
+            ),
+        ] {
+            let paged = session.open_cursor(sql, &params! {});
+            let refused = [
+                session.execute(sql, &params! {}).err(),
+                paged.and_then(|mut cursor| cursor.fetch(None)).err(),
+                session.explain(sql).err(),
+                session
+                    .execute(&format!("EXPLAIN {sql}"), &params! {})
+                    .err(),
+            ];
+            for (error, by) in refused
+                .iter()
+                .zip(["execute", "cursor", "explain", "EXPLAIN"])
+            {
+                let error = format!("{error:?}");
+                assert!(error.contains(name), "{by} says {error}, not {name}: {sql}");
+            }
+        }
         drop(session.open_cursor(sql, &q).unwrap());
         support::run(&db, "CREATE TABLE s (i INT PRIMARY KEY,c UUID CONTEXT_ID)");
         let p = params! {"c" => support::context(1)};
@@ -535,4 +566,33 @@ fn a_fetch_without_a_count_takes_at_most_the_result_row_limit() {
         [vec![Value::Int64(1)], vec![Value::Int64(2)]]
     );
     assert_eq!(cursor.fetch(None).unwrap().rows(), [vec![Value::Int64(3)]]);
+}
+
+#[test]
+fn a_cursor_over_a_report_gives_the_rows_of_the_report() {
+    let folder = support::folder("cursor-over-report");
+    let db = support::open_with_rows(&folder, 1..=3);
+    for file in [false, true] {
+        let limits = support::reader_options(None).limits;
+        let session = support::read_session(&db, &folder, file, limits).unwrap();
+        support::run(&session, "SELECT id FROM t");
+        let paged = |sql: &str| {
+            let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
+            let page = cursor.fetch(None).unwrap();
+            (page.columns().to_vec(), page.rows().to_vec())
+        };
+        let (columns, rows) = paged("SHOW STATEMENT_STATISTICS");
+        let at = columns.iter().position(|name| name == "statement").unwrap();
+        assert!(
+            rows.iter().any(|row| row[at] == "SELECT id FROM t".into()),
+            "the statement this session ran has its line, by a cursor too: {rows:?}"
+        );
+        let sql = "SHOW READ_CACHE_SHARE";
+        let whole = support::rows(&session, sql);
+        assert!(
+            whole[0].iter().any(|value| *value != Value::Null),
+            "the report has figures: {whole:?}"
+        );
+        assert_eq!(paged(sql).1, whole, "a cursor gives what execute gives");
+    }
 }

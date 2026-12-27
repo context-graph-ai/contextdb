@@ -26,6 +26,11 @@ impl OpenStore {
             return Ok(());
         }
         self.store.cut_temporary_files(&cutoff)?;
+        // After a crash every page counts as taken until it is found free, and at the DISK_LIMIT
+        // `data` cannot grow instead.
+        while self.store.recovery_state()?.finding.is_some() {
+            self.store.recovery_step(4096)?;
+        }
         let mut empty = ChangeSet::new(cutoff, &self.quota)?;
         empty.set_purge_unfinished(false)?;
         let after = self.store.commit(&mut empty)?;

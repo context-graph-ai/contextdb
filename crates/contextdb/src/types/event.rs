@@ -124,7 +124,7 @@ impl<'de> serde::Deserialize<'de> for EventId {
 /// What kind of change an event records. `SHOW EVENTS` prints its name in the `type` column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum EventType {
+pub(crate) enum EventType {
     /// The commit's own summary: how many rows it changed and in which tables.
     Commit,
     /// A setting changed.
@@ -240,7 +240,7 @@ impl EventType {
 
 /// What a declaration did to the thing it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SchemaOp {
+pub(crate) enum SchemaOp {
     Create,
     Alter,
     Drop,
@@ -274,7 +274,7 @@ impl SchemaOp {
 /// catalog kind: it is declared on its table and kept in that table's record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum SchemaObject {
+pub(crate) enum SchemaObject {
     Table,
     Trigger,
     EventType,
@@ -354,7 +354,7 @@ impl From<Kind> for SchemaObject {
 /// This is a record of what was set, not a way to set anything. To change the memory or disk
 /// limit, pass a [`crate::MemoryLimit`] or a [`crate::DiskLimit`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SettingValue {
+pub(crate) enum SettingValue {
     /// Nothing declared, or `DEFAULT`: the setting's default is in force.
     Default,
     /// `UNLIMITED`: no ceiling.
@@ -423,7 +423,7 @@ impl Eq for NameList<'_> {}
 
 /// A row image in column order. It may hold only some columns, or only the key of a purge.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RowImage<'a> {
+pub(crate) struct RowImage<'a> {
     names: NameList<'a>,
     values: &'a [Value],
     omitted: NameList<'a>,
@@ -456,7 +456,7 @@ impl<'a> RowImage<'a> {
 
 /// A commit's summary: how many rows it changed, and the tables it changed them in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommitSummary<'a> {
+pub(crate) struct CommitSummary<'a> {
     row_count: u64,
     tables: NameList<'a>,
 }
@@ -527,7 +527,7 @@ impl<'de> serde::Deserialize<'de> for CommitCause {
 
 /// The commit layer: what every event of one commit shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Commit<'a> {
+pub(crate) struct Commit<'a> {
     id: TxId,
     at: i64,
     principal: PrincipalRef<'a>,
@@ -577,7 +577,7 @@ impl<'a> Commit<'a> {
 /// The access rule that refused a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
-pub enum AccessDenialRule {
+pub(crate) enum AccessDenialRule {
     Context = 1,
     ScopeLabel = 2,
     Grant = 3,
@@ -603,7 +603,7 @@ impl AccessDenialRule {
 /// The change layer: what one event changed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
-pub enum Change<'a> {
+pub(crate) enum Change<'a> {
     /// The commit's own summary, saved last in every commit that saves events.
     CommitSummary(CommitSummary<'a>),
     /// A setting changed, named as `SHOW EVENTS` prints it, such as `disk_limit`.
@@ -670,7 +670,7 @@ impl Change<'_> {
 /// One saved event: the commit layer it shares and the change it records. Only the engine
 /// makes one, by saving or reading the log.
 #[derive(Debug, PartialEq)]
-pub struct Event<'a> {
+pub(crate) struct Event<'a> {
     commit: Commit<'a>,
     index: u32,
     change: Change<'a>,

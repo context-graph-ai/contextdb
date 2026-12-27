@@ -324,6 +324,11 @@ impl Key {
         Key(bytes.to_vec())
     }
 
+    /// The key of the version of this row that `commit` left.
+    pub(crate) fn version_key(&self, commit: TxId) -> Key {
+        Key([&self.0[..], &commit.0.to_be_bytes()].concat())
+    }
+
     /// An index entry followed by its row key, in the index's stored order.
     pub(crate) fn joined(&self, row: &Key) -> Key {
         Key([self.0.as_slice(), &row.0].concat())
@@ -362,6 +367,8 @@ pub(crate) struct Row {
     pub schema_version: Option<u32>,
     pub cells: Vec<Cell>,
     pub bytes: u64,
+    /// For a kept version: its commit deleted the row or gave its key to another row.
+    pub row_ended: bool,
 }
 
 impl Row {
@@ -604,6 +611,7 @@ fn shown(row: &StagedRow, cover: &mut PeakLease) -> Result<Option<Row>> {
         cells: join_cells(values.clone(), &row.left),
         schema_version: row.written,
         bytes,
+        row_ended: false,
     }))
 }
 

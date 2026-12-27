@@ -257,6 +257,7 @@ impl OpenStore {
         quota: &Quota,
         work: &query::Work<'_>,
     ) -> Result<QueryResult> {
+        admin(work.reader, plan.admin_only())?;
         let beside_others = staged.source == CommitSource::User || self.triggers.firing_here();
         if let Some(statement) = plan.runs_alone().filter(|_| beside_others) {
             return Err(Error::RequiresStandaloneExecution { statement });
@@ -371,7 +372,8 @@ impl OpenStore {
         plan: &Plan,
         work: &query::Work<'_>,
     ) -> Result<()> {
-        self.check_rights_and_code(plan, work)?;
+        admin(work.reader, plan.admin_only())?;
+        self.check_code(plan)?;
         let CommittedState { view, catalog } = &self.last_committed_state()?;
         query::check_write_grant_table(plan, catalog, work.reader)?;
         schema::check_statement_dependencies(plan, catalog, &self.quota)?;
@@ -390,7 +392,6 @@ impl OpenStore {
         staged: &Staged,
         work: &query::Work<'_>,
     ) -> Result<()> {
-        self.check_rights_and_code(plan, work)?;
         query::check_write_grant_table(plan, &staged.catalog, work.reader)?;
         if matches!(
             (staged.kind, plan.effect()),
@@ -398,11 +399,11 @@ impl OpenStore {
         ) {
             return Err(Error::MixedSchemaAndRowWrite);
         }
+        self.check_code(plan)?;
         self.triggers.admit(&staged.catalog, plan)
     }
 
-    fn check_rights_and_code(&self, plan: &Plan, work: &query::Work<'_>) -> Result<()> {
-        admin(work.reader, plan.admin_only())?;
+    fn check_code(&self, plan: &Plan) -> Result<()> {
         match plan {
             Plan::DeclareNamed(declared, _) => self.triggers.require_callback(declared),
             _ => Ok(()),

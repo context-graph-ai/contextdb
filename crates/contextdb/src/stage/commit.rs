@@ -83,8 +83,7 @@ pub(crate) fn put_expiry_entries(
 /// refused together with `ConditionalUpdateConflict`. A transaction that none overtook met
 /// each of these rules in its statements, over the moment it commits on.
 ///
-/// `rows_changed` yields one staged row per key. A row whose key an UPDATE changed is two of
-/// them: its old key as a delete, and its new key as a row marked new.
+/// `rows_changed` yields one staged row per key.
 ///
 /// Costs one lookup of the parent per staged row and reference, and one row read and one
 /// lookup in the child's index per changed or removed row and reference that names its table;
@@ -253,7 +252,7 @@ pub(crate) fn written(
 }
 
 /// Two stored values are the same when they sort as equal.
-fn same(a: &Value, b: &Value) -> bool {
+pub(super) fn same(a: &Value, b: &Value) -> bool {
     crate::query::sort_order(a, b).is_eq()
 }
 

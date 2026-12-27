@@ -492,14 +492,6 @@ fn a_bulk_update_is_written_through_as_it_matches() {
                 )?;
                 save.execute("UPDATE u SET body = 'never' WHERE id = 2000", &params! {})?;
             }
-            // Row 1 moved to 5000: a new row 1, inserted and updated, fires as any other.
-            if context.values["id"] == Value::Int64(5000) {
-                save.execute(
-                    "INSERT INTO u VALUES (1, 1, 9001, 'back', NULL, NULL)",
-                    &params! {},
-                )?;
-                save.execute("UPDATE u SET body = 'again' WHERE id = 1", &params! {})?;
-            }
             Ok(())
         };
         options.trigger("gone", code.clone());
@@ -682,10 +674,6 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     let left = "SELECT body FROM u WHERE id IN (0, 1998, 1999, 2000) ORDER BY id";
     let left: Vec<Value> = support::rows(&db, left).into_iter().flatten().collect();
     assert_eq!(left, ["edited", "edited", "never"].map(text));
-    // A callback's UPDATE of a key the statement emptied fires: the key fired nothing first.
-    support::run(&db, "UPDATE u SET id = 5000 WHERE id = 1");
-    let [_, fired] = once(&db, (1, 2));
-    assert_eq!(fired[&1][2], text("again"));
     let tx = db.transaction().unwrap();
     let held = tx.execute(
         "UPDATE u SET body = $body",

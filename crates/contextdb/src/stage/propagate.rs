@@ -268,8 +268,7 @@ impl Walk<'_> {
             row[at] = to.clone();
             rules.queue_propagation(&old, &row, &left, changes)?;
             let was = Some((&key, &*old));
-            rules.put(changes, partitions, &mut visible, (was, None), row, left)?;
-            Ok(())
+            rules.put(changes, partitions, &mut visible, (was, None), row, left)
         })?;
         Ok(())
     }

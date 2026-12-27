@@ -27,7 +27,7 @@ pub(crate) use self::commit::{
 };
 pub(crate) use self::maintained_count::fill_maintained_counts;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ops::Bound;
 
 use crate::memory::{Lease, Quota};
@@ -44,6 +44,7 @@ use crate::types::{
     self, ColumnDefault, ColumnType, Error, Result, SortDirection, TxId, Value, excerpt, listed,
     shown, typed,
 };
+use crate::user_texts::KeyHelp;
 use crate::vector::{PartitionLimit, Reduced};
 
 /// What a statement that writes rows is run with.
@@ -131,6 +132,7 @@ pub(crate) fn apply(
     let mut rules = Rules::of(table, given)?;
     rules.changeable(plan)?;
     rules.from = changes.queued;
+    rules.upsert = matches!(plan, Plan::Insert(_));
     // What the reader's filter and the statement's SELECTs hold is given back with it.
     let mut seeing = given.quota.lease(0, "query")?;
     // Written through, the values are read from before the write, as a DELETE's are.
@@ -237,6 +239,8 @@ pub(crate) struct Rules<'a> {
     /// The number of the change set's last queued note when the statement began: the notes
     /// queued after it, its steps and its lifted keys, are the statement's own.
     from: u64,
+    /// An UPDATE of a row is the `DO UPDATE` of an INSERT.
+    upsert: bool,
     /// The values of the SELECTs inside the statement, read before it changed a row.
     pub(crate) values: query::Values,
 }
@@ -318,6 +322,7 @@ impl<'a> Rules<'a> {
                 .map(|vector| table.column(&vector.column))
                 .collect::<Result<_>>()?,
             from: 0,
+            upsert: false,
             values: Vec::new(),
         })
     }
@@ -574,22 +579,14 @@ impl<'a> Rules<'a> {
         visible.reads(&mut needed);
         let state = self.state(&assigned, &mut needed)?;
         self.needs(&assigned, &mut needed);
-        // A row whose key changes is a new row at its new key, and one whose key or unique
-        // value is still held by a row this statement has yet to change is taken out and put
-        // back last: either is written whole.
-        let unique = self.indexes.iter().filter(|index| index.unique);
-        let named = table
-            .key
-            .iter()
-            .chain(unique.flat_map(|index| &index.columns));
-        if named.into_iter().any(|at| assigned.contains(at)) {
+        // A row whose unique value is still held by a row this statement has yet to change is
+        // taken out and put back last, written whole.
+        let mut unique = self.indexes.iter().filter(|index| index.unique);
+        if unique.any(|index| index.columns.iter().any(|at| assigned.contains(at))) {
             needed.fill(true);
         }
         let asked = self.asked(filter, params, &assigned, &needed);
         let scope = crate::query::scope(table);
-        // The keys this statement has moved rows to: a row met at one of them has been
-        // changed already and is passed by.
-        let mut reached = BTreeSet::new();
         let mut reserved = given.quota.lease(0, "query")?;
         // The rows taken out, as they are to be: a rule is held to what the statement leaves,
         // so a row that meets one the statement has yet to change is no refusal yet.
@@ -615,9 +612,6 @@ impl<'a> Rules<'a> {
         let mut cover = given.quota.lease(0, "write row")?;
         let mut count = 0;
         self.each(&asked, changes, |changes, key, cells| {
-            if reached.contains(&key) {
-                return Ok(());
-            }
             count += 1;
             let (old, mut left) = split(cells);
             // Checked before anything else, so a row this reader may not write is refused even
@@ -629,12 +623,7 @@ impl<'a> Rules<'a> {
             self.queue_propagation(&old, &row, &left, changes)?;
             let (was, mark) = (Some((&key, &*old)), changes.mark());
             match self.put(changes, partitions, visible, (was, None), row, left) {
-                // Read from the moment the set began at, a moved row is never met again.
-                Ok(Some(key)) if self.part(changes).is_none() => {
-                    reserved.grow(key.as_bytes().len() as u64)?;
-                    reached.insert(key);
-                }
-                Ok(_) => {}
+                Ok(()) => {}
                 Err(Error::UniqueViolation { .. }) => {
                     changes.rewind(mark);
                     let streaming = self.part(changes).is_some();
@@ -656,16 +645,10 @@ impl<'a> Rules<'a> {
             Ok(())
         })?;
         // Put back, a row is refused only by a row the statement leaves.
-        // A row put back keeps its key: one under a hidden key is no new row.
-        for (key, row, inserted) in &mut lifted {
-            let row = std::mem::take(row);
-            reserved.shrink(bytes(&row));
-            let at = (None, Some((&*key, *inserted)));
+        for (key, row, inserted) in lifted {
+            reserved.shrink(bytes(&row) + key.as_bytes().len() as u64);
+            let at = (None, Some((&key, inserted)));
             self.put(changes, partitions, visible, at, row, Vec::new())?;
-        }
-        for (key, ..) in lifted {
-            changes.finish_lift(table.id, &key);
-            reserved.shrink(key.as_bytes().len() as u64);
         }
         // Only the statement's own lifted keys: a callback's UPDATE finds none after its start.
         let first = changes.first().clone();
@@ -688,15 +671,16 @@ impl<'a> Rules<'a> {
         Ok(count)
     }
 
-    /// A write reads each affected index, count and partition key, including the excluding
-    /// state. A partition's previous vector is needed here only when the write assigns it.
+    /// A write reads the key, each affected index, count and partition key, including the
+    /// excluding state. A partition's previous vector is needed here only when the write assigns it.
     fn needs(&self, changed: &[usize], needed: &mut [bool]) {
         let indexes = self.indexes.iter().map(|index| index.columns.as_slice());
         let partitions = self.partitions.iter().map(|(group, _)| {
             let skip_vector = !changed.contains(&group[0]);
             &group[usize::from(skip_vector)..]
         });
-        let touched = indexes
+        let touched = std::iter::once(self.table.key.as_slice())
+            .chain(indexes)
             .chain(partitions)
             .filter(|group| group.iter().any(|at| changed.contains(at)));
         for &at in touched.flatten() {
@@ -798,9 +782,8 @@ impl<'a> Rules<'a> {
         cells: Vec<Cell>,
     ) -> Result<()> {
         let before = Row {
-            bytes: 0,
             cells,
-            schema_version: None,
+            ..Default::default()
         };
         if let Some(partitions) = partitions
             && !self.partitions.is_empty()
@@ -875,14 +858,14 @@ impl<'a> Rules<'a> {
 
     /// Stages a row with its entry in every index, once the reader may write it (`change` has
     /// checked the row it was) and its key and its unique values are found free in what the
-    /// change set shows. Returns the row's key when an UPDATE moved the row to it.
+    /// change set shows. An UPDATE that would give the row another key is refused.
     ///
     /// `was` is the key and the values the row had, for an UPDATE, with NULL for each large
     /// value that was not read; `left` holds those of them the statement did not assign, which
     /// go back to the store as they came. What the row keeps from before is its own and is
-    /// not looked up, an entry whose values stay is left alone, and a row whose key changed
-    /// leaves its old key. A table with no primary key keeps a new row under the next row
-    /// number, or under the key of a row taken out to be put back (`kept`).
+    /// not looked up, and an entry whose values stay is left alone. A row taken out goes back
+    /// under its key (`kept`), and a table with no primary key keeps a new row under the next
+    /// row number.
     fn put(
         &self,
         changes: &mut ChangeSet,
@@ -891,7 +874,7 @@ impl<'a> Rules<'a> {
         (was, kept): (Option<(&Key, &[Value])>, Option<Lifted<'_>>),
         mut row: Vec<Value>,
         left: Vec<(usize, Beside)>,
-    ) -> Result<Option<Key>> {
+    ) -> Result<()> {
         let table = self.table;
         // A vector in a column that keeps one byte a number is replaced by its reduced form,
         // whose scale and codes go to the store with the row; held until the row is staged.
@@ -915,53 +898,51 @@ impl<'a> Rules<'a> {
         let differs = |columns: &[usize]| {
             was.is_none_or(|(_, old)| columns.iter().any(|&at| row[at] != old[at]))
         };
-        let key = match was {
-            Some((old, _)) if !differs(&table.key) => old.clone(),
+        let key = match (was, kept) {
+            (Some((key, old)), _) => {
+                self.same_key(old, &row)?;
+                key.clone()
+            }
+            (None, Some((key, _))) => key.clone(),
             // The transaction's own number, which no other is given, and its count of such rows.
-            _ if table.key.is_empty() => match kept {
-                Some((key, _)) => key.clone(),
-                None => {
-                    let made = [self.given.number.0, changes.next_row_number()];
-                    Key::from_values(&made.map(|number| Value::Int64(number as i64)), &[])?
-                }
-            },
+            _ if table.key.is_empty() => {
+                let made = [self.given.number.0, changes.next_row_number()];
+                Key::from_values(&made.map(|number| Value::Int64(number as i64)), &[])?
+            }
             // No directions: a row's key is encoded ascending.
             _ => self.identity(|| "primary key".to_owned(), &pick(&table.key, &row), &[])?,
         };
-        // A new row, or a row whose key changed: the transaction must find no row at this key.
-        let new_key = was.is_none_or(|(old, _)| *old != key);
+        // A new row: the transaction must find no row at this key.
+        let new_key = was.is_none();
         if new_key && changes.contains(table.id, &key)? {
             return Err(self.violation(&table.key, &row));
         }
         self.change_maintained_counts(changes, was.map(|(_, old)| old), Some(&row))?;
-        let own = was.map_or(&key, |(old, _)| old);
         for index in &self.indexes {
-            let changed = differs(&index.columns);
-            if !changed && !new_key {
+            if !differs(&index.columns) {
                 continue;
             }
             let entry = index.entry(&row)?;
-            if changed
-                && index.rule(&row)
+            if index.rule(&row)
                 && let Some(entry) = &entry
-                && self.taken(&*changes, index, entry, &row, own)?
+                && self.taken(&*changes, index, entry, &row, &key)?
             {
                 return Err(self.violation(&index.columns, &row));
             }
             if let Some((_, old)) = was
                 && let Some(old) = index.entry(old)?
             {
-                changes.delete_index(index.id, &old.key, own)?;
+                changes.delete_index(index.id, &old.key, &key)?;
             }
             if let Some(entry) = entry {
                 changes.put_index(index.id, entry, key.clone())?;
             }
         }
-        if new_key || self.partitions.iter().any(|(group, _)| differs(group)) {
+        if self.partitions.iter().any(|(group, _)| differs(group)) {
             for (group, end) in &self.partitions {
                 let at = group[0];
                 let present = row[at] != Value::Null || left.iter().any(|(slot, _)| *slot == at);
-                if present && (new_key || differs(group)) {
+                if present && differs(group) {
                     let vector = || table.meta.columns[at].name.clone();
                     self.identity(vector, &pick(&group[1..*end], &row), &[])?;
                 }
@@ -969,30 +950,21 @@ impl<'a> Rules<'a> {
             // The row as it was read: a statement that reaches here read all of it that the
             // tally looks at.
             let before = was.map(|(_, old)| Row {
-                bytes: 0,
-                schema_version: None,
                 cells: join_cells(old.to_vec(), &left),
+                ..Default::default()
             });
             partitions.note(table, before.as_ref(), Some((&row, &left)), &*changes)?;
         }
         let inserted = match was {
-            Some((old, _)) => changes.inserted(table.id, old),
+            Some(_) => changes.inserted(table.id, &key),
             None => kept.is_none_or(|(_, inserted)| inserted),
-        };
-        let moved = match was {
-            Some((old, _)) if new_key => {
-                changes.operation = None;
-                changes.delete_row(table.id, old)?;
-                changes.operation = Some(types::RowOperation::Update);
-                Some(key.clone())
-            }
-            _ => None,
         };
         let cells = join_cells(row, &left);
         self.keep(changes)?;
+        // A row taken out and put back is no new row.
+        let new_key = new_key && kept.is_none();
         changes.put_row(table.id, key, cells, compact, new_key, inserted)?;
-        self.acyclic(&*changes, edge)?;
-        Ok(moved)
+        self.acyclic(&*changes, edge)
     }
 
     fn keep(&self, changes: &mut ChangeSet) -> Result<()> {
@@ -1059,6 +1031,27 @@ impl<'a> Rules<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// Refuses a changed row whose key is no longer the one it had, naming the first column of
+    /// the key that differs.
+    fn same_key(&self, old: &[Value], row: &[Value]) -> Result<()> {
+        let mut key = self.table.key.iter();
+        let Some(&at) = key.find(|&&at| !commit::same(&old[at], &row[at])) else {
+            return Ok(());
+        };
+        let each: Vec<_> = pick(&self.table.key, old).chunks(1).map(shown).collect();
+        Err(Error::ImmutablePrimaryKey {
+            table: excerpt(&self.table.name),
+            column: excerpt(&self.table.meta.columns[at].name),
+            key: listed(&each),
+            new_value: shown(&row[at..=at]).into(),
+            help: if self.upsert {
+                KeyHelp::LeaveOutOfSet
+            } else {
+                KeyHelp::DeleteAndInsert
+            },
+        })
     }
 
     /// The refusal of a row whose values in `columns`, its key or a unique rule's, another row

@@ -1045,3 +1045,94 @@ fn a_commit_with_no_room_for_its_vector_records_changes_nothing() {
         "{refused} limits refused the commit; committed at the last: {committed}"
     );
 }
+
+/// A DELETE of vectors that wait for the index drops their records and tells the index nothing,
+/// so its commit does not hold the rows' scope labels beside what the statement staged: it goes
+/// through where half of those labels would not fit.
+#[test]
+fn a_delete_of_waiting_vectors_does_not_hold_their_scope_labels_at_commit() {
+    const ROWS: usize = 2_000;
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.memory_limit = contextdb::MemoryLimit::Bytes((256 * MIB) as u64);
+    let db = support::open_with(&support::folder("delete-waiting-labels"), options).unwrap();
+    let label = "private".repeat(1500);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100000");
+    support::run(
+        &db,
+        &format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT SCOPE_LABEL ('{label}'), \
+             v VECTOR(4)) HISTORY CURRENT ONLY SYNC OFF"
+        ),
+    );
+    for from in (0..ROWS).step_by(200) {
+        let tx = db.transaction().unwrap();
+        for id in from..from + 200 {
+            tx.execute(
+                "INSERT INTO t VALUES ($id, $label, [1.0, 2.0, 3.0, 4.0])",
+                &params! { "id" => id as i64, "label" => label.clone() },
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let tx = db.transaction().unwrap();
+    let deleted = support::run(&tx, "DELETE FROM t WHERE id > 0").rows_affected();
+    assert_eq!(deleted, ROWS as u64 - 1);
+    let room = ROWS * label.len() / 2;
+    db.set_memory_limit((support::used(&db) + room) as u64)
+        .unwrap();
+    if let Err(refused) = tx.commit() {
+        panic!(
+            "with {room} bytes free, half of what the labels take, the commit of a DELETE of \
+             waiting vectors was refused: {refused}"
+        );
+    }
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 1);
+    db.verify().unwrap();
+}
+
+/// Each UPDATE of a vector in a block leaves the old one there until the index is built anew. What
+/// is noted for that does not hold the row's scope label: the labels of all the updates together
+/// are a sixteenth of the limit, so no update, DELETE or PURGE is refused for them.
+#[test]
+fn updates_of_an_indexed_vector_do_not_add_up_its_scope_label() {
+    const LABEL: usize = 64 << 10;
+    const UPDATES: usize = 64;
+    let limit = 16 * UPDATES * LABEL;
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.memory_limit = contextdb::MemoryLimit::Bytes(limit as u64);
+    let db = support::open_with(&support::folder("update-indexed-labels"), options).unwrap();
+    let label = "x".repeat(LABEL);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    support::run(
+        &db,
+        &format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT SCOPE_LABEL ('{label}'), \
+             v VECTOR(2) INDEXING_THRESHOLD 1000 COMPACTION NONE) HISTORY CURRENT ONLY SYNC OFF"
+        ),
+    );
+    support::run(
+        &db,
+        &format!("INSERT INTO t VALUES (1, '{label}', [1.0, 0.0]), (2, '{label}', [0.0, 1.0])"),
+    );
+    db.finish_background_work().unwrap();
+    let may = |sql: &str| {
+        if let Err(refused) = db.execute(sql, &params! {}) {
+            panic!("under a limit of {limit} bytes, {sql} was refused: {refused}");
+        }
+    };
+    for n in 1..=UPDATES {
+        may(&format!("UPDATE t SET v = [1.0, {n}.0] WHERE id = 1"));
+        db.finish_background_work().unwrap();
+    }
+    let index = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR t.v");
+    assert_eq!(
+        support::whole(&index[0], "tombstones"),
+        UPDATES as i64,
+        "each update left a vector in a block"
+    );
+    may("DELETE FROM t WHERE id = 1");
+    may("PURGE FROM t WHERE id = 999");
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 1);
+    db.verify().unwrap();
+}

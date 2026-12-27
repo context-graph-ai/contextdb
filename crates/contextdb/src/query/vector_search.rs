@@ -20,7 +20,7 @@ use crate::policy::search::{Cheaper, SortedBy, read_rows};
 use crate::schema::{Table, VectorColumn};
 use crate::sql::ast::{BinOp, ColumnRef};
 use crate::sql::plan::SelectPlan;
-use crate::sql::{Expr, find_asked_vector, find_vector_search};
+use crate::sql::{Expr, balanced, find_asked_vector, find_vector_search};
 use crate::store::Key;
 use crate::types::{
     ColumnType, ContextId, Error, Result, Value, VectorIndexRef, VectorSearchMode, excerpt,
@@ -71,12 +71,11 @@ pub(super) fn bound(select: &SelectPlan, ctx: &EvalContext) -> (Option<(f64, boo
             _ => rest.push(expr),
         }
     }
-    let and = |left, right| Expr::BinaryOp {
-        left: Box::new(left),
-        op: BinOp::And,
-        right: Box::new(right),
-    };
-    (bound, rest.into_iter().cloned().reduce(and))
+    let rest: Vec<Expr> = rest.into_iter().cloned().collect();
+    (
+        bound,
+        (!rest.is_empty()).then(|| balanced(rest, BinOp::And)),
+    )
 }
 
 /// What a search looks for: the vector `near` in a VECTOR column of its table.
@@ -102,7 +101,7 @@ pub(super) fn target<'a>(
     let Ok((_, column, near)) = find_asked_vector(select) else {
         return Ok(None);
     };
-    let (at, _) = scope.find(column)?;
+    let (at, _) = scope.one(column, given.ctx.outer)?;
     let Some(vector) = table.vector(&column.column) else {
         let (table, column) = (table.name.clone(), column.column.clone());
         let index = VectorIndexRef { table, column };

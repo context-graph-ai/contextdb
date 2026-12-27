@@ -107,19 +107,20 @@ impl WriterSinks {
         Some(move |sink: &crate::types::SinkDecl| deliveries.connected(sink))
     }
 
-    /// What a `SHOW` is answered from: the status mode is the writer's while it is open, and
-    /// offline otherwise.
+    /// What a `SHOW` is answered from: the statistics and the limits of the session, and the
+    /// status mode, which is the writer's while it is open and offline otherwise.
     pub(super) fn reports<'a>(
         &self,
+        (statements, limits): (&'a Statements, &'a ReadLimits),
         connected: Option<query::Connected<'a>>,
     ) -> query::Reports<'a> {
         query::Reports {
-            statements: None,
+            statements: Some(statements),
             verify: crate::maintenance::verify,
             connected,
             status_mode: (self.0.as_ref()).map_or(StatusMode::Offline, |(_, mode)| *mode),
             settings: None,
-            limits: None,
+            limits: Some(limits),
         }
     }
 }
@@ -256,6 +257,15 @@ impl ReadSession {
     /// `StatementTimeout` past the active time; `QueryCanceled` on cancellation; `StoreIo` or
     /// `StoreCorrupted` when the current view cannot be read.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
+        self.answer(sql, params, false)
+    }
+    /// The answer of the statement `sql`, or its explanation.
+    fn answer(
+        &self,
+        sql: &str,
+        params: &HashMap<String, Value>,
+        explain: bool,
+    ) -> Result<QueryResult> {
         let seen = OnceCell::new();
         let work = query::Work::new(
             &self.reader,
@@ -268,17 +278,20 @@ impl ReadSession {
         .of(&seen);
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
-        let reports = query::Reports {
-            statements: Some(&self.statements),
-            limits: Some(&self.limits),
-            ..sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>))
-        };
+        let reports = sinks.reports(
+            (&self.statements, &self.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let quota = self.quota.for_statement();
         let mut form = None;
         let result = (|| {
             work.breaker.check_not_canceled()?;
-            let (plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
-            form = formed;
+            let (mut plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
+            if explain {
+                plan = Plan::Explain(Box::new(plan));
+            } else {
+                form = formed;
+            }
             let parse_bytes = parsing.bytes();
             parsing.grow(crate::sql::planning(sql))?;
             self.admit(&plan, None)?;
@@ -383,7 +396,7 @@ impl ReadSession {
     /// `StatementTimeout` past the active time; `QueryCanceled` on cancellation; `StoreIo` or
     /// `StoreCorrupted` when the current view cannot be read.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
-        let result = self.execute(&format!("EXPLAIN {sql}"), &HashMap::new())?;
+        let result = self.answer(sql, &HashMap::new(), true)?;
         let bytes = result
             .rows()
             .iter()
@@ -509,8 +522,14 @@ impl ReadSession {
         // A writer whose `PURGE` failed cut the view off too: its failure is what is told.
         let view = (self.store.view_on(self.quota.standing(), false))
             .or_else(|error| writer().and(Err(error)))?;
-        if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {
-            self.statements.set_limit(limit);
+        self.state_of(view)
+    }
+    /// The state of the commit that `view` reads, whose limit on the statistics holds from now.
+    pub(super) fn state_of(&self, view: View) -> Result<KeptCommittedState> {
+        // Through a writer the record is the writer's, which sets the limit itself.
+        if self.writer.is_none() {
+            let limit = view.effective(StatementStatisticsLimit)?;
+            self.statements.set_limit(limit.unwrap_or(0));
         }
         KeptCommittedState::load(view, &mut locked(&self.catalog), &self.quota)
     }

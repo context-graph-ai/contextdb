@@ -17,7 +17,7 @@ use crate::store::{
 use crate::types::RowOperation::{self, Delete, Insert, Update};
 use crate::types::event::{Commit, EventId};
 use crate::types::{
-    Ceiling, ColumnType, ContextId, Damage, Error, Result, SinkOverflowPolicy, Value, excerpt,
+    Ceiling, ColumnType, ContextId, Damage, Error, Result, SinkOverflowPolicy, TxId, Value, excerpt,
 };
 
 /// Saves rows in table and key order and returns whether to wake delivery. Each route tests
@@ -225,27 +225,22 @@ fn access_values<T>(
     table: &Table,
     mut read: impl FnMut(usize) -> Result<T>,
 ) -> Result<[Option<T>; 3]> {
-    let rules = &table.rules;
-    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
-    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
+    let [context, label, grant] = table.rules.access_columns();
     Ok([
-        rules.context_column.map(&mut read).transpose()?,
+        context.map(&mut read).transpose()?,
         label.map(&mut read).transpose()?,
         grant.map(read).transpose()?,
     ])
 }
 
-/// Whether no statement can change the access columns of a row of `table` or move a row to
-/// another key: the table is IMMUTABLE, or it declares IMMUTABLE every access column and every
-/// column of its key. In a write no INSERT took part in, each updated row of such a table is the
-/// row its key held when the write began, with the access it had then.
+/// Whether no statement can change the access columns of a row of `table`: the table is
+/// IMMUTABLE, or it declares every access column IMMUTABLE. In a write no INSERT took part in,
+/// each updated row of such a table is the row its key held when the write began, with the
+/// access it had then.
 fn access_fixed(table: &Table) -> bool {
     let rules = &table.rules;
     let fixed = |at: &usize| rules.immutable_columns.contains(at);
-    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
-    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
-    let access = [rules.context_column, label, grant];
-    table.meta.immutable || (access.iter().flatten().all(fixed) && table.key.iter().all(fixed))
+    table.meta.immutable || rules.access_columns().iter().flatten().all(fixed)
 }
 
 /// Builds the event header from the row's context, scope label and grant, borrowing the label.
@@ -309,8 +304,9 @@ pub(super) fn note_purge(
     changes.put_temp(NOTE, &note, &value)
 }
 
-/// Saves key-only purge events for erased rows and versions, then for keys found only in
-/// saved events. Their notes identify the newest matching copy in the purge's first view.
+/// Saves key-only purge events for erased rows and versions, for keys found only in saved events,
+/// and for each earlier row of a key that no row has: whoever hears that a key is purged drops
+/// the row that has it. Their notes identify the newest matching copy in the purge's first view.
 /// Returns whether to wake delivery.
 pub(crate) fn save_purges(
     changes: &mut ChangeSet,
@@ -329,7 +325,7 @@ pub(crate) fn save_purges(
     let mut held = quota.lease(0, "purge routes")?;
     let mut waiting = BTreeMap::new();
     let mut chosen = Vec::new();
-    for kind in [b'N', b'P'] {
+    for kind in [b'N', b'P', b'E'] {
         let mut after = vec![kind];
         while let Some((id, noted, _note)) = changes.next_note(kind, &mut after, quota)? {
             let Some(table) = catalog.by_id(id) else {
@@ -349,16 +345,26 @@ pub(crate) fn save_purges(
                 let event = put_purged(changes, commit, table, row, &chosen, &mut held.split(0))?;
                 count_routes(&mut waiting, &chosen, event, &mut held)
             };
-            if kind == b'N' {
-                let row = match first.row(id, &noted, &mut cover)? {
+            if kind != b'P' {
+                let (earlier, mut key, mut left) = (kind == b'E', noted, TxId::MAX);
+                if earlier {
+                    let version = key.as_bytes().split_last_chunk().ok_or_else(damaged)?;
+                    left = TxId(u64::from_be_bytes(*version.1));
+                    key = Key::from_bytes(version.0);
+                }
+                let row = match first.row(id, &key, &mut cover)? {
+                    Some(_) if earlier => continue,
                     Some(row) => row,
                     None => {
-                        let mut versions = first.versions(id, &noted, &mut cover)?;
+                        let mut versions = first.versions(id, &key, left, &mut cover)?;
                         versions.next().transpose()?.ok_or_else(damaged)?.1
                     }
                 };
+                if earlier && !row.row_ended {
+                    continue;
+                }
                 let fields = stored_access(&first, table, &row, &mut scratch)?;
-                save(&noted, access(&fields))?;
+                save(&key, access(&fields))?;
             } else {
                 let saved =
                     EventId::from_le_bytes(noted.as_bytes().try_into().map_err(|_| damaged())?);

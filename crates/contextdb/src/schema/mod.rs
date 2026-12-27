@@ -42,7 +42,7 @@ pub(crate) use self::dependencies::{
     check_declared, check_dependencies, check_statement_dependencies,
 };
 pub(crate) use self::function::{Function, RowRead, param_name};
-pub(crate) use self::rules::{Reference, Rules};
+pub(crate) use self::rules::{Reference, Rules, count_index};
 pub(crate) use self::vector_column::{Compaction, VectorColumn};
 use crate::memory::{self, Lease, Owned, Quota};
 use crate::sql::ast::{NamedDeclaration, OnConflict};
@@ -54,8 +54,8 @@ use crate::store::{
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
-    ColumnType, Damage, Error, IndexDecl, Kind, Result, ScheduleKind, SortDirection, TableMeta,
-    Value, VectorIndexRef,
+    ColumnType, Damage, Error, History, IndexDecl, Kind, Result, ScheduleKind, SortDirection,
+    TableMeta, Value, VectorIndexRef,
 };
 use crate::types::{excerpt, listed};
 
@@ -300,6 +300,11 @@ impl Table {
     /// column or the column is of another type.
     pub(crate) fn vector(&self, column: &str) -> Option<&VectorColumn> {
         self.vectors.iter().find(|vector| vector.column == column)
+    }
+
+    /// Whether a row deleted from the table leaves its versions.
+    pub(crate) fn keeps_deleted(&self) -> bool {
+        self.meta.retain.is_none() && self.meta.history != Some(History::CurrentOnly)
     }
 
     /// How many numbers a vector of this VECTOR column has.

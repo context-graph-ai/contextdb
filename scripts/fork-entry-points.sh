@@ -9,7 +9,7 @@
 # item that the crate root re-exports by name. Items named in fork-entry-points.allow beside this
 # script, one per line with the reason after the name, are skipped; the check fails when that file
 # names an item the fork no longer adds.
-set -u
+set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$script_dir/.." || exit 1
 scratch=$(mktemp -d) || exit 1
@@ -33,14 +33,14 @@ items() {
 exports=$(sed -n '/^pub use/,/;/p' "$fork/src/lib.rs")
 added=$({ items "$base" | sed 's/^/base /'; items "$fork" | sed 's/^/head /'; } |
     awk '$1 == "base" { seen[substr($0, 6)] = 1; next } !(substr($0, 6) in seen) { print substr($0, 6) }' | while read -r file name where; do
-    if [ "$where" = indented ] || printf '%s\n' "$exports" | grep -qw "$name"; then echo "$name $file"; fi
+    if [ "$where" = indented ] || grep -qw "$name" <<< "$exports"; then echo "$name $file"; fi
 done | sort -u -k1,1)
 allowed=$(cut -d' ' -f1 "$script_dir/fork-entry-points.allow") || exit 1
-stale=$(for name in $allowed; do printf '%s\n' "$added" | grep -q "^$name " || printf '%s ' "$name"; done)
+stale=$(for name in $allowed; do grep -q "^$name " <<< "$added" || printf '%s ' "$name"; done)
 [ -z "$stale" ] || { echo "fork-entry-points.allow names items the fork no longer adds: $stale"; exit 1; }
 checked=$(printf '%s\n' "$added" | awk -v allowed=" ${allowed//$'\n'/ } " 'index(allowed, " " $1 " ") == 0')
 unused=$(printf '%s\n' "$checked" | while read -r name file; do
-    [ -n "$name" ] && ! grep -rqw "$name" "$store" && echo "  $name ($file)"
+    if [ -n "$name" ] && ! grep -rqw "$name" "$store"; then echo "  $name ($file)"; fi
 done)
 echo "public items contextdb-redb adds over redb 5.0.0: $(printf '%s\n' "$checked" | grep -c .) checked, $(printf '%s\n' "$allowed" | grep -c .) allowed; without a caller in $store: $(printf '%s\n' "$unused" | grep -c .)"
 [ -z "$unused" ] || { printf '%s\n' "$unused"; exit 1; }

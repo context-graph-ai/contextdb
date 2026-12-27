@@ -17,6 +17,9 @@ cargo test --workspace --locked --doc
 cargo +1.90 check --workspace --locked
 ```
 
+Before a push, `python3 scripts/ci-local.py` runs the Linux part of the hosted check on a Linux
+machine with systemd.
+
 The [workspace README](README.md#hosted-checks) describes the full CI checks,
 including release tests and the instruction-cost comparison. The
 [performance guide](docs/performance/README.md) records the measurement procedures,

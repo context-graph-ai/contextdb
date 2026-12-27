@@ -198,9 +198,6 @@ macro_rules! user_texts {
     ExplainNotSupported,
     #[error("this statement gives no rows to read")]
     StatementGivesNoRows,
-    #[error("a sort, a group or a set that does not fit in memory cannot have values of two types \
-             in one place of its key, or a VECTOR with NaN, in this version of the library")]
-    MixedKeyNotSupported,
     #[error("a VECTOR column has used up its 4,294,967,296 partition numbers")]
     PartitionNumbersUsedUp,
     // A statement that reads as SQL and cannot run as written.
@@ -279,7 +276,7 @@ macro_rules! user_texts {
     TooManyColumnAliases,
     #[error("a SELECT inside an expression gives one column")]
     SubqueryColumnCount,
-    #[error("a SELECT that stands for one value gives one row")]
+    #[error("more than one row returned by a subquery used as an expression")]
     SubqueryRowCount,
     #[error("a subquery has values only where its statement runs it")]
     SubqueryNotRun,
@@ -453,7 +450,8 @@ macro_rules! user_texts {
     /// are the referencing columns and `key` the values they hold, as text.
     #[error("foreign key violation: {table} ({columns}) = ({key}) has no row in {parent}")]
     ParentRowMissing { table: String, columns: String, parent: String, key: String },
-    /// A commit would remove or re-key a row of `parent` while a row of `table` points at it.
+    /// A commit would remove a row of `parent`, or change the values it is named by, while a row
+    /// of `table` points at it.
     #[error("foreign key violation: {parent} is still referenced by {table} ({columns}) = ({key})")]
     RowStillReferenced { table: String, columns: String, parent: String, key: String },
     /// An UPDATE, a DELETE or an `ON CONFLICT DO UPDATE` named a table declared `IMMUTABLE`.
@@ -465,6 +463,20 @@ macro_rules! user_texts {
     #[error("column {table}.{column} is IMMUTABLE: it is set when the row is inserted and never \
              changed")]
     ImmutableColumn { table: String, column: String },
+    /// An UPDATE, or the `DO UPDATE` of an INSERT, would give a row another primary key. `key` is
+    /// the key the row has, `column` the first of its columns whose value would change and
+    /// `new_value` what the statement gives it.
+    #[error("the primary key of a row cannot be changed: {table}.{column} of the row ({key}) would \
+             become {new_value}")]
+    #[help("{help}")]
+    #[help("keep a value that changes in a column of its own")]
+    ImmutablePrimaryKey {
+        table: String,
+        column: String,
+        key: String,
+        new_value: std::sync::Arc<str>,
+        help: KeyHelp,
+    },
     /// An UPDATE would move a row's state to one its table's `STATE MACHINE` does not list
     /// after the state the row is in.
     #[error("invalid state transition of {table}.{column}: {from} -> {to}")]
@@ -545,6 +557,10 @@ macro_rules! user_texts {
              is never changed has no next state")]
     #[help("leave one of the two out")]
     ImmutableState { table: String },
+    #[error("table '{table}' declares a STATE MACHINE over a column of its PRIMARY KEY: a key \
+             cannot be changed, so every change of the state would be refused")]
+    #[help("keep the state in a column of its own")]
+    KeyState { table: String },
     #[error("table '{table}' declares HISTORY CURRENT ONLY on a table that sends its rows out and \
              keeps the first write: another machine would take a newest value as the first")]
     #[help("write SYNC CONFLICT KEEP LATEST or SYNC OFF")]
@@ -2267,6 +2283,18 @@ pub enum DiskHelp {
     RaiseFurther =
         "saving the higher disk limit needs more room than it gives; raise it further or remove \
          data";
+}
+}
+
+user_texts! {
+/// What gives a row another primary key, or leaves it the one it has.
+#[derive(Copy)]
+#[non_exhaustive]
+pub enum KeyHelp {
+    DeleteAndInsert =
+        "for the other key, DELETE the row and INSERT it again, which makes it another row; if \
+         other rows reference it, change those in the same transaction";
+    LeaveOutOfSet = "leave the key out of the SET: the row that is there keeps the one it has";
 }
 }
 

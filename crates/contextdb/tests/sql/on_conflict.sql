@@ -326,3 +326,27 @@ SHOW EVENTS WHERE subject = 'stock' AND type IN ('row.insert', 'row.update');
 commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 52, compared 0)
 * | 0 | * | row.update | stock | host | NULL | 0 | {"omitted_columns":["v"],"row":{"code":"k5","id":5,"name":"edited","shelf":null,"slot":null}}
 * | 0 | * | row.insert | stock | host | NULL | 0 | {"omitted_columns":["v"],"row":{"code":"k5","id":5,"name":"added","shelf":null,"slot":null}}
+
+# The change never gives the row it meets another key, whichever rule they met by. Setting the
+# value it has goes through.
+INSERT INTO items (id, code, name) VALUES (2, 'k2', 'nut')
+ON CONFLICT (id) DO UPDATE SET id = 9, name = 'moved';
+----
+error: ImmutablePrimaryKey | the primary key of a row cannot be changed: items.id of the row (2) would become 9; leave the key out of the SET: the row that is there keeps the one it has; keep a value that changes in a column of its own
+
+INSERT INTO items (id, code, name) VALUES (9, 'k2', 'nut')
+ON CONFLICT (code) DO UPDATE SET id = 9, name = 'moved';
+----
+error: ImmutablePrimaryKey | the primary key of a row cannot be changed: items.id of the row (2) would become 9; leave the key out of the SET: the row that is there keeps the one it has; keep a value that changes in a column of its own
+
+INSERT INTO items (id, code, name) VALUES (9, 'k2', 'nut')
+ON CONFLICT (code) DO UPDATE SET id = 2;
+----
+rows affected: 1  (read 1, compared 0)
+
+SELECT id, code, name FROM items WHERE id <= 3 ORDER BY id;
+----
+id | code | name  (read 3, compared 0)
+1 | k1 | bolt m5
+2 | k2 | nut
+3 | k3 | washer

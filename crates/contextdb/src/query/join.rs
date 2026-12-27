@@ -22,7 +22,7 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::BinOp;
 use crate::sql::plan::{FromItem, SelectPlan, SortKey};
-use crate::sql::{Expr, holds};
+use crate::sql::{Expr, balanced, holds};
 use crate::types::heap_bytes;
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt};
 
@@ -117,7 +117,7 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
     let scope = relations.iter().fold(scope, |scope, relation| {
         scope.and(relation.qualifier, relation.columns)
     });
-    let mut filters: Vec<Option<Expr>> = relations.iter().map(|_| None).collect();
+    let mut filters: Vec<Vec<Expr>> = relations.iter().map(|_| Vec::new()).collect();
     let (mut parts, mut rest) = (Vec::new(), false);
     let mut filtered = vec![false; scope.columns().count()];
     let wanted = wanted(select, &scope);
@@ -156,23 +156,17 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
         match home.filter(|at| takes(*at)) {
             Some(at) => {
                 (filtered.iter_mut().zip(&read)).for_each(|(filtered, read)| *filtered |= read);
-                filters[at] = Some(match filters[at].take() {
-                    None => part.clone(),
-                    Some(so_far) => Expr::BinaryOp {
-                        left: Box::new(so_far),
-                        op: BinOp::And,
-                        right: Box::new(part.clone()),
-                    },
-                });
+                filters[at].push(part.clone());
             }
             _ => rest = true,
         }
     }
+    let all = |parts: Vec<_>| (!parts.is_empty()).then(|| balanced(parts, BinOp::And));
     Ok(Some(Held {
         seeing,
         read: (filtered, wanted),
         relations,
-        filters,
+        filters: filters.into_iter().map(all).collect(),
         rest,
     }))
 }
@@ -187,7 +181,7 @@ fn infallible_membership(part: &Expr, scope: &Scope, ctx: &EvalContext) -> bool 
         return false;
     };
     let (Ok((_, kind)), Some(SubqueryResult::Values(List::Memory(values)))) =
-        (scope.one(column), ctx.peek_subquery(query))
+        (scope.find(column), ctx.peek_subquery(query))
     else {
         return false;
     };
@@ -212,7 +206,7 @@ fn wanted(select: &SelectPlan, scope: &Scope) -> Vec<bool> {
 }
 
 /// The parts of a condition that `by`, AND or OR, joins at its top.
-fn split_into_terms<'e>(condition: &'e Expr, by: BinOp, parts: &mut Vec<&'e Expr>) {
+pub(crate) fn split_into_terms<'e>(condition: &'e Expr, by: BinOp, parts: &mut Vec<&'e Expr>) {
     match condition {
         Expr::BinaryOp { left, op, right } if *op == by => {
             split_into_terms(left, by, parts);

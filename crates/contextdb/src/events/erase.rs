@@ -11,7 +11,7 @@ use crate::store::{
     ChangeSet, EventRecord, EventScratch, Key, Read as _, RowHeader, StoredEvent, View,
 };
 use crate::types::event::{Change, EventId, EventType, SchemaObject};
-use crate::types::{Damage, Result, Value};
+use crate::types::{Damage, Result, TxId, Value};
 
 /// A single walk covers every table dropped by this transaction. Both walks remember the
 /// tables of every row header, including old purge notices, only after a complete walk.
@@ -48,6 +48,8 @@ pub(crate) struct SavedRow<'a> {
     header: RowHeader<'a>,
     key: &'a Key,
     names: &'a [Option<String>],
+    /// Whether the table has kept the versions of deleted rows ever since this event.
+    versions_kept: bool,
 }
 
 /// Step back through a table's declarations in the same walk as its rows. A dropped
@@ -55,7 +57,7 @@ pub(crate) struct SavedRow<'a> {
 fn before_alter(
     first: &View,
     record: EventRecord<'_>,
-    names: &mut [Option<String>],
+    (names, versions_kept): (&mut [Option<String>], &mut bool),
     held: &mut Lease,
     quota: &Quota,
 ) -> Result<()> {
@@ -79,6 +81,10 @@ fn before_alter(
     let (after, before) = match alter.action {
         AlterAction::RenameColumn { from, to } => (to, Some(from)),
         AlterAction::AddColumn(column) => (column.name, None),
+        AlterAction::DropRetain | AlterAction::SetHistory(_) => {
+            *versions_kept = false;
+            return Ok(());
+        }
         _ => return Ok(()),
     };
     if let Some(slot) = names.iter_mut().find(|n| n.as_ref() == Some(&after)) {
@@ -112,13 +118,15 @@ pub(crate) fn erase_taken(
     let mut names: Vec<_> = columns.iter().map(|c| Some(c.name.clone())).collect();
     let first = changes.first().clone();
     let mut seen = 0;
+    let mut versions_kept = table.keeps_deleted();
     first.walk_events_newest_first(None, &mut held.split(0), passed, &mut |event| {
         let (id, record) = (event.id, event.record);
         let Some(header) = record.row_header() else {
             if record.event_type() == EventType::SchemaAlter
                 && record.subject() == Some(table.name.as_str())
             {
-                before_alter(&first, record, &mut names, &mut held, quota)?;
+                let state = (&mut names[..], &mut versions_kept);
+                before_alter(&first, record, state, &mut held, quota)?;
             }
             return Ok(true);
         };
@@ -134,6 +142,7 @@ pub(crate) fn erase_taken(
             header,
             key: &key,
             names: &names,
+            versions_kept,
         };
         if changes.noted(b'N', table.id, &key, quota)? {
             if let Some(columns) = history
@@ -153,49 +162,82 @@ pub(crate) fn erase_taken(
     Ok(())
 }
 
-/// For rows that are gone and keep no version, erases each saved copy that `passes`, and hands
-/// `each` its key and row. If `reach` lists keys, reads event bodies only for those keys.
-/// If the event left out a column the condition needs, tells `passes` the condition is
-/// undecidable.
+/// An event goes with the first version its row left after it, when it is sure to be of that row or
+/// leaves the condition in doubt. Otherwise, where versions were not kept all along,
+/// erases each saved copy that `passes`, and hands `each` its key, and its row unless that was a
+/// doubt; one that may be of the row that has the key now, only if the copy itself meets the
+/// condition. If `reach` lists keys, reads event bodies only for those keys.
+/// Tells `passes` which columns that the condition needs the event left out, and whether the event
+/// goes when they leave a doubt.
 pub(crate) fn erase_gone(
     (catalog, table): (&Catalog, &Table),
     reach: Option<&[Key]>,
     (wanted, condition): (&[bool], &[bool]),
     quota: &Quota,
-    mut passes: impl FnMut(&mut ChangeSet, &[Value], bool) -> Result<bool>,
-    mut each: impl FnMut(&mut ChangeSet, &Key, &[Value]) -> Result<()>,
+    mut passes: impl FnMut(&mut ChangeSet, &[Value], &[bool], bool) -> Result<Option<bool>>,
+    mut each: impl FnMut(&mut ChangeSet, &Key, Option<&[Value]>) -> Result<()>,
 ) -> Result<impl FnMut(&mut ChangeSet, SavedRow<'_>) -> Result<()>> {
     let routed = row_routes(catalog, table.id, None).next().is_some();
-    let mut cover = quota.peak_lease("purge event row")?;
     Ok(move |changes: &mut ChangeSet, saved: SavedRow<'_>| {
         let key = saved.key;
         let first = changes.first();
-        if reach.is_some_and(|keys| keys.binary_search(key).is_err())
-            || first.contains(table.id, key)?
-            || first
-                .versions(table.id, key, &mut cover)?
-                .next()
-                .transpose()?
-                .is_some()
-        {
+        if reach.is_some_and(|keys| keys.binary_search(key).is_err()) {
             return Ok(());
         }
+        // The event is of the row that the first version left after it is of, unless that row
+        // ended before.
+        let (commit, change) = (saved.id.commit(), saved.record.event_type());
+        let deleted = change == EventType::RowDelete;
+        let next = first.next_version(table.id, key, TxId(commit.0 + u64::from(!deleted)))?;
+        let in_use = first.contains(table.id, key)?;
+        let known = in_use || next.is_some();
+        // It ended with its delete, or by the first start or end of a row under this key after the
+        // event: the walk is newest first and has noted it.
+        let mut ended = deleted.then(|| key.version_key(commit));
+        if known {
+            if !deleted {
+                let later = key.version_key(TxId(commit.0 + 1));
+                let noted = changes.noted_from(b'O', table.id, &later, quota)?;
+                ended = noted.map(|(at, _)| at).filter(|at| at.starts_with(key));
+            }
+            if deleted || change == EventType::RowInsert {
+                changes.note(b'O', table.id, &key.version_key(commit))?;
+            }
+        }
+        let of_erased = match &next {
+            Some(version) if ended.as_ref().is_none_or(|at| at >= version) => {
+                changes.noted(b'E', table.id, version, quota)?
+            }
+            _ => false,
+        };
+        if known && saved.versions_kept || of_erased && deleted {
+            return if of_erased {
+                changes.erase_event(saved.id)
+            } else {
+                Ok(())
+            };
+        }
+        let of_row_there = in_use && ended.is_none();
+        let first = changes.first();
         let mut decoded = quota.lease(0, "purge event")?;
-        let (row, undecidable) =
-            saved_values(first, table, &saved, wanted, condition, &mut decoded)?;
-        if !passes(changes, &row, undecidable)? {
+        let (row, missing) = saved_values(first, table, &saved, wanted, condition, &mut decoded)?;
+        // Another row, which left no version, may have had the key between the event and that
+        // version. So what the event says decides, and the version where it does not.
+        let doubt_goes = of_erased || !of_row_there;
+        let Some(sure) = passes(changes, &row, &missing, doubt_goes)? else {
             return Ok(());
-        }
-        if routed {
+        };
+        // Whoever hears that a key is purged drops the row that has it now.
+        if routed && !in_use && !of_erased {
             super::rows::note_purge(changes, saved.header, saved.id, quota)?;
         }
         changes.erase_event(saved.id)?;
-        each(changes, key, &row)
+        each(changes, key, sure.then_some(&row))
     })
 }
 
 /// Use a default only for a known later addition. If retention took a rename and a
-/// condition column cannot be recovered, the condition is still undecidable.
+/// condition column cannot be recovered, it is missing too. The second list marks those.
 fn saved_values(
     first: &View,
     table: &Table,
@@ -203,7 +245,7 @@ fn saved_values(
     wanted: &[bool],
     condition: &[bool],
     decoded: &mut Lease,
-) -> Result<(Vec<Value>, bool)> {
+) -> Result<(Vec<Value>, Vec<bool>)> {
     let names = saved.names;
     let header = saved.header;
     let (mut values, _) = saved.record.row_values(first, decoded, |name| {
@@ -212,9 +254,9 @@ fn saved_values(
             .zip(wanted)
             .any(|(col, &used)| used && col.as_deref() == Some(name))
     })?;
-    decoded.grow((names.len() * size_of::<Value>()) as u64)?;
+    decoded.grow((names.len() * (size_of::<Value>() + 1)) as u64)?;
     let mut row = vec![Value::Null; names.len()];
-    let mut undecidable = false;
+    let mut missing = vec![false; names.len()];
     let rules = &table.rules;
     for (at, name) in names.iter().enumerate().filter(|(at, _)| wanted[*at]) {
         let Some(name) = name else {
@@ -240,8 +282,8 @@ fn saved_values(
         {
             row[at] = Value::Uuid(grant);
         } else if condition.get(at) == Some(&true) {
-            undecidable = true;
+            missing[at] = true;
         }
     }
-    Ok((row, undecidable))
+    Ok((row, missing))
 }

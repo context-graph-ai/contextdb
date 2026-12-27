@@ -137,7 +137,6 @@ impl<'v> StatementSpill<'v> {
             descending: descending.to_vec(),
             lease: lease.split(0),
             batch: (Vec::new(), 0),
-            forms: Vec::new(),
             width: 0,
         })
     }
@@ -177,9 +176,7 @@ pub(crate) struct SpillTable {
     /// remove once it is written.
     lease: Lease,
     batch: (Vec<u8>, u64),
-    /// The form each place of a key written or looked for has held, 0 for none yet; a row's
-    /// values.
-    forms: Vec<u8>,
+    /// A row's values.
     width: usize,
 }
 
@@ -269,8 +266,7 @@ impl Store {
 }
 
 impl SpillTable {
-    /// Puts `row` under `key`, `bytes` being what the statement counts for it. Refused, with
-    /// nothing put, for a key whose bytes do not find what SQL calls equal (see `mixes`).
+    /// Puts `row` under `key`, `bytes` being what the statement counts for it.
     pub(crate) fn put(&mut self, key: &[Value], row: &[Value], bytes: u64) -> Result<()> {
         self.batched(key, row, bytes)?;
         match self.batch.0.len() >= WRITE {
@@ -281,7 +277,6 @@ impl SpillTable {
 
     /// Adds `row` under `key` to the batch, as `put` does, writing nothing.
     fn batched(&mut self, key: &[Value], row: &[Value], bytes: u64) -> Result<()> {
-        self.note(key)?;
         // The batch is given 64 KiB once and grows only for a row larger than what is left.
         let (batch, width) = (&mut self.batch.0, row.len());
         let (at, cells) = (batch.len(), row.iter().map(value_len).sum::<usize>() + 8);
@@ -295,12 +290,8 @@ impl SpillTable {
         let mut sorting = self.lease.split(0);
         sorting.grow(scratch as u64)?;
         batch.extend([0; LENGTH_BYTES]);
-        let ordered = working(batch, key, &self.descending);
+        working(batch, key, &self.descending);
         drop(sorting);
-        if !ordered {
-            batch.truncate(at);
-            return Err(unordered());
-        }
         let start = at + LENGTH_BYTES;
         let len = batch_length(batch.len() - start);
         batch[at..start].copy_from_slice(&len);
@@ -348,32 +339,13 @@ impl SpillTable {
         new
     }
 
-    /// Whether a row is under `key`, its row not read, once the batch is written; refused for
-    /// a key as `put` refuses it.
+    /// Whether a row is under `key`, its row not read, once the batch is written.
     pub(crate) fn has<'v>(
         &self,
         key: impl IntoIterator<Item = &'v Value> + Clone,
         lease: &mut Lease,
     ) -> Result<bool> {
         self.found(key, lease, |rows, key, _| Ok(rows.get(key)?.is_some()))
-    }
-
-    /// Whether a value of `key` has a form other than the one its place has held: bytes of
-    /// one form find what SQL calls equal, and those of two forms may not.
-    fn mixes<'v>(&self, key: impl IntoIterator<Item = &'v Value>) -> bool {
-        let had = |at: usize| self.forms.get(at).copied().unwrap_or(0);
-        let two = |(at, value)| matches!((had(at), form(value)), (had, now) if had * now != 0 && had != now);
-        key.into_iter().enumerate().any(two)
-    }
-
-    /// Notes the forms of `key`'s values, refused with nothing noted when it mixes.
-    fn note(&mut self, key: &[Value]) -> Result<()> {
-        if self.mixes(key) {
-            return Err(unordered());
-        }
-        self.forms.resize(self.forms.len().max(key.len()), 0);
-        (key.iter().zip(&mut self.forms)).for_each(|(value, had)| *had = (*had).max(form(value)));
-        Ok(())
     }
 
     /// Writes under `key`, in one step, the row and bytes `change` answers when handed the row
@@ -384,7 +356,6 @@ impl SpillTable {
         lease: &mut Lease,
         change: impl FnOnce(Option<(Vec<Value>, u64)>, &mut Lease) -> Result<(Vec<Value>, u64)>,
     ) -> Result<()> {
-        self.note(key)?;
         let mut width = self.width;
         self.found(key, lease, |rows, key, lease| {
             let found = rows.get(key)?.map(|row| self.row(row.value(), lease));
@@ -413,19 +384,16 @@ impl SpillTable {
         let [form, scratch] = keys::working_len(key.clone());
         let mut keyed = lease.split(0);
         keyed.grow((form + scratch) as u64)?;
-        let key = self.key(key)?;
+        let key = self.key(key);
         keyed.shrink(scratch as u64);
         self.step(|rows| then(rows, &key, lease))
     }
 
-    /// `values` as a key is written, to be looked for, refused as `put` refuses it: a key of
-    /// another form, or one the bytes do not order, would pass over what SQL finds.
-    fn key<'v>(&self, values: impl IntoIterator<Item = &'v Value> + Clone) -> Result<Vec<u8>> {
+    /// `values` as a key is written, to be looked for.
+    fn key<'v>(&self, values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
         let mut key = Vec::new();
-        match !self.mixes(values.clone()) && working(&mut key, values, &self.descending) {
-            true => Ok(key),
-            false => Err(unordered()),
-        }
+        working(&mut key, values, &self.descending);
+        key
     }
 
     /// A row as it was put and its bytes, charged to `lease`; refused as `StoreCorrupted` when
@@ -457,13 +425,8 @@ impl SpillTable {
         });
         let mut bounds = lease.split(0);
         bounds.grow(ends.iter().sum())?;
-        let written = |end: Bound<&[Value]>| match end {
-            Included(key) => self.key(key).map(Included),
-            Excluded(key) => self.key(key).map(Excluded),
-            Unbounded => Ok(Unbounded),
-        };
-        let (mut after, mut resume) = (written(from)?, lease.split(0));
-        let to = written(to)?;
+        let (mut after, mut resume) = (from.map(|key| self.key(key)), lease.split(0));
+        let to = to.map(|key| self.key(key));
         loop {
             let (mut read, mut size) = (lease.split(0), 0);
             let mut rows = self.step(|rows| {
@@ -520,11 +483,6 @@ pub(crate) fn form(value: &Value) -> u8 {
         Value::Uuid(_) => 7,
         Value::Vector(_) => 8,
     }
-}
-
-/// The refusal of a key whose bytes do not find what SQL calls equal.
-fn unordered() -> crate::types::Error {
-    crate::types::Error::MixedKeyNotSupported
 }
 
 impl Drop for SpillTable {

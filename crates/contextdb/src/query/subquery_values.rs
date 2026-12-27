@@ -108,7 +108,11 @@ fn put((list, found): (&mut SpillTable, &mut Found), value: Value, held: &mut Le
     let row = std::slice::from_ref(&value);
     match found {
         Found::Keyed(forms) => {
-            *forms |= 1 << form(&value);
+            // With a VECTOR that has NaN among them the values are compared one by one.
+            *forms |= match has_nan(&value) {
+                true => u16::MAX,
+                false => 1 << form(&value),
+            };
             list.put_new(row, row, bytes)?;
         }
         Found::Came(n) => {
@@ -118,6 +122,11 @@ fn put((list, found): (&mut SpillTable, &mut Found), value: Value, held: &mut Le
     }
     held.shrink(heap);
     Ok(())
+}
+
+/// Whether a value is a VECTOR with NaN, which SQL calls equal to none, not even itself.
+fn has_nan(value: &Value) -> bool {
+    matches!(value, Value::Vector(numbers) if numbers.iter().any(|number| number.is_nan()))
 }
 
 /// Whether `left` is among the held values, as `among` answers over them in the order they
@@ -137,7 +146,7 @@ pub(super) fn member(
     let (own, mut lease) = (1 << form(&left), ctx.kept.lease());
     let (mut hit, mut unknown) = (false, false);
     match found {
-        Found::Keyed(forms) if forms & !(own | 1) == 0 => {
+        Found::Keyed(forms) if forms & !(own | 1) == 0 && !has_nan(&left) => {
             (hit, unknown) = (list.has([&*left], &mut lease)?, forms & 1 != 0);
         }
         _ => list.scan(
