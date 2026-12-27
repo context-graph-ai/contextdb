@@ -32,8 +32,10 @@ pub(crate) enum SinkAnswer {
     Panicked(String),
 }
 enum Call<A> {
-    /// The code has not begun.
-    HandedOut,
+    /// The code has not begun. Its delivery was in this state before.
+    HandedOut(PendingState),
+    /// Made void before the code began. Its delivery is in this state again.
+    NeverBegan(PendingState),
     Unanswered,
     /// The code has returned and kept its response.
     Kept,
@@ -57,9 +59,14 @@ impl<A> Calls<A> {
         }
     }
 
-    pub(crate) fn hand_out(&self, job: &str, event: Option<EventId>) -> CallOut {
+    pub(crate) fn hand_out(
+        &self,
+        job: &str,
+        event: Option<EventId>,
+        before: PendingState,
+    ) -> CallOut {
         let number = self.next.fetch_add(1, Relaxed);
-        ordered(&self.of).insert(job.into(), (number, Call::HandedOut));
+        ordered(&self.of).insert(job.into(), (number, Call::HandedOut(before)));
         let purges = self.signal.purges.load(Relaxed);
         CallOut {
             number,
@@ -75,7 +82,7 @@ impl<A> Calls<A> {
             ordered(&self.of).get(job),
             Some((
                 _,
-                Call::HandedOut | Call::Unanswered | Call::Kept | Call::Panicking(_)
+                Call::HandedOut(_) | Call::Unanswered | Call::Kept | Call::Panicking(_)
             ))
         )
     }
@@ -116,12 +123,36 @@ impl<A> Calls<A> {
     }
     /// An erased row may be in what these calls would give. The next step chooses again.
     pub(crate) fn void_not_begun(&self) {
-        ordered(&self.of).retain(|_, (_, call)| !matches!(call, Call::HandedOut));
+        for (number, call) in ordered(&self.of).values_mut() {
+            call.withdraw(number);
+        }
         self.signal.changed();
     }
     pub(crate) fn make_void(&self, job: &str) {
-        ordered(&self.of).remove(job);
+        let mut of = ordered(&self.of);
+        if let Some((number, call)) = of.get_mut(job)
+            && !call.withdraw(number)
+        {
+            of.remove(job);
+        }
         self.signal.changed();
+    }
+    /// The state before its last call of a delivery whose code never began.
+    pub(crate) fn never_began(&self, job: &str) -> Option<PendingState> {
+        match ordered(&self.of).get(job) {
+            Some((_, Call::NeverBegan(before))) => Some(*before),
+            _ => None,
+        }
+    }
+}
+impl<A> Call<A> {
+    /// Makes a call void whose code has not begun: no ticket has the number zero. Answers whether
+    /// it is one.
+    fn withdraw(&mut self, number: &mut u64) -> bool {
+        if let Call::HandedOut(before) = *self {
+            (*number, *self) = (0, Call::NeverBegan(before));
+        }
+        matches!(self, Call::NeverBegan(_))
     }
 }
 impl Calls<SinkAnswer> {
@@ -228,9 +259,6 @@ pub(crate) struct SinkCounters {
     /// watermark at which they had all settled.
     pub(crate) settled_uncertain: Option<(TxId, u64)>,
     pub(crate) retrying_uncertain: bool,
-    /// The event last handed out, until the code is called with it, and the state of its delivery
-    /// before.
-    pub(crate) uncalled: Option<(EventId, PendingState)>,
     pub(crate) scan: Option<EventId>,
     _held: Lease,
 }
@@ -303,17 +331,16 @@ impl Deliveries {
         let replaced = callbacks.insert(name.into(), entry);
         // Keep a completed delivery. New code may retry a failed one at once.
         let mut out = ordered(&calls.of);
-        if matches!(
-            out.get(name),
-            Some((
-                _,
-                Call::HandedOut
-                    | Call::Unanswered
+        if let Some((number, call)) = out.get_mut(name)
+            && !call.withdraw(number)
+            && matches!(
+                call,
+                Call::Unanswered
                     | Call::Kept
                     | Call::Panicking(..)
                     | Call::Answered(_, SinkAnswer::Failure(_) | SinkAnswer::Panicked(_))
-            ))
-        ) {
+            )
+        {
             out.remove(name);
         }
         drop(out);
@@ -387,7 +414,6 @@ impl Deliveries {
                 metrics: SinkMetrics::default(),
                 settled_uncertain: None,
                 retrying_uncertain: false,
-                uncalled: None,
                 scan: None,
                 _held: held,
             })

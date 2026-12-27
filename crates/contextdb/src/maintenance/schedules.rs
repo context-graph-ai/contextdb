@@ -12,7 +12,7 @@ use crate::{
     query::Reader,
     schema::{Catalog, NextDue},
     sql::ast::NamedDeclaration,
-    store::Read,
+    store::{PendingState, Read},
     system,
     types::{
         CatchUpRange::*, Error, Kind, MissedTickPolicy::*, Result, ScheduleDecl, ScheduleKind,
@@ -165,7 +165,10 @@ impl CallbackJob for ScheduleCallback {
                 }
             }
         })?;
-        step.counts.start = Some((start, open.schedule_calls.hand_out(name, None)));
+        step.counts.start = Some((
+            start,
+            open.schedule_calls.hand_out(name, None, PendingState::Idle),
+        ));
         Ok(JobState::Waits(vec![WaitsFor::EndOfCode]))
     }
     fn answered(&self, store: &OpenStore) -> Option<(CallOut, Self::Answer)> {

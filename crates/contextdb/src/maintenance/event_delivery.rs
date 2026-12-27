@@ -188,8 +188,8 @@ struct NextDelivery {
 struct Launch {
     event: EventId,
     start: std::sync::mpsc::Sender<CallOut>,
-    retry: bool,
-    previous: PendingState,
+    /// The state of its delivery before the call.
+    before: PendingState,
 }
 
 impl ProgramSink {
@@ -381,18 +381,23 @@ impl ProgramSink {
             ..
         }) = next
         {
-            // Marked in flight and never called, it is as it was before the mark.
-            open.deliveries.update_counters(name, |c| {
-                if let (Some(pending), Some((event, before))) = (&mut next.pending, c.uncalled)
-                    && pending.state == PendingState::InFlight
-                    && event == next.id.event
-                {
-                    pending.state = before;
-                }
-            });
+            if let (Some(pending), Some(before)) = (&mut next.pending, calls.never_began(name))
+                && pending.state == PendingState::InFlight
+            {
+                pending.state = before;
+            }
             match body {
                 Ok(Some(event)) => {
                     let id = event.event_id;
+                    let mut mark = next.pending.unwrap_or(PendingDelivery::FRESH);
+                    // A call that the end of the program cut off counts as an attempt now.
+                    let cut_off = mark.state == PendingState::InFlight;
+                    if cut_off {
+                        mark.attempts += 1;
+                        mark.state = PendingState::Uncertain;
+                    }
+                    let (retry, before) = (mark.failed(), mark.state);
+                    mark.state = PendingState::InFlight;
                     let cause = cause(id, event.cause);
                     let deliveries = open.deliveries.clone();
                     let calls = std::sync::Arc::downgrade(calls);
@@ -401,16 +406,22 @@ impl ProgramSink {
                         let Some(calls) = calls.upgrade() else { return };
                         let code = {
                             let callbacks = ordered(&deliveries.callbacks);
-                            if !calls.begin(&sink, &ticket) {
-                                return;
-                            }
                             let Some(code) =
                                 callbacks.get(&sink).filter(|c| c.generation == generation)
                             else {
-                                calls.make_void(&sink);
+                                if calls.is_out(&sink, &ticket) {
+                                    calls.make_void(&sink);
+                                }
                                 return;
                             };
-                            deliveries.update_counters(&sink, |c| c.uncalled = None);
+                            if !calls.begin(&sink, &ticket) {
+                                return;
+                            }
+                            deliveries.update_counters(&sink, |c| {
+                                c.metrics.retried += u64::from(retry);
+                                c.metrics.uncertain += u64::from(cut_off);
+                                c.retrying_uncertain = before == PendingState::Uncertain;
+                            });
                             code.clone()
                         };
                         let number = ticket.number;
@@ -425,18 +436,11 @@ impl ProgramSink {
                             result.err().map(|p| system::panic_text(&*p).into()),
                         );
                     })?;
-                    let mut mark = next.pending.unwrap_or(PendingDelivery::FRESH);
-                    let previous = mark.state;
-                    // A call that the end of the program cut off counts as an attempt now.
-                    mark.attempts += u64::from(previous == PendingState::InFlight);
-                    let retry = mark.failed();
-                    mark.state = PendingState::InFlight;
                     changes.put_pending(next.id.borrowed(), mark)?;
                     launch = Some(Launch {
                         event: id,
                         start,
-                        retry,
-                        previous,
+                        before,
                     });
                     JobState::Waits(vec![WaitsFor::Response { event_id: id }])
                 }
@@ -486,27 +490,14 @@ impl ProgramSink {
                         c.settled_uncertain =
                             Some((at, c.settled_uncertain.map_or(0, |(_, n)| n) + count));
                     }
-                    if let Some(Launch {
-                        event,
-                        retry,
-                        previous,
-                        ..
-                    }) = launch
-                    {
-                        // A cut-off call is counted already, so its delivery is only uncertain now.
-                        let counted = match previous {
-                            PendingState::InFlight => PendingState::Uncertain,
-                            before => before,
-                        };
-                        c.uncalled = Some((event, counted));
-                        c.metrics.retried += u64::from(retry);
-                        c.metrics.uncertain += u64::from(previous == PendingState::InFlight);
-                        c.retrying_uncertain =
-                            matches!(previous, PendingState::InFlight | PendingState::Uncertain);
-                    }
                 });
-                if let Some(Launch { start, event, .. }) = launch {
-                    Some((start, calls.hand_out(name, Some(event))))
+                if let Some(Launch {
+                    start,
+                    event,
+                    before,
+                }) = launch
+                {
+                    Some((start, calls.hand_out(name, Some(event), before)))
                 } else {
                     calls.make_void(name);
                     None
