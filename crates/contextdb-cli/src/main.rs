@@ -42,7 +42,7 @@ struct Args {
     json: bool,
     #[arg(long, global = true, default_value = "default", value_parser = memory_limit)]
     memory_limit: MemoryLimit,
-    #[arg(long, global = true, requires = "write")]
+    #[arg(long, global = true)]
     disk_limit: Option<DiskLimit>,
     #[arg(long, requires = "write")]
     definition: Vec<PathBuf>,
@@ -70,7 +70,7 @@ struct Args {
     read_cursor_idle_ms: Option<u64>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
     read_cursor_lifetime_ms: Option<u64>,
-    #[arg(long, global = true, default_value_t = 1000)]
+    #[arg(long, default_value_t = 1000)]
     read_hydration_notice_ms: u64,
 }
 #[derive(Subcommand)]
@@ -211,6 +211,10 @@ fn main() -> ExitCode {
     let path = args.store.as_ref();
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
         return output.refuse_command_line(&Refusal::NoStoreNamed);
+    }
+    // Asked here, as clap sees a flag in front of a command and one behind it apart.
+    if args.disk_limit.is_some() && !args.write {
+        return output.refuse_command_line(&Refusal::DiskLimitWithoutWrite);
     }
     if let Some(refusal) = flags_not_applied(&typed) {
         return output.refuse_command_line(&refusal);

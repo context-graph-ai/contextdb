@@ -224,8 +224,7 @@ fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_pri
         (
             "doctor",
             "store [--memory-limit size] [--read-memory size] [--read-cache-share percent] \
-             [--read-work n] [--read-statement-timeout-ms n] [--read-result-bytes n] \
-             [--read-hydration-notice-ms n]",
+             [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n]",
         ),
         (
             "snapshot export",
@@ -235,8 +234,7 @@ fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_pri
             "inspect key",
             "store --table table --key-json json [--column column ...] [--memory-limit size] \
              [--read-memory size] [--read-cache-share percent] [--read-work n] \
-             [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n] \
-             [--read-hydration-notice-ms n]",
+             [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n]",
         ),
         ("inspect blob", "store --hash hash"),
         ("inspect sync-apply-state", "store"),

@@ -1409,7 +1409,7 @@ io {
     #[does("Copies a store into a new folder, also while another program writes it.")]
     #[note("the copy has an id of its own")]
     SnapshotExport = "contextdb snapshot export",
-    #[usage("contextdb inspect key store --table table --key-json json [--column column ...] [--memory-limit size] [--read-memory size] [--read-cache-share percent] [--read-work n] [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n] [--read-hydration-notice-ms n]")]
+    #[usage("contextdb inspect key store --table table --key-json json [--column column ...] [--memory-limit size] [--read-memory size] [--read-cache-share percent] [--read-work n] [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n]")]
     #[does("Shows one row by its key, with its earlier versions.")]
     InspectKey = "contextdb inspect key",
     #[usage("contextdb inspect blob store --hash hash")]
@@ -1418,7 +1418,7 @@ io {
     #[usage("contextdb inspect sync-apply-state store")]
     #[does("Is refused: this version has no sync.")]
     InspectSyncApplyState = "contextdb inspect sync-apply-state",
-    #[usage("contextdb doctor store [--memory-limit size] [--read-memory size] [--read-cache-share percent] [--read-work n] [--read-statement-timeout-ms n] [--read-result-bytes n] [--read-hydration-notice-ms n]")]
+    #[usage("contextdb doctor store [--memory-limit size] [--read-memory size] [--read-cache-share percent] [--read-statement-timeout-ms n] [--read-result-rows n] [--read-result-bytes n]")]
     #[does("Reads and checks the whole store, and changes nothing.")]
     Doctor = "contextdb doctor",
     #[usage("contextdb reset store --force [--memory-limit size] [--write --disk-limit size]")]
@@ -1619,6 +1619,9 @@ command {
     #[error("no store is named, and there is no server here")]
     #[help("give the path of a store; a folder called server is ./server")]
     NoStoreNamed,
+    #[error("--disk-limit needs --write; nothing was done")]
+    #[help("add --write")]
+    DiskLimitWithoutWrite,
     #[error("{command} would not apply {flags}; nothing was done")]
     #[help("leave {flags} out")]
     FlagsNotApplied { command: String, flags: String },
