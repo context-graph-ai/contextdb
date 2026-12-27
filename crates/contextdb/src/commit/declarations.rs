@@ -65,7 +65,7 @@ impl OpenStore {
     ) -> Result<QueryResult> {
         // A declaration in its own transaction, and a definition given at open, were put to the
         // plug-in before the commit lock was taken.
-        if staged.source == CommitSource::User || self.triggers.firing_here() {
+        if staged.source == CommitSource::User {
             self.ask_plug_in_about_declaration(text)?;
         }
         let mut plan = plan.clone();
