@@ -2431,8 +2431,13 @@ fn a_compaction_that_waits_for_a_build_has_work_left() {
     let left = std::thread::scope(|s| {
         let first = s.spawn(|| db.finish_background_work().unwrap());
         all_others_wait();
-        assert_eq!(waits_for(&db, &JobName::Compaction), [WaitsFor::Readers]);
+        let state = job(&db, &JobName::Compaction).state;
+        // The build goes on before anything is asserted: a failure here must end, not hang.
         block.go.send(()).unwrap();
+        assert!(
+            matches!(&state, JobState::Waits(on) if on[..] == [WaitsFor::Readers]),
+            "the build still reads the pages: {state:?}"
+        );
         first.join().unwrap().work_remaining
     });
     no_page_is_moved_once_no_work_is_left(&db, left);
