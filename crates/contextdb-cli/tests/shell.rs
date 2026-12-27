@@ -256,6 +256,8 @@ const TWO_NOTES: &str = "\
 
 include!("shell/open_and_run.rs");
 
+include!("shell/flags_and_scripts.rs");
+
 include!("shell/vectors_and_explain.rs");
 
 include!("shell/commands_and_sessions.rs");
