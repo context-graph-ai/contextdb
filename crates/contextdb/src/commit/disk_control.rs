@@ -179,7 +179,7 @@ impl OpenStore {
     /// room, or that nothing is left to free.
     fn choose_disk_help(&self) -> Result<DiskHelp> {
         let jobs = ordered(&self.disk_jobs);
-        let (reopen, no_memory, can_go_on) = (jobs.reopen, jobs.no_memory, jobs.can_go_on);
+        let (reopen, no_memory, pending) = (jobs.reopen, jobs.no_memory, jobs.pending(self));
         drop(jobs);
         Ok(if reopen {
             DiskHelp::ReopenStore
@@ -189,7 +189,7 @@ impl OpenStore {
             DiskHelp::EndReader
         } else if no_memory {
             DiskHelp::RaiseMemory
-        } else if can_go_on || self.last_committed_state()?.view.has_dropped_records()? {
+        } else if pending {
             DiskHelp::RaiseOrMaintain
         } else {
             DiskHelp::RemoveOrRaise
