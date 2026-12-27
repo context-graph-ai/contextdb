@@ -3,7 +3,6 @@
 
 mod support;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
@@ -93,7 +92,7 @@ mod index_builds {
                 run(&built, "UPDATE docs SET ctx = 'b' WHERE id = 5");
             }
             let folder = folder.join(format!("step-{at}"));
-            let records = |db: &Database, copy: &Path| {
+            let records = |db: &Database, copy: &std::path::Path| {
                 db.verify().unwrap();
                 db.export_snapshot(copy).unwrap();
                 vector_records(copy)
