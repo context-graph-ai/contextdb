@@ -54,7 +54,7 @@ error: FunctionArgumentsNotSupported | a function with arguments is not supporte
 
 CREATE FUNCTION bare AS 'SELECT id FROM camera_checks WHERE id = $id';
 ----
-error: FunctionParameter | $id in function 'bare' names no column of the firing row; write $table.column
+error: FunctionParameter | `$id` in function 'bare' is not a name of contextdb; without a dot there are $event_id, $event_at and $event_route; a column of the row is $table.column
 
 CREATE FUNCTION both AS 'SELECT id FROM camera_checks WHERE id = $camera_checks.id OR id = $sites.id';
 ----

@@ -787,6 +787,41 @@ impl Drop for RunsWhenLetGo {
     }
 }
 
+/// A program's own code may run a statement whenever contextdb lets it go, also when its sink is
+/// declared again with a function. A statement that waited for the one that lets it go would
+/// never return.
+#[test]
+fn code_let_go_as_its_sink_is_replaced_may_run_a_statement() {
+    for in_transaction in [false, true] {
+        let db = Arc::new(open(&folder(&format!("let-go-replaced-{in_transaction}"))));
+        declare_out(&db);
+        run(&*db, "CREATE FUNCTION f AS 'SELECT 1'");
+        let returned = Arc::new(Mutex::new(None));
+        let writes = RunsWhenLetGo {
+            db: Arc::downgrade(&db),
+            sql: "INSERT INTO t VALUES (99)",
+            returned: returned.clone(),
+        };
+        let code = db.connect_sink("out", None, move |_, _, answer| {
+            let _writes = &writes;
+            answer.success()
+        });
+        drop(code.expect("connect code that writes as it is let go"));
+        let replace = "CREATE OR REPLACE SINK out FUNCTION f";
+        if in_transaction {
+            let tx = db.transaction().unwrap();
+            run(&tx, replace);
+            tx.commit().unwrap();
+        } else {
+            run(&*db, replace);
+        }
+        let returned = returned.lock().unwrap().take();
+        assert!(matches!(&returned, Some((Ok(()), _))), "{returned:?}");
+        assert_eq!(ids(&*db, "SELECT id FROM t"), [99], "its row is saved");
+        close(Arc::into_inner(db).expect("the only handle"));
+    }
+}
+
 /// A callback that disconnects itself during its call leaves the delivery pass the last hold on
 /// it. What it captured is let go as a sink call is, so a destructor that runs `DROP SINK` is
 /// refused `StatementInSink`, and maintenance returns.

@@ -309,3 +309,115 @@ fn sql_delivery_rechecks_its_event_after_retention_cleanup() {
     assert_eq!(position["attempts"], Value::Int64(0));
     assert_eq!(position["last_failure"], Value::Null);
 }
+
+/// A sink's SQL function reads of an event what a program's code is told of it.
+#[test]
+fn a_sql_sink_reads_the_id_the_time_and_the_route_of_its_event() {
+    let (now, opts) = sink_clock();
+    let db = open_with(&folder("sql-sink-event-values"), opts).unwrap();
+    db.run_all(&[
+        "CREATE TABLE seen (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE got (id INTEGER PRIMARY KEY, event TEXT, at TIMESTAMP, route TEXT)",
+        "CREATE FUNCTION keep AS \
+            'INSERT INTO got VALUES ($seen.id, $event_id, $event_at, $event_route)'",
+        "CREATE EVENT TYPE made WHEN INSERT ON seen",
+        "CREATE SINK kept FUNCTION keep",
+        "CREATE SINK program",
+        "CREATE ROUTE to_kept EVENT made TO kept",
+        "CREATE ROUTE to_program EVENT made TO program",
+    ]);
+    let told = connect(&db, "program").events;
+    for id in 1..=2 {
+        next_poll(&now);
+        run(&db, &format!("INSERT INTO seen VALUES ({id})"));
+    }
+    db.finish_background_work().unwrap();
+    let told = told.lock().unwrap();
+    let wanted = told.iter().map(|event| {
+        let at = Value::Timestamp(event.committed_at_ms);
+        [event.values()["id"].clone(), text(&event.event_id.to_string()), at, text("to_kept")]
+    });
+    assert_eq!(rows(&db, "SELECT * FROM got ORDER BY id"), wanted.collect::<Vec<_>>());
+}
+
+/// With the id of the event as a key, an event that comes again is counted once.
+#[test]
+fn a_sql_sink_counts_an_event_once_after_a_seek() {
+    let db = open(&folder("sql-sink-counts-once"));
+    db.run_all(&[
+        "CREATE TABLE seen (id INTEGER PRIMARY KEY, camera TEXT)",
+        "CREATE TABLE counted (event_id TEXT PRIMARY KEY, camera TEXT)",
+        "CREATE FUNCTION count_it AS 'INSERT INTO counted VALUES ($event_id, $seen.camera) \
+            ON CONFLICT DO NOTHING'",
+        "CREATE EVENT TYPE made WHEN INSERT ON seen",
+        "CREATE SINK out FUNCTION count_it",
+        "CREATE ROUTE r EVENT made TO out",
+        "INSERT INTO seen VALUES (1, 'door'), (2, 'garage'), (3, 'door')",
+    ]);
+    db.finish_background_work().unwrap();
+    run(&db, "ALTER SINK out SEEK OLDEST");
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(3));
+    let counted = rows(&db, "SELECT camera, COUNT(*) FROM counted GROUP BY camera ORDER BY camera");
+    assert_eq!(counted, [[text("door"), Value::Int64(2)], [text("garage"), Value::Int64(1)]]);
+}
+
+/// A trigger runs before the event is saved.
+#[test]
+fn a_trigger_reads_null_for_the_values_of_an_event() {
+    let db = open(&folder("trigger-event-values"));
+    db.run_all(&[
+        "CREATE TABLE seen (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE fired (id INTEGER PRIMARY KEY, event TEXT, at TIMESTAMP, route TEXT)",
+        "CREATE FUNCTION fire AS \
+            'INSERT INTO fired VALUES ($seen.id, $event_id, $event_at, $event_route)'",
+        "CREATE TRIGGER now AFTER INSERT ON seen FOR EACH ROW EXECUTE FUNCTION fire()",
+        "INSERT INTO seen VALUES (7)",
+    ]);
+    let nulls = [Value::Int64(7), Value::Null, Value::Null, Value::Null];
+    assert_eq!(rows(&db, "SELECT * FROM fired"), [nulls]);
+}
+
+/// A name with a dot is a column of the user's table, also when the table is called `event`.
+#[test]
+fn a_table_called_event_keeps_its_columns_beside_the_values_of_the_event() {
+    let db = open(&folder("sql-sink-event-table"));
+    db.run_all(&[
+        "CREATE TABLE event (id INTEGER PRIMARY KEY, route TEXT)",
+        "CREATE TABLE got (id INTEGER PRIMARY KEY, his TEXT, route TEXT)",
+        "CREATE FUNCTION keep AS 'INSERT INTO got VALUES ($event.id, $event.route, $event_route)'",
+        "CREATE EVENT TYPE made WHEN INSERT ON event",
+        "CREATE SINK out FUNCTION keep",
+        "CREATE ROUTE to_out EVENT made TO out",
+        "INSERT INTO event VALUES (7, 'north')",
+    ]);
+    db.finish_background_work().unwrap();
+    let kept = [Value::Int64(7), text("north"), text("to_out")];
+    assert_eq!(rows(&db, "SELECT * FROM got"), [kept]);
+}
+
+/// What a TEXT holds is known only when the function runs, so nothing is refused for it before.
+#[test]
+fn a_function_may_cast_the_route_of_its_event() {
+    let route = "00000000-0000-0000-0000-000000000001";
+    let db = open(&folder("sql-sink-cast-route"));
+    db.run_all(&[
+        "CREATE TABLE seen (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE got (route UUID PRIMARY KEY)",
+        "CREATE FUNCTION keep AS 'INSERT INTO got VALUES (CAST($event_route AS UUID))'",
+        "CREATE EVENT TYPE made WHEN INSERT ON seen",
+        "CREATE SINK out FUNCTION keep",
+        &format!("CREATE ROUTE \"{route}\" EVENT made TO out"),
+        "INSERT INTO seen VALUES (1)",
+    ]);
+    db.finish_background_work().unwrap();
+    assert_eq!(rows(&db, "SELECT route FROM got"), [[Value::Uuid(route.parse().unwrap())]]);
+}
+
+#[test]
+fn another_name_without_a_dot_is_refused_when_the_function_is_declared() {
+    let db = open(&folder("sql-sink-unknown-name"));
+    let refused = refusal(&db, "CREATE FUNCTION typo AS 'SELECT $evnt_id'").to_string();
+    for says in ["`$evnt_id`", "typo", "$event_id", "$event_at", "$event_route", "$table.column"] {
+        assert!(refused.contains(says), "the refusal says {says}: {refused}");
+    }
+}

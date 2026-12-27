@@ -370,7 +370,13 @@ fn code_is_called_with_nothing_held() {
 /// call answers after that does nothing.
 #[test]
 fn code_that_hangs_holds_up_nothing_else() {
-    for (way, next) in [("skip", 2), ("seek", 2), ("new-code", 1), ("drop", 3)] {
+    for (way, next) in [
+        ("skip", 2),
+        ("seek", 2),
+        ("seek-in-sql", 2),
+        ("new-code", 1),
+        ("drop", 3),
+    ] {
         let (_, db) = working(&format!("hangs-{way}"), DatabaseOpenOptions::default());
         feed(&db, &["other", "stuck"]);
         let other = answering(&db, "other");
@@ -399,6 +405,10 @@ fn code_that_hangs_holds_up_nothing_else() {
             "seek" => {
                 let second = insert_events(&db)[1];
                 db.seek_sink("stuck", Some(second)).unwrap();
+            }
+            "seek-in-sql" => {
+                let second = insert_events(&db)[1];
+                run(&db, &format!("ALTER SINK stuck SEEK '{second}'"));
             }
             "new-code" => calls = asking(&db, "stuck"),
             _ => {
@@ -594,6 +604,7 @@ fn a_sinks_code_cannot_move_its_own_sink() {
             answers.push(("seek".to_owned(), db.seek_sink("asked", None).err()));
             for sql in [
                 &format!("ALTER SINK asked SKIP EVENT '{}'", event.event_id),
+                "ALTER SINK asked SEEK OLDEST",
                 "REGENERATE STORE_ID",
             ] {
                 answers.push((sql.to_owned(), db.execute(sql, &params! {}).err()));
