@@ -473,7 +473,12 @@ impl ProgramSink {
                         ..
                     }) = launch
                     {
-                        c.uncalled = Some((event, previous));
+                        // A cut-off call is counted already, so its delivery is only uncertain now.
+                        let counted = match previous {
+                            PendingState::InFlight => PendingState::Uncertain,
+                            before => before,
+                        };
+                        c.uncalled = Some((event, counted));
                         c.metrics.retried += u64::from(retry);
                         c.metrics.uncertain += u64::from(previous == PendingState::InFlight);
                         c.retrying_uncertain =
