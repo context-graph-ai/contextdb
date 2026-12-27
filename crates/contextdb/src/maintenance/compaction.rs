@@ -57,6 +57,14 @@ impl EngineJob for Compaction {
     }
 }
 
+/// Nothing is worth moving now. What readers hold may be when they have gone.
+fn at_rest(readers: bool) -> JobState {
+    match readers {
+        true => JobState::Waits(vec![WaitsFor::Readers]),
+        false => JobState::Done,
+    }
+}
+
 /// Takes one step of the pass. `Done` says that the pass rests until its interval is over.
 fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (open, state) = (step.store, step.state);
@@ -76,9 +84,8 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     // With no disk limit a refused step met only the tidy-up's own rule that it never lengthens
     // the file, which is no disk refusal and asks for no smaller move.
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
-    let refused = |readers: bool| match readers {
-        true => JobState::Waits(vec![WaitsFor::Readers]),
-        false if unlimited => JobState::Done,
+    let refused = |readers: bool| match readers || unlimited {
+        true => at_rest(readers),
         false => JobState::Waits(vec![WaitsFor::DiskLimit]),
     };
     let mark = open.store.compaction_mark()?;
@@ -89,10 +96,11 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
         (0, false)
     };
     if !asked && (terminal || forced && rested) {
+        let readers = open.store.readers_hold()?;
         return Ok(if terminal {
-            refused(open.store.readers_hold()?)
+            refused(readers)
         } else {
-            JobState::Done
+            at_rest(readers)
         });
     }
     // A live retry at the same mark goes on with the pass it was admitted to.
@@ -115,7 +123,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             .unwrap_or(free + freed);
         *window = Some(now);
         if rested || (surplus as f64) < total as f64 * ratio(CompactionStart) {
-            return Ok(JobState::Done);
+            return Ok(at_rest(open.store.readers_hold()?));
         }
     }
     state.count(|c| c.compaction_free_ratio = Some(free as f64 / total.max(1) as f64));
@@ -196,9 +204,8 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     if ended {
         (*window, _) = (Some(now), open.store.surplus());
     }
-    Ok(match readers {
-        true => JobState::Waits(vec![WaitsFor::Readers]),
-        false if ended => JobState::Done,
+    Ok(match readers || ended {
+        true => at_rest(readers),
         false => more,
     })
 }
