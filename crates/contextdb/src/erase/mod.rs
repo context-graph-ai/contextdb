@@ -3,7 +3,10 @@ use crate::commit::{Erasure, OpenStore, Work};
 use crate::memory::Lease;
 use crate::query::{self, Gateway, Visible};
 use crate::schema::{Catalog, Reference, Table};
-use crate::sql::{Expr, Plan, ast::Delete};
+use crate::sql::{
+    Expr, Plan,
+    ast::{BinOp, Delete},
+};
 use crate::stage::{self, Given, Rules};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, View};
 use crate::types::excerpt;
@@ -189,9 +192,10 @@ pub(crate) fn stage(
 /// such row is tested by its last kept version, also when another row has its key now; a row that
 /// was only changed is tested by what it is now. When no row has the key and its newest version is
 /// selected, all that the key left goes. A row with no version left is tested by each of its saved
-/// events, one at a time. A visible saved copy is selected if it matches or omits a column the
-/// condition needs. Selected copies must be writable. Only the columns that visibility, the
-/// condition and the references read are loaded. Returns how many rows it took.
+/// events, one at a time. A visible saved copy is selected if it matches, or if it omits a
+/// column the condition needs and what it tells does not make the condition untrue. Selected
+/// copies must be writable. Only the columns that visibility, the condition and the references
+/// read are loaded. Returns how many rows it took.
 fn rowless(
     open: &OpenStore,
     changes: &mut ChangeSet,
@@ -205,12 +209,11 @@ fn rowless(
     let asked = rules.asked(filter.flatten(), given.params, &[], &[]);
     let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = Visible::new(table, given.gateway, &mut seeing)?;
-    let _masks = quota.lease(3 * width as u64, "purge columns")?;
+    let _masks = quota.lease(4 * width as u64, "purge columns")?;
     let mut condition = vec![false; width];
     if let Some(f) = filter.flatten() {
         query::reads(f, &query::scope(table), given.params, &mut condition)?;
     }
-    // A missing condition column selects a visible saved copy for erasure.
     let mut parents = vec![false; width];
     let history =
         followed(given.gateway.policy(), table, &mut parents)?.then_some(parents.as_slice());
@@ -226,19 +229,38 @@ fn rowless(
     }
     let follows = references.clone().next().is_some() && changes.has_note(b'M', table.id, quota)?;
     let work = given.gateway.breaker();
-    let mut passes = |changes: &mut ChangeSet, row: &[Value], undecidable: bool| {
+    // A condition is untrue for a copy that tells only some of its columns when a part of its AND
+    // reads told ones alone and is not true.
+    let untrue = |f: &Expr, row: &[Value], missing: &[bool]| -> Result<bool> {
+        let (mut parts, scope) = (Vec::new(), query::scope(table));
+        query::split_into_terms(f, BinOp::And, &mut parts);
+        for part in parts {
+            let mut reads = vec![false; width];
+            query::reads(part, &scope, given.params, &mut reads)?;
+            let told = !reads
+                .iter()
+                .zip(missing)
+                .any(|(reads, gone)| *reads && *gone);
+            if told
+                && query::eval(part, &scope, row, &asked.ctx).is_ok_and(|v| *v != Value::Bool(true))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut passes = |changes: &mut ChangeSet, row: &[Value], missing: &[bool], doubt_goes| {
         work.passed(1, row.iter().map(crate::types::heap_bytes).sum())?;
         if !visible.sees(first, |column| row.get(column))? {
             return Ok(None);
         }
-        let mut sure = !undecidable
-            && match filter {
-                Some(Some(f)) => {
-                    *query::eval(f, &query::scope(table), row, &asked.ctx)? == Value::Bool(true)
-                }
-                Some(None) => true,
-                None => false,
-            };
+        let (mut sure, mut doubt) = (filter.is_some(), false);
+        if let Some(Some(f)) = filter {
+            let whole = !missing.contains(&true);
+            sure = whole
+                && *query::eval(f, &query::scope(table), row, &asked.ctx)? == Value::Bool(true);
+            doubt = doubt_goes && !whole && !untrue(f, row, missing)?;
+        }
         for (at, r) in references.clone() {
             let values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
             let named = follower(at, &values)?;
@@ -246,10 +268,10 @@ fn rowless(
                 || !values.contains(&Value::Null)
                     && changes.noted(b'M', table.id, &named, quota)?;
         }
-        if sure || undecidable {
+        if sure || doubt {
             visible.may_write(row, first)?;
         }
-        Ok((sure || undecidable).then_some(sure))
+        Ok((sure || doubt).then_some(sure))
     };
     let mut held = quota.lease(0, "purge versions")?;
     let named = match filter.flatten() {
@@ -278,7 +300,7 @@ fn rowless(
                 let cell = |at| table.cell(&row, at).into_owned();
                 let values = loaded(first, &wanted, cell, &mut decoded)?;
                 if row.row_ended {
-                    goes = passes(changes, &values, false)?.is_some();
+                    goes = passes(changes, &values, &[], false)?.is_some();
                 }
                 if goes && free {
                     changes.operation = None;

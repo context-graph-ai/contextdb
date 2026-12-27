@@ -847,9 +847,10 @@ that it names or that follows one of these; only under a key that a row has now 
 the table keeps versions of that key. Its count does not include them. Of anything else, a `PURGE`
 never erases what a row its handle may not see left behind, except under a key whose own row it
 erases. If a saved event of a row deleted earlier omits a column the purge condition names (left
-out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column), `PURGE` fails closed and
-erases that visible historical copy rather than guessing the missing value or leaving a
-potentially matching trace behind. What it erases on such a doubt takes no child rows with it.
+out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column), and none of the parts that AND
+joins in the condition is untrue by what the event tells, `PURGE` fails closed and erases that
+visible historical copy rather than guessing the missing value or leaving a potentially matching
+trace behind. What it erases on such a doubt takes no child rows with it.
 `CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for each erased
 row, including children that follow its erase. The event carries only the key and the table
 name. A purge route takes no `WHERE`. For an earlier row of a

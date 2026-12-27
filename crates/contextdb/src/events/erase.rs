@@ -163,18 +163,18 @@ pub(crate) fn erase_taken(
 }
 
 /// An event goes with the first version its row left after it, when it is sure to be of that row or
-/// leaves out a column the condition needs. Otherwise, where versions were not kept all along,
+/// leaves the condition in doubt. Otherwise, where versions were not kept all along,
 /// erases each saved copy that `passes`, and hands `each` its key, and its row unless that was a
 /// doubt; one that may be of the row that has the key now, only if the copy itself meets the
 /// condition. If `reach` lists keys, reads event bodies only for those keys.
-/// If the event left out a column the condition needs, tells `passes` the condition is
-/// undecidable.
+/// Tells `passes` which columns that the condition needs the event left out, and whether the event
+/// goes when they leave a doubt.
 pub(crate) fn erase_gone(
     (catalog, table): (&Catalog, &Table),
     reach: Option<&[Key]>,
     (wanted, condition): (&[bool], &[bool]),
     quota: &Quota,
-    mut passes: impl FnMut(&mut ChangeSet, &[Value], bool) -> Result<Option<bool>>,
+    mut passes: impl FnMut(&mut ChangeSet, &[Value], &[bool], bool) -> Result<Option<bool>>,
     mut each: impl FnMut(&mut ChangeSet, &Key, Option<&[Value]>) -> Result<()>,
 ) -> Result<impl FnMut(&mut ChangeSet, SavedRow<'_>) -> Result<()>> {
     let routed = row_routes(catalog, table.id, None).next().is_some();
@@ -220,17 +220,11 @@ pub(crate) fn erase_gone(
         let of_row_there = in_use && ended.is_none();
         let first = changes.first();
         let mut decoded = quota.lease(0, "purge event")?;
-        let (row, undecidable) =
-            saved_values(first, table, &saved, wanted, condition, &mut decoded)?;
+        let (row, missing) = saved_values(first, table, &saved, wanted, condition, &mut decoded)?;
         // Another row, which left no version, may have had the key between the event and that
-        // version. So what the event says decides, and the version where it says nothing.
-        if undecidable && of_erased {
-            return changes.erase_event(saved.id);
-        }
-        if undecidable && of_row_there {
-            return Ok(());
-        }
-        let Some(sure) = passes(changes, &row, undecidable)? else {
+        // version. So what the event says decides, and the version where it does not.
+        let doubt_goes = of_erased || !of_row_there;
+        let Some(sure) = passes(changes, &row, &missing, doubt_goes)? else {
             return Ok(());
         };
         // Whoever hears that a key is purged drops the row that has it now.
@@ -243,7 +237,7 @@ pub(crate) fn erase_gone(
 }
 
 /// Use a default only for a known later addition. If retention took a rename and a
-/// condition column cannot be recovered, the condition is still undecidable.
+/// condition column cannot be recovered, it is missing too. The second list marks those.
 fn saved_values(
     first: &View,
     table: &Table,
@@ -251,7 +245,7 @@ fn saved_values(
     wanted: &[bool],
     condition: &[bool],
     decoded: &mut Lease,
-) -> Result<(Vec<Value>, bool)> {
+) -> Result<(Vec<Value>, Vec<bool>)> {
     let names = saved.names;
     let header = saved.header;
     let (mut values, _) = saved.record.row_values(first, decoded, |name| {
@@ -260,9 +254,9 @@ fn saved_values(
             .zip(wanted)
             .any(|(col, &used)| used && col.as_deref() == Some(name))
     })?;
-    decoded.grow((names.len() * size_of::<Value>()) as u64)?;
+    decoded.grow((names.len() * (size_of::<Value>() + 1)) as u64)?;
     let mut row = vec![Value::Null; names.len()];
-    let mut undecidable = false;
+    let mut missing = vec![false; names.len()];
     let rules = &table.rules;
     for (at, name) in names.iter().enumerate().filter(|(at, _)| wanted[*at]) {
         let Some(name) = name else {
@@ -288,8 +282,8 @@ fn saved_values(
         {
             row[at] = Value::Uuid(grant);
         } else if condition.get(at) == Some(&true) {
-            undecidable = true;
+            missing[at] = true;
         }
     }
-    Ok((row, undecidable))
+    Ok((row, missing))
 }

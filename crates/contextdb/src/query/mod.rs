@@ -36,6 +36,7 @@ mod window;
 pub(crate) use cursor_rows::CursorRows;
 pub(crate) use explain::{check_function, explain};
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
+pub(crate) use join::split_into_terms;
 pub(crate) use read_limits::{
     Breaker, Connected, Measurements, Reports, Stop, Verify, Work, check_read_limit,
 };
