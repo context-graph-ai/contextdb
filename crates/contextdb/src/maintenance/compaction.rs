@@ -61,8 +61,10 @@ fn number(settings: &Values, at: Setting) -> u64 {
     settings[at as usize].number().unwrap_or(at.default())
 }
 
-/// Whether no page of room is left under the saved disk limit.
-fn is_full(open: &OpenStore, used: u64) -> bool {
+/// Whether no page of room is left under the saved disk limit, beside `data` and what sorts keep in
+/// `spill/`.
+fn is_full(open: &OpenStore, data: u64) -> bool {
+    let used = open.store.used_bytes_counted().unwrap_or(data);
     let limit = locked(open.disk_limit()).bytes();
     limit.is_some_and(|limit| limit.saturating_sub(used) < 4096)
 }

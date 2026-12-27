@@ -1238,6 +1238,35 @@ fn a_delete_leaves_compaction_waiting_for_its_interval() {
     finish(&db);
 }
 
+/// The rows of an answer that a reader keeps on the disk count against the limit too.
+#[test]
+fn a_store_that_a_kept_answer_fills_is_compacted_before_its_interval_is_over() {
+    let (folder, db) = held(
+        "filled-by-an-answer",
+        clock_options(Arc::<TwoClocks>::default()),
+    );
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 60 SECONDS");
+    run(&db, "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)");
+    for id in 0..60 {
+        let row = params! { "id" => id, "body" => "x".repeat(500_000) };
+        db.execute("INSERT INTO big VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    finish(&db);
+    run(&db, "DELETE FROM big WHERE id < 20");
+    let moved = || db.finish_background_work().unwrap().compacted_pages;
+    assert_eq!(moved(), Some(0), "there is room");
+    let reader = open_reader(&folder, Some(16 << 20));
+    let all = "SELECT body FROM big ORDER BY id + 1";
+    let mut answer = reader.open_cursor(all, &params! {}).unwrap();
+    answer.fetch(None).unwrap();
+    let [_, Value::Int64(used), _] = rows(&db, "SHOW DISK_LIMIT")[0][..] else {
+        panic!("the bytes in use are the second column");
+    };
+    db.set_disk_limit(used as u64).unwrap();
+    assert!(moved() > Some(0));
+}
+
 #[test]
 fn a_failed_delivery_waits_one_poll_interval_by_elapsed_time() {
     let clock = Arc::new(TwoClocks::default());
