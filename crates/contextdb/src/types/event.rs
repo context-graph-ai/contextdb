@@ -65,10 +65,7 @@ impl EventId {
 
     /// Advances past the reserved index, saturating at the greatest representable id.
     pub(crate) const fn following(self) -> Self {
-        if self.index >= u32::MAX - 1 && self.commit.0 < u64::MAX {
-            return Self::new(TxId(self.commit.0 + 1), 0);
-        }
-        Self::new(self.commit, self.index.saturating_add(1))
+        Self::new(self.commit, self.index.saturating_add(1)).normalize_cursor()
     }
 
     /// Moves the reserved end-of-commit index to index 0 of the next commit so a persisted
