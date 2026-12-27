@@ -967,6 +967,23 @@ fn the_statement_record_lists_what_a_trigger_and_a_sink_run() {
     assert_eq!(recorded(&db, "DELETE FROM b WHERE n = ?"), [(1, 3)]);
 }
 
+#[test]
+fn the_statement_record_lists_a_purge_with_the_old_rows_it_read_and_a_create_index() {
+    let db = support::open(&support::folder("record-of-purge"));
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        "CREATE INDEX t_n ON t (n)",
+        "DELETE FROM t WHERE id < 3",
+    ]);
+    let before = db.work_done().unwrap().rows_read;
+    support::run(&db, "PURGE FROM t WHERE id < 3");
+    let read = db.work_done().unwrap().rows_read - before;
+    assert_eq!(recorded(&db, "CREATE INDEX t_n ON t (n)"), [(1, 3)]);
+    assert_eq!(recorded(&db, "PURGE FROM t WHERE id < ?"), [(1, 2)]);
+    assert_eq!(read, 2);
+}
+
 /// A JSON value is worked out when the statement runs and no sooner: a bound text that is not
 /// a JSON value answers no row and no error, and a value the statement works out itself answers
 /// as the table without the index does.

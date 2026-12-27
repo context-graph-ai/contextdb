@@ -135,6 +135,16 @@ impl<'a> Gateway<'a> {
         self.breaker.passed(1, bytes)
     }
 
+    /// Counts an old version of a row, of `bytes`, that a `PURGE` read. Only a caller whom no rule
+    /// narrows may learn that it is there.
+    pub(crate) fn old_version(self, bytes: u64) -> Result<()> {
+        if !self.is_callers(Purpose::Rule, true) {
+            return self.beside(bytes);
+        }
+        self.examined(1)?;
+        self.breaker.passed(1, bytes)
+    }
+
     /// Adds `amount` to one of the caller's two counters, and holds them to his limit.
     fn count(self, counter: &Cell<u64>, amount: u64) -> Result<()> {
         let before = self.measurements.work();

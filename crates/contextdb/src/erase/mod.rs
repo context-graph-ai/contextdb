@@ -294,7 +294,7 @@ fn rowless(
         let mut versions = first.versions(table.id, key, TxId::MAX, &mut cover)?;
         let (mut free, mut goes) = (!first.contains(table.id, key)?, false);
         while let Some((commit, row)) = versions.next().transpose()? {
-            work.passed(1, 0)?;
+            count_version(changes, given, 0)?;
             if row.row_ended || goes {
                 let mut decoded = quota.lease(row.bytes, "purge version")?;
                 let cell = |at| table.cell(&row, at).into_owned();
@@ -377,6 +377,12 @@ fn take(
     Ok(first)
 }
 
+/// Counts an old version read, of `bytes`, for the statement and in the store's total.
+fn count_version(changes: &ChangeSet, given: &Given, bytes: u64) -> Result<()> {
+    changes.rows_read.set(changes.rows_read.get() + 1);
+    given.gateway.old_version(bytes)
+}
+
 /// The current row or newest version selected the key. Older versions contribute only
 /// the tuples by which children followed it, never another selection or affected row.
 fn follow_versions(
@@ -388,7 +394,7 @@ fn follow_versions(
 ) -> Result<()> {
     for version in versions {
         let (_, row) = version?;
-        given.gateway.breaker().passed(1, row.bytes)?;
+        count_version(changes, given, row.bytes)?;
         let mut held = given.quota.lease(row.bytes, "purge version")?;
         let cell = |at| table.cell(&row, at).into_owned();
         let values = loaded(changes.first(), wanted, cell, &mut held)?;

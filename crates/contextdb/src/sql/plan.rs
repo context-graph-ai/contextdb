@@ -278,8 +278,17 @@ impl KeptPlans {
         }
         let (statement, held, form) = super::parse(text, quota)?;
         let plan = super::plan(statement)?;
-        let kind = matches!(plan, Plan::Select(_) | Plan::Insert(_) | Plan::Update(_));
-        let form = (kind || matches!(plan, Plan::Delete(_))).then(|| Arc::from(form));
+        // The statements that can read many rows.
+        let reads_rows = matches!(
+            plan,
+            Plan::Select(_)
+                | Plan::Insert(_)
+                | Plan::Update(_)
+                | Plan::Delete(_)
+                | Plan::Purge(_)
+                | Plan::CreateIndex(_)
+        );
+        let form = reads_rows.then(|| Arc::from(form));
         let bytes = text.len() as u64 * HELD_PER_TEXT_BYTE;
         if !(plan.effect() == Effect::WritesRows || matches!(plan, Plan::Select(_)))
             || bytes + SLOTS_BYTES > self.1.bytes()
