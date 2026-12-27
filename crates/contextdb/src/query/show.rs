@@ -80,16 +80,22 @@ pub(crate) const DISK_LIMIT_FIELDS: [&str; 4] = ["limit", "used", "available", "
 
 /// The row `SHOW DISK_LIMIT` gives under the disk limit `limit`: what the data takes, what still
 /// fits, and what the files take. What still fits are the empty pages of `data` and what the disk
-/// has free, as far as the limit allows it.
+/// has free, as far as the limit allows it. Where nobody can count the empty pages, neither is
+/// known.
 pub(crate) fn disk_row(limit: Option<u64>, measured: crate::store::DiskMeasurement) -> Vec<Value> {
-    let used = measured.file_bytes.saturating_sub(measured.empty_bytes);
-    let fits = measured.empty_bytes + measured.free_bytes;
-    let available = limit.map_or(fits, |limit| limit.saturating_sub(used).min(fits));
     let value = |n| crate::settings::value(DiskLimit as usize, n);
+    let (used, available) = match measured.empty_and_free {
+        Some((empty, free)) => {
+            let (used, fits) = (measured.file_bytes.saturating_sub(empty), empty + free);
+            let available = limit.map_or(fits, |limit| limit.saturating_sub(used).min(fits));
+            (value(used), value(available))
+        }
+        None => (Value::Null, Value::Null),
+    };
     vec![
         limit.map_or(text("unlimited"), value),
-        value(used),
-        value(available),
+        used,
+        available,
         value(measured.file_bytes),
     ]
 }
@@ -222,12 +228,13 @@ pub(super) fn show(
                         // A writer's live disk limit, else the stored setting.
                         let disk = figures.unwrap_or_else(|| crate::settings::disk_ceiling(stored));
                         let committed = read.committed();
+                        let empty = reports.empty_bytes.map_or(Ok(None), |count| count())?;
+                        let free = |empty| Ok((empty, committed.free_bytes()?));
                         disk_row(
                             disk.bytes(),
                             crate::store::DiskMeasurement {
                                 file_bytes: committed.folder_bytes()?,
-                                empty_bytes: reports.empty_bytes.map_or(Ok(0), |count| count())?,
-                                free_bytes: committed.free_bytes()?,
+                                empty_and_free: empty.map(free).transpose()?,
                             },
                         )
                     };

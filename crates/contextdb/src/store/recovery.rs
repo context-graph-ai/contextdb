@@ -15,10 +15,9 @@ const RECOVERY_PROBE_PAGES: usize = 16;
 pub(crate) struct DiskMeasurement {
     /// The bytes of `data` and of the temporary files in `spill/`.
     pub(crate) file_bytes: u64,
-    /// Those of them in empty pages of `data`, which a write fills before `data` grows.
-    pub(crate) empty_bytes: u64,
-    /// The bytes free on its disk.
-    pub(crate) free_bytes: u64,
+    /// Those of them in empty pages of `data`, which a write fills before `data` grows, and the
+    /// bytes free on its disk; `None` where nobody can count the empty pages.
+    pub(crate) empty_and_free: Option<(u64, u64)>,
 }
 
 /// The bytes `data` uses and the disk limit, in bytes, it is held to: a write waits for room

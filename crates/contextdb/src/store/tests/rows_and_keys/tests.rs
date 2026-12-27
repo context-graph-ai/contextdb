@@ -243,7 +243,7 @@ pub(super) fn the_row() -> (TableId, Key) {
 }
 
 /// A folder of this name that holds nothing, for one test.
-pub(super) fn fresh_folder(name: &str) -> PathBuf {
+pub(in crate::store) fn fresh_folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!("contextdb-{name}-{}", std::process::id()));
     if folder.exists() {
         std::fs::remove_dir_all(&folder).expect("clear the folder an earlier run left");
@@ -298,7 +298,7 @@ pub(super) fn entries(read: &dyn Read, index: IndexId) -> Result<Vec<(Key, Key, 
 }
 
 /// The store in this folder, opened for writing under no memory limit, with its quota.
-pub(super) fn opened(folder: &Path) -> (Store, Quota) {
+pub(in crate::store) fn opened(folder: &Path) -> (Store, Quota) {
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
         .and_then(Store::publish_new_file)

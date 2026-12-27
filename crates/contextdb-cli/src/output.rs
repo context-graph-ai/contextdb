@@ -153,21 +153,23 @@ impl Output {
         let note = json!({"class":"io","message":message,"detail":{"kind":kind}});
         let _ = self.print("notice", note);
     }
-    /// After the row of a `SET DISK_LIMIT` or `SHOW DISK_LIMIT`: a sentence when the file is
-    /// over its limit, and one when the disk has less free than the limit allows.
+    /// After the row of a `SET DISK_LIMIT` or `SHOW DISK_LIMIT`: a sentence when the files are
+    /// over the limit, and one when the disk is known to have less free than the limit allows.
     pub fn disk_limit_notices(self, r: &QueryResult) {
         let n = |at: usize| match r.rows().first()?.get(at)? {
             Value::Int64(n) => u64::try_from(*n).ok(),
             Value::Text(s) => s.parse::<u64>().ok(),
             _ => None,
         };
-        let (Some(limit), Some(used), Some(free)) = (n(0), n(1), n(2)) else {
+        let (Some(limit), Some(on_disk)) = (n(0), n(3)) else {
             return;
         };
-        if used > limit {
+        if on_disk > limit {
             self.notice(&Notice::StoreAboveDiskLimit);
         }
-        if free < limit.saturating_sub(used) {
+        if let (Some(used), Some(free)) = (n(1), n(2))
+            && free < limit.saturating_sub(used)
+        {
             self.notice(&Notice::DiskShorterThanLimit { available: free });
         }
     }

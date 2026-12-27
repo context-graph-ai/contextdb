@@ -835,26 +835,26 @@ fn the_limits_are_set_by_a_writer_shown_by_a_reader_and_recover_a_refused_sessio
         );
         assert_eq!(shown(&[]), limit, "the store remembers --disk-limit {flag}");
     }
-    for set in [
-        "SET DISK_LIMIT '1K';\n",
-        "SHOW /* the limit */ DISK_LIMIT;\n",
-    ] {
-        let run = run_write(&dir, &store, set).ok();
-        assert!(
-            run.stderr
-                .contains("the store already holds more than this limit"),
-            "{set}: {}",
-            run.stderr
-        );
-    }
     // A SELECT whose columns are named as a limit's row is no limit: nothing is noted after it.
     let run = run_read(
         &dir,
         &store,
-        "SELECT 1 AS limit, 2 AS used, 0 AS available;\n",
+        "SELECT 1 AS limit, 2 AS used, 0 AS available, 2 AS on_disk;\n",
     )
     .ok();
     assert!(!run.stderr.contains("limit"), "{}", run.stderr);
+}
+
+/// A session that only reads says it too, though it does not know how much of the files is empty.
+#[test]
+fn a_store_larger_than_its_disk_limit_is_noted_after_the_limit() {
+    let (dir, store) = folder_with_store("above-the-disk-limit");
+    let set = run_write(&dir, &store, "SET DISK_LIMIT '1K';\n");
+    let show = run_read(&dir, &store, "SHOW /* the limit */ DISK_LIMIT;\n");
+    for run in [set.ok(), show.ok()] {
+        let note = "the store already holds more than this limit";
+        assert!(run.stderr.contains(note), "{}", run.stderr);
+    }
 }
 
 /// A last statement without `;` still runs; an unclosed `/*` fails loudly rather than being dropped.

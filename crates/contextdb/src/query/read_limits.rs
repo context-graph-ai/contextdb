@@ -185,7 +185,7 @@ pub(crate) struct Reports<'a> {
     pub(crate) settings: Option<Settings<'a>>,
     /// The bytes of the empty pages of `data`, for `SHOW DISK_LIMIT`; `None` where no writer is
     /// known, who alone can count them.
-    pub(crate) empty_bytes: Option<&'a dyn Fn() -> Result<u64>>,
+    pub(crate) empty_bytes: Option<&'a dyn Fn() -> Result<Option<u64>>>,
     /// The limits a session's page cache is made from, for `SHOW READ_CACHE_SHARE`.
     pub(crate) limits: Option<&'a ReadLimits>,
 }

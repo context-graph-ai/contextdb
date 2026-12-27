@@ -19,7 +19,8 @@
 //!   sizes of `data` and the stores in `spill/` less the empty pages of `data`; `available`, what
 //!   still fits: those pages, and what the files can grow by under the limit and on the disk; and
 //!   `on_disk`, the sizes, measured, so a dead program's count never shows. The writer counts the
-//!   empty pages when it is asked, 0 while a write takes them; another program counts none.
+//!   empty pages when it is asked. While a write takes them, and in another program, `used` and
+//!   `available` are NULL.
 //! - **Writes before spills.** The last tenth of a limit, at most 16 MiB ([`write_reserve`]), is
 //!   kept for `data`: a store in `spill/` maps `disk_usage` marked as one, and its growth is
 //!   refused with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit

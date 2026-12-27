@@ -30,10 +30,11 @@ use crate::types::{Ceiling, ColumnType, Error, Result, SortDirection, TxId, Uuid
 mod rows_and_keys;
 use rows_and_keys::{
     BESIDE, COUNTS, INDEX, NUMBERS, ROWS, SLICE, TEXT_ROOM, WHOLE, assert_damage, commit_staged,
-    digest, entries, entry_bytes, fresh_folder, kept, key, on_the_newest_moment, opened, records,
-    scattered, second_descending, store_one_row, store_reduced_vector, store_row,
-    store_two_entries, tamper, text, the_row, try_commit, write_record,
+    digest, entries, entry_bytes, kept, key, on_the_newest_moment, records, scattered,
+    second_descending, store_one_row, store_reduced_vector, store_row, store_two_entries, tamper,
+    text, the_row, try_commit, write_record,
 };
+pub(super) use rows_and_keys::{fresh_folder, opened};
 
 #[path = "tests/damage_and_recovery/tests.rs"]
 mod damage_and_recovery;
@@ -1360,4 +1361,11 @@ fn a_damaged_row_in_a_temporary_file_names_the_store_folder() {
         "{reason}"
     );
     assert_eq!(path, folder);
+}
+
+#[test]
+fn the_empty_pages_are_not_counted_while_a_write_takes_them() {
+    let (store, _quota) = opened(&fresh_folder("uncounted-in-a-write"));
+    let _write = store.data().begin_write().unwrap();
+    assert_eq!(store.empty_bytes().unwrap(), None);
 }

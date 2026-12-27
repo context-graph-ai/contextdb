@@ -65,8 +65,12 @@ impl OpenStore {
         written.disk = Some(DiskMeasurement {
             file_bytes,
             // The commit is saved, so a count that fails is no refusal.
-            empty_bytes: self.store.empty_bytes().unwrap_or(0),
-            free_bytes: free.saturating_sub(file_bytes.saturating_sub(before)),
+            empty_and_free: (self.store.empty_bytes().ok().flatten()).map(|empty| {
+                (
+                    empty,
+                    free.saturating_sub(file_bytes.saturating_sub(before)),
+                )
+            }),
         });
         Ok(written)
     }

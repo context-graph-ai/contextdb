@@ -833,51 +833,61 @@ fn a_plugins_own_disk_refusal_is_returned_as_given_when_old_events_went_for_the_
     support::close(db);
 }
 
-#[test]
-fn show_disk_limit_says_what_still_fits_in_the_pages_a_delete_emptied() {
-    let folder = support::folder("what-still-fits");
-    let db = support::open(&folder);
-    let notes =
-        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC OFF";
-    support::run(&db, notes);
-    let limit = 32_u64 << 20;
-    db.set_disk_limit(limit).unwrap();
+/// A store with a limit of 32 MiB and two texts of 8 MiB in a table that keeps no old rows.
+fn store_with_two_large_rows(folder: &std::path::Path) -> contextdb::Database {
+    let db = support::open(folder);
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC OFF",
+        "SET DISK_LIMIT '32M'",
+    ]);
     let body = params! { "body" => support::letters(1, 8 << 20) };
-    let put = |id| {
-        let insert = format!("INSERT INTO notes VALUES ({id}, $body)");
-        db.execute(&insert, &body).unwrap()
+    let insert = "INSERT INTO notes VALUES (1, $body), (2, $body)";
+    db.execute(insert, &body).unwrap();
+    db
+}
+
+#[test]
+fn show_disk_limit_moves_the_pages_a_delete_emptied_from_used_to_available() {
+    let db = store_with_two_large_rows(&support::folder("emptied-pages"));
+    let shown = || {
+        let row = support::shown(&db, "SHOW DISK_LIMIT").remove(0);
+        ["used", "available"].map(|name| support::whole(&row, name))
     };
-    let shown = |on: &dyn Fn() -> Vec<support::Shown>| {
-        let row = on().remove(0);
-        ["limit", "used", "available", "on_disk"].map(|name| support::whole(&row, name) as u64)
-    };
-    let here = || support::shown(&db, "SHOW DISK_LIMIT");
-    put(1);
-    put(2);
-    let [.., before, _] = shown(&here);
+    let [used, available] = shown();
     support::run(&db, "DELETE FROM notes");
     db.finish_background_work().unwrap();
-    let [said, used, available, on_disk] = shown(&here);
-    assert_eq!((said, used + available), (limit, limit));
-    assert_eq!(
-        on_disk,
-        support::data_file(&folder),
-        "the file is no shorter"
-    );
-    assert!(
-        available > before + (12 << 20),
-        "{before}, then {available}"
-    );
+    let [used_now, available_now] = shown();
+    let freed = used - used_now;
+    assert_eq!(freed, available_now - available);
+    assert!(freed > 12 << 20, "{freed} bytes were freed");
+}
+
+#[test]
+fn show_disk_limit_says_the_same_to_a_session_of_the_writer() {
+    let db = store_with_two_large_rows(&support::folder("limit-in-a-session"));
+    support::run(&db, "DELETE FROM notes");
+    db.finish_background_work().unwrap();
     let session = db.read_session(contextdb::ReadLimits::default()).unwrap();
-    let there = || support::shown(&session, "SHOW DISK_LIMIT");
+    let show = "SHOW DISK_LIMIT";
+    assert_eq!(support::rows(&session, show), support::rows(&db, show));
+}
+
+#[test]
+fn show_disk_limit_leaves_unknown_what_another_program_cannot_count() {
+    let folder = support::folder("uncounted-pages");
+    let db = support::open(&folder);
+    support::run(&db, "SET DISK_LIMIT '32M'");
+    let reader = support::open_reader(&folder, None);
+    let on_disk = i64::try_from(support::data_file(&folder)).unwrap();
     assert_eq!(
-        shown(&there),
-        shown(&here),
-        "a session of the writer says the same"
+        support::rows(&reader, "SHOW DISK_LIMIT"),
+        [[
+            Value::Int64(32 << 20),
+            Value::Null,
+            Value::Null,
+            Value::Int64(on_disk)
+        ]]
     );
-    put(3);
-    let [.., on_disk_now] = shown(&here);
-    assert_eq!(on_disk_now, on_disk, "the row went into the empty pages");
 }
 
 #[test]

@@ -93,7 +93,7 @@ pub struct ReadSession {
 pub(super) type Live = (
     Weak<crate::events::Deliveries>,
     StatusMode,
-    Arc<dyn Fn() -> Result<u64> + Send + Sync>,
+    Arc<dyn Fn() -> Result<Option<u64>> + Send + Sync>,
 );
 /// The sinks of the writer a session was opened through, while that writer is open. `SHOW SINKS`
 /// asks it whether each sink has code connected: false when the writer has none for a sink, and
@@ -235,7 +235,7 @@ impl ReadSession {
         let gate = open.gate.clone();
         let empty_bytes = move || match gate.enter(false) {
             Ok(writer) => writer.open.store.empty_bytes(),
-            Err(_) => Ok(0),
+            Err(_) => Ok(None),
         };
         let deliveries = Arc::downgrade(&open.deliveries);
         session.live = Some((deliveries, mode, Arc::new(empty_bytes)));
