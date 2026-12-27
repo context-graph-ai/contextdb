@@ -39,6 +39,14 @@ table | rows | large_values | indexes | vectors | blocks | versions | total  (re
 empty | 0 | 0 | 0 | 0 | 0 | 0 | 0
 sized | 31 | 0 | 26 | 0 | 0 | 0 | 57
 
+# What MAINTAIN COUNT keeps is counted with the indexes of its table.
+ALTER TABLE sized SET MAINTAIN COUNT (n);
+SHOW CONTENT_SIZE;
+----
+table | rows | large_values | indexes | vectors | blocks | versions | total  (read 0, compared 0)
+empty | 0 | 0 | 0 | 0 | 0 | 0 | 0
+sized | 31 | 0 | 47 | 0 | 0 | 0 | 78
+
 DELETE FROM sized;
 SHOW CONTENT_SIZE;
 ----

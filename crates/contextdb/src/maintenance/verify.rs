@@ -92,6 +92,8 @@ struct IndexCheck {
 
 /// What the walk has met of one maintained count, whose entries come in key order.
 struct CountCheck {
+    /// The count's table, as its place among the declared tables.
+    table: usize,
     /// The group being met.
     group: Key,
     /// The rows of that group met so far.
@@ -133,6 +135,7 @@ impl<'a> Walk<'a> {
             for count in &table.rules.counts {
                 held.grow(96)?;
                 let check = CountCheck {
+                    table: at,
                     group: Key::from_bytes(&[]),
                     group_rows: 0,
                     groups_ended: 0,
@@ -175,10 +178,10 @@ impl<'a> Walk<'a> {
             Record::Version(id, row) => self.version(id, &row, bytes, &mut loaded),
             Record::Index(id, joined, at) => self.index(id, &joined, at, bytes, &mut loaded),
             Record::Count(id) => {
-                self.maintained_counts
-                    .get_mut(&id)
-                    .ok_or_else(|| undeclared(view))?
-                    .records += 1;
+                let check = self.maintained_counts.get_mut(&id);
+                let check = check.ok_or_else(|| undeclared(view))?;
+                check.records += 1;
+                self.report.tables[check.table].indexes += bytes;
                 Ok(())
             }
             Record::Sink(key, value) => {
