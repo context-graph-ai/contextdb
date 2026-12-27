@@ -618,7 +618,11 @@ impl Jobs {
                     0
                 }
                 Job::DroppedRecords(_) => commit::DROPPED,
-                Job::Compaction(_) if work & commit::FREED != 0 && rests(open, &s.state) => 0,
+                Job::Compaction(_)
+                    if !s.running && work & commit::FREED != 0 && rests(open, &s.state) =>
+                {
+                    0
+                }
                 Job::Compaction(_) => commit::FREED,
                 Job::OldEvents(_) => commit::RETIRE,
                 Job::RefusedWriteCounts(_) => commit::REFUSED,
