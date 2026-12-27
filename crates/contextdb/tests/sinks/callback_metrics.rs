@@ -351,53 +351,66 @@ impl contextdb::DatabasePlugin for DisconnectBeforeTheCall {
     }
 }
 
-/// A program that disconnects before its code was called has tried nothing: the first call that
-/// does come is the first attempt, and names no event for the user to give up.
+/// A program that disconnects before its code was called has tried nothing. So the first call that
+/// does come names no event for the user to give up; where an earlier program ended in a call,
+/// that call is the one attempt, however often a program disconnected since.
 #[test]
 fn a_disconnect_before_the_code_was_called_is_no_attempt() {
-    let path = folder("disconnect-before-the-call");
-    close(delivery_queue(&path, 8, 1));
-    let early = Arc::new(DisconnectBeforeTheCall::default());
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.plugin = Some(early.clone());
-    let db = open_with(&path, options).unwrap();
-    db.finish_background_work().unwrap();
-    let unblocked = |case: &str| {
-        let shown = sink_row(&db, "outgoing");
-        assert_eq!(
-            (&shown["blocked_on_event"], &shown["attempts"]),
-            (&Value::Null, &Value::Int64(0)),
-            "{case}"
-        );
-        assert_reported_metrics(&db.sink_metrics("outgoing").unwrap(), &shown);
-    };
-    let (keep, answers) = mpsc::channel();
-    for time in ["once", "twice"] {
-        let keep = keep.clone();
-        let code = db
-            .connect_sink("outgoing", None, move |_, _, answer| {
+    for (case, tried) in [("no call yet", 0), ("a program ended in a call", 1)] {
+        let path = folder(&format!("disconnect-before-the-call-{tried}"));
+        let db = delivery_queue(&path, 8, 1);
+        let event = shown_event_id(&row_events(&db)[0]);
+        close(db);
+        if tried > 0 {
+            // Its child is called with the first event and waits there to be killed.
+            let mut child = Child::start(
+                "interrupted_callback_uncertainty_stays_visible_as_calls_recover",
+                "cut",
+                &path,
+            );
+            child.until("inside callback");
+            child.kill();
+        }
+        let early = Arc::new(DisconnectBeforeTheCall::default());
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        options.plugin = Some(early.clone());
+        let db = open_with(&path, options).unwrap();
+        db.finish_background_work().unwrap();
+        let (keep, answers) = mpsc::channel();
+        let connect_slow = || {
+            let keep = keep.clone();
+            db.connect_sink("outgoing", None, move |_, _, answer| {
                 keep.send(answer).unwrap();
             })
-            .unwrap();
-        *early.0.lock().unwrap() = Some(code);
+            .unwrap()
+        };
+        for _ in 0..3 {
+            *early.0.lock().unwrap() = Some(connect_slow());
+            db.finish_background_work().unwrap();
+            assert!(early.0.lock().unwrap().is_none(), "it was disconnected");
+            assert!(answers.try_recv().is_err(), "its code was not called");
+        }
+        let code = connect_slow();
         db.finish_background_work().unwrap();
-        assert!(early.0.lock().unwrap().is_none(), "it was disconnected");
-        assert!(answers.try_recv().is_err(), "its code was not called");
-        unblocked(&format!("disconnected {time} before the call"));
+        let answer = answers.try_recv().expect("the call is out");
+        let shown = sink_row(&db, "outgoing");
+        let named = if tried > 0 {
+            text(&event.to_string())
+        } else {
+            Value::Null
+        };
+        assert_eq!(
+            (&shown["blocked_on_event"], &shown["attempts"]),
+            (&named, &Value::Int64(tried)),
+            "{case}: only a call that was made is an attempt"
+        );
+        assert_reported_metrics(&db.sink_metrics("outgoing").unwrap(), &shown);
+        answer.success();
+        db.finish_background_work().unwrap();
+        assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
+        code.disconnect();
+        close(db);
     }
-    let code = db
-        .connect_sink("outgoing", None, move |_, _, answer| {
-            keep.send(answer).unwrap();
-        })
-        .unwrap();
-    db.finish_background_work().unwrap();
-    let first = answers.try_recv().expect("the first call is out");
-    unblocked("during the first call its code gets");
-    first.success();
-    db.finish_background_work().unwrap();
-    assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
-    code.disconnect();
-    close(db);
 }
 
 /// A commit whose last event key is damaged stops its delivery before the sink's code hears of
