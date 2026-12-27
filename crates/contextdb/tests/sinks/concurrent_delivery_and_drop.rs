@@ -1635,3 +1635,105 @@ fn a_purge_of_a_deleted_row_keeps_its_body_out_of_a_call_whose_event_retention_d
         "the PURGE answered that the row is erased, so nobody is told its text: {given:?}"
     );
 }
+
+/// Code for sink `out` that tells what it was called for and answers success once `go` is given.
+fn answers_when_told(
+    db: &Database,
+) -> (
+    SinkConnection,
+    mpsc::Receiver<SinkEvent>,
+    mpsc::Sender<()>,
+) {
+    let (told, called) = mpsc::channel();
+    let (go, held) = mpsc::channel();
+    let held = Mutex::new(held);
+    let code = db.connect_sink("out", None, move |_, event, answer| {
+        told.send(event).ok();
+        held.lock().unwrap().recv().ok();
+        answer.success();
+    });
+    (code.unwrap(), called, go)
+}
+
+fn response_awaited(db: &Database) -> Vec<WaitsFor> {
+    let jobs = db.maintenance_jobs().unwrap();
+    let out = |job: &&contextdb::MaintenanceJob| job.job == JobName::Sink { sink: "out".into() };
+    match &jobs.iter().find(out).unwrap().state {
+        JobState::Waits(on) => on.clone(),
+        other => panic!("the sink's code has not answered: {other:?}"),
+    }
+}
+
+/// The event of the call is gone by retention, and nothing says what row it was of.
+#[test]
+fn a_purge_of_another_table_starts_no_call_beside_one_whose_event_retention_deleted() {
+    let db = open(&folder("purge-beside-a-running-call"));
+    run(&db, "CREATE TABLE aside (id INT PRIMARY KEY)");
+    run(&db, "INSERT INTO aside VALUES (1)");
+    crate::support::declare_out(&db);
+    run(&db, "CREATE ROUTE send EVENT made TO out");
+    let (_code, called, go) = answers_when_told(&db);
+    run(&db, "INSERT INTO t VALUES (1)");
+    db.step_background_work().unwrap();
+    let first = called.recv().unwrap().event_id;
+    run(&db, "SET EVENT_RETENTION_SIZE 1");
+    run(&db, "INSERT INTO t VALUES (2)");
+    run(&db, "SET EVENT_RETENTION_SIZE 2M");
+    run(&db, "INSERT INTO t VALUES (3)");
+    let left: Vec<_> = row_events(&db).iter().rev().map(shown_event_id).collect();
+    assert!(!left.contains(&first), "retention deleted it: {left:?}");
+    run(&db, "PURGE FROM aside WHERE id = 1");
+    for _ in 0..2 {
+        db.step_background_work().unwrap();
+        assert_eq!(
+            response_awaited(&db),
+            [WaitsFor::Response { event_id: first }],
+            "a sink's code is called for one event at a time, and it still runs for the first"
+        );
+    }
+    drop(go);
+    db.finish_background_work().unwrap();
+    let after: Vec<_> = called.try_iter().map(|event| event.event_id).collect();
+    assert_eq!(after, left, "it goes on with the events that are left, oldest first");
+}
+
+/// One event waits for the sink by two routes, and there is room for one of them.
+#[test]
+fn a_purge_of_no_row_repeats_no_call_whose_event_lost_its_other_route_to_overflow() {
+    let db = open(&folder("purge-beside-a-route-that-overflowed"));
+    crate::support::declare_out(&db);
+    run(&db, "CREATE ROUTE a EVENT made TO out");
+    run(&db, "CREATE ROUTE b EVENT made TO out");
+    run(&db, "INSERT INTO t VALUES (1)");
+    let both = db.sink_metrics("out").unwrap().waiting_bytes;
+    let first = connect(&db, "out");
+    db.finish_background_work().unwrap();
+    assert_eq!(first.events.lock().unwrap().len(), 2);
+    first.connection.disconnect();
+    let room = both * 3 / 4;
+    run(
+        &db,
+        &format!(
+            "CREATE OR REPLACE SINK out MAX_WAITING_BYTES {room} OVERFLOW_POLICY 'drop-oldest'"
+        ),
+    );
+    run(&db, "INSERT INTO t VALUES (2)");
+    let full = db.sink_metrics("out").unwrap();
+    assert_eq!((full.waiting, full.missed_deliveries), (1, 1));
+
+    let (_code, called, go) = answers_when_told(&db);
+    db.step_background_work().unwrap();
+    let call = called.recv().unwrap();
+    assert_eq!((&*call.route, &call.values()["id"]), ("b", &Value::Int64(2)));
+    run(&db, "PURGE FROM t WHERE id = 99");
+    drop(go);
+    db.finish_background_work().unwrap();
+    let again: Vec<_> = called.try_iter().map(|event| event.event_id).collect();
+    assert_eq!(again, [], "the code answered that it is done with this event");
+    let done = db.sink_metrics("out").unwrap();
+    assert_eq!(
+        (done.waiting, done.delivered, done.uncertain),
+        (0, 3, 0),
+        "the PURGE erased nothing, so the answer counts"
+    );
+}
