@@ -293,12 +293,18 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                 // key taken but not yet written is written for the first time here.
                 let again = match &mut notes {
                     Some(notes) => {
-                        use super::through::{ERASED, WRITTEN};
+                        use super::through::{ERASED, REPLACED, WRITTEN};
                         let note = [&[NOTE, b'N'][..], &key].concat();
                         let erased = keeps == Some(&false) && row.values.is_none();
                         let state = [if erased { ERASED } else { WRITTEN }];
                         let was = notes.insert(note.as_slice(), &state[..])?;
-                        was.is_some_and(|was| !was.value().is_empty())
+                        let was = was.and_then(|was| was.value().first().copied());
+                        // A key new to this part that an earlier one wrote had its row deleted.
+                        let another = row.after_another || row.new_key && was.is_some();
+                        if row.values.is_some() && (another || was == Some(REPLACED)) {
+                            notes.insert_discard(note.as_slice(), &[REPLACED][..])?;
+                        }
+                        was.is_some()
                     }
                     None => false,
                 };

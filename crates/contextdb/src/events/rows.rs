@@ -69,8 +69,9 @@ pub(crate) fn stage_row_events(
     let mut chosen = Vec::new();
     let mut waiting = BTreeMap::new();
     let mut always = Vec::new();
+    let mut inserted = None;
     loop {
-        let (id, key, present, new_key) = match staged.next() {
+        let (id, key, mut present, new_key) = match inserted.take().or_else(|| staged.next()) {
             Some(row) => row,
             None if changes.streaming() => {
                 let cover = (quota, &mut read);
@@ -83,6 +84,12 @@ pub(crate) fn stage_row_events(
             }
             None => break,
         };
+        // A row in the place of one deleted in this commit is another row: the event of the
+        // delete comes first, then that of its insert.
+        if present && !new_key && changes.replaces_deleted(id, &key, quota)? {
+            inserted = Some((id, key.clone(), true, true));
+            present = false;
+        }
         let Some(op) = row_operation(present, new_key) else {
             continue;
         };

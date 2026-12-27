@@ -1450,3 +1450,91 @@ fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
         (I, 17, "fresh", 15),
     ]);
 }
+
+/// A store with the table `p` and a route for each change of its rows.
+fn store_that_saves_every_change(name: &str) -> contextdb::Database {
+    let db = open(&folder(name));
+    db.run_all(&[
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE EVENT TYPE put WHEN INSERT ON p",
+        "CREATE EVENT TYPE changed WHEN UPDATE ON p",
+        "CREATE EVENT TYPE gone WHEN DELETE ON p",
+        "CREATE SINK s TYPE callback",
+        "CREATE ROUTE put_to_s EVENT put TO s",
+        "CREATE ROUTE changed_to_s EVENT changed TO s",
+        "CREATE ROUTE gone_to_s EVENT gone TO s",
+    ]);
+    db
+}
+
+/// The kinds of the saved events of rows, oldest first, with the row each holds.
+fn row_events(db: &contextdb::Database) -> Vec<(String, String)> {
+    let events = shown(db, "SHOW EVENTS WHERE subject = 'p' LIMIT 100");
+    let row = |event: &Shown| (word(event, "type"), format!("{event:?}"));
+    let rows = events.iter().rev().map(row);
+    rows.filter(|(kind, _)| kind.starts_with("row.")).collect()
+}
+
+#[test]
+fn a_row_put_in_the_place_of_a_deleted_one_in_one_commit_is_saved_as_a_delete_and_an_insert() {
+    let db = store_that_saves_every_change("delete-and-insert");
+    run(&db, "INSERT INTO p VALUES (17, 'Ann')");
+    let tx = db.transaction().unwrap();
+    tx.run_all(&[
+        "DELETE FROM p WHERE id = 17",
+        "INSERT INTO p VALUES (17, 'Bob')",
+        "UPDATE p SET name = 'Bobby' WHERE id = 17",
+    ]);
+    tx.commit().unwrap();
+    let saved = row_events(&db);
+    let kinds: Vec<_> = saved.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["row.insert", "row.delete", "row.insert"]);
+    assert!(
+        saved[1].1.contains("Ann") && saved[2].1.contains("Bobby"),
+        "{saved:?}"
+    );
+}
+
+#[test]
+fn a_purge_of_a_deleted_row_leaves_the_event_of_the_row_put_in_its_place() {
+    let db = store_that_saves_every_change("purge-after-delete-and-insert");
+    run(&db, "INSERT INTO p VALUES (17, 'Ann')");
+    let tx = db.transaction().unwrap();
+    run(&tx, "DELETE FROM p WHERE id = 17");
+    run(&tx, "INSERT INTO p VALUES (17, 'Bob')");
+    tx.commit().unwrap();
+    run(&db, "PURGE FROM p WHERE name = 'Ann'");
+    let saved = row_events(&db);
+    assert!(
+        saved.iter().all(|(_, row)| !row.contains("Ann")),
+        "{saved:?}"
+    );
+    assert!(
+        saved
+            .iter()
+            .any(|(kind, row)| kind == "row.insert" && row.contains("Bob")),
+        "{saved:?}"
+    );
+}
+
+#[test]
+fn rows_put_in_the_place_of_deleted_ones_by_a_write_in_parts_are_saved_as_deletes_and_inserts() {
+    let db = store_that_saves_every_change("delete-and-insert-in-parts");
+    let name = "n".repeat(900);
+    let rows: Vec<_> = (0..20_000).map(|id| format!("({id}, '{name}')")).collect();
+    for part in rows.chunks(500) {
+        run(&db, &format!("INSERT INTO p VALUES {}", part.join(", ")));
+    }
+    run(
+        &db,
+        "CREATE FUNCTION again AS 'INSERT INTO p VALUES ($p.id, ''new'')'",
+    );
+    run(
+        &db,
+        "CREATE TRIGGER put_again AFTER DELETE ON p FOR EACH ROW EXECUTE FUNCTION again()",
+    );
+    let before = listed(&db, "row.insert");
+    run(&db, "DELETE FROM p");
+    let saved = ["row.delete", "row.insert", "row.update"].map(|kind| listed(&db, kind));
+    assert_eq!(saved, [20_000, before + 20_000, 0]);
+}

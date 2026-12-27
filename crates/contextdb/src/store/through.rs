@@ -6,9 +6,11 @@ use redb::ReadableTable as _;
 
 pub(super) const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
 /// A key's note (`N`) is empty when taken, `WRITTEN` once its row first leaves in a part (counted,
-/// its version decided), `ERASED` when that removes a row whose removed versions are not kept.
+/// its version decided), `ERASED` when that removes a row whose removed versions are not kept, and
+/// `REPLACED` when it puts a row in the place of another that the write deleted.
 pub(super) const WRITTEN: u8 = 1;
 pub(super) const ERASED: u8 = 2;
+pub(super) const REPLACED: u8 = 3;
 
 impl Store {
     pub(crate) fn through(&self, changes: &mut ChangeSet) {
@@ -297,6 +299,21 @@ impl ChangeSet {
         self.queued += 1;
         let at = [&[kind][..], &self.queued.to_be_bytes()].concat();
         self.put_temp(NOTE, &at, &keys::stored(table.0, &key.0))
+    }
+    /// Whether the row at `key` is in the place of another that this write deleted there.
+    pub(crate) fn replaces_deleted(
+        &self,
+        table: TableId,
+        key: &Key,
+        quota: &Quota,
+    ) -> Result<bool> {
+        if !self.streaming() {
+            let staged = self.rows.get(&table.0).and_then(|rows| rows.get(key));
+            return Ok(staged.is_some_and(|row| row.after_another));
+        }
+        let note = [&b"N"[..], &keys::stored(table.0, &key.0)].concat();
+        let note = self.next_temp(NOTE, (Included(&note), Included(&note)), quota)?;
+        Ok(note.is_some_and(|((_, state), _held)| *state == [REPLACED]))
     }
     /// The next written key after `after` of a table `wanted` admits, with its row as `view`
     /// reads it: `None` for a row the set removed.

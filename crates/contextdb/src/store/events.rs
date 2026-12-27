@@ -539,13 +539,14 @@ impl RowSource<'_> {
 
 impl ChangeSet {
     fn row_source(&self, row: &ChangedRow<'_>, cover: &mut PeakLease) -> Result<RowSource<'_>> {
-        if let Some(rows) = self.rows.get(&row.table.0)
+        let removed = row.operation == RowOperation::Delete;
+        if !removed
+            && let Some(rows) = self.rows.get(&row.table.0)
             && let Some(staged) = rows.get(row.key)
             && let Some(values) = staged.values.as_deref()
         {
             return Ok(RowSource::Staged(values, &staged.left));
         }
-        let removed = row.operation == RowOperation::Delete;
         let view: &dyn Read = if removed { self.first() } else { self };
         let stored = view.row(row.table, row.key, cover)?;
         let stored = stored.ok_or_else(|| self.damaged(Damage::ChangedRow))?;

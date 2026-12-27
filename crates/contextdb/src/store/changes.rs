@@ -449,8 +449,8 @@ impl ChangeSet {
         };
         let op = match (&values, new_key) {
             (None, _) => RowOperation::Delete,
-            (Some(_), true) => RowOperation::Insert,
-            (Some(_), false) => RowOperation::Update,
+            (Some(_), new_key) if new_key || after_another => RowOperation::Insert,
+            _ => RowOperation::Update,
         };
         let row = StagedRow {
             written: None,
