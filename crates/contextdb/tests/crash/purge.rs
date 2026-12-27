@@ -49,6 +49,15 @@ fn purge_erases_a_partition_from_the_maintenance_report() {
         load_docs(&db, 65..=128, KEPT, |n| gathered(n, 16));
         db.step_background_work().unwrap();
         assert!(in_sql(&db, MARKER) && in_sql(&db, KEPT));
+        // Without memory for a build, both partitions stay in the report until it is written.
+        db.set_memory_limit((support::opening::open_floor() + (3 << 20)) as u64)
+            .unwrap();
+        let body = params! {"body" => "x".repeat(2700 << 10)};
+        let kept = db.execute("SELECT $body", &body).unwrap();
+        while observe(&db, &role.folder, MARKER) != "SQL=true, jobs file=true" {
+            db.step_background_work().unwrap();
+        }
+        drop(kept);
         run(&db, &format!("PURGE FROM docs WHERE ctx = '{MARKER}'"));
         assert_eq!(observe(&db, &role.folder, KEPT), "SQL=true, jobs file=true");
         say(observe(&db, &role.folder, MARKER));
