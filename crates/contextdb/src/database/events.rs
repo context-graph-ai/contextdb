@@ -188,7 +188,7 @@ pub(super) fn commit_bookkeeping(
     let work = staged.work();
     let result = stage(work.changes, work.catalog);
     if let Some((sink, SinkMovement::Seek)) = moved {
-        work.changes.void_sinks.insert(sink.into());
+        work.changes.void_sinks.insert(sink.into(), None);
     }
     staged.commit_or_roll_back(result, Bookkeeping)?;
     if let Some((sink, movement)) = moved {

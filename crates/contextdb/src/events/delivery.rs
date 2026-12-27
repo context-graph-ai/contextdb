@@ -7,7 +7,7 @@ use crate::memory::{Lease, Quota};
 use crate::query::Reader;
 use crate::schema::Catalog;
 use crate::sql::ast::NamedDeclaration;
-use crate::store::{PendingState, Read as _, ReportedJobs, View};
+use crate::store::{OwnedPendingId, PendingState, Read as _, ReportedJobs, View};
 use crate::system::{Ordered, locked, ordered};
 use crate::types::event::{CommitCause, EventId};
 use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TxId, excerpt, run_state};
@@ -36,11 +36,10 @@ enum Call<A> {
     HandedOut(PendingState),
     /// Made void before the code began. Its delivery is in this state again.
     NeverBegan(PendingState),
-    /// The code runs, for this event of a sink.
-    Unanswered(Option<EventId>),
-    /// The event was erased while the code runs. The next call waits until the code has returned,
-    /// or a SKIP of this event gives it up.
-    Ending(Option<EventId>),
+    Unanswered,
+    /// This delivery was erased while its code runs. The next call waits until the code has
+    /// returned, or a SKIP of the event gives it up.
+    Ending(OwnedPendingId),
     /// The code has returned and kept its response.
     Kept,
     Answered(CallOut, A),
@@ -87,7 +86,7 @@ impl<A> Calls<A> {
             Some((
                 _,
                 Call::HandedOut(_)
-                    | Call::Unanswered(_)
+                    | Call::Unanswered
                     | Call::Ending(_)
                     | Call::Kept
                     | Call::Panicking(_)
@@ -97,7 +96,7 @@ impl<A> Calls<A> {
     pub(crate) fn put_answer(&self, job: &str, call: CallOut, answer: A) {
         if let Some((out, state)) = ordered(&self.of).get_mut(job)
             && *out == call.number
-            && matches!(state, Call::Taken | Call::Unanswered(_) | Call::Kept)
+            && matches!(state, Call::Taken | Call::Unanswered | Call::Kept)
         {
             *state = Call::Answered(call, answer);
             self.signal.changed();
@@ -123,7 +122,7 @@ impl<A> Calls<A> {
     pub(crate) fn begin(&self, job: &str, call: &CallOut) -> bool {
         match ordered(&self.of).get_mut(job) {
             Some((out, state)) if *out == call.number => {
-                *state = Call::Unanswered(call.event);
+                *state = Call::Unanswered;
                 true
             }
             _ => false,
@@ -151,23 +150,23 @@ impl<A> Calls<A> {
         self.signal.changed();
     }
     /// The event of the call was erased. Code that runs stays listed until it returns.
-    pub(crate) fn void_erased(&self, job: &str) {
+    pub(crate) fn void_erased(&self, delivery: OwnedPendingId) {
         let mut of = ordered(&self.of);
-        if let Some((_, call)) = of.get_mut(job)
-            && let Call::Unanswered(event)
-            | Call::Ending(event)
-            | Call::Panicking(CallOut { event, .. }) = *call
-        {
-            *call = Call::Ending(event);
-        } else {
-            of.remove(job);
+        match of.get_mut(&delivery.sink) {
+            Some((_, call @ (Call::Unanswered | Call::Panicking(_)))) => {
+                *call = Call::Ending(delivery)
+            }
+            Some((_, Call::Ending(_))) => {}
+            _ => drop(of.remove(&delivery.sink)),
         }
         self.signal.changed();
     }
-    /// Waits no more for code that runs for `event`, which was erased. Answers whether it did.
-    pub(crate) fn give_up_erased(&self, sink: &str, event: EventId) -> bool {
+    /// Waits no more for code that runs for `event`, by `route` if one is named, which was erased.
+    /// Answers whether it did.
+    pub(crate) fn give_up_erased(&self, sink: &str, event: EventId, route: Option<&str>) -> bool {
         let mut of = ordered(&self.of);
-        let waits = matches!(of.get(sink), Some((_, Call::Ending(Some(of)))) if *of == event);
+        let waits = matches!(of.get(sink), Some((_, Call::Ending(erased)))
+            if erased.event == event && route.is_none_or(|route| route == erased.route));
         if waits {
             of.remove(sink);
             self.signal.changed();
@@ -207,7 +206,7 @@ impl Calls<SinkAnswer> {
             return self.signal.changed();
         }
         *state = match std::mem::replace(state, Call::Taken) {
-            Call::Unanswered(_) => Call::Kept,
+            Call::Unanswered => Call::Kept,
             Call::Panicking(call) => {
                 let dropped = || SinkError::OutcomeUncertain(RESPONSE_DROPPED.into());
                 let answer = panic.map(SinkAnswer::Panicked);
@@ -260,7 +259,7 @@ impl Drop for SinkResponse {
         if std::thread::panicking()
             && self.thread == std::thread::current().id()
             && let Some(calls) = self.calls.upgrade()
-            && let Some((out, state @ Call::Unanswered(_))) = ordered(&calls.of).get_mut(&self.sink)
+            && let Some((out, state @ Call::Unanswered)) = ordered(&calls.of).get_mut(&self.sink)
             && let Some(call) = self.call.take_if(|call| *out == call.number)
         {
             *state = Call::Panicking(call);
@@ -376,7 +375,7 @@ impl Deliveries {
             && !call.withdraw(number)
             && matches!(
                 call,
-                Call::Unanswered(_)
+                Call::Unanswered
                     | Call::Ending(_)
                     | Call::Kept
                     | Call::Panicking(..)

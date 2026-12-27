@@ -783,7 +783,7 @@ impl SinkChanges {
     fn stage(self, changes: &mut ChangeSet) -> Result<()> {
         for (id, erased) in &self.pending {
             if *erased {
-                changes.void_sinks.insert(id.sink.clone());
+                changes.void_sinks.insert(id.sink.clone(), Some(id.clone()));
             }
             changes.remove_pending(id.borrowed())?;
         }

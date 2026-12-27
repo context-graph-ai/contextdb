@@ -311,10 +311,10 @@ fn save(
     }
     let StoreCommit { commit, disk } = save::to_disk(guard, staged, to_store)?;
     // It is on the disk. A call that is out for a sink that moved counts no more.
-    for sink in &staged.changes.void_sinks {
-        match purge {
-            true => open.sink_calls.void_erased(sink),
-            false => open.sink_calls.make_void(sink),
+    for (sink, erased) in std::mem::take(&mut staged.changes.void_sinks) {
+        match erased {
+            Some(delivery) => open.sink_calls.void_erased(delivery),
+            None => open.sink_calls.make_void(&sink),
         }
     }
     let before = open.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
