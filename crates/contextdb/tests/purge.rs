@@ -671,6 +671,52 @@ fn a_purge_leaves_the_event_of_a_row_deleted_before_the_table_kept_versions() {
     }
 }
 
+/// The saved events leave `secret` out and tell the name, which never changes. A PURGE that names
+/// both takes Bob's event, whose secret it cannot read there, and leaves Ann's under the same key:
+/// whatever her secret was, she is not Bob. So it is also when hers is the only event.
+#[test]
+fn a_purge_leaves_an_event_that_tells_another_name_though_it_omits_the_secret() {
+    for bob_told in [true, false] {
+        let db = open(&folder(&format!("purge-event-without-secret-{bob_told}")));
+        db.run_all(&[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT IMMUTABLE, \
+             secret TEXT NOT IN EVENTS) HISTORY CURRENT ONLY SYNC OFF",
+            "CREATE SINK pending TYPE callback",
+        ]);
+        route_to_pending(&db, "changed", "UPDATE ON t");
+        db.run_all(&[
+            "INSERT INTO t VALUES (17, 'Ann', 'a')",
+            "UPDATE t SET secret = 'b' WHERE id = 17",
+            "DELETE FROM t WHERE id = 17",
+            "ALTER TABLE t SET HISTORY ALL",
+            "INSERT INTO t VALUES (17, 'Bob', 'x')",
+        ]);
+        if bob_told {
+            run(&db, "UPDATE t SET secret = 'x' WHERE id = 17");
+        }
+        db.run_all(&[
+            "DELETE FROM t WHERE id = 17",
+            "INSERT INTO t VALUES (17, 'Cid', 'c')",
+        ]);
+        let told = if bob_told {
+            &["Bob", "Ann"][..]
+        } else {
+            &["Ann"]
+        };
+        let told: Vec<_> = told.iter().copied().map(support::text).collect();
+        assert_eq!(names_told(&db, "t"), told);
+        let purged = run(&db, "PURGE FROM t WHERE name = 'Bob' AND secret = 'x'").rows_affected();
+        assert_eq!(purged, 1, "one Bob was there");
+        assert_eq!(
+            names_told(&db, "t"),
+            [support::text("Ann")],
+            "Bob has an event: {bob_told}. His goes, and Ann's, which tells her name, stays"
+        );
+        assert!(kept_names(&db, "t", 17).is_empty(), "Bob's versions go");
+        assert_eq!(rows(&db, "SELECT name FROM t"), [[support::text("Cid")]]);
+    }
+}
+
 /// Child 10 was Ann's and is deleted; all it left is its vectors in the index, which a PURGE clears
 /// and nobody reads. So nothing is followed from them: grandchild 100, deleted too, is named by no
 /// statement here and keeps its version and its event: whether Ann lives with another child, or is
