@@ -324,8 +324,8 @@ fn head_row(saved: &Saved<'_>, lease: &mut Lease) -> Result<Vec<Value>> {
 fn body_bytes(change: &Change<'_>) -> u64 {
     let item = size_of::<serde_json::Value>() as u64;
     let held = match change {
-        Change::CommitSummary(summary) => {
-            let names = summary.tables().map(|name| item + name.len() as u64);
+        Change::CommitSummary { tables, .. } => {
+            let names = tables.iter().map(|name| item + name.len() as u64);
             "rows".len() as u64 + "tables".len() as u64 + names.sum::<u64>()
         }
         Change::Setting { .. } => "from".len() as u64 + "to".len() as u64 + 2 * SETTING_WORD_BYTES,
@@ -363,9 +363,9 @@ fn body(change: &Change<'_>) -> serde_json::Value {
         J::Object(members.collect())
     };
     match change {
-        Change::CommitSummary(summary) => object([
-            ("rows", J::from(summary.row_count())),
-            ("tables", summary.tables().map(J::from).collect()),
+        Change::CommitSummary { row_count, tables } => object([
+            ("rows", J::from(*row_count)),
+            ("tables", tables.iter().map(J::from).collect()),
         ]),
         Change::Setting { from, to, .. } => {
             object([("from", setting_json(*from)), ("to", setting_json(*to))])

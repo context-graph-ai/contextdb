@@ -454,34 +454,6 @@ impl<'a> RowImage<'a> {
     }
 }
 
-/// A commit's summary: how many rows it changed, and the tables it changed them in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CommitSummary<'a> {
-    row_count: u64,
-    tables: NameList<'a>,
-}
-
-impl<'a> CommitSummary<'a> {
-    pub(crate) const fn new(row_count: u64, tables: NameList<'a>) -> Self {
-        Self { row_count, tables }
-    }
-
-    /// How many rows the commit changed.
-    pub const fn row_count(&self) -> u64 {
-        self.row_count
-    }
-
-    /// The names of the tables the commit changed rows in.
-    pub fn tables(&self) -> impl Iterator<Item = &'a str> + use<'a> {
-        self.tables.iter()
-    }
-
-    /// How many tables the commit changed rows in.
-    pub(crate) fn table_count(&self) -> usize {
-        self.tables.len()
-    }
-}
-
 /// The event a commit answered, and how many reactions separate it from an uncaused commit.
 /// The engine sets this when it makes the commit. Deserializing a cause describes a past
 /// event and cannot assign a cause to a write.
@@ -605,7 +577,12 @@ impl AccessDenialRule {
 #[non_exhaustive]
 pub(crate) enum Change<'a> {
     /// The commit's own summary, saved last in every commit that saves events.
-    CommitSummary(CommitSummary<'a>),
+    CommitSummary {
+        /// How many rows the commit changed.
+        row_count: u64,
+        /// The names of the tables the commit changed rows in.
+        tables: NameList<'a>,
+    },
     /// A setting changed, named as `SHOW EVENTS` prints it, such as `disk_limit`.
     Setting {
         name: &'a str,
@@ -651,7 +628,7 @@ impl Change<'_> {
     /// The event type that records this change.
     pub const fn event_type(&self) -> EventType {
         match self {
-            Self::CommitSummary(_) => EventType::Commit,
+            Self::CommitSummary { .. } => EventType::Commit,
             Self::Setting { .. } => EventType::SettingSet,
             Self::Schema { op, .. } => op.event_type(),
             Self::RowInsert { .. } => EventType::RowInsert,

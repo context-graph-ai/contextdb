@@ -49,8 +49,8 @@ use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record};
 use crate::byte_reader;
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::event::{
-    AccessDenialRule, Change, Commit, CommitCause, CommitSummary, EventId, EventType, NameList,
-    Principal, PrincipalRef, RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
+    AccessDenialRule, Change, Commit, CommitCause, EventId, EventType, NameList, Principal,
+    PrincipalRef, RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
 };
 use crate::types::{
     Ceiling, ColumnDef, ColumnType, ContextId, Damage, Error, Result, RowOperation, TxId, Uuid,
@@ -170,7 +170,7 @@ fn put_change<W: io::Write>(
     put(out, &[PLAIN, change.event_type().code()]);
     let head;
     match change {
-        Change::CommitSummary(summary) => {
+        Change::CommitSummary { row_count, tables } => {
             put(out, &commit.at().to_le_bytes());
             put(out, &[u8::from(commit.cause().is_some())]);
             if let Some(cause) = commit.cause() {
@@ -179,9 +179,9 @@ fn put_change<W: io::Write>(
             }
             put_principal(out, commit.principal())?;
             head = position(out);
-            put(out, &summary.row_count().to_le_bytes());
-            put(out, &checked_len(summary.table_count())?);
-            summary.tables().try_for_each(|name| put_text(out, name))?;
+            put(out, &row_count.to_le_bytes());
+            put(out, &checked_len(tables.len())?);
+            tables.iter().try_for_each(|name| put_text(out, name))?;
         }
         Change::Setting { name, from, to } => {
             put_text(out, name)?;
@@ -1368,7 +1368,7 @@ fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
         Head::Commit(..) => {
             let row_count = u64::from_le_bytes(byte_reader::array(&mut body)?);
             let tables = take_names(&mut body)?;
-            Change::CommitSummary(CommitSummary::new(row_count, tables))
+            Change::CommitSummary { row_count, tables }
         }
         Head::Setting(name) => Change::Setting {
             name,

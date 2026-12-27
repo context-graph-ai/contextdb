@@ -67,8 +67,14 @@ pub(super) fn every_change_reads_back_from_its_record_as_it_was_saved_packed_or_
     let long = "SELECT ? FROM orders WHERE id = ? ".repeat(40);
     let ratio = SettingValue::Ratio(0.25);
     let mut changes = vec![
-        Change::CommitSummary(CommitSummary::new(u64::MAX, NameList::staged(&names))),
-        Change::CommitSummary(CommitSummary::new(0, NameList::staged(&[]))),
+        Change::CommitSummary {
+            row_count: u64::MAX,
+            tables: NameList::staged(&names),
+        },
+        Change::CommitSummary {
+            row_count: 0,
+            tables: NameList::staged(&[]),
+        },
         Change::Setting {
             name: "disk_limit",
             from: SettingValue::Default,
@@ -110,7 +116,7 @@ pub(super) fn every_change_reads_back_from_its_record_as_it_was_saved_packed_or_
         for principal in principals {
             let bytes = stored(layer(principal), change);
             let record = kept_event(&bytes);
-            let summary = matches!(change, Change::CommitSummary(_));
+            let summary = matches!(change, Change::CommitSummary { .. });
             let subject = match change {
                 Change::Setting { name, .. } | Change::Schema { name, .. } => Some(name),
                 Change::AccessDenied { target, .. } => Some(target),
@@ -209,7 +215,10 @@ pub(super) fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record
     // its tag, issuer and name. The rows, table count and names come last.
     let names = ["t".to_owned()];
     let tables = NameList::staged(&names);
-    let summary = Change::CommitSummary(CommitSummary::new(2, tables));
+    let summary = Change::CommitSummary {
+        row_count: 2,
+        tables,
+    };
     let agent = layer(Principal::of(
         Subject::id_ref("agent", "ai").expect("named"),
     ));
@@ -324,7 +333,10 @@ pub(super) fn a_long_principal_with_a_compressible_body_packs_in_place_and_reads
     ));
     let raw = stored(
         commit,
-        Change::CommitSummary(CommitSummary::new(42, tables)),
+        Change::CommitSummary {
+            row_count: 42,
+            tables,
+        },
     );
     assert_eq!(
         raw[0], 2,
@@ -340,7 +352,7 @@ pub(super) fn a_long_principal_with_a_compressible_body_packs_in_place_and_reads
         .expect("valid change");
     assert!(matches!(
         change,
-        Change::CommitSummary(summary) if summary.row_count() == 42
+        Change::CommitSummary { row_count: 42, .. }
     ));
 }
 
@@ -363,7 +375,10 @@ pub(super) fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_
         layer(Principal::of(
             Subject::id_ref("human", "ann").expect("named"),
         )),
-        Change::CommitSummary(CommitSummary::new(1, tables)),
+        Change::CommitSummary {
+            row_count: 1,
+            tables,
+        },
     );
     let setting = stored(
         layer(Principal::HOST),
@@ -1249,7 +1264,10 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
     }
     let names = ["orders".to_owned()];
     let tables = NameList::staged(&names);
-    let summary = Change::CommitSummary(CommitSummary::new(1, tables));
+    let summary = Change::CommitSummary {
+        row_count: 1,
+        tables,
+    };
     changes
         .put_event(commit, summary)
         .expect("stage the summary");
@@ -1261,7 +1279,10 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
         changes
             .put_event(
                 later,
-                Change::CommitSummary(CommitSummary::new(0, NameList::staged(&[]))),
+                Change::CommitSummary {
+                    row_count: 0,
+                    tables: NameList::staged(&[]),
+                },
             )
             .unwrap(),
     ];

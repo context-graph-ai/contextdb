@@ -25,7 +25,7 @@ use crate::settings::{SETTINGS, event_value};
 use crate::sql::Plan;
 use crate::store::{ChangeSet, Read as _};
 use crate::types::Result;
-use crate::types::event::{Change, Commit, CommitSummary, NameList, SchemaObject, SchemaOp};
+use crate::types::event::{Change, Commit, NameList, SchemaObject, SchemaOp};
 
 /// A declaration a commit ran, with the statement that made it and whether it took the place
 /// of another declaration of its kind and name.
@@ -60,7 +60,7 @@ pub(crate) fn stage_commit_summary(
 ) -> Result<()> {
     let tables = NameList::staged(summary.tables_changed());
     let row_count = summary.row_count as u64;
-    let commit_change = Change::CommitSummary(CommitSummary::new(row_count, tables));
+    let commit_change = Change::CommitSummary { row_count, tables };
     changes.put_event(commit, commit_change).map(drop)
 }
 
