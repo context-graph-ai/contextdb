@@ -134,22 +134,27 @@ impl<A> Calls<A> {
         }
         self.signal.changed();
     }
+    /// Nothing is left of the call: its job, its delivery, or the wait for its code is given up.
     pub(crate) fn make_void(&self, job: &str) {
-        self.void(job, false)
+        ordered(&self.of).remove(job);
+        self.signal.changed();
     }
-    /// The call's answer counts no more. One that `runs_on` stays listed until its code returns,
-    /// where nobody gave the code up.
-    pub(crate) fn void(&self, job: &str, runs_on: bool) {
-        let mut of = ordered(&self.of);
-        if let Some((number, call)) = of.get_mut(job)
-            && !call.withdraw(number)
+    /// The code was disconnected before the call began. Its delivery still waits.
+    pub(crate) fn withdraw(&self, job: &str, call: &CallOut) {
+        if let Some((out, state)) = ordered(&self.of).get_mut(job)
+            && *out == call.number
         {
-            match call {
-                Call::Unanswered | Call::Panicking(_) | Call::Ending if runs_on => {
-                    *call = Call::Ending
-                }
-                _ => drop(of.remove(job)),
-            }
+            state.withdraw(out);
+        }
+        self.signal.changed();
+    }
+    /// The event of the call was erased. Code that runs stays listed until it returns.
+    pub(crate) fn void_erased(&self, job: &str) {
+        let mut of = ordered(&self.of);
+        match of.get_mut(job) {
+            Some((_, call @ (Call::Unanswered | Call::Panicking(_)))) => *call = Call::Ending,
+            Some((_, Call::Ending)) => {}
+            _ => drop(of.remove(job)),
         }
         self.signal.changed();
     }

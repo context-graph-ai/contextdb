@@ -312,7 +312,10 @@ fn save(
     let StoreCommit { commit, disk } = save::to_disk(guard, staged, to_store)?;
     // It is on the disk. A call that is out for a sink that moved counts no more.
     for sink in &staged.changes.void_sinks {
-        open.sink_calls.void(sink, purge);
+        match purge {
+            true => open.sink_calls.void_erased(sink),
+            false => open.sink_calls.make_void(sink),
+        }
     }
     let before = open.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
     if let Some(last) = staged.changes.purged {

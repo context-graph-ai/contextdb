@@ -409,9 +409,7 @@ impl ProgramSink {
                             let Some(code) =
                                 callbacks.get(&sink).filter(|c| c.generation == generation)
                             else {
-                                if calls.is_out(&sink, &ticket) {
-                                    calls.make_void(&sink);
-                                }
+                                calls.withdraw(&sink, &ticket);
                                 return;
                             };
                             if !calls.begin(&sink, &ticket) {
