@@ -12,7 +12,7 @@ use super::data::DataFile;
 use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::format::{self, Lines};
-use super::readers::ReadersFolder;
+use super::readers::{self, ReadersFolder};
 use super::writer_lock::{self, admit_session};
 use super::{
     CACHE_NEEDED, Held, PageCacheCounts, View, Viewing, WrapStorage, reader_commit_check_bytes,
@@ -51,11 +51,12 @@ impl Viewing for ReadStore {
 }
 
 impl ReadStore {
-    /// Opens the folder for reading. Never creates anything: refuses with `StoreMissing` when
-    /// there is no store. At open, waits for an owning writer to pass the readers gate; a
-    /// writer waiting for store ownership does not hold readers back. Existing sessions keep
-    /// reading, and each view holds the gate only while choosing and registering its commit.
-    /// Reserves the page cache that the quota's limit calls for, not the remembered limit.
+    /// Opens the folder for reading. Refuses with `StoreMissing` when there is no store, and makes
+    /// what a copy of `data` alone lacks: `readers/` and the files `writer` and `lock`. At
+    /// open, waits for an owning writer to pass the readers gate; a writer waiting for
+    /// store ownership does not hold readers back. Existing sessions keep reading, and each
+    /// view holds the gate only while choosing and registering its commit. Reserves the
+    /// page cache that the quota's limit calls for, not the remembered limit.
     pub(crate) fn open(
         folder: &Path,
         quota: &Quota,
@@ -160,7 +161,17 @@ impl ReadStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             opened => drop(opened?),
         }
-        let gate = open("readers", Opening::Folder)?;
+        let gate = match open("readers", Opening::Folder) {
+            // A folder that holds only `data`. Nothing is made where that is no store.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let backend = DataFile::over(data()?, storage, state)?;
+                if format::read(&backend, folder)?.is_none() {
+                    return Ok(None);
+                }
+                readers::make(folder, dir)?
+            }
+            gate => gate?,
+        };
         let marked = gate.metadata()?.permissions().readonly();
         let (shared, alone) = match (!marked).then(|| open("writer", Opening::Kept)) {
             Some(Ok(mark)) => (None, admit_session(folder, dir, mark)?),

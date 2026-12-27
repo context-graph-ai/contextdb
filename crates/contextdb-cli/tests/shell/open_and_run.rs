@@ -83,10 +83,10 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
     );
 
     // The same refusal for a program that reads it: one document on the error stream, class io.
-    // A path whose `data` is a folder cannot be read as a store either: kind store_io.
+    // A path whose `data` is a folder cannot be read as a store either: kind data_is_not_a_file.
     let broken = dir.join("broken");
     std::fs::create_dir_all(broken.join("data")).unwrap();
-    for (path, kind) in [(&store, "store_missing"), (&broken, "store_io")] {
+    for (path, kind) in [(&store, "store_missing"), (&broken, "data_is_not_a_file")] {
         let run = run_json(&dir, path, SELECT_NOTES);
         assert_eq!(run.code, Some(1), "{}", run.stderr);
         assert_eq!(run.stdout, "");

@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1333,4 +1334,43 @@ fn a_reader_reads_the_format_lines_once_for_each_commit_it_comes_to_see() {
         );
     }
     support::close(db);
+}
+
+/// A new folder that holds a copy of the `data` of a store with the rows 1 to 3, and nothing else.
+fn folder_with_only_data(test: &str) -> std::path::PathBuf {
+    let store = support::folder(&format!("{test}-store"));
+    support::close(support::open_with_rows(&store, 1..=3));
+    let copy = support::folder(test);
+    std::fs::copy(store.join("data"), copy.join("data")).unwrap();
+    copy
+}
+
+#[test]
+fn a_session_opens_a_folder_that_holds_only_data_and_reads_on_beside_a_writer() {
+    let copy = folder_with_only_data("only-data");
+    let session = ReadSession::open(&copy, contextdb::ReadLimits::default()).unwrap();
+    assert_eq!(
+        support::ids(&session, "SELECT id FROM t ORDER BY id"),
+        [1, 2, 3]
+    );
+    let db = support::open(&copy);
+    support::run(&db, "DELETE FROM t WHERE id = 1");
+    assert_eq!(
+        support::ids(&session, "SELECT id FROM t ORDER BY id"),
+        [2, 3]
+    );
+}
+
+#[test]
+fn a_session_that_may_not_make_the_readers_folder_says_what_to_do() {
+    let copy = folder_with_only_data("only-data-read-only");
+    let mode = |bits| std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(bits));
+    mode(0o555).unwrap();
+    let refused = ReadSession::open(&copy, contextdb::ReadLimits::default()).map(drop);
+    mode(0o755).unwrap();
+    assert!(
+        matches!(&refused, Err(Error::ReadersFolderMissing { path }) if *path == copy),
+        "{refused:?}"
+    );
+    assert_eq!(support::listing(&copy), ["data"]);
 }

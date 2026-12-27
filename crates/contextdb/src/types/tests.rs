@@ -533,6 +533,7 @@ mod examples {
                 GrowthNotCutBack,
                 DataIsNotAFile,
                 DiskUsageNotCounted,
+                ReadersFolderMissing { path },
                 DiskLimitExceeded { operation, current_bytes, limit_bytes, help },
                 DiskFull { operation, current_bytes, limit_bytes, free_bytes, events },
                 MemoryLimitExceeded { operation, requested_bytes, available_bytes, limit_bytes, help },

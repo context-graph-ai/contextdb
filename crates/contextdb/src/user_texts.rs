@@ -1172,6 +1172,12 @@ io {
              counting it")]
     #[help("open the store for writing, with {}", OpenOption::Write)]
     DiskUsageNotCounted,
+    /// A folder that holds only `data` is read where nothing may be made.
+    #[error("the store at {path} has no folder `readers` yet, and this session may not make it")]
+    #[help("open the store for writing once, with {}, as a user who may write in this folder",
+           OpenOption::Write)]
+    #[help("copy the folder to where you may write, and read it there")]
+    ReadersFolderMissing { path: PathBuf },
     /// A file of the store, `data` or a temporary file in `spill/`, would have grown past the
     /// store's disk limit, so the growth was refused before it happened. `current_bytes` is what
     /// the store's files hold together. Nothing grew, committed work is intact and the handle

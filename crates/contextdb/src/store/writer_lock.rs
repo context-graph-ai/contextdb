@@ -218,7 +218,12 @@ pub(super) fn take(
 /// and the session reads beside it. One that has `lock` and not yet `writer` is let go first.
 /// Refused on the thread that is itself opening this store for writing.
 pub(super) fn admit_session(folder: &Path, dir: &File, mark: File) -> Stored<Option<Locked>> {
-    let lock = system::open_in(dir, "lock".as_ref(), Opening::Read, false)?;
+    let open = |how| system::open_in(dir, "lock".as_ref(), how, false);
+    let lock = match open(Opening::Read) {
+        // A folder that holds only `data`. The file is made, so that a writer that comes is seen.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => open(Opening::Kept)?,
+        found => found?,
+    };
     let id = lock.metadata().map(|m| (m.dev(), m.ino()))?;
     let me = Some(std::thread::current().id());
     if matches!(locked(&CLAIMS).get(&id), Some(Local::Holding { admitting }) if *admitting == me) {

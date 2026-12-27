@@ -139,7 +139,12 @@ impl SharedDiskUsage {
     /// The counted page of the store folder open as `dir`, mapped for a store in `spill/`; refused
     /// while no writer has counted it.
     pub(super) fn open_for_spill(dir: &File) -> io::Result<SharedDiskUsage> {
-        let file = system::open_in(dir, "disk_usage".as_ref(), Opening::Write, true)?;
+        let file = match system::open_in(dir, "disk_usage".as_ref(), Opening::Write, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::other(Error::DiskUsageNotCounted));
+            }
+            found => found?,
+        };
         let page = file.metadata()?.len() >= system::SharedPage::BYTES;
         let page = page.then(|| system::SharedPage::map(&file)).transpose()?;
         let page = page.filter(|page| page.number(COUNTED).load(Ordering::Acquire) == MARK);
