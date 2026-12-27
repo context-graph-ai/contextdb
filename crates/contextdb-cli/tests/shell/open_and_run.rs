@@ -25,13 +25,15 @@ fn offline_event_status_keeps_saved_sink_metrics() {
     assert!(saved.missed_deliveries > 0, "{saved:?}");
     assert!(saved.missed_before.is_some(), "{saved:?}");
     assert!(saved.blocked_on_event.is_some(), "{saved:?}");
-    assert!(saved.entries_examined > 0, "{saved:?}");
+    assert!(saved.entries_examined > Some(0), "{saved:?}");
     writer.close().unwrap();
 
     let run = run_json(&dir, &store, ".events status\n").ok();
     let printed = documents(&run.stdout);
     let event_status = &printed[0]["events"];
     assert_eq!(event_status["live"], false, "{event_status}");
+    let refused = event_status.get("access_denials_dropped");
+    assert_eq!(refused, Some(&Json::Null), "{event_status}");
     let sinks = event_status["sinks"].as_array().unwrap();
     assert_eq!(sinks.len(), 1, "{event_status}");
     let sink = &sinks[0];

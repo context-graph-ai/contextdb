@@ -33,7 +33,7 @@ fn last_callback_failure_follows_delivery_order() {
             let metrics = db.sink_metrics("outgoing").unwrap();
             assert_eq!(
                 (metrics.waiting, metrics.memory_refusals),
-                (2, u64::from(order == "before"))
+                (2, Some(u64::from(order == "before")))
             );
             assert_eq!(sink_row(&db, "outgoing")["last_failure"], expected);
             let db = reopen(db, &path);
@@ -93,7 +93,7 @@ fn waiting_sibling_routes_keep_log_counts_and_order() {
             .unwrap();
         assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
         let before = db.sink_metrics("outgoing").unwrap();
-        assert_eq!((before.waiting, before.memory_refusals), (258, 1));
+        assert_eq!((before.waiting, before.memory_refusals), (258, Some(1)));
         assert!(seen.lock().unwrap().is_empty());
 
         db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
@@ -123,7 +123,7 @@ fn waiting_sibling_routes_keep_log_counts_and_order() {
         assert_eq!(*seen.lock().unwrap(), expected);
         assert_eq!(
             db.sink_metrics("outgoing").unwrap().entries_examined,
-            last as u64
+            Some(last as u64)
         );
         assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 0);
         close(db);
@@ -284,7 +284,7 @@ fn an_uncertain_delivery_settled_after_grant_revocation_still_counts_as_uncertai
     assert_eq!((after.waiting, after.uncertain), (0, 1));
     assert_eq!(
         (after.delivered, after.retried, after.missed_deliveries),
-        (0, 0, 0)
+        (Some(0), Some(0), 0)
     );
     assert!(seen.lock().unwrap().is_empty());
     connection.disconnect();
@@ -437,7 +437,7 @@ fn a_disconnect_before_the_code_was_called_is_no_attempt() {
             assert!(answers.try_recv().is_err(), "its code was not called");
         }
         let retried = || db.sink_metrics("outgoing").unwrap().retried;
-        assert_eq!(retried(), 0, "{case}: nothing was called again");
+        assert_eq!(retried(), Some(0), "{case}: nothing was called again");
         let code = connect_slow();
         db.finish_background_work().unwrap();
         let answer = answers.try_recv().expect("the call is out");
@@ -454,7 +454,7 @@ fn a_disconnect_before_the_code_was_called_is_no_attempt() {
         );
         assert_eq!(
             retried(),
-            tried as u64,
+            Some(tried as u64),
             "{case}: the one call that was made is counted, if it is a call again"
         );
         assert_reported_metrics(&db.sink_metrics("outgoing").unwrap(), &shown);

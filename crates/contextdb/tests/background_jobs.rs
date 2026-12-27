@@ -3678,7 +3678,7 @@ fn a_hundred_ready_sinks_do_not_pin_a_hundred_saves() {
             .unwrap()
             .sinks
             .iter()
-            .map(|sink| sink.metrics.entries_examined)
+            .filter_map(|sink| sink.metrics.entries_examined)
             .sum::<u64>();
         save.go.send(()).unwrap();
         read
@@ -3727,7 +3727,7 @@ fn delivery_threads(name: &str) -> (usize, usize) {
         response.success();
     }
     finish(&db);
-    assert_eq!(db.sink_metrics("copying").unwrap().delivered, 12);
+    assert_eq!(db.sink_metrics("copying").unwrap().delivered, Some(12));
     (writers.len(), callbacks.len())
 }
 

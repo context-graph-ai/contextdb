@@ -76,7 +76,7 @@ fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
         (Some(0), Some(0))
     );
     let metrics = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((metrics.entries_examined, metrics.waiting), (0, 0));
+    assert_eq!((metrics.entries_examined, metrics.waiting), (Some(0), 0));
     assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
     // The routed table beside it saves its row and delivers it.
     run(&db, "INSERT INTO queued VALUES (1, 'x')");
@@ -139,7 +139,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     assert_eq!(done["waiting_bytes"], Value::Int64(0));
     let scanned = db.sink_metrics("early").unwrap();
     assert_reported_metrics(&scanned, &done);
-    assert!(scanned.entries_examined > 0);
+    assert!(scanned.entries_examined > Some(0));
     assert_eq!(waits["waiting_bytes"], unseen["waiting_bytes"]);
     assert!(matches!(done["last_delivered_at"], Value::Timestamp(_)));
     let Value::Text(next) = &done["next_event"] else {
@@ -153,7 +153,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     // Sent back to its second event, the early sink is handed rows 2 and 3 again, by the same
     // ids; the late one is not moved.
     db.seek_sink("early", Some(delivered[1])).unwrap();
-    assert_eq!(db.sink_metrics("early").unwrap().entries_examined, 0);
+    assert_eq!(db.sink_metrics("early").unwrap().entries_examined, Some(0));
     assert_eq!(sink_row(&db, "early")["waiting"], Value::Int64(2));
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     let again = early.lock().unwrap();
@@ -197,7 +197,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     let newest = saved_range(&db).newest;
     let past = event_id(newest.commit().get() + 1, 0);
     let scanned = db.sink_metrics("early").unwrap().entries_examined;
-    assert!(scanned > 0);
+    assert!(scanned > Some(0));
     match db.seek_sink("early", Some(past)) {
         Err(Error::EventNotSaved {
             requested,
@@ -257,7 +257,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
             .find(|sink| text(&sink.name) == row["name"])
             .unwrap();
         assert_reported_metrics(&sink.metrics, &row);
-        assert_eq!(sink.metrics.entries_examined, 0);
+        assert_eq!(sink.metrics.entries_examined, None);
     }
 }
 
@@ -296,12 +296,12 @@ fn a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_
     let paused = db.sink_metrics("paused").unwrap();
     assert_eq!(
         (paused.entries_examined, paused.waiting, paused.delivered),
-        (0, 10_000, 0)
+        (Some(0), 10_000, Some(0))
     );
     let sent = db.sink_metrics("active").unwrap();
     assert_eq!(
         (sent.entries_examined, sent.waiting, sent.delivered),
-        (3, 0, 3)
+        (Some(3), 0, Some(3))
     );
     assert_eq!(sink_row(&db, "paused")["waiting"], Value::Int64(10_000));
 }
@@ -423,7 +423,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     let failed = shown_event_id(&row_events(&db)[1]);
     assert_eq!(shown["blocked_on_event"], text(&failed.to_string()));
     assert_eq!(shown["last_failure"], text("function failed"));
-    assert_eq!(db.sink_metrics("runner").unwrap().retried, 0);
+    assert_eq!(db.sink_metrics("runner").unwrap().retried, Some(0));
     assert_reported_metrics(&db.sink_metrics("runner").unwrap(), &shown);
     let offline = ReadSession::open_with_options(&folder, reader_options(None)).unwrap();
     let report = offline.event_bus_status().unwrap();
@@ -435,7 +435,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     db.finish_background_work().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
     assert_eq!(sink_row(&db, "runner")["attempts"], Value::Int64(2));
-    assert_eq!(db.sink_metrics("runner").unwrap().retried, 1);
+    assert_eq!(db.sink_metrics("runner").unwrap().retried, Some(1));
     // The pending events predate the new column and use its default.
     let use_fallback = "CREATE OR REPLACE FUNCTION record_run AS \
          'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, $jobs.fallback))'";
@@ -458,12 +458,12 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(shown["last_failure"], text("function failed"));
     let metrics = db.sink_metrics("runner").unwrap();
     assert_reported_metrics(&metrics, &shown);
-    assert!(metrics.entries_examined > 0);
-    assert_eq!(metrics.retried, 2);
+    assert!(metrics.entries_examined > Some(0));
+    assert_eq!(metrics.retried, Some(2));
     // A delivery saved with its effects is never run again.
     close(db);
     let db = open_with(&folder, clock_options(Arc::new(At(now.clone())))).unwrap();
-    assert_eq!(db.sink_metrics("runner").unwrap().entries_examined, 0);
+    assert_eq!(db.sink_metrics("runner").unwrap().entries_examined, Some(0));
     db.finish_background_work().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
     let label = "x".repeat(2 << 10);
@@ -500,8 +500,8 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(metrics.blocked_on_event, Some(pending));
     assert_eq!(metrics.waiting, 1);
     assert_eq!(metrics.missed_deliveries, 0);
-    assert_eq!(metrics.delivered, 1);
-    assert_eq!(metrics.retried, 0);
+    assert_eq!(metrics.delivered, Some(1));
+    assert_eq!(metrics.retried, Some(0));
 
     // The retry cannot bind the omitted label once the source row is gone.
     run(&db, "DELETE FROM jobs WHERE id = 5");
@@ -511,8 +511,8 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(metrics.blocked_on_event, None);
     assert_eq!(metrics.waiting, 0);
     assert_eq!(metrics.missed_deliveries, 1);
-    assert_eq!(metrics.delivered, 1);
-    assert_eq!(metrics.retried, 1);
+    assert_eq!(metrics.delivered, Some(1));
+    assert_eq!(metrics.retried, Some(1));
     assert_eq!(
         rows(&db, "SELECT id, label FROM runs WHERE id = 5"),
         [row(5, "existing")]
@@ -546,7 +546,7 @@ fn skip_and_resume_advance_a_suspended_sink() {
     ));
     let commits = listed(&db, "commit");
     let scanned = db.sink_metrics("out").unwrap().entries_examined;
-    assert!(scanned > 0);
+    assert!(scanned > Some(0));
     run(&db, &format!("{skip} ROUTE to_out"));
     assert_eq!(db.sink_metrics("out").unwrap().entries_examined, scanned);
     assert_eq!(listed(&db, "commit"), commits);
@@ -1065,7 +1065,7 @@ fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
         assert_eq!(report.deferred_deliveries, Some(0));
         assert_eq!(report.delivered, Some(0), "no outcome was saved");
     });
-    assert_eq!(db.sink_metrics("out").unwrap().delivered, 0);
+    assert_eq!(db.sink_metrics("out").unwrap().delivered, Some(0));
     assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
     drop(code);
     close(Arc::into_inner(db).unwrap());
@@ -1161,9 +1161,20 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
     }
     assert_eq!(
         delivered,
-        Some((Some(1), 1)),
+        Some((Some(1), Some(1))),
         "counted in the report and the sink's counters"
     );
 }
 
 include!("sql_delivery.rs");
+
+#[test]
+fn a_program_that_writes_knows_that_nothing_was_delivered_yet() {
+    let db = open(&folder("sinks-nothing-counted"));
+    run(&db, "CREATE SINK quiet");
+    let report = db.event_bus_status().unwrap();
+    assert_eq!(report.access_denials_dropped, Some(0));
+    let metrics = &report.sinks[0].metrics;
+    assert_eq!((metrics.delivered, metrics.retried), (Some(0), Some(0)));
+    assert_eq!(metrics.memory_refused, Some(false));
+}

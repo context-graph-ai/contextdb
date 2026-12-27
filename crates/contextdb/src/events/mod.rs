@@ -20,10 +20,11 @@ pub use summary::CommitEvent;
 pub(crate) use summary::summary;
 
 /// Delivery counters for this open, with what waits for the sink read from the committed store.
+/// A counter that only the program that writes the store knows is `None` seen from another one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct SinkMetrics {
-    pub delivered: u64,
+    pub delivered: Option<u64>,
     /// The deliveries still waiting for the sink, one for each saved event and route: its
     /// `waiting` in `SHOW SINKS`.
     pub waiting: u64,
@@ -35,15 +36,30 @@ pub struct SinkMetrics {
     pub missed_before: Option<crate::types::event::EventId>,
     /// The first failed pending delivery.
     pub blocked_on_event: Option<crate::types::event::EventId>,
-    pub retried: u64,
+    pub retried: Option<u64>,
+    /// The deliveries that may have acted. Another program sees only those still waiting.
     pub uncertain: u64,
     /// Matching log entries visited by this sink's scans during the current writer session.
     /// Each scan counts an entry once. Retrying a pending route adds nothing.
     /// Like [`crate::QueryResult::rows_examined`], this counts work in memory. It resets when
     /// [`crate::Database::seek_sink`] succeeds and when the store reopens.
-    pub entries_examined: u64,
-    pub memory_refusals: u64,
-    pub memory_refused: bool,
+    pub entries_examined: Option<u64>,
+    pub memory_refusals: Option<u64>,
+    pub memory_refused: Option<bool>,
+}
+impl SinkMetrics {
+    /// Before anything is counted: nothing where the writer counts, and unknown elsewhere.
+    pub(crate) fn uncounted(live: bool) -> SinkMetrics {
+        let nothing = live.then_some(0);
+        SinkMetrics {
+            delivered: nothing,
+            retried: nothing,
+            entries_examined: nothing,
+            memory_refusals: nothing,
+            memory_refused: live.then_some(false),
+            ..SinkMetrics::default()
+        }
+    }
 }
 /// A name a route can use and the row change or tick it selects.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -96,8 +112,8 @@ pub struct EventBusStatus {
     pub sinks: Vec<SinkStatus>,
     pub routes: Vec<RouteStatus>,
     pub schedules: Vec<ScheduleStatus>,
-    /// Refused writes this open could not count within its memory limit.
-    pub access_denials_dropped: u64,
+    /// Refused writes this open could not count within its memory limit; `None` where not live.
+    pub access_denials_dropped: Option<u64>,
 }
 impl EventBusStatus {
     /// Counts the text of every reported declaration against the reader's limit.

@@ -94,7 +94,7 @@ impl EngineJob for SqlSink {
         let retried = || {
             if first.pending.is_some_and(PendingDelivery::failed) {
                 open.deliveries
-                    .update_counters(name, |c| c.metrics.retried += 1);
+                    .update_counters(name, |c| *c.metrics.retried.get_or_insert(0) += 1);
             }
         };
         let Err(refusal) = committed else {

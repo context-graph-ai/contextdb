@@ -115,7 +115,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     );
     assert_eq!(report.delivered, Some(1));
     let metrics = db.sink_metrics("out").unwrap();
-    assert_eq!(metrics.entries_examined, 2, "the hidden row was chosen");
+    assert_eq!(metrics.entries_examined, Some(2), "the hidden row was chosen");
     assert_eq!(
         metrics.waiting, 2,
         "the next connection is owed rows 2 and 3"
@@ -727,7 +727,7 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
     // Dropping the connection leaves the code connected: the sink's registry is its only hold.
     drop(code.expect("connect code that runs a drop when let go"));
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
-    assert_eq!(db.sink_metrics("out").unwrap().delivered, 1);
+    assert_eq!(db.sink_metrics("out").unwrap().delivered, Some(1));
     run(&*db, "DROP ROUTE a");
     paused
         .armed
@@ -747,7 +747,7 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
     });
     assert_eq!(
         (connected, delivered),
-        (Value::Bool(false), 0),
+        (Value::Bool(false), Some(0)),
         "the sink declared again has neither the old code nor the old counts"
     );
     assert!(!during, "the CREATE let no code go");
@@ -983,7 +983,7 @@ fn a_failure_of_every_other_sink_does_not_stop_the_last() {
     assert_eq!(made[1].0.0, Some(0));
     assert_eq!(made[1].1.len(), 256);
     let s256 = db.sink_metrics("s256").unwrap();
-    assert_eq!((s256.delivered, s256.waiting), (1, 0));
+    assert_eq!((s256.delivered, s256.waiting), (Some(1), 0));
     close(db);
 }
 
@@ -1003,7 +1003,7 @@ fn one_cycle_drains_every_sinks_backlog_in_order() {
         assert!(ids.eq(1..=100));
     }
     assert_eq!(made[1].0.0, Some(0));
-    assert_eq!(db.sink_metrics("b").unwrap().delivered, 100);
+    assert_eq!(db.sink_metrics("b").unwrap().delivered, Some(100));
     close(db);
 }
 
@@ -1026,7 +1026,7 @@ fn a_retry_comes_before_newer_rows_while_another_sink_drains() {
         "the retry first"
     );
     assert_eq!(made[2].1.len(), 256);
-    assert_eq!(db.sink_metrics("a").unwrap().retried, 1);
+    assert_eq!(db.sink_metrics("a").unwrap().retried, Some(1));
     close(db);
 }
 
@@ -1810,7 +1810,7 @@ fn a_purge_of_no_row_repeats_no_call_whose_event_lost_its_other_route_to_overflo
     let done = db.sink_metrics("out").unwrap();
     assert_eq!(
         (done.waiting, done.delivered, done.uncertain),
-        (0, 3, 0),
+        (0, Some(3), 0),
         "the PURGE erased nothing, so the answer counts"
     );
 }
@@ -1965,10 +1965,10 @@ fn skip_an_erased_event(way: &str, erase: &[&str], route: &str) {
         let now = db.sink_metrics("out").unwrap();
         (now.waiting, now.delivered)
     };
-    assert_eq!(counts(), (1, 0), "{way}: the late answer is no answer to row 3");
+    assert_eq!(counts(), (1, Some(0)), "{way}: the late answer is no answer to row 3");
     answer.success();
     db.finish_background_work().unwrap();
-    assert_eq!(counts(), (0, 1), "{way}: row 3 is delivered");
+    assert_eq!(counts(), (0, Some(1)), "{way}: row 3 is delivered");
     assert_eq!(missed(), missed_before + 1, "{way}: row 2 alone was missed");
     assert!(called.try_recv().is_err(), "{way}{route}: no other call was made");
 }

@@ -97,7 +97,7 @@ fn sql_backpressure_pauses_a_chain_without_spending_attempts() {
         assert_eq!(blocked["attempts"], Value::Int64(0));
         assert_eq!(blocked["missed_deliveries"], Value::Int64(0));
         assert_eq!(blocked["last_failure"], Value::Null);
-        assert_eq!(db.sink_metrics("second").unwrap().retried, 0);
+        assert_eq!(db.sink_metrics("second").unwrap().retried, Some(0));
         assert_eq!(
             rows(&db, "SELECT id FROM finished ORDER BY id"),
             [[Value::Int64(0)]]
@@ -107,7 +107,7 @@ fn sql_backpressure_pauses_a_chain_without_spending_attempts() {
     let terminal = connect(&db, "terminal");
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(3));
     assert_eq!(row_ids(&terminal.events), [0, 1]);
-    assert_eq!(db.sink_metrics("second").unwrap().retried, 0);
+    assert_eq!(db.sink_metrics("second").unwrap().retried, Some(0));
     db.verify().unwrap();
 }
 
@@ -167,7 +167,7 @@ fn an_old_purge_event_refuses_to_bind_a_missing_column() {
     assert_eq!(blocked["waiting"], Value::Int64(2));
     assert_eq!(blocked["attempts"], Value::Int64(1));
     assert_eq!(blocked["last_failure"], text("function failed"));
-    assert_eq!(db.sink_metrics("out").unwrap().retried, 0);
+    assert_eq!(db.sink_metrics("out").unwrap().retried, Some(0));
     assert_eq!(int(&db, "SELECT COUNT(*) FROM copied"), 0);
 
     next_poll(&now);
@@ -184,7 +184,7 @@ fn an_old_purge_event_refuses_to_bind_a_missing_column() {
     let settled = sink_row(&db, "out");
     assert_eq!(settled["waiting"], Value::Int64(0));
     assert_eq!(settled["missed_deliveries"], Value::Int64(1));
-    assert_eq!(db.sink_metrics("out").unwrap().retried, 1);
+    assert_eq!(db.sink_metrics("out").unwrap().retried, Some(1));
     assert_eq!(
         rows(&db, "SELECT id, secret FROM copied"),
         [[Value::Int64(1), text("reused")]]
@@ -301,7 +301,7 @@ fn sql_delivery_rechecks_its_event_after_retention_cleanup() {
     assert_eq!(report.delivered, Some(written as u64));
     assert_eq!(
         db.sink_metrics("out").unwrap().entries_examined,
-        written as u64
+        Some(written as u64)
     );
     assert_eq!(report.work_remaining, Some(false));
     let position = sink_row(&db, "out");

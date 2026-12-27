@@ -113,28 +113,6 @@ impl Output {
     pub fn explain(lines: &str) -> Json {
         json!({"lines":lines.lines().collect::<Vec<_>>()})
     }
-    /// What `.events status` tells. The counters of a sink that only the program that writes the
-    /// store keeps are not known outside it: there they are `null`.
-    pub fn events_status(mut value: Json) -> Json {
-        if value["live"] == false {
-            for sink in value["sinks"].as_array_mut().into_iter().flatten() {
-                for (key, v) in sink["metrics"].as_object_mut().into_iter().flatten() {
-                    if !matches!(
-                        key.as_str(),
-                        "waiting"
-                            | "waiting_bytes"
-                            | "missed_deliveries"
-                            | "missed_before"
-                            | "blocked_on_event"
-                            | "uncertain"
-                    ) {
-                        *v = Json::Null;
-                    }
-                }
-            }
-        }
-        value
-    }
     /// All that the list says of each entry: `.help` for a thing, and `contextdb --help`.
     pub fn help(self, entries: &[HelpEntry]) -> Result<()> {
         if self.json {

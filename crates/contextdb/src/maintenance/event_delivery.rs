@@ -87,8 +87,8 @@ fn saved(
     }
     if delivered {
         step.store.deliveries.update_counters(sink, |c| {
-            c.metrics.delivered += 1;
-            c.metrics.memory_refused = false;
+            *c.metrics.delivered.get_or_insert(0) += 1;
+            c.metrics.memory_refused = Some(false);
         });
         step.state
             .count(|counts| *counts.delivered.get_or_insert(0) += 1);
@@ -134,7 +134,7 @@ fn examined(open: &OpenStore, delivery: &Delivery) -> Result<()> {
         .with_or_create_sink_counters(&open.quota, id.sink, |c| {
             if c.scan != Some(id.event) {
                 c.scan = Some(id.event);
-                c.metrics.entries_examined += 1;
+                *c.metrics.entries_examined.get_or_insert(0) += 1;
             }
         })
 }
@@ -418,7 +418,7 @@ impl ProgramSink {
                                 return;
                             }
                             deliveries.update_counters(&sink, |c| {
-                                c.metrics.retried += u64::from(retry);
+                                *c.metrics.retried.get_or_insert(0) += u64::from(retry);
                                 c.retrying_uncertain = before == PendingState::Uncertain;
                             });
                             code.clone()
@@ -460,8 +460,8 @@ impl ProgramSink {
                 }
                 Err(error @ Error::MemoryLimitExceeded { .. }) => {
                     open.deliveries.update_counters(name, |c| {
-                        c.metrics.memory_refused = true;
-                        c.metrics.memory_refusals += 1;
+                        c.metrics.memory_refused = Some(true);
+                        *c.metrics.memory_refusals.get_or_insert(0) += 1;
                     });
                     step.state.count(|counts| counts.defer(1));
                     step.stopped_by(error)

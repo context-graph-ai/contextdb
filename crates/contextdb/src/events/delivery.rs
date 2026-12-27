@@ -420,7 +420,7 @@ impl Deliveries {
         if let Some(counters) = ordered(&self.counters).get_mut(sink) {
             counters.scan = None;
             if matches!(movement, SinkMovement::Seek) {
-                counters.metrics.entries_examined = 0;
+                counters.metrics.entries_examined = Some(0);
             }
         }
     }
@@ -452,7 +452,7 @@ impl Deliveries {
         } else {
             let held = quota.lease((sink.len() + 256) as u64, "sink counters")?;
             counters.entry(sink.into()).or_insert(SinkCounters {
-                metrics: SinkMetrics::default(),
+                metrics: SinkMetrics::uncounted(true),
                 settled_uncertain: None,
                 retrying_uncertain: false,
                 scan: None,
@@ -475,7 +475,7 @@ impl Deliveries {
         self.sink_metrics(view, sink, true, &mut key)
     }
 
-    /// The sink's metrics: with `live`, this open's counters, and otherwise none; and what the
+    /// The sink's metrics: with `live`, this open's counters, which nobody else knows; and what the
     /// store says waits for it: `waiting` is the count of its position, and `uncertain` is at
     /// least its pending deliveries that may have acted. The key its position is read under is
     /// charged to `key`.
@@ -486,7 +486,7 @@ impl Deliveries {
         live: bool,
         key: &mut Lease,
     ) -> Result<SinkMetrics> {
-        let mut metrics = SinkMetrics::default();
+        let mut metrics = SinkMetrics::uncounted(live);
         let mut settled_uncertain = 0;
         if live && let Some(kept) = ordered(&self.counters).get(sink) {
             metrics = kept.metrics.clone();
@@ -538,11 +538,7 @@ impl Deliveries {
         let reported = ReportedJobs::read(view, mode, &mut read)?;
         let mut held = catalog.answering(quota, 1)?;
         let mut status = EventBusStatus {
-            access_denials_dropped: if live {
-                self.access_denials_dropped.load(Relaxed)
-            } else {
-                0
-            },
+            access_denials_dropped: live.then(|| self.access_denials_dropped.load(Relaxed)),
             live,
             event_types: Vec::new(),
             sinks: Vec::new(),

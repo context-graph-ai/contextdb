@@ -612,7 +612,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         if matches!(case, "pending" | "transient" | "uncertain" | "skipped") {
             let metrics = db.sink_metrics("outgoing").unwrap();
             assert_eq!(metrics.waiting, u64::from(!success && case != "skipped"));
-            assert_eq!(metrics.delivered, u64::from(success));
+            assert_eq!(metrics.delivered, Some(u64::from(success)));
             assert_eq!(metrics.uncertain, u64::from(case == "uncertain"));
             let sinks = support::shown(&db, "SHOW SINKS");
             assert_eq!(
@@ -823,17 +823,20 @@ fn an_unloadable_head_holds_later_deliveries_in_order() {
     assert_eq!(first.vector.maintenance_vectors_done, Some(1));
     assert!(row_ids(&seen).is_empty());
     let m = || db.sink_metrics("outgoing").unwrap();
-    assert_eq!((m().memory_refusals, m().waiting), (1, 5));
+    assert_eq!((m().memory_refusals, m().waiting), (Some(1), 5));
     assert_eq!(
         db.finish_background_work().unwrap().deferred_deliveries,
         Some(1)
     );
-    assert_eq!((m().memory_refusals, m().memory_refused), (2, true));
-    assert_eq!(m().entries_examined, 1, "only the head was examined");
+    assert_eq!(
+        (m().memory_refusals, m().memory_refused),
+        (Some(2), Some(true))
+    );
+    assert_eq!(m().entries_examined, Some(1), "only the head was examined");
     db.set_memory_limit(128 << 20).unwrap();
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(5));
     assert_eq!(row_ids(&seen), [1, 2, 3, 4, 5]);
-    assert_eq!(m().entries_examined, 5);
+    assert_eq!(m().entries_examined, Some(5));
     for event in seen.lock().unwrap().iter() {
         let Value::Int64(id) = event.values()["id"] else {
             panic!("integer id")
@@ -845,7 +848,10 @@ fn an_unloadable_head_holds_later_deliveries_in_order() {
             text(&"x".repeat(if id == 5 { 8 } else { 2 << 20 }))
         );
     }
-    assert_eq!((m().memory_refusals, m().memory_refused), (2, false));
+    assert_eq!(
+        (m().memory_refusals, m().memory_refused),
+        (Some(2), Some(false))
+    );
     assert_eq!(m().waiting, 0);
 
     // Keep compaction from starting between the two passes.
@@ -1177,7 +1183,11 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
             rows,
             "{outcome}: the event goes with its row"
         );
-        assert_eq!(metrics.delivered as i64, rows, "{outcome}: delivered once");
+        assert_eq!(
+            metrics.delivered,
+            Some(rows as u64),
+            "{outcome}: delivered once"
+        );
     }
 }
 

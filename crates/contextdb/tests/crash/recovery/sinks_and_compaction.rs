@@ -224,7 +224,7 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
             // Recovery runs each owed delivery once, the bookmark-only ones included.
             let ran =
                 ["bumps", "looks", "misses"].map(|sink| db.sink_metrics(sink).unwrap().delivered);
-            let waiting = [6 - bumped, 3 - looked, 3 - missed].map(|n| n as u64);
+            let waiting = [6 - bumped, 3 - looked, 3 - missed].map(|n| Some(n as u64));
             assert_eq!(ran, waiting, "killed at call {k}: deliveries run in recovery");
             let done = |db: &Database| {
                 let found = SqlSinks::read(db);
