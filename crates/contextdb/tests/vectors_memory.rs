@@ -1090,3 +1090,49 @@ fn a_delete_of_waiting_vectors_does_not_hold_their_scope_labels_at_commit() {
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 1);
     db.verify().unwrap();
 }
+
+/// Each UPDATE of a vector in a block leaves the old one there until the index is built anew. What
+/// is noted for that does not hold the row's scope label: the labels of all the updates together
+/// are a sixteenth of the limit, so no update, DELETE or PURGE is refused for them.
+#[test]
+fn updates_of_an_indexed_vector_do_not_add_up_its_scope_label() {
+    const LABEL: usize = 64 << 10;
+    const UPDATES: usize = 64;
+    let limit = 16 * UPDATES * LABEL;
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.memory_limit = contextdb::MemoryLimit::Bytes(limit as u64);
+    let db = support::open_with(&support::folder("update-indexed-labels"), options).unwrap();
+    let label = "x".repeat(LABEL);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    support::run(
+        &db,
+        &format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT SCOPE_LABEL ('{label}'), \
+             v VECTOR(2) INDEXING_THRESHOLD 1000 COMPACTION NONE) HISTORY CURRENT ONLY SYNC OFF"
+        ),
+    );
+    support::run(
+        &db,
+        &format!("INSERT INTO t VALUES (1, '{label}', [1.0, 0.0]), (2, '{label}', [0.0, 1.0])"),
+    );
+    db.finish_background_work().unwrap();
+    let may = |sql: &str| {
+        if let Err(refused) = db.execute(sql, &params! {}) {
+            panic!("under a limit of {limit} bytes, {sql} was refused: {refused}");
+        }
+    };
+    for n in 1..=UPDATES {
+        may(&format!("UPDATE t SET v = [1.0, {n}.0] WHERE id = 1"));
+        db.finish_background_work().unwrap();
+    }
+    let index = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR t.v");
+    assert_eq!(
+        support::whole(&index[0], "tombstones"),
+        UPDATES as i64,
+        "each update left a vector in a block"
+    );
+    may("DELETE FROM t WHERE id = 1");
+    may("PURGE FROM t WHERE id = 999");
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 1);
+    db.verify().unwrap();
+}
