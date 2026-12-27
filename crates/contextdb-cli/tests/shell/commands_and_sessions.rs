@@ -341,7 +341,12 @@ fn compact_runs_to_the_end_and_stops_for_a_reader() {
     assert_eq!(rest["waits_for"], Json::Null);
     assert!(ended < before, "{rest}");
     let given = rest["given_back_bytes"].as_u64().unwrap();
-    assert!(given > 0 && given <= before - ended, "{rest}");
+    // Opening the store goes on with the pass that was under way, so any part of the room, and
+    // all of it, can be back before `VACUUM` is asked.
+    assert!(
+        given <= before - ended,
+        "it claims no more than the file lost: {rest}"
+    );
     let all = vacuum("VACUUM;\n");
     assert_eq!(all["given_back_bytes"], json!(0));
     assert_eq!(all["waits_for"], Json::Null);
