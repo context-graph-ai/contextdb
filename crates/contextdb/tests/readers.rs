@@ -1346,19 +1346,21 @@ fn folder_with_only_data(test: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn a_session_opens_a_folder_that_holds_only_data_and_reads_on_beside_a_writer() {
-    let copy = folder_with_only_data("only-data");
-    let session = ReadSession::open(&copy, contextdb::ReadLimits::default()).unwrap();
-    assert_eq!(
-        support::ids(&session, "SELECT id FROM t ORDER BY id"),
-        [1, 2, 3]
-    );
-    let db = support::open(&copy);
-    support::run(&db, "DELETE FROM t WHERE id = 1");
-    assert_eq!(
-        support::ids(&session, "SELECT id FROM t ORDER BY id"),
-        [2, 3]
-    );
+fn a_session_opens_a_folder_that_holds_only_data() {
+    let session = support::open_reader(&folder_with_only_data("only-data"), None);
+    let ids = support::ids(&session, "SELECT id FROM t ORDER BY id");
+    assert_eq!(ids, [1, 2, 3]);
+}
+
+#[test]
+fn a_session_that_opened_only_data_reads_what_a_later_writer_saves() {
+    let copy = folder_with_only_data("only-data-then-a-writer");
+    let session = support::open_reader(&copy, None);
+    let ids = || support::ids(&session, "SELECT id FROM t ORDER BY id");
+    ids();
+    let writer = support::open(&copy);
+    support::run(&writer, "DELETE FROM t WHERE id = 1");
+    assert_eq!(ids(), [2, 3]);
 }
 
 #[test]

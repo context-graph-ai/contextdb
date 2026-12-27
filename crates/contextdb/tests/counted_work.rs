@@ -948,14 +948,26 @@ fn recorded(db: &Database, form: &str) -> Vec<(i64, i64)> {
 }
 
 #[test]
-fn the_statement_record_lists_what_a_trigger_and_a_sink_run() {
-    let db = support::open(&support::folder("record-of-functions"));
+fn the_statement_record_lists_what_a_trigger_runs() {
+    let db = support::open(&support::folder("record-of-a-trigger"));
     db.run_all(&[
         "CREATE TABLE a (id INTEGER PRIMARY KEY)",
         "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
         "INSERT INTO b VALUES (1, 0), (2, 0), (3, 0)",
         "CREATE FUNCTION bump AS 'UPDATE b SET n = 7'",
         "CREATE TRIGGER bumps AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION bump()",
+        "INSERT INTO a VALUES (1)",
+    ]);
+    assert_eq!(recorded(&db, "UPDATE b SET n = ?"), [(1, 3)]);
+}
+
+#[test]
+fn the_statement_record_lists_what_a_sink_runs() {
+    let db = support::open(&support::folder("record-of-a-sink"));
+    db.run_all(&[
+        "CREATE TABLE a (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO b VALUES (1, 7), (2, 7), (3, 7)",
         "CREATE FUNCTION wipe AS 'DELETE FROM b WHERE n = 7'",
         "CREATE EVENT TYPE made WHEN INSERT ON a",
         "CREATE SINK wipes FUNCTION wipe",
@@ -963,25 +975,22 @@ fn the_statement_record_lists_what_a_trigger_and_a_sink_run() {
         "INSERT INTO a VALUES (1)",
     ]);
     db.finish_background_work().unwrap();
-    assert_eq!(recorded(&db, "UPDATE b SET n = ?"), [(1, 3)]);
     assert_eq!(recorded(&db, "DELETE FROM b WHERE n = ?"), [(1, 3)]);
 }
 
 #[test]
-fn the_statement_record_lists_a_purge_with_the_old_rows_it_read_and_a_create_index() {
-    let db = support::open(&support::folder("record-of-purge"));
-    db.run_all(&[
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
-        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
-        "CREATE INDEX t_n ON t (n)",
-        "DELETE FROM t WHERE id < 3",
-    ]);
-    let before = db.work_done().unwrap().rows_read;
+fn the_statement_record_lists_a_create_index() {
+    let db = support::open_with_rows(&support::folder("record-of-an-index"), 1..=3);
+    support::run(&db, "CREATE INDEX by_id ON t (id)");
+    assert_eq!(recorded(&db, "CREATE INDEX by_id ON t (id)"), [(1, 3)]);
+}
+
+#[test]
+fn the_statement_record_lists_a_purge_with_the_old_rows_it_read() {
+    let db = support::open_with_rows(&support::folder("record-of-a-purge"), 1..=3);
+    support::run(&db, "DELETE FROM t WHERE id < 3");
     support::run(&db, "PURGE FROM t WHERE id < 3");
-    let read = db.work_done().unwrap().rows_read - before;
-    assert_eq!(recorded(&db, "CREATE INDEX t_n ON t (n)"), [(1, 3)]);
     assert_eq!(recorded(&db, "PURGE FROM t WHERE id < ?"), [(1, 2)]);
-    assert_eq!(read, 2);
 }
 
 /// A JSON value is worked out when the statement runs and no sooner: a bound text that is not
@@ -1074,6 +1083,15 @@ fn counted(db: &Database, run: impl FnOnce() -> QueryResult) -> (usize, u64, u64
     let found = run();
     let read = db.work_done().unwrap().rows_read - before;
     (found.rows().len(), found.rows_examined(), read)
+}
+
+#[test]
+fn a_purge_counts_the_old_rows_it_read_in_the_work_done() {
+    let db = support::open_with_rows(&support::folder("work-of-a-purge"), 1..=3);
+    support::run(&db, "DELETE FROM t WHERE id < 3");
+    let purge = || (db.execute("PURGE FROM t WHERE id < 3", &params! {})).unwrap();
+    let (_, _, read) = counted(&db, purge);
+    assert_eq!(read, 2);
 }
 
 /// A composite key, a unique column and an upsert read the rows they name. Row 507: a 5, b 7.
