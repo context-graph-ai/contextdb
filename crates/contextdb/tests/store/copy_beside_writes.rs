@@ -3,7 +3,7 @@
 
 use crate::support::{self, Call, Child};
 use contextdb::{Database, Error, ReadProgress, ReadProgressObserver, ReadSession, params};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -322,7 +322,6 @@ fn a_copy_and_a_session_from_before_an_unanswered_purge_do_not_outlast_the_next_
     assert_eq!(support::ids(&support::open_reader(&folder, None), all), [3]);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row() {
     const TEST: &str = "copy_beside_writes::a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row";
@@ -334,44 +333,47 @@ fn a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row() {
     support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
     let mut writer = Child::start(TEST, "writer", &folder);
     writer.expect("open");
-    let readers = folder.join("readers");
-    let (publishing, published) = mpsc::channel();
+    let readers = File::open(folder.join("readers")).unwrap();
+    let (stopping, stopped) = mpsc::channel();
     let (go, held) = mpsc::channel::<()>();
-    let (once, held) = (AtomicBool::new(true), Mutex::new(held));
-    let (watched, gate) = (around.clone(), File::open(&readers).unwrap());
+    let held = Mutex::new(held);
     // The copy shares this lock while it moves what it filled to its destination. A PURGE holds it
     // alone.
+    let (watched, gate) = (around.clone(), File::open(folder.join("readers")).unwrap());
     let in_publication = move || {
         let held = gate.try_lock().is_err();
         let shared = held && gate.try_lock_shared().is_ok();
         gate.unlock().unwrap();
-        shared && being_filled(&watched)
+        shared
     };
-    let (session, _restarts) = copying(&folder, in_publication, move || {
-        if once.swap(false, SeqCst) {
-            publishing.send(()).unwrap();
-            held.lock().unwrap().recv().unwrap();
-        }
+    let filling = AtomicBool::new(true);
+    // It stops as it is filled, and once more as it is published if it reads the store there.
+    let stops = move || being_filled(&watched) && (filling.swap(false, SeqCst) || in_publication());
+    let (session, restarts) = copying(&folder, stops, move || {
+        stopping.send(()).unwrap();
+        // Refused once nobody holds the copy any more.
+        let _ = held.lock().unwrap().recv();
     });
-    // The session is open before the PURGE is saved, and its copy begins while it is.
-    writer.ask("purge", "saving");
     let there_before = std::thread::scope(|scope| {
         let copy = scope.spawn(|| session.export_snapshot(&dest));
-        // The copy stops as it is published, or waits for the PURGE, or is there before it is saved.
-        let there_before = loop {
-            let stopped = published.try_recv().is_ok();
-            let waits = support::blocked_on(std::process::id(), &readers);
-            let there = dest.exists();
-            if stopped || waits || there {
-                break there;
-            }
+        // The copy has begun, so it has the rows, and it goes on while the PURGE is being saved.
+        stopped.recv().unwrap();
+        restarts.beside.armed.store(true, SeqCst);
+        writer.ask("purge", "saving");
+        // While the writer stands there with the lock for itself, the copy cannot be published:
+        // whenever it comes to the lock, it waits for the PURGE.
+        let waits = matches!(readers.try_lock_shared(), Err(TryLockError::WouldBlock));
+        readers.unlock().unwrap();
+        go.send(()).unwrap();
+        // One that does not wait stops as it is published, or is there before the PURGE is saved.
+        while !waits && stopped.try_recv().is_err() && !dest.exists() {
             std::thread::yield_now();
-        };
+        }
+        let there_before = dest.exists();
         writer.ask("save", "durable");
         writer.ask("show", "saved");
         writer.kill();
-        // One that waited stops as it is published after all.
-        go.send(()).unwrap();
+        drop(go);
         copy.join().unwrap().expect("a PURGE does not end a copy");
         there_before
     });
