@@ -272,6 +272,35 @@ fn a_sql_delivery_erased_after_selection_does_not_spend_the_call_budget() {
 }
 
 #[test]
+fn a_sql_delivery_whose_read_a_purge_ends_is_made_again() {
+    let clock = Arc::new(Hooked::default());
+    let options = clock_options(clock.clone());
+    let db = Arc::new(open_with(&folder("sql-sink-purge-after-choice"), options).unwrap());
+    db.run_all(&[
+        "CREATE TABLE aside (id INTEGER PRIMARY KEY)",
+        "INSERT INTO aside VALUES (1)",
+        "CREATE TABLE jobs (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE runs (id INTEGER)",
+        "CREATE FUNCTION record_job AS 'INSERT INTO runs VALUES ($jobs.id)'",
+        "CREATE EVENT TYPE made WHEN INSERT ON jobs",
+        "CREATE SINK out FUNCTION record_job",
+        "CREATE ROUTE to_out EVENT made TO out",
+        "INSERT INTO jobs VALUES (7)",
+    ]);
+    let weak = Arc::downgrade(&db);
+    *clock.action.lock().unwrap() = Some(Box::new(move || {
+        run(&*weak.upgrade().unwrap(), "PURGE FROM aside");
+    }));
+    // The first readings are the worker's own, before the delivery opens its read.
+    clock.arm_at(4);
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(int(db.as_ref(), "SELECT COUNT(*) FROM aside"), 0);
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(report.failure, None);
+    assert_eq!(rows(db.as_ref(), "SELECT id FROM runs"), [[Value::Int64(7)]]);
+}
+
+#[test]
 fn sql_delivery_rechecks_its_event_after_retention_cleanup() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let now = Arc::new(AtomicU64::new(1_800_000_000));
