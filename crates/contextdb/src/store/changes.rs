@@ -137,12 +137,9 @@ impl RowOps {
         }
     }
 
-    /// Whether this operation can be present. A removal followed by an
-    /// insert can leave an update under the same key.
+    /// Whether this operation can be present.
     pub(crate) fn may_include(self, operation: RowOperation) -> bool {
-        let again = Self::INSERT | Self::DELETE;
         self.0 & Self::bit(operation) != 0
-            || operation == RowOperation::Update && self.0 & again == again
     }
 }
 
