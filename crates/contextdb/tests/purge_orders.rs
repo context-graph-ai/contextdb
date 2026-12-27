@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
@@ -55,133 +56,139 @@ mod index_builds {
     /// the PURGE to be saved and then comes to save itself. No block, code, centroid or mean keeps a
     /// vector of an erased row, neither then nor after the next build. Erased are a row far from
     /// every other, a whole group, rows in the tail, and rows deleted, moved to another partition or
-    /// left without a vector meanwhile.
-    #[test]
-    fn a_build_step_worked_out_before_a_purge_brings_no_erased_vector_back() {
+    /// left without a vector meanwhile. One store takes the build's steps; each PURGE meets a step in
+    /// an export made just before it.
+    ///
+    /// Answers the phases of the build of which a step was overtaken by the PURGE; `first` says whether
+    /// it is the first build of the index.
+    fn phases_that_met_a_purge(first: bool) -> BTreeSet<Option<u8>> {
         let mut phases = BTreeSet::new();
-        for first in [true, false] {
-            for at in 0..60 {
-                let folder = folder(&format!("purge-build-{first}-{at}"));
-                let held = || {
-                    let mut options = DatabaseOpenOptions::default();
-                    options.hold_background_work();
-                    options
-                };
-                let db = open_with(&folder, held()).unwrap();
-                declare_docs(&db, DIM, "PARTITION_KEY(ctx) INDEXING_THRESHOLD 100");
-                // Row 7 lies alone, far from every other.
-                let place = |n| match n {
-                    7 => (0..DIM).map(|at| [1.0, -1.0][at % 2]).collect(),
-                    n => gathered(n, DIM),
-                };
-                load_docs(&db, 1..=300, "a", place);
-                if !first {
-                    index_all(&db);
-                    run(&db, "DELETE FROM docs WHERE id = 2");
-                    load_docs(&db, 301..=500, "a", place);
-                }
-                run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
-                for step in 0..at {
-                    db.step_background_work().unwrap();
-                    if step == 3 {
-                        run(&db, "DELETE FROM docs WHERE id IN (3, 303)");
-                        run(&db, "UPDATE docs SET v = NULL WHERE id = 4");
-                        run(&db, "UPDATE docs SET ctx = 'b' WHERE id = 5");
-                    }
-                }
-                let records = |db: &Database, name: &str| {
-                    db.verify().unwrap();
-                    let copy = folder.join(name);
-                    db.export_snapshot(&copy).unwrap();
-                    vector_records(&copy)
-                };
-                let before = records(&db, "before");
-                let build = before.iter().find(|(key, _)| key[0] == 5);
-                // Seven numbers of 8 bytes and the flags come before the phase in a build's record.
-                let phase = build.map(|(_, record)| record[7 * 8 + 1]);
-                let mut gone = vec![1, 2, 3, 4, 5, 7, 303, 304];
-                let centroids =
-                    |ivf: &[u8]| before.keys().any(|k| k[0] == 4 && under(k) == under(ivf));
-                if let Some(ivf) = before.keys().find(|key| key[0] == 3 && centroids(key)) {
-                    let own = before
-                        .iter()
-                        .filter(|(key, _)| [0, 3, 4].contains(&key[0]) && under(key) == under(ivf));
-                    let (_, _, members) =
-                        grouped(&own.map(|(k, v)| (k.clone(), v.clone())).collect());
-                    let whole = members
-                        .iter()
-                        .filter(|(key, _, group)| *group == 1 && !key.is_empty());
-                    gone.extend(whole.map(|(key, ..)| id_of(key)));
-                }
-                let keys: Vec<_> = gone.iter().map(|id| key_of(*id)).collect();
-                let blocks = before.iter().filter(|(key, _)| key[0] == 0);
-                let codes: BTreeSet<Vec<u8>> = blocks
-                    .flat_map(|(_, block)| slots(block))
-                    .filter(|(key, _)| keys.iter().any(|gone| gone == key))
-                    .map(|(_, slot)| slot[8..].to_vec())
-                    .collect();
-                assert!(at == 0 || codes.len() >= 4, "the search finds them before");
+        let folder = folder(&format!("purge-build-{first}"));
+        let held = || {
+            let mut options = DatabaseOpenOptions::default();
+            options.hold_background_work();
+            options
+        };
+        let built = open_with(&folder, held()).unwrap();
+        declare_docs(&built, DIM, "PARTITION_KEY(ctx) INDEXING_THRESHOLD 100");
+        // Row 7 lies alone, far from every other.
+        let place = |n| match n {
+            7 => (0..DIM).map(|at| [1.0, -1.0][at % 2]).collect(),
+            n => gathered(n, DIM),
+        };
+        load_docs(&built, 1..=300, "a", place);
+        if !first {
+            index_all(&built);
+            run(&built, "DELETE FROM docs WHERE id = 2");
+            load_docs(&built, 301..=500, "a", place);
+        }
+        run(&built, "SET UNINDEXED_VECTOR_LIMIT 1");
+        for at in 0..60 {
+            if at > 0 {
+                built.step_background_work().unwrap();
+            }
+            if at == 4 {
+                run(&built, "DELETE FROM docs WHERE id IN (3, 303)");
+                run(&built, "UPDATE docs SET v = NULL WHERE id = 4");
+                run(&built, "UPDATE docs SET ctx = 'b' WHERE id = 5");
+            }
+            let folder = folder.join(format!("step-{at}"));
+            let records = |db: &Database, copy: &Path| {
+                db.verify().unwrap();
+                db.export_snapshot(copy).unwrap();
+                vector_records(copy)
+            };
+            let before = records(&built, &folder);
+            let build = before.iter().find(|(key, _)| key[0] == 5);
+            // Seven numbers of 8 bytes and the flags come before the phase in a build's record.
+            let phase = build.map(|(_, record)| record[7 * 8 + 1]);
+            let mut gone = vec![1, 2, 3, 4, 5, 7, 303, 304];
+            let centroids = |ivf: &[u8]| before.keys().any(|k| k[0] == 4 && under(k) == under(ivf));
+            if let Some(ivf) = before.keys().find(|key| key[0] == 3 && centroids(key)) {
+                let own = before
+                    .iter()
+                    .filter(|(key, _)| [0, 3, 4].contains(&key[0]) && under(key) == under(ivf));
+                let (_, _, members) = grouped(&own.map(|(k, v)| (k.clone(), v.clone())).collect());
+                let whole = members
+                    .iter()
+                    .filter(|(key, _, group)| *group == 1 && !key.is_empty());
+                gone.extend(whole.map(|(key, ..)| id_of(key)));
+            }
+            let keys: Vec<_> = gone.iter().map(|id| key_of(*id)).collect();
+            let blocks = before.iter().filter(|(key, _)| key[0] == 0);
+            let codes: BTreeSet<Vec<u8>> = blocks
+                .flat_map(|(_, block)| slots(block))
+                .filter(|(key, _)| keys.iter().any(|gone| gone == key))
+                .map(|(_, slot)| slot[8..].to_vec())
+                .collect();
+            assert!(at == 0 || codes.len() >= 4, "the search finds them before");
 
-                let ids: Vec<_> = gone.iter().map(i64::to_string).collect();
-                let purge = format!("PURGE FROM docs WHERE id IN ({})", ids.join(","));
-                // Opened again, a step reads its blocks from the file, on the thread of the lowest
-                // priority: there it stops, after the other jobs of its cycle have saved.
-                close(db);
-                let (turn, build) = (Stop::new(), Stop::new());
-                let mut options = held();
-                options.plugin = Some(Arc::new(HeldTurn(turn.clone())));
-                let door = build.clone();
-                options.storage = Some(storage(move |call| {
-                    let lowest = || {
-                        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
-                        // The thread's nice value is the 17th word after its name.
-                        let (_, rest) = stat.rsplit_once(')').unwrap();
-                        rest.split_whitespace().nth(16) == Some("19")
-                    };
-                    if matches!(call, Call::Read(..)) && lowest() {
-                        door.pass();
-                    }
-                }));
-                let db = open_with(&folder, options).unwrap();
-                db.step_background_work().unwrap(); // finds the build that is under way
-                build.armed.store(true, SeqCst);
-                std::thread::scope(|scope| {
-                    scope.spawn(|| db.step_background_work().unwrap());
-                    all_others_wait();
-                    if build.armed.swap(false, SeqCst) {
-                        run(&db, &purge); // the step read no block
-                        return;
-                    }
-                    build.meet.wait();
-                    // Those who wait for the writer's turn get it in the order they came.
-                    turn.armed.store(true, SeqCst);
-                    scope.spawn(|| run(&db, "CREATE TABLE other (id INT)"));
-                    turn.meet.wait();
-                    scope.spawn(|| run(&db, &purge));
-                    all_others_wait();
-                    build.meet.wait();
-                    all_others_wait(); // the step is worked out and waits behind the PURGE
-                    turn.meet.wait();
-                });
-                let jobs = db.maintenance_jobs().unwrap();
-                if jobs.iter().any(|job| job.overtaken > 0) {
-                    phases.insert(phase);
+            let ids: Vec<_> = gone.iter().map(i64::to_string).collect();
+            let purge = format!("PURGE FROM docs WHERE id IN ({})", ids.join(","));
+            // Opened, the export's step reads its blocks from the file, on the thread of the lowest
+            // priority: there it stops, after the other jobs of its cycle have saved.
+            let (turn, build) = (Stop::new(), Stop::new());
+            let mut options = held();
+            options.plugin = Some(Arc::new(HeldTurn(turn.clone())));
+            let door = build.clone();
+            options.storage = Some(storage(move |call| {
+                let lowest = || {
+                    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+                    // The thread's nice value is the 17th word after its name.
+                    let (_, rest) = stat.rsplit_once(')').unwrap();
+                    rest.split_whitespace().nth(16) == Some("19")
+                };
+                if matches!(call, Call::Read(..)) && lowest() {
+                    door.pass();
                 }
-                for when in ["after", "rebuilt"] {
-                    let after = records(&db, when);
-                    for (key, record) in &after {
-                        let kept = keys.iter().any(|gone| has(key, gone) || has(record, gone))
-                            || codes.iter().any(|code| has(record, code));
-                        assert!(!kept, "{when}, step {at}, phase {phase:?}: kind {}", key[0]);
-                    }
-                    assert_derived(&after);
+            }));
+            let db = open_with(&folder, options).unwrap();
+            db.step_background_work().unwrap(); // finds the build that is under way
+            build.armed.store(true, SeqCst);
+            std::thread::scope(|scope| {
+                scope.spawn(|| db.step_background_work().unwrap());
+                all_others_wait();
+                if build.armed.swap(false, SeqCst) {
+                    run(&db, &purge); // the step read no block
+                    return;
+                }
+                build.meet.wait();
+                // Those who wait for the writer's turn get it in the order they came.
+                turn.armed.store(true, SeqCst);
+                scope.spawn(|| run(&db, "CREATE TABLE other (id INT)"));
+                turn.meet.wait();
+                scope.spawn(|| run(&db, &purge));
+                all_others_wait();
+                build.meet.wait();
+                all_others_wait(); // the step is worked out and waits behind the PURGE
+                turn.meet.wait();
+            });
+            let jobs = db.maintenance_jobs().unwrap();
+            if jobs.iter().any(|job| job.overtaken > 0) {
+                phases.insert(phase);
+            }
+            for when in ["after", "rebuilt"] {
+                let after = records(&db, &folder.join(when));
+                for (key, record) in &after {
+                    let kept = keys.iter().any(|gone| has(key, gone) || has(record, gone))
+                        || codes.iter().any(|code| has(record, code));
+                    assert!(!kept, "{when}, step {at}, phase {phase:?}: kind {}", key[0]);
+                }
+                assert_derived(&after);
+                if when == "after" {
                     index_all(&db);
-                }
-                if at > 8 && phase.is_none() {
-                    break;
                 }
             }
+            if at > 8 && phase.is_none() {
+                break;
+            }
         }
+        phases
+    }
+
+    #[test]
+    fn a_step_of_a_first_build_worked_out_before_a_purge_brings_no_erased_vector_back() {
+        let phases = phases_that_met_a_purge(true);
         // Training, sorting into groups, packing, the two measurements and the switch. The last phase works
         // nothing out: it only deletes what the new index replaced.
         let every: BTreeSet<_> = (0..=5).map(Some).collect();
@@ -189,6 +196,12 @@ mod index_builds {
             phases.is_superset(&every),
             "a PURGE met every phase: {phases:?}"
         );
+    }
+
+    #[test]
+    fn a_step_of_a_later_build_worked_out_before_a_purge_brings_no_erased_vector_back() {
+        let phases = phases_that_met_a_purge(false);
+        assert!(!phases.is_empty(), "a PURGE met a step of the build");
     }
 }
 
