@@ -99,9 +99,15 @@ pub(super) fn run_in_own_transaction(
         Ok((quota, saved))
     })?;
     *disconnected_code = saved.staged.disconnected_code().next();
-    saved.finish_commit()?;
+    let finished = saved.finish_commit();
     if matches!(plan, Plan::Purge(_)) {
-        after_purge()?;
+        // The rows are erased, whatever fails from here on.
+        let finished = finished.and_then(|_| after_purge());
+        finished.map_err(|error| Error::RowsErasedPurgeUnfinished {
+            error: Box::new(error),
+        })?;
+    } else {
+        finished?;
     }
     Ok(result.measured(&quota, reader))
 }

@@ -1146,6 +1146,16 @@ io {
     /// system's.
     #[error("store I/O failed during {operation} at {path}: {reason}")]
     StoreIo { operation: &'static str, path: PathBuf, reason: String },
+    /// A `PURGE` is saved, and what follows it failed: emptying the temporary files that may hold
+    /// its rows, or the texts of failures in the report of the background jobs.
+    #[error("the rows that this PURGE found are erased, but its last step failed: {error}")]
+    #[note("no query, transaction or export answers with them any more; a temporary file may still \
+            hold them")]
+    #[source(error)]
+    #[help("run the PURGE again, to finish that step")]
+    #[help("if the store refuses every call, close it and open it again: opening tries to finish \
+            that step too")]
+    RowsErasedPurgeUnfinished { error: Box<Error> },
     #[error("a commit to the store at {path} did not finish")]
     #[help("open the store again")]
     CommitNotFinished { path: PathBuf },

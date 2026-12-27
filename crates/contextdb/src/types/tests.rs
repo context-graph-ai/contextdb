@@ -527,6 +527,7 @@ mod examples {
                 NotAStore { path },
                 OpenedPastDamage { path, error },
                 StoreIo { operation, path, reason },
+                RowsErasedPurgeUnfinished { error },
                 CommitNotFinished { path },
                 StagedOnOlderCommit,
                 GrowthNotCutBack,

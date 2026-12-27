@@ -275,6 +275,11 @@ fn worker(role: support::Role) {
         // The delivery has done its work once only the event past the memory limit is owed.
         success.set(answer.is_ok() && (CASES[case].0 != "delivery" || waits_for_memory()));
         match answer {
+            // A purge that says the rows are erased is held to it.
+            Err(Error::RowsErasedPurgeUnfinished { .. }) if stop > 0 => {
+                success.set(true);
+                Ok(())
+            }
             Err(Error::DiskLimitExceeded { .. }) if mode == 3 => {
                 support::say("diskrefused 1");
                 Ok(())

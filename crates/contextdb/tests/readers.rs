@@ -138,7 +138,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
             .take()
             .expect("the clock purged");
         assert_eq!(result.is_ok(), turn.is_empty());
-        assert!(result.is_ok() || matches!(result, Err(Error::StoreIo { .. })));
+        assert!(result.is_ok() || matches!(result, Err(Error::RowsErasedPurgeUnfinished { .. })));
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
         let after = support::memory_used(&r);
         assert!(after <= idle, "a cut-off cursor's charge is released");
