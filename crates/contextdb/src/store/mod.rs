@@ -700,7 +700,7 @@ pub(crate) struct Store {
 }
 
 /// One shared token per pinned writer commit; weak entries do not prolong a view's life.
-type Pins = Arc<Mutex<BTreeMap<u64, Weak<AtomicBool>>>>;
+type Pins = Mutex<BTreeMap<u64, Weak<AtomicBool>>>;
 /// A writer's moment holds its pin, its failures, the data file, and the damaged IVFs it met.
 type Pin = (Arc<AtomicBool>, DataFileState, Arc<redb::Database>, Marks);
 type Marks = Arc<Marked>;

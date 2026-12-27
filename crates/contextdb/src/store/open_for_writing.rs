@@ -148,36 +148,22 @@ pub(super) fn open(
             bytes = remembered_cache(backend.clone())?;
         }
         cache.grow(bytes.saturating_sub(cache.bytes()))?;
-        let (pins, gate, clock) = (Pins::default(), gate.clone(), clock.clone());
+        let (gate, clock) = (gate.clone(), clock.clone());
         let data = redb::Builder::new()
             .set_incremental_recovery(true)
             .set_verify_on_read(true)
             .set_cache_size(super::bytes_left_for_pages(bytes))
             .set_manual_compaction(true)
-            // When the files cannot be looked through, every commit counts as held.
-            .set_held_commits_callback({
-                let pins = pins.clone();
-                move || {
-                    let mut pins = locked(&pins);
-                    pins.retain(|_, pin| pin.strong_count() != 0);
-                    let local = pins.first_key_value().map(|(commit, _)| *commit);
-                    // A read that begins takes it, and shall not wait for the files.
-                    drop(pins);
-                    let now = system::monotonic_millis(&*clock);
-                    let external = oldest_held_commit(&gate, own, now).unwrap_or(Some(0));
-                    local.into_iter().chain(external).min()
-                }
+            // Asked for the readers of other programs; the library adds this program's own. When
+            // their files cannot be looked through, every commit counts as held.
+            .set_held_commits_callback(move || {
+                let now = system::monotonic_millis(&*clock);
+                oldest_held_commit(&gate, own, now).unwrap_or(Some(0))
             })
             .create_with_backend(backend)?;
-        Ok((
-            Arc::new(data),
-            pins,
-            [running, lock],
-            (created, creating),
-            file,
-        ))
+        Ok((Arc::new(data), [running, lock], (created, creating), file))
     })();
-    let (data, pins, _locks, (created, creating), file) =
+    let (data, _locks, (created, creating), file) =
         opened.map_err(|e| failure::failed(folder, "open", e))?;
     let held = dir
         .0
@@ -185,7 +171,7 @@ pub(super) fn open(
         .map_err(|e| failure::failed(folder, "open", e))?;
     let store = Store {
         data: Some(data),
-        pins,
+        pins: Pins::default(),
         _locks,
         claim,
         created,
