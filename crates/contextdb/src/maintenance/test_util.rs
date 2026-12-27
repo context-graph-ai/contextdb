@@ -293,7 +293,6 @@ impl Steps {
         #[cfg(any(test, feature = "test-util"))]
         if _jobs.control.requested()
             && _idle
-            && !_jobs.writing.load(SeqCst)
             && (_jobs.control.single() || _jobs.state.counts.calling.load(SeqCst) == 0)
             && _jobs.signal.changes() == _seen
         {

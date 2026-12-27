@@ -1279,7 +1279,8 @@ impl Jobs {
             })
     }
     pub(super) fn publish(self: &Arc<Self>, after: &mut Duration, delay: Duration) -> Duration {
-        if !self.dirty.load(SeqCst) || self.writing.load(SeqCst) {
+        // Whoever steps the jobs writes the report after the steps, so nothing runs beside them.
+        if self.control.held || !self.dirty.load(SeqCst) || self.writing.load(SeqCst) {
             return delay;
         }
         let now = system::machine_clock().monotonic();
