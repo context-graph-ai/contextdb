@@ -390,6 +390,8 @@ fn a_disconnect_before_the_code_was_called_is_no_attempt() {
             assert!(early.0.lock().unwrap().is_none(), "it was disconnected");
             assert!(answers.try_recv().is_err(), "its code was not called");
         }
+        let retried = || db.sink_metrics("outgoing").unwrap().retried;
+        assert_eq!(retried(), 0, "{case}: nothing was called again");
         let code = connect_slow();
         db.finish_background_work().unwrap();
         let answer = answers.try_recv().expect("the call is out");
@@ -403,6 +405,11 @@ fn a_disconnect_before_the_code_was_called_is_no_attempt() {
             (&shown["blocked_on_event"], &shown["attempts"]),
             (&named, &Value::Int64(tried)),
             "{case}: only a call that was made is an attempt"
+        );
+        assert_eq!(
+            retried(),
+            tried as u64,
+            "{case}: the one call that was made is counted, if it is a call again"
         );
         assert_reported_metrics(&db.sink_metrics("outgoing").unwrap(), &shown);
         answer.success();

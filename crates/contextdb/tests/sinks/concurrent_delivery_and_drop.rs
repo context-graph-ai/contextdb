@@ -1799,3 +1799,52 @@ fn a_purge_of_no_row_repeats_no_call_whose_event_lost_its_other_route_to_overflo
         "the PURGE erased nothing, so the answer counts"
     );
 }
+
+/// The user's code need not bear two calls at once, so a PURGE of the row it works on lets the
+/// next event wait until that code has returned.
+#[test]
+fn a_purge_of_the_row_a_sinks_code_works_on_starts_no_second_call_beside_it() {
+    for panics in [false, true] {
+        let db = open(&folder(&format!("purge-of-the-running-row-{panics}")));
+        crate::support::declare_out(&db);
+        run(&db, "CREATE ROUTE send EVENT made TO out");
+        let (told, called) = mpsc::channel();
+        let (go, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let running = std::sync::atomic::AtomicBool::new(false);
+        let _code = db
+            .connect_sink("out", None, move |_, event, answer| {
+                use std::sync::atomic::Ordering::SeqCst;
+                let beside = running.swap(true, SeqCst);
+                let id = event.values()["id"].clone();
+                told.send((event.event_id, id.clone(), beside)).unwrap();
+                held.lock().unwrap().recv().ok();
+                running.store(false, SeqCst);
+                assert!(!panics || id != Value::Int64(1), "on purpose");
+                answer.success();
+            })
+            .unwrap();
+        run(&db, "INSERT INTO t VALUES (1)");
+        db.step_background_work().unwrap();
+        assert_eq!(called.recv().unwrap().1, Value::Int64(1));
+        run(&db, "INSERT INTO t VALUES (2)");
+        let second = shown_event_id(&row_events(&db)[0]);
+        run(&db, "PURGE FROM t WHERE id = 1");
+        for _ in 0..2 {
+            db.step_background_work().unwrap();
+            assert!(
+                !response_awaited(&db).contains(&WaitsFor::Response { event_id: second }),
+                "panics: {panics}: the code still works on row 1, so it is not given row 2"
+            );
+        }
+        drop(go);
+        db.finish_background_work().unwrap();
+        let after: Vec<_> = called.try_iter().collect();
+        assert_eq!(
+            after,
+            [(second, Value::Int64(2), false)],
+            "panics: {panics}: once it has returned it is given row 2, and row 1 never again"
+        );
+        assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
+    }
+}
