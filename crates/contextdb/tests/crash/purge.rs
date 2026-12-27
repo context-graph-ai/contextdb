@@ -853,6 +853,105 @@ fn a_kill_during_a_purge_of_an_earlier_row_keeps_or_erases_it_whole() {
     }
 }
 
+/// A PURGE is what a user runs when the store is full, so a kill in the middle of one must not shut
+/// the store: with `data` as long as its DISK_LIMIT, the PURGE is killed at each write it makes,
+/// and the open after it at each write that one makes. The next open answers, with all of the
+/// PURGE done or none of it, and the store can be written.
+#[test]
+fn a_full_store_opens_after_a_kill_in_a_purge_and_in_the_open_that_ends_it() {
+    const ROWS: i64 = 300;
+    const ERASED: i64 = 30;
+    let purge = format!("PURGE FROM t WHERE id < {ERASED}");
+    if let Some(role) = role() {
+        let (db, calls) = open_stopping(&role);
+        say(format!("open {}", calls.load(Ordering::SeqCst)));
+        if role.name == "purge" {
+            run(&db, &purge);
+            say("purged");
+            close(db);
+        }
+        say(format!("calls {}", calls.load(Ordering::SeqCst)));
+        return;
+    }
+    let test = "purge::a_full_store_opens_after_a_kill_in_a_purge_and_in_the_open_that_ends_it";
+    let store = support::folder("purge-full");
+    let db = open(&store);
+    run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    for id in 0..ROWS {
+        run(
+            &db,
+            &format!("INSERT INTO t VALUES ({id}, '{}')", letters(id, 2000)),
+        );
+    }
+    let room = format!("PURGE FROM t WHERE id >= {ERASED} AND id < {}", 5 * ERASED);
+    run(&db, &room);
+    close(db);
+    let data = |folder: &Path| folder.join("data");
+    let limit = contextdb::DiskLimit::Bytes(data_file(&store));
+    let db = open(&store);
+    db.set_disk_limit(limit).unwrap();
+    close(db);
+    let copy = |name: &str, from: &Path| {
+        let folder = support::folder(name);
+        fs::copy(data(from), data(&folder)).unwrap();
+        folder
+    };
+    let opens = |folder: &Path, purged: bool, what: &str| {
+        let db = Database::open(folder)
+            .unwrap_or_else(|error| panic!("{what}: a full store opens, and gave {error}"));
+        assert_eq!(
+            db.disk_limit().unwrap(),
+            limit,
+            "{what}: still at its limit"
+        );
+        db.verify().unwrap();
+        let left = int(&db, "SELECT COUNT(*) FROM t");
+        let (before, after) = (ROWS - 4 * ERASED, ROWS - 5 * ERASED);
+        assert!(
+            left == after || left == before && !purged,
+            "{what}: all of the PURGE or none, and all once it returned: {left} rows"
+        );
+        run(&db, &purge);
+        run(&db, "INSERT INTO t VALUES (1, 'after')");
+        assert_eq!(int(&db, "SELECT COUNT(*) FROM t"), after + 1, "{what}");
+        left == after
+    };
+    let (begins, calls, _) = learned(
+        test,
+        "purge",
+        &copy("purge-full-count", &store),
+        Some("open"),
+    );
+    assert!(calls > begins, "the PURGE writes");
+    let mut ended_by_an_open = false;
+    for_each_stop(
+        test,
+        "purge",
+        begins + 1..=calls,
+        store,
+        |k, folder, before| {
+            let what = format!("the PURGE killed at storage call {k}");
+            let purged = before.iter().any(|line| line == "purged");
+            let killed = copy(&format!("purge-full-killed-{k}"), folder);
+            let done = opens(folder, purged, &what);
+            ended_by_an_open |= done && !purged;
+            let counted = copy(&format!("purge-full-open-{k}"), &killed);
+            let (_, calls, _) = learned(test, "open", &counted, None);
+            for_each_stop(test, "open", 1..=calls, killed, |at, folder, _| {
+                opens(
+                    folder,
+                    purged,
+                    &format!("{what}, the open after it at {at}"),
+                );
+            });
+        },
+    );
+    assert!(
+        ended_by_an_open,
+        "a kill fell between the save and the answer"
+    );
+}
+
 /// Rows 1, 2 and 3 are deleted from a table that keeps no version, so all they left is their
 /// vectors in the index, which no query reads. A PURGE through a handle for one context erases
 /// those of the row it names. Of any other, in a context it may not see or never there, its count
