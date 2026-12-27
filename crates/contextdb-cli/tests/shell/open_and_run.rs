@@ -1493,20 +1493,6 @@ enum Writer {
     Closed,
 }
 
-/// Lets the writer's jobs finish, until other programs read them as they stand.
-fn finish_and_publish(writer: &Database, store: &Path) {
-    const JOBS: &str = "SHOW MAINTENANCE_JOBS";
-    let reader = contextdb::ReadSession::open(store, contextdb::ReadLimits::default()).unwrap();
-    loop {
-        writer.finish_background_work().unwrap();
-        let stand = writer.execute(JOBS, &contextdb::params! {}).unwrap();
-        let read = reader.execute(JOBS, &contextdb::params! {});
-        if read.is_ok_and(|read| read.rows() == stand.rows()) {
-            return;
-        }
-    }
-}
-
 fn reports(label: &str, mode: Writer) -> Vec<Json> {
     let (dir, store) = folder_with_store(label);
     let mut options = contextdb::DatabaseOpenOptions::default();
@@ -1555,7 +1541,7 @@ fn reports(label: &str, mode: Writer) -> Vec<Json> {
         }
     };
     if let Some(writer) = &writer {
-        finish_and_publish(writer, &store);
+        writer.finish_background_work().unwrap();
     }
     let run = run_json(
         &dir,
@@ -1661,7 +1647,7 @@ fn check_disconnect(outstanding: bool) {
         assert!(matches!(job_state(), contextdb::JobState::Done));
     }
     connection.disconnect();
-    finish_and_publish(&writer, &store);
+    writer.finish_background_work().unwrap();
     if !outstanding {
         assert!(
             matches!(job_state(), contextdb::JobState::Waits(on) if on == [contextdb::WaitsFor::Code])

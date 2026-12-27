@@ -507,7 +507,7 @@ pub(crate) struct Jobs {
     pub(super) writing: AtomicBool,
     /// Held while the saved report is written. Says whether that report names values of rows: the
     /// text of a failure, or the key of a partition.
-    file: Mutex<bool>,
+    pub(super) file: Mutex<bool>,
     vacuum: Mutex<()>,
     runs: Arc<system::Threads>,
     /// A ready job was put off: every place of a sink's run is taken, or one run has the whole
@@ -1119,10 +1119,6 @@ impl WaitsFor {
 }
 
 impl MaintenanceJob {
-    /// Whether the text of a failure or the key of a partition is in it.
-    fn names_values(&self) -> bool {
-        self.last_failure.is_some() || matches!(self.job, JobName::Index { .. })
-    }
     fn row(self, can_run: Option<bool>) -> JobRow {
         use JobName::*;
         let name = match self.job {
@@ -1244,11 +1240,14 @@ impl JobState {
 }
 
 impl Jobs {
-    fn write(&self, open: &OpenStore, names_values: &mut bool) -> std::io::Result<()> {
+    pub(super) fn write(&self, open: &OpenStore, names_values: &mut bool) -> std::io::Result<()> {
         let snapshot = || {
             let mut held = open.quota.lease(0, "jobs").ok()?;
             let jobs = self.report(open, &mut held).ok()?;
-            let named = jobs.iter().any(MaintenanceJob::names_values);
+            let named = |job: &MaintenanceJob| {
+                job.last_failure.is_some() || matches!(job.job, JobName::Index { .. })
+            };
+            let named = jobs.iter().any(named);
             Some((serde_json::to_vec(&self.rows(open, jobs)).ok()?, named))
         };
         let report = snapshot();

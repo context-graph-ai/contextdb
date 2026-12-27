@@ -116,7 +116,10 @@ impl super::jobs::Jobs {
         open: &crate::commit::OpenStore,
         single: bool,
     ) -> crate::types::Result<WorkCounts> {
-        use crate::{store::Read, system::ordered};
+        use crate::{
+            store::Read,
+            system::{locked, ordered},
+        };
         let before = open.store.recovery_state()?.used_bytes;
         *ordered(&self.state.counts.work) = WorkCounts {
             deferred_deliveries: Some(0),
@@ -143,6 +146,8 @@ impl super::jobs::Jobs {
             }
             self.wait(open, seen)?;
         }
+        // Another program reads the jobs as they stand now.
+        let _ = self.write(open, &mut locked(&self.file));
         let mut counts = std::mem::take(&mut *ordered(&self.state.counts.work));
         let now = open.store.recovery_state()?;
         counts.reclaimed_bytes = Some(before.saturating_sub(now.used_bytes));
