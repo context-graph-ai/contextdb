@@ -162,35 +162,28 @@ fn compact(
     let packed = match packed {
         Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => {
             let readers = open.store.readers_hold()?;
-            let seen = OutOfSpace {
-                unlimited,
-                selected,
-                freed_pages_wait: freed > 0,
-                reclaimed: state.released.load(Relaxed),
-                readers,
-            };
-            match compaction_refusal_action(seen) {
-                RefusalAction::ReclaimFreedPages => {
-                    reclaim()?;
-                    state.released.store(true, Relaxed);
-                    return Ok(JobState::MoreToDo);
-                }
-                RefusalAction::Stop { terminal } => {
-                    drop(guard);
-                    let terminal = terminal || k == u32::MAX;
-                    open.store
-                        .remember(|refused| refused.retry = (mark, k.saturating_add(1), terminal));
-                    // No page could be moved inside the file, which a step never lengthens. The
-                    // next step tries a smaller move.
-                    state.count(|c| c.compaction_disk_refused = Some(!readers && !unlimited));
-                    let ms = open.interval.load(Relaxed);
-                    return Ok(match readers || terminal {
-                        true => at_rest(readers),
-                        false if asked => JobState::MoreToDo,
-                        false => JobState::Waits(vec![WaitsFor::Interval { ms }]),
-                    });
-                }
+            // With no disk limit, commit nothing once so the pages the last commit freed become
+            // reusable, and run the pass on.
+            let reclaimable = unlimited && selected && freed > 0 && !readers;
+            if reclaimable && !state.released.load(Relaxed) {
+                reclaim()?;
+                state.released.store(true, Relaxed);
+                return Ok(JobState::MoreToDo);
             }
+            drop(guard);
+            // A terminal stop is not retried unasked while the mark stands.
+            let terminal = !selected || unlimited && !readers || k == u32::MAX;
+            open.store
+                .remember(|refused| refused.retry = (mark, k.saturating_add(1), terminal));
+            // No page could be moved inside the file, which a step never lengthens. The next step
+            // tries a smaller move.
+            state.count(|c| c.compaction_disk_refused = Some(!readers && !unlimited));
+            let ms = open.interval.load(Relaxed);
+            return Ok(match readers || terminal {
+                true => at_rest(readers),
+                false if asked => JobState::MoreToDo,
+                false => JobState::Waits(vec![WaitsFor::Interval { ms }]),
+            });
         }
         packed => packed?,
     };
@@ -227,36 +220,4 @@ fn compact(
         true => at_rest(readers),
         false => more,
     })
-}
-
-/// What the store looked like when a compaction step ran out of space.
-struct OutOfSpace {
-    unlimited: bool,
-    /// The step had chosen a page to move.
-    selected: bool,
-    /// The last commit freed pages that are not reusable yet.
-    freed_pages_wait: bool,
-    /// A commit of nothing already ran since a step last moved a page.
-    reclaimed: bool,
-    /// A reader holds back freed pages.
-    readers: bool,
-}
-
-/// What `compact` does about a step that ran out of space.
-#[derive(Debug, PartialEq, Eq)]
-enum RefusalAction {
-    /// With no disk limit, commit nothing once so the pages the last commit freed become
-    /// reusable, and run the pass on.
-    ReclaimFreedPages,
-    /// Stop the pass; a terminal stop is not retried unasked while the mark stands.
-    Stop { terminal: bool },
-}
-
-fn compaction_refusal_action(seen: OutOfSpace) -> RefusalAction {
-    let reclaim = seen.unlimited && seen.selected && seen.freed_pages_wait;
-    if reclaim && !seen.reclaimed && !seen.readers {
-        return RefusalAction::ReclaimFreedPages;
-    }
-    let terminal = !seen.selected || seen.unlimited && !seen.readers;
-    RefusalAction::Stop { terminal }
 }
