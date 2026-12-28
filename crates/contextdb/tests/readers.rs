@@ -1383,13 +1383,12 @@ fn a_sort_that_needs_the_disk_in_a_folder_with_only_data_says_what_to_do() {
     let copy = support::folder("only-data-sort");
     std::fs::copy(store.join("data"), copy.join("data")).unwrap();
     let session = support::open_reader(&copy, Some(16 << 20));
-    let refused = support::refusal(&session, "SELECT id, body FROM notes ORDER BY id + 1 DESC");
-    assert!(
-        refused
-            .to_string()
-            .contains("no open for writing has finished counting it"),
-        "{refused}"
-    );
+    let sorted = || support::refusal(&session, "SELECT id, body FROM notes ORDER BY id + 1 DESC");
+    let refused = sorted();
+    assert!(matches!(refused, Error::DiskUsageNotCounted), "{refused}");
+    std::fs::create_dir(copy.join("disk_usage")).unwrap();
+    let refused = sorted();
+    assert!(matches!(refused, Error::StoreIo { .. }), "{refused}");
 }
 
 #[test]
