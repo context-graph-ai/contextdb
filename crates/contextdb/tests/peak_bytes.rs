@@ -237,6 +237,25 @@ fn a_graph_pattern_counts_the_copy_of_a_property() {
     );
 }
 
+/// The text of 1 MiB is worked out for each side of a BETWEEN, and all three are there at once.
+#[test]
+fn a_comparison_counts_every_value_it_works_out() {
+    let db = support::open(&support::folder("peak-bytes-comparison"));
+    support::run(&db, "CREATE TABLE docs (id INTEGER PRIMARY KEY, doc JSON)");
+    let doc = contextdb::serde_json::json!({ "a": "a".repeat(MIB) });
+    let doc = params! { "doc" => contextdb::Value::Json(doc) };
+    db.execute("INSERT INTO docs VALUES (1, $doc)", &doc)
+        .unwrap();
+    let sql = "SELECT id FROM docs WHERE doc->>'a' BETWEEN doc->>'a' AND doc->>'a'";
+    let found = support::run(&db, sql);
+    assert_eq!(found.rows(), [[contextdb::Value::Int64(1)]]);
+    let peak = found.peak_bytes().expect("a whole handle");
+    assert!(
+        peak >= 4 * MIB as u64,
+        "the row and three texts of 1 MiB are held, and {peak} bytes are told"
+    );
+}
+
 /// The report sorts a list with a pointer to each line, also where it then shows none of them.
 #[test]
 fn the_list_that_the_report_sorts_is_counted() {
