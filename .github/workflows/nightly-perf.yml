@@ -67,7 +67,8 @@ jobs:
           code=0
           cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/mutants/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
           # 2: no test noticed a mistake. 3: time ran out for one. Anything else is no result.
-          case "$code" in 0) ;; 2 | 3) cat "$RUNNER_TEMP/mutants/mutants.out/missed.txt" ;; *) exit "$code" ;; esac
+          # Their list then has to name one.
+          case "$code" in 0) ;; 2) grep . "$RUNNER_TEMP/mutants/mutants.out/missed.txt" ;; 3) grep . "$RUNNER_TEMP/mutants/mutants.out/timeout.txt" ;; *) exit "$code" ;; esac
       - name: Keep caught, missed and timed-out outcomes separately
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
