@@ -3516,6 +3516,27 @@ fn a_job_at_work_is_not_done() {
     assert!(matches!(after, JobState::Done), "{after:?}");
 }
 
+/// A row deleted from a table that declares `RETAIN` leaves no version: a job removes those it
+/// had, with no other statement.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deleted_rows_versions_are_removed_by_themselves() {
+    let (_, options) = still_clock();
+    let (_, db) = working("deleted-versions", options);
+    run(
+        &db,
+        "CREATE TABLE kept (id INT PRIMARY KEY, n INT) RETAIN 2 DAYS",
+    );
+    run(&db, "INSERT INTO kept VALUES (1, 0)");
+    run(&db, "UPDATE kept SET n = 1");
+    all_others_wait(); // `finish` could leave a wake for every job behind
+    let removed = || job(&db, &JobName::DroppedRecords).finished;
+    assert_eq!(removed(), 0);
+    run(&db, "DELETE FROM kept");
+    all_others_wait();
+    assert_ne!(removed(), 0);
+}
+
 /// Nothing has happened since the last look when a job looks again. Its state is what a person and
 /// the file for other programs show, and a look that finds nothing leaves it alone.
 #[test]
