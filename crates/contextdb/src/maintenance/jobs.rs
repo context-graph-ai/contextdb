@@ -618,11 +618,7 @@ impl Jobs {
                     0
                 }
                 Job::DroppedRecords(_) => commit::DROPPED,
-                Job::Compaction(_)
-                    if !s.running && work & commit::FREED != 0 && rests(open, &s.state) =>
-                {
-                    0
-                }
+                Job::Compaction(_) if !s.running && rests(open, &s.state) => 0,
                 Job::Compaction(_) => commit::FREED,
                 Job::OldEvents(_) => commit::RETIRE,
                 Job::RefusedWriteCounts(_) => commit::REFUSED,
@@ -1251,7 +1247,8 @@ impl Jobs {
             Some((serde_json::to_vec(&self.rows(open, jobs)).ok()?, named))
         };
         let report = snapshot();
-        *names_values |= matches!(report, Some((_, true)));
+        // A write that fails can leave the new report in the folder, beside the old one.
+        *names_values = true;
         *names_values = match report {
             Some((bytes, named)) if open.store.write_jobs(&bytes).is_ok() => named,
             _ => {

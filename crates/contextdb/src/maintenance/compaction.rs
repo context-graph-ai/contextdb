@@ -172,7 +172,7 @@ fn compact(
             let readers = open.store.readers_hold()?;
             // With no disk limit, commit nothing once so the pages the last commit freed become
             // reusable, and run the pass on.
-            let reclaimable = unlimited && selected && freed > 0 && !readers;
+            let reclaimable = unlimited && selected && !readers;
             if reclaimable && !state.released.load(Relaxed) {
                 reclaim()?;
                 state.released.store(true, Relaxed);
@@ -185,7 +185,7 @@ fn compact(
                 .remember(|refused| refused.retry = (mark, k.saturating_add(1), terminal));
             // No page could be moved inside the file, which a step never lengthens. The next step
             // tries a smaller move.
-            state.count(|c| c.compaction_disk_refused = Some(!readers && !unlimited));
+            state.count(|c| c.compaction_disk_refused = Some(true));
             let ms = open.interval.load(Relaxed);
             return Ok(match readers || terminal {
                 true => at_rest(readers),
