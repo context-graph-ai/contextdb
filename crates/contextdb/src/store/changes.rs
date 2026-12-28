@@ -9,7 +9,7 @@ use redb::ReadableTable as _;
 /// `MemoryLimitExceeded` rather than grow past the limit. Dropping it discards the changes.
 /// `write` decides which index entries and count changes go with a row; this type records them
 /// and nothing more.
-pub struct ChangeSet {
+pub(crate) struct ChangeSet {
     pub(crate) rows_read: Counter<u64>,
     pub(super) base: View,
     /// State retained across the parts of one private storage transaction.
@@ -728,7 +728,7 @@ impl ChangeSet {
     /// True when nothing is staged to be written; a row guard writes nothing. The commit
     /// function asks before it commits, so that a transaction that changed nothing writes
     /// nothing and spends no commit number.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.calls.is_empty() && !self.written && self.reclaim.is_none()
     }
 

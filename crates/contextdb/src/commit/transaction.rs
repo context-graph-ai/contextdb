@@ -7,7 +7,7 @@
 //! before it takes the lock, a statement in its own transaction takes the lock first.
 
 use super::save::StoreCommit;
-use super::staged::{Detached, roll_back};
+use super::staged::roll_back;
 use super::*;
 use crate::policy::RUNS_AGAIN;
 use crate::store::DiskMeasurement;
@@ -40,9 +40,7 @@ impl OpenTransaction {
         let OpenTransaction {
             staged, _counted, ..
         } = self;
-        let guard = open
-            .acquire_commit_lock_for_staged(&staged)
-            .inspect_err(|error| open.tell_plug_in_commit_failed(&staged, error))?;
+        let guard = open.acquire_commit_lock_for_staged(&staged)?;
         StagedUnderLock { staged, guard }.commit(CommitKind::User)
     }
 }
@@ -63,30 +61,23 @@ impl Guard<'_> {
 
 /// Checks the statement, takes the commit lock before the statement reads anything, so that no
 /// other commit gets in between, and commits what `stage` staged, or rolls it back. `stage` is
-/// called again when the statement found no room on the disk, see [`Guard::run_until_it_fits`]. The
-/// code of a sink that the statement disconnected goes to `disconnected_code`.
+/// called again when the statement found no room on the disk, see [`Guard::run_until_it_fits`].
 pub(super) fn run_in_own_transaction(
     open: &OpenStore,
     plan: &Plan,
-    sql: &str,
     (reader, generation): (&query::Reader, u64),
     mut stage: impl FnMut(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
     after_purge: impl FnOnce() -> Result<()>,
-    disconnected_code: &mut Detached,
 ) -> Result<QueryResult> {
-    // An unauthorized statement never waits for the lock, deletes old events, or reaches the
-    // plug-in.
+    // An unauthorized statement never waits for the lock or deletes old events.
     let work = query::Work::unlimited(reader, open.stop(generation));
     open.check_may_run_on_its_own(plan, &work)?;
-    if plan.effect() == Effect::Declares {
-        open.ask_plug_in_about_declaration(sql)?;
-    }
     if let Some(statement) = plan.runs_alone() {
         open.deliveries.check_not_in_sink_call(statement)?;
     }
     let guard =
         open.acquire_commit_lock_with_room(&|| open.check_may_run_on_its_own(plan, &work))?;
-    let (quota, (result, mut saved)) = guard.run_until_it_fits(|guard| {
+    let (quota, (result, saved)) = guard.run_until_it_fits(|guard| {
         let mut staged = begin_statement(guard, plan, reader)?;
         let staging_result = stage(&mut staged);
         let quota = staged.quota.clone();
@@ -94,7 +85,6 @@ pub(super) fn run_in_own_transaction(
         let saved = staged.save_or_roll_back(staging_result, CommitKind::User, to_store)?;
         Ok((quota, saved))
     })?;
-    *disconnected_code = saved.staged.disconnected_code().next();
     let finished = saved.finish_commit();
     if matches!(plan, Plan::Purge(_)) {
         // The rows are erased, whatever fails from here on.
@@ -179,9 +169,8 @@ impl<'a> StagedUnderLock<'a> {
         Ok(Some(answer))
     }
 
-    /// Saves the work. If anything refuses it, all of it is rolled back, and the plug-in is told
-    /// when it was the commit that was refused. Only then is room made for work that the disk
-    /// refused.
+    /// Saves the work. If anything refuses it, all of it is rolled back. Only then is room made
+    /// for work that the disk refused.
     pub(super) fn save_or_roll_back<T>(
         mut self,
         staging_result: Result<T>,
@@ -190,17 +179,14 @@ impl<'a> StagedUnderLock<'a> {
     ) -> std::result::Result<(T, SavedUnderLock<'a>), Refused<'a>> {
         let (guard, open, staged) = (&self.guard, self.guard.open, &mut self.staged);
         let mut overtaken = None;
-        let saved = staging_result.map(|value| {
-            let written = settle_rows(open, staged, &mut overtaken).and_then(|()| {
-                let written = save(guard, staged, overtaken.take(), kind, to_store);
-                open.count_rows_read(staged);
-                written
-            });
-            (value, written)
+        let saved = staging_result.and_then(|value| {
+            settle_rows(open, staged, &mut overtaken)?;
+            let written = save(guard, staged, overtaken.take(), kind, to_store);
+            open.count_rows_read(staged);
+            Ok((value, written?))
         });
-        // The answer of a refused commit keeps its memory until the clean-up is over.
-        let (value, error) = match saved {
-            Ok((value, Ok(written))) => {
+        let error = match saved {
+            Ok((value, written)) => {
                 let StagedUnderLock { staged, guard } = self;
                 let saved = SavedUnderLock {
                     staged,
@@ -209,25 +195,17 @@ impl<'a> StagedUnderLock<'a> {
                 };
                 return Ok((value, saved));
             }
-            Ok((value, Err(error))) => (Some(value), error),
-            Err(error) => (None, error),
+            Err(error) => error,
         };
         let StagedUnderLock { staged, guard } = self;
-        // The plug-in's refusal is told as it gave it, whatever it is short of.
-        let vetoed = staged.plug_in_approved == Some(false);
-        let deleted = guard.events_deleted.get() && !vetoed;
-        let mut error = disk_control::telling_deleted_events(error, deleted);
-        // The plug-in hears of every commit.
-        let code_ran = staged.program_code_ran || value.is_some() && open.plugin.is_some();
-        if value.is_some() {
-            open.tell_plug_in_commit_failed(&staged, &error);
-        }
+        let mut error = disk_control::telling_deleted_events(error, guard.events_deleted.get());
+        let code_ran = staged.program_code_ran;
         // Nothing may stay of it: its storage transaction and its views hold the pages that reads
         // and old events would free.
         let missing_pages =
             roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
         drop(overtaken);
-        let made_room = !vetoed && guard.make_room_after_refusal(&mut error, missing_pages)?;
+        let made_room = guard.make_room_after_refusal(&mut error, missing_pages)?;
         Err(Refused {
             error,
             again: (made_room && !code_ran).then(|| Box::new(guard)),
@@ -275,11 +253,6 @@ fn save(
     if !staged.declared.is_empty() {
         let (declared, before) = (&staged.declared, open.last_committed_catalog());
         open.check_declarations(declared, &staged.catalog, staged.changes.base(), &before)?;
-    }
-    if staged.plug_in_approved.is_none() {
-        let asked = open.ask_plug_in_about_commit(staged);
-        staged.plug_in_approved = Some(asked.is_ok());
-        asked?;
     }
     staged.check_rows(overtaken.as_ref())?;
     drop(overtaken);
@@ -333,7 +306,7 @@ fn save(
 
 impl SavedUnderLock<'_> {
     /// Finishes a `PURGE`, wakes the jobs, lets go of the commit lock, and only then tells the
-    /// plug-in and the subscribers and deletes the old events that are left.
+    /// subscribers and deletes the old events that are left.
     pub(super) fn finish_commit(self) -> Result<Option<DiskMeasurement>> {
         // Whatever ends this early, the work is let go before the commit lock.
         let SavedUnderLock {
@@ -362,12 +335,9 @@ impl SavedUnderLock<'_> {
             open.maintenance_signal.name(wake);
         }
         let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
-        // With the commit lock let go, only the plug-in reads the write's snapshot, and counts as
-        // a reader.
-        let read = open.plugin.is_some().then_some(staged);
+        drop(staged);
         drop(guard);
-        open.announce_commit(read.as_ref(), event);
-        drop(read);
+        open.announce_commit(event);
         // The write is saved, so a failure here is not its own. The job deletes what is left.
         let _ = open.delete_for_write(commit, left);
         purged.map(|()| disk)
@@ -383,7 +353,7 @@ pub(super) struct SavedUnderLock<'a> {
 
 /// What a saved commit hands on.
 struct Written {
-    /// For the plug-in and the subscribers.
+    /// For the subscribers.
     event: CommitEvent,
     /// The jobs that have work now.
     wake: u32,
@@ -405,7 +375,7 @@ pub(crate) enum CommitKind<'a> {
     Reaction { cause: CommitCause },
     /// Access refusals saved in the name of the caller whose writes were refused.
     Refusals { principal: PrincipalRef<'a> },
-    /// A delivery made or passed over for code still connected after the plug-in checks the commit.
+    /// A delivery made or passed over for code still connected at the commit.
     Admission(&'a str, u64),
     /// Internal progress. Routed rows still require a summary.
     Bookkeeping,

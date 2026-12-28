@@ -36,11 +36,11 @@
 //! them as the target until they are free. When the machine's own disk is full below the limit,
 //! the events stay.
 //!
-//! No other write comes between, and no code of the program, a trigger's or a plug-in's, runs
-//! twice. Work held in memory is written again as it is when reads gave way (`save::to_disk`).
-//! Otherwise all of the work is rolled back before room is made, and a statement in its own
-//! transaction runs again from its beginning (`Guard::run_until_it_fits`). One whose commit ran
-//! code, and a transaction, is refused then, and the refusal tells the caller to run it again.
+//! No other write comes between, and no trigger's code of the program runs twice. Work held in
+//! memory is written again as it is when reads gave way (`save::to_disk`). Otherwise all of the
+//! work is rolled back before room is made, and a statement in its own transaction runs again
+//! from its beginning (`Guard::run_until_it_fits`). One whose commit ran code, and a transaction,
+//! is refused then, and the refusal tells the caller to run it again.
 //!
 //! # Event retention
 //!

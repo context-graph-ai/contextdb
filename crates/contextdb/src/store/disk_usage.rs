@@ -34,8 +34,8 @@
 //!   a write begins or once a refused one is rolled back, never as `data` grows: see
 //!   `commit::disk_control`.
 //! - **Raising the limit.** The new limit is saved by a commit, under the commit lock, which no
-//!   other commit shares. Once plug-ins have accepted that commit, a higher limit is put in force
-//!   for the writer's own growth of `data` alone, never on the page of `disk_usage`, so a store
+//!   other commit shares. While that commit is written, a higher limit is in
+//!   force for the writer's own growth of `data` alone, never on the page of `disk_usage`, so a store
 //!   full at the old limit can still write the row that saves the new one, with nothing deleted.
 //!   Only a commit that succeeds puts the new limit on the page; the writer's own raise is taken
 //!   away before it lets the commit lock go, whether the commit succeeded or not. Readers and

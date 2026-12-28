@@ -60,26 +60,6 @@ pub(crate) fn save(open: &OpenStore, setting: Setting, value: Declared) -> Resul
     Ok(())
 }
 
-/// Stages a `SET` of a definition, which is saved in the one commit of the definitions. The
-/// plug-in hears `text`, when it is given.
-pub(super) fn stage_from_definition(
-    open: &OpenStore,
-    setting: Setting,
-    value: Declared,
-    staged: &mut Staged,
-    text: Option<&str>,
-) -> Result<()> {
-    let mut stage = || {
-        staged.changes.put_setting(setting as usize, value)?;
-        Ok(QueryResult::affected(0))
-    };
-    match text {
-        Some(text) => open.run_with_query_hooks(text, stage)?,
-        None => stage()?,
-    };
-    Ok(())
-}
-
 // ==== Every other way in goes on here, before the save. After a refusal the old value stays
 
 /// Stages the setting under the commit lock and saves it. A full disk first gives up its oldest

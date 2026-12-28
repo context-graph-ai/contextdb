@@ -22,10 +22,10 @@ mod vector;
 mod words;
 
 pub use database::{
-    CloseError, CommitEvent, CommitSource, CorePlugin, Create, Database, DatabaseOpenOptions,
-    DatabasePlugin, EventBusStatus, EventTypeStatus, Full, InSave, PluginHealth, QueryOutcome,
-    RequestConnection, RouteStatus, ScheduleStatus, Scoped, ScopedDatabase, SinkConnection,
-    SinkMetrics, SinkStatus, SubscriptionMetrics, Transaction, WorkDone,
+    CloseError, CommitEvent, CommitSource, Create, Database, DatabaseOpenOptions, EventBusStatus,
+    EventTypeStatus, Full, InSave, RequestConnection, RouteStatus, ScheduleStatus, Scoped,
+    ScopedDatabase, SinkConnection, SinkMetrics, SinkStatus, SubscriptionMetrics, Transaction,
+    WorkDone,
 };
 maintenance::test_util::counts!();
 pub use events::SinkResponse;
@@ -43,7 +43,7 @@ pub use reader::{
 pub use settings::parse_size;
 pub use sql::ast::{EdgeDiscard, EdgePropagation, Propagation, Reference, ScopeLabels};
 pub use sql::{BlockComment, block_comment, read_identifier, read_session_answers};
-pub use store::{ChangeSet, StorageBackend, WrapStorage};
+pub use store::{StorageBackend, WrapStorage};
 pub use system::Clock;
 pub use types::event::{CommitCause, EventId, PrincipalRef};
 pub use types::{

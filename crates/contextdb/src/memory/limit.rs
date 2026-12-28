@@ -9,8 +9,8 @@ thread_local! {
     #[cfg(debug_assertions)]
     static HELD: std::cell::Cell<[u16; 8]> = const { std::cell::Cell::new([0; 8]) };
 }
-/// A trigger's code or a plug-in's hook runs under the commit lock of its store and may use
-/// another store, whose locks have an order of their own.
+/// A trigger's code runs under the commit lock of its store and may use another store, whose
+/// locks have an order of their own.
 pub(crate) struct OuterLocks(#[cfg(debug_assertions)] [u16; 8]);
 impl OuterLocks {
     pub(crate) fn take() -> Self {

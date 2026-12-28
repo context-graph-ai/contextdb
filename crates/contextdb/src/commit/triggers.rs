@@ -145,10 +145,10 @@ impl Triggers {
     }
 }
 
-/// Whether this thread runs code of `open`'s store: a trigger, a schedule, a plug-in hook or
-/// delivery code.
+/// Whether this thread runs code of `open`'s store: a trigger, a schedule or delivery
+/// code.
 pub(crate) fn is_in_callback(open: &OpenStore) -> bool {
-    open.triggers.firing_here() || super::is_in_plug_in_call(open) || open.deliveries.in_sink_call()
+    open.triggers.firing_here() || open.deliveries.in_sink_call()
 }
 
 /// What trigger and schedule code is handed while it runs: the transaction of the save that

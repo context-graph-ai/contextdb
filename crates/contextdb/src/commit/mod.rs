@@ -7,7 +7,6 @@ mod definitions;
 mod disk_control;
 mod lock;
 mod observers;
-mod plugin;
 mod purge;
 mod save;
 mod saved_events;
@@ -20,8 +19,8 @@ mod triggers;
 mod write_parts;
 pub use crate::events::CommitEvent;
 pub(crate) use lock::Guard;
+pub(crate) use observers::Sent;
 pub use observers::SubscriptionMetrics;
-pub(crate) use observers::{Sent, is_in_plug_in_call};
 use save::ToStore;
 pub(crate) use staged::{
     CatalogEffect, Declaration, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
@@ -54,7 +53,6 @@ pub use crate::types::CommitSource;
 use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Value};
 use crate::vector::{self, PartitionLimit};
 use crate::words;
-pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
 /// Work a committed change may have left.
 pub(crate) const FREED: u32 = 1;
@@ -116,10 +114,9 @@ pub struct DatabaseOpenOptions {
     /// A higher limit is in force for that commit, so raising the limit of a store full at the
     /// old one succeeds without deleting anything; a lower limit takes effect only after its
     /// commit succeeds. The open fails with the commit's error when a lower limit's commit finds
-    /// the store full and maintenance frees nothing, when the memory limit leaves no room for
-    /// one commit, or when a plug-in refuses the write; a refused raise leaves the old limit in
-    /// force. To get out of that, open without a disk limit, free room, and run
-    /// `SET DISK_LIMIT`.
+    /// the store full and maintenance frees nothing, or when the memory limit leaves no room for
+    /// one commit; a refused raise leaves the old limit in force. To get out of that, open
+    /// without a disk limit, free room, and run `SET DISK_LIMIT`.
     /// `Bytes(u64::MAX)` and `Bytes(u64::MAX - 1)` are refused.
     pub disk_limit: Option<crate::types::DiskLimit>,
     /// Whether the open may make a store, or must replace one. The default,
@@ -129,8 +126,6 @@ pub struct DatabaseOpenOptions {
     /// store. Either of the last two returns [`crate::Error::StoreMissing`] when the folder holds
     /// no `data` file.
     pub create: Create,
-    /// Host hooks; None uses CorePlugin. The same plug-in serves every scoped handle.
-    pub plugin: Option<Arc<dyn DatabasePlugin>>,
     /// Where the time comes from for `NOW()` and `DEFAULT NOW()`. `None`, the default, is the
     /// machine's clock.
     pub clock: Option<Arc<dyn Clock>>,
@@ -259,8 +254,6 @@ pub(crate) struct Routed {
 /// One store held for writing. A call holds it for as long as the call runs, so the folder is
 /// let go when the handle has let go and the last running call has returned.
 pub(crate) struct OpenStore {
-    /// The first field, so that the close hook runs before the store is let go.
-    closes: Closes,
     pub(crate) gate: Arc<Gate>,
     pub(crate) expiry: Mutex<std::collections::BTreeMap<crate::store::TableId, i64>>,
     pub(crate) routed: Mutex<Routed>,
@@ -272,7 +265,6 @@ pub(crate) struct OpenStore {
     pub(crate) statements: Arc<Statements>,
     /// The content check `SHOW VERIFY` runs, given by the layer that owns it.
     verify: query::Verify,
-    plugin: Option<Arc<dyn DatabasePlugin>>,
     pub(crate) subscribers: Ordered<observers::Subscribers, 4>,
     pub(crate) deliveries: Arc<crate::events::Deliveries>,
     pub(crate) access_denials: crate::events::AccessDenials,
@@ -312,21 +304,6 @@ pub(crate) struct OpenStore {
     transactions: Arc<()>,
     /// The last field, so that the view above is dropped before the folder is let go.
     pub(crate) store: Store,
-}
-
-/// The close hook, run once by whichever close takes it first: `OpenStore::close`, or the drop of a
-/// store let go otherwise, whose result is ignored.
-struct Closes(Option<Arc<dyn DatabasePlugin>>);
-impl Closes {
-    fn take(&mut self) -> Option<Arc<dyn DatabasePlugin>> {
-        self.0.take()
-    }
-}
-impl Drop for Closes {
-    fn drop(&mut self) {
-        let hook = || self.take().map(|plugin| plugin.on_close());
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
-    }
 }
 
 /// A program statement holds the store until it ends. Between statements a sink
@@ -401,18 +378,6 @@ impl OpenStore {
 }
 
 impl OpenStore {
-    /// The store's close by its last holder: the hook, taken before it runs so an unwinding hook
-    /// is not run again by the drop, then the storage library's last work, whose failure
-    /// outranks the hook's.
-    pub(crate) fn close(mut self) -> Result<()> {
-        let taken = self.closes.take();
-        let hook = taken.map_or(Ok(()), |_| self.call_plug_in(|plugin| plugin.on_close()));
-        let store = { self }.store;
-        store.close().and(hook)
-    }
-}
-
-impl OpenStore {
     pub(crate) fn plans(&self) -> &KeptPlans {
         &self.plans
     }
@@ -475,16 +440,12 @@ impl OpenStore {
             view: Some(view),
         };
         let plans = KeptPlans::new(&quota, cache_limit)?;
-        if let Some(plugin) = &options.plugin {
-            plugin.on_open()?;
-        }
         let deliveries = Arc::new(crate::events::Deliveries::default());
         // Keep the commit workspace out of the reserve. Deleting even one event needs it.
         let signal = Arc::new(system::Signal::new(quota.notice(crate::store::DRAIN_BYTES)));
         store.wake_for_index(&signal);
         let poll = crate::settings::MaintenancePollInterval;
         let open = Arc::new_cyclic(|this| OpenStore {
-            closes: Closes(options.plugin.clone()),
             gate: Arc::new(Gate {
                 store: this.clone(),
                 folder: path.into(),
@@ -507,7 +468,6 @@ impl OpenStore {
                 settings[StatementStatisticsLimit as usize].number(),
             )),
             verify,
-            plugin: options.plugin,
             subscribers: Default::default(),
             triggers,
             access_denials: crate::events::AccessDenials::new(

@@ -92,7 +92,7 @@ use crate::types::{
     Damage, Error, Result, RowOperation, SortDirection, StoreId, TxId, Value, heap_bytes,
 };
 use crate::user_texts::{HeldByRead, MemoryHelp};
-pub use changes::ChangeSet;
+pub(crate) use changes::ChangeSet;
 pub(crate) use changes::ChangedTable;
 pub(crate) use changes::RowGuard;
 /// The transaction's row input for trigger dispatch.

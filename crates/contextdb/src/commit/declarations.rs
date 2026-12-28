@@ -56,18 +56,12 @@ impl OpenStore {
     /// Stages the declaration and fills what it needs from the rows that are there, such as a new
     /// index.
     pub(super) fn run_declaration(
-        &self,
         plan: &Plan,
         (text, parsing): (&str, Lease),
         staged: &mut Staged,
         now: i64,
         work: &query::Work<'_>,
     ) -> Result<QueryResult> {
-        // A declaration in its own transaction, and a definition given at open, were put to the
-        // plug-in before the commit lock was taken.
-        if staged.source == CommitSource::User {
-            self.ask_plug_in_about_declaration(text)?;
-        }
         let mut plan = plan.clone();
         schema::fill_in_table_of_drop_index(&mut plan, &staged.catalog)?;
         let (catalog, changes) = (&staged.catalog, &mut staged.changes);

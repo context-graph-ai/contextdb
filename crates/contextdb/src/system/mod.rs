@@ -23,8 +23,8 @@ pub trait Clock: Send + Sync + 'static {
 
     /// The time since the machine was started. It only goes forward, whatever the time of day is
     /// set to, and every program of the machine reads the same. It measures the time limits of a
-    /// read and of a cursor, how long a write waits for a trigger's code, the duration a plug-in
-    /// is told, and `STORAGE_COMPACTION MIN_INTERVAL`. Give your own only to move time by hand
+    /// read and of a cursor, how long a write waits for a trigger's code, and
+    /// `STORAGE_COMPACTION MIN_INTERVAL`. Give your own only to move time by hand
     /// in a test; then every program that opens the store takes the same one.
     fn monotonic(&self) -> Duration {
         let mut at = libc::timespec {

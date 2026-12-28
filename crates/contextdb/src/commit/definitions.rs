@@ -8,7 +8,6 @@ use std::sync::Arc;
 use super::declarations::check_declared;
 use super::{CommitKind, OpenStore, Staged, settings};
 use crate::memory::{Lease, Quota};
-use crate::query::QueryResult;
 use crate::query::Reader;
 use crate::schema::{self, Precedence, Standing};
 use crate::settings::{Declared, DiskLimit, Setting, disk_ceiling};
@@ -145,8 +144,6 @@ impl OpenStore {
         if !changed {
             return Ok(());
         }
-        self.ask_plug_in_about_commit(&rehearsed)
-            .inspect_err(|error| self.tell_plug_in_commit_failed(&rehearsed, error))?;
         drop(rehearsed);
         let raised = |limit: &Declared| disk_ceiling(*limit) > *locked(&self.disk_limit);
         if let Some(limit) = disk_limit.map(Declared::from).filter(raised) {
@@ -160,7 +157,6 @@ impl OpenStore {
         // The background worker is not started yet, so room is made without waiting for it.
         let guard = self.acquire_commit_lock()?.make_room_without_waiting()?;
         let mut under_lock = guard.begin_writing_in_parts(&Reader::admin())?;
-        under_lock.staged.plug_in_approved = Some(true);
         // Tried out, so only a refusal for memory, for the disk or by a cancel is left to meet.
         let staging_result = self.stage_definitions(definitions, &mut under_lock.staged, false);
         under_lock.commit_or_roll_back(staging_result.map(drop), CommitKind::User)
@@ -174,8 +170,8 @@ impl OpenStore {
     /// the later statements first: when two disagree, the refusal names the later one, from
     /// the definition given last.
     ///
-    /// A `rehearsal` runs the plug-in's hooks and asks for host code. For an index on a table
-    /// the store holds, it checks the index without filling it; the commit fills it.
+    /// For an index on a table the store holds, a `rehearsal` checks the index without filling
+    /// it; the commit fills it.
     ///
     /// A refusal carries the definition's name and the statement's line, unless it is
     /// `Error::is_engine_error`.
@@ -223,9 +219,8 @@ impl OpenStore {
             let (plan, text) = (&stmt.statement.plan, stmt.statement.text);
             if let Plan::SetSetting(setting, value) = *plan {
                 if saved[setting as usize] != value {
-                    let heard = rehearsal.then_some(text);
-                    settings::stage_from_definition(self, setting, value, staged, heard)
-                        .map_err(|e| stmt.refused(e))?;
+                    let staged = staged.changes.put_setting(setting as usize, value);
+                    staged.map_err(|e| stmt.refused(e))?;
                 }
                 continue;
             }
@@ -244,35 +239,17 @@ impl OpenStore {
             let on_stored = schema::changed_table(&plan).is_some_and(|t| stored.table(t).is_some());
             let mut run = || {
                 if let (true, Plan::CreateIndex(index), true) = (rehearsal, &plan, on_stored) {
-                    // A plug-in sees the staged schema record even when the index is
-                    // the only change. Neither rehearsal fills the index from rows.
-                    staged.catalog = Arc::new(if self.plugin.is_some() {
-                        schema::declare(
-                            &plan,
-                            &staged.catalog,
-                            &mut staged.changes,
-                            crate::system::now_millis(&*self.clock),
-                            &staged.quota,
-                        )?
-                        .catalog
-                    } else {
-                        schema::catalog_with_index(index, &staged.catalog, &staged.quota)?
-                    });
-                    return Ok(QueryResult::affected(0));
+                    let next = schema::catalog_with_index(index, &staged.catalog, &staged.quota)?;
+                    staged.catalog = Arc::new(next);
+                    return Ok(());
                 }
                 let parsing = sql::charge(text, &staged.quota)?;
                 let (text, none) = ((text, parsing, None), HashMap::new());
                 let by = (&reader, generation);
-                self.run_without_undo(&plan, text, &none, staged, by).0
+                let ran = self.run_without_undo(&plan, text, &none, staged, by).0;
+                ran.map(drop)
             };
-            let result = match rehearsal {
-                false => run(),
-                true => self.run_with_query_hooks(text, || {
-                    self.ask_plug_in_about_declaration(text)?;
-                    run()
-                }),
-            };
-            result.map_err(|e| stmt.refused(e))?;
+            run().map_err(|e| stmt.refused(e))?;
             // Keep the author's order for the saved events and for naming refusals.
             let position = ran.partition_point(|&prior| prior < at);
             ran.insert(position, at);

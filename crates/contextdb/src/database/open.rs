@@ -22,8 +22,7 @@ pub enum CloseError<A = Full> {
     /// Another clone, an open transaction, or code running on this thread for the store still
     /// holds it; nothing was stopped, and the handle is given back.
     StillHeld(Database<A>),
-    /// The close ran and failed: the drive's or the store's first failure, else the close
-    /// hook's.
+    /// The close ran and failed: the drive's or the store's first failure.
     Failed(Error),
 }
 
@@ -76,8 +75,8 @@ pub(super) struct Writer {
 
 impl Writer {
     /// Whether this thread runs code the store's close would wait for: the worker's, a
-    /// trigger's, a schedule's, a plug-in hook's, delivery code, a request listener's, or a
-    /// request channel's drain.
+    /// trigger's, a schedule's, delivery code, a request listener's, or a request channel's
+    /// drain.
     fn held_here(&self) -> bool {
         let retirements = &self.requests.retirements;
         self.open.maintenance_signal.notice.here()
@@ -91,7 +90,9 @@ impl Writer {
         let (open, path) = (self.open.clone(), self.folder.clone());
         drop(self);
         let open = Arc::into_inner(open).ok_or(Error::StoreStillHeld { path })?;
-        open.close()
+        // All else is let go before the storage library's last work.
+        let store = { open }.store;
+        store.close()
     }
 }
 
@@ -288,10 +289,9 @@ impl<A> Database<A> {
     ///
     /// [`CloseError::StillHeld`], with this handle given back and nothing stopped, while
     /// another owner or its transaction holds the store,
-    /// or the call is made from code the store runs: a trigger, a schedule, a plug-in hook,
+    /// or the call is made from code the store runs: a trigger, a schedule,
     /// delivery code, a request handler or one of its cancellation callbacks, or the maintenance
-    /// worker. [`CloseError::Failed`] with the drive's or the store's first failure, else the
-    /// close hook's.
+    /// worker. [`CloseError::Failed`] with the drive's or the store's first failure.
     pub fn close(self) -> std::result::Result<(), CloseError<A>> {
         let Access::Owner(owner) = &self.inner.writer else {
             return Err(CloseError::StillHeld(self));

@@ -21,8 +21,7 @@ impl Database {
 }
 
 pub use crate::commit::{
-    CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
-    PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
+    CommitEvent, CommitSource, DatabaseOpenOptions, InSave, SubscriptionMetrics, WorkDone,
 };
 use crate::commit::{CommitKind, CommittedState, OpenStore, Sent, StagedUnderLock};
 use crate::commit::{execute_in_own_transaction, execute_in_transaction};
@@ -286,7 +285,7 @@ impl Database {
     /// a store opened with no limit in force. The refusal names it; a limit below the caches of a
     /// store opened under a larger limit is given as [`DatabaseOpenOptions::memory_limit`] when
     /// the store is opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both
-    /// cases, and when a plug-in refuses or panics in its commit, the limit stays what it was.
+    /// cases the limit stays what it was.
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
@@ -380,7 +379,7 @@ impl Handle {
     /// The open store, refused on the firing thread during dispatch and after a failed write.
     fn opened(&self) -> Result<Statement<'_>> {
         let open = self.writer.enter()?;
-        if open.triggers.firing_here() || crate::commit::is_in_plug_in_call(&open) {
+        if open.triggers.firing_here() {
             return Err(Error::ControlInCallback);
         }
         open.store.valid()?;
@@ -446,22 +445,6 @@ impl<A> Database<A> {
     /// otherwise, including after a kill that cut a commit short.
     pub fn opened_past_damage(&self) -> Result<Option<TxId>> {
         Ok(self.opened()?.past_damage)
-    }
-
-    /// Host-supplied health.
-    pub fn plugin_health(&self) -> PluginHealth {
-        self.inner.writer.enter().map_or_else(
-            |e| PluginHealth::Unhealthy(e.to_string()),
-            |open| open.call_plug_in(|plugin| plugin.health()),
-        )
-    }
-
-    /// Host-supplied description.
-    pub fn plugin_describe(&self) -> serde_json::Value {
-        self.inner.writer.enter().map_or_else(
-            |_| serde_json::json!({}),
-            |open| open.call_plug_in(|plugin| plugin.describe()),
-        )
     }
 
     fn planned(&self, text: &str) -> Result<(Planned, Statement<'_>)> {

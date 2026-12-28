@@ -20,9 +20,6 @@ pub(crate) struct Staged {
     /// The transaction's number; zero for one that runs no statement of a host.
     pub(crate) number: TxId,
     pub(crate) source: CommitSource,
-    /// The plug-in's answer to these changes, once it was asked. Definitions given at open are put
-    /// to it before any saved event is deleted.
-    pub(super) plug_in_approved: Option<bool>,
     /// A trigger called code of the program: what that did once is not done twice.
     pub(super) program_code_ran: bool,
     /// How much of `changes.rows_read` the handle's total work already has.
@@ -55,8 +52,9 @@ pub(crate) struct Declaration {
     /// What its last run did to the catalog. One that changed nothing, such as `CREATE TABLE
     /// IF NOT EXISTS` on a table that exists, saves no event.
     pub(crate) effect: CatalogEffect,
-    /// A replaced callback, kept here until the commit lock has been released.
-    pub(crate) detached: Detached,
+    /// The code that a drop or a change of sink kind disconnected, kept here until the commit lock
+    /// has been released, since a destructor of something it holds may run another statement.
+    pub(crate) detached: Option<Arc<crate::events::ConnectedSink>>,
 }
 
 /// What one run of a declaration did to the catalog.
@@ -69,10 +67,6 @@ pub(crate) enum CatalogEffect {
     /// It took the place of a declaration of its kind and name.
     Replaced,
 }
-
-/// Code disconnected by a drop or a change of sink kind. Release it outside the locks,
-/// since a destructor of something it holds may run another statement.
-pub(crate) type Detached = Option<Arc<crate::events::ConnectedSink>>;
 
 /// The work of a transaction. A program's own handle counts it until commit or drop.
 pub(crate) struct OpenTransaction {
@@ -172,7 +166,6 @@ impl Staged {
             quota,
             number: TxId(0),
             source: CommitSource::AutoCommit,
-            plug_in_approved: None,
             program_code_ran: false,
             counted: 0,
             reader: query::Reader::admin(),

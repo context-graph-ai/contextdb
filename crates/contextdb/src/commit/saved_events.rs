@@ -127,7 +127,7 @@ fn retention_setting_changed(changes: &ChangeSet) -> bool {
 
 /// What staging a commit's events hands on to the rest of the commit.
 pub(super) struct StagedEvents {
-    /// The commit's summary, for the plug-in and subscribers.
+    /// The commit's summary, for the subscribers.
     pub(super) event: CommitEvent,
     /// Whether a route selected an event the commit saved, so delivery has work to wake for.
     pub(super) wakes_delivery: bool,

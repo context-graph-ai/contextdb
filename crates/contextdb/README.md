@@ -99,8 +99,8 @@ It prints `buy oat milk: 0.006` and then `call the plumber: 1.000`. Call `db.clo
 are done, as the later programs do: it takes the handle and lets the store go at once. Closing is
 optional. Dropping the last handle does the same and ignores the result. Another clone or
 a transaction opened on your own handle keeps the store open. In that case, or when called
-from code the store runs, `close` gives the handle back in `CloseError::StillHeld`. A failure of the drive or
-the close hook is `CloseError::Failed`.
+from code the store runs, `close` gives the handle back in `CloseError::StillHeld`. A failure of the drive
+is `CloseError::Failed`.
 <!-- enforced by: the_last_close_returns_the_first_failure_and_closes_the_file -->
 
 ### Background jobs
@@ -792,7 +792,7 @@ are saved, and a crash before that runs it again. That holds while the event is 
 retention deletes an event still waiting for a sink with no `MAX_WAITING_BYTES` and counts the
 delivery as missed, so declare `MAX_WAITING_BYTES` on a sink whose waiting events must outlast
 retention. When the function is refused (a broken rule,
-a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
+a trigger's veto, a saved row that lacks a column it reads), the earlier commit
 stands and the function's writes roll back. `SHOW SINKS` reports `function failed` without the
 SQL or the row. A failed delivery still waiting holds up later events for that sink until a retry
 succeeds or the delivery ends.
@@ -1038,18 +1038,6 @@ store's code, as `contextdb --write` does. Its callback schedules wait for code 
 tick run, advanced or marked missed. Event schedules, SQL triggers and function sinks
 still run. A write that needs an unregistered Rust trigger returns `CallbackMissing`.
 <!-- enforced by: a_schedule_runs_its_callback_on_any_handle -->
-
-A host installs `Arc<dyn DatabasePlugin>` in `DatabaseOpenOptions::plugin` (`Some(plugin)`);
-`None` uses `CorePlugin`, whose hooks are no-ops. `before_commit(&ChangeSet, CommitSource)` sees the
-same change set the trigger callbacks prepared and may refuse it before final validation.
-`ChangeSet::is_empty()` inspects that set; its storage mutators stay private. `commit_failed`
-receives the original refusal. `after_commit` runs after the disk confirms and the commit lock
-is released; a notification panic cannot turn durable success into a refusal. Hooks cannot
-reenter the same database: its calls return `ControlInCallback`. `on_open` and `on_close`
-follow the shared open's lifetime: `on_close` runs once, when the last handle lets the store
-go, and a drop ignores its result. `on_query`, `post_query` and `on_ddl`
-observe submitted statements; the declaration hook takes their SQL text. `plugin_health()`
-and `plugin_describe()` return the host's health and description.
 
 `db.subscribe()?` returns `std::sync::mpsc::Receiver<CommitEvent>` with capacity 1,024;
 `db.subscribe_with_capacity(n)?` chooses its capacity (zero means one). Each event has `source`
@@ -1991,7 +1979,7 @@ on an undeclared store and `MemoryLimit::Unlimited` for no limit, including expl
 Maintenance commits can advance the watermark without
 a host write. `memory_used` includes plan-cache, trigger and request-buffer memory.
 Database control and inspection calls also return `ControlInCallback` on the firing thread
-during dispatch. `plugin_health` and `plugin_describe` are infallible.
+during dispatch.
 
 `Error` is `#[non_exhaustive]`: include a wildcard arm when matching it. A program
 matches on the kind (`Error::UniqueViolation { table, column, key }`, `Error::ColumnNotNullable`,
@@ -2575,7 +2563,7 @@ the old versions of rows it kept took the space; run it again. This holds for re
 processes too. A `SELECT` or a transaction of the handle that writes is not ended.
 
 Once room was made, the write goes on in the same call, before any other write, and no code of a
-trigger or a plug-in runs twice for it. Where reads gave way, an `INSERT` or a transaction is written
+trigger runs twice for it. Where reads gave way, an `INSERT` or a transaction is written
 again as it is. Everything else runs again from its start, but a statement whose commit ran such
 code, and a transaction for which events were deleted, are refused, and the error says to run them
 again.

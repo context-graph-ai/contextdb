@@ -24,23 +24,20 @@ pub(crate) fn execute_in_transaction(
     params: &Params,
     by: (&query::Reader, u64),
 ) -> Result<QueryResult> {
-    let mut effect = None;
-    let result = open.run_with_query_hooks(sql, || {
+    // The memory of the plan is given back before a refusal is counted.
+    let result = {
         let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-        effect = Some(plan.effect());
         let _stage = crate::memory::Place::<0>::take();
         let mut begun = transaction.borrow_mut();
-        open.run_or_undo(&plan, (sql, parsing, form), params, &mut begun.staged, by)
-    });
-    match effect {
-        Some(Effect::Reads) => {
-            let _stage = crate::memory::Place::<0>::take();
-            transaction.borrow().changes.base().valid()?;
-            result
+        let text = (sql, parsing, form);
+        let result = open.run_or_undo(&plan, text, params, &mut begun.staged, by);
+        if plan.effect() == Effect::Reads {
+            begun.changes.base().valid()?;
+            return result;
         }
-        Some(_) => result.inspect_err(|error| open.note_denial(by.0, error)),
-        None => result,
-    }
+        result
+    };
+    result.inspect_err(|error| open.note_denial(by.0, error))
 }
 
 // ==== One statement, in its own transaction
@@ -60,19 +57,20 @@ pub(crate) fn execute_in_own_transaction(
     after_purge: impl FnOnce() -> Result<()>,
     change_admin: impl FnOnce(&Plan) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
-    let (mut seen, mut writes, mut disconnected_code) = (None, false, None);
-    let result = open.run_with_query_hooks(sql, || {
+    // The memory of the plan is given back before a refusal is counted.
+    let result = {
         let (plan, mut parsing, form) = open.plans().planned(sql, &open.quota)?;
-        writes = plan.effect() != Effect::Reads;
         match plan.effect() {
             // It sees the last committed state, and takes no lock.
             Effect::Reads => {
                 let mut staged = Staged::on_last_committed_state(open)?;
-                // The answer is checked against the view the statement read.
-                seen = Some(staged.changes.base().clone());
                 let text = (sql, parsing, form);
                 let by = (reader, generation);
-                open.recorded(open.run_without_undo(&plan, text, params, &mut staged, by))
+                let ran = open.run_without_undo(&plan, text, params, &mut staged, by);
+                let result = open.recorded(ran);
+                // The answer is checked against the view the statement read.
+                staged.changes.base().valid()?;
+                return result;
             }
             // A commit of its own, in settings.rs.
             Effect::Sets(at, n) => {
@@ -92,7 +90,7 @@ pub(crate) fn execute_in_own_transaction(
             // VACUUM, or an administrator's change of a sink, a schedule or the store's id.
             Effect::Bookkeeps => change_admin(&plan),
             Effect::Declares | Effect::WritesRows => {
-                let (by, code) = ((reader, generation), &mut disconnected_code);
+                let by = (reader, generation);
                 if matches!(plan, Plan::Delete(_) | Plan::Purge(_)) {
                     // Lent, so what a trigger runs counts beside this text until the commit is
                     // over.
@@ -101,7 +99,7 @@ pub(crate) fn execute_in_own_transaction(
                         parsing.shrink(parsing.bytes() - planned);
                         erase(staged, &plan, (&mut parsing, form.clone()))
                     };
-                    run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
+                    run_in_own_transaction(open, &plan, by, stage, after_purge)
                 } else {
                     let mut parsed = Some((parsing, form));
                     let stage = |staged: &mut StagedUnderLock<'_>| {
@@ -111,22 +109,12 @@ pub(crate) fn execute_in_own_transaction(
                         let (parsing, form) = parsed.take().map_or_else(again, Ok)?;
                         staged.run_without_undo(&plan, (sql, parsing, form), params, generation)
                     };
-                    run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
+                    run_in_own_transaction(open, &plan, by, stage, after_purge)
                 }
             }
         }
-    });
-    // Only now, with no lock held and the plug-in told: what this code holds may run a statement
-    // when it is let go.
-    drop(disconnected_code);
-    if let Some(view) = &seen {
-        view.valid()?;
-    }
-    result.inspect_err(|error| {
-        if writes {
-            open.note_denial(reader, error);
-        }
-    })
+    };
+    result.inspect_err(|error| open.note_denial(reader, error))
 }
 
 impl InSave<'_> {
@@ -141,27 +129,21 @@ impl InSave<'_> {
     /// `DROP TRIGGER`.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let held = self.store()?;
-        let open = &held.open;
-        open.run_with_query_hooks(sql, || {
-            let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-            let refused = plan
-                .admin_only()
-                .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
-            if let Some(operation) = refused {
-                return Err(Error::CallbackReentry {
-                    operation: operation.into(),
-                });
-            }
-            let staged = &mut **self.staged.borrow_mut();
-            let by = (self.reader, held.generation);
-            open.run_or_undo(&plan, (sql, parsing, form), params, staged, by)
-        })
+        let (plan, parsing, form) = held.open.plans().planned(sql, &held.open.quota)?;
+        let refused = plan
+            .admin_only()
+            .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
+        if let Some(operation) = refused {
+            return Err(Error::CallbackReentry {
+                operation: operation.into(),
+            });
+        }
+        self.run_planned(held, &plan, (sql, parsing, form), params)
     }
 
     // ==== The SQL function of a trigger
 
-    /// Runs a planned statement inside the firing transaction: the plug-in's `on_query` hears
-    /// it, it is staged, and a refusal undoes only it.
+    /// Runs a planned statement inside the firing transaction. A refusal undoes only it.
     pub(super) fn run_planned(
         &self,
         held: super::Statement<'_>,
@@ -169,11 +151,9 @@ impl InSave<'_> {
         text: Text<'_>,
         params: &Params,
     ) -> Result<QueryResult> {
-        held.open.run_with_query_hooks(text.0, || {
-            let staged = &mut **self.staged.borrow_mut();
-            let by = (self.reader, held.generation);
-            held.open.run_or_undo(plan, text, params, staged, by)
-        })
+        let staged = &mut **self.staged.borrow_mut();
+        let by = (self.reader, held.generation);
+        held.open.run_or_undo(plan, text, params, staged, by)
     }
 }
 
@@ -279,7 +259,7 @@ impl OpenStore {
         }
         match plan.effect() {
             // A CREATE, ALTER or DROP: staged and filled, in declarations.rs.
-            Effect::Declares => self.run_declaration(plan, (text, parsing), staged, now, work),
+            Effect::Declares => Self::run_declaration(plan, (text, parsing), staged, now, work),
             Effect::WritesRows => {
                 let (catalog, changes) = (&staged.catalog, &mut staged.changes);
                 let partitions = &mut staged.partitions;
