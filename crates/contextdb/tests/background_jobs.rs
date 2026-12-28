@@ -970,6 +970,31 @@ fn a_schedules_run_that_another_write_overtook_is_made_again() {
     assert_eq!(job(&db, &schedule("total")).overtaken, 0);
 }
 
+#[test]
+fn a_run_that_fails_does_not_count_for_the_schedule_declared_in_its_place() {
+    let (now, mut options) = still_clock();
+    let ((told, inside), (go, goes)) = (channel(), channel::<()>());
+    let goes = Mutex::new(goes);
+    options.schedule("report", move |_| {
+        told.send(()).ok();
+        goes.lock().unwrap().recv().ok();
+        Err(contextdb::Error::Raised {
+            message: "no printer".into(),
+        })
+    });
+    let (_, db) = working("declared-in-its-place", options);
+    let declare = "CREATE SCHEDULE report EVERY '10 seconds' EXECUTE CALLBACK report";
+    run(&db, declare);
+    now.fetch_add(10, SeqCst);
+    run(&db, "CREATE TABLE woken (id INT PRIMARY KEY)"); // a change: the worker reads the clock
+    inside.recv().unwrap();
+    run(&db, "DROP SCHEDULE report");
+    run(&db, declare);
+    go.send(()).unwrap();
+    finish(&db);
+    assert_eq!(failures(&db, "SCHEDULES", "report"), 0);
+}
+
 /// A run's row refers to a row that another write deletes meanwhile: the run is made again. The
 /// second run writes that reference with nothing to refer to, and that is its own failure,
 /// whatever else is written meanwhile.

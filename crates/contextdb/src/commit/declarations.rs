@@ -5,7 +5,7 @@
 use super::*;
 use crate::query::Gateway;
 use crate::sql::ast::{AlterAction, DeclaredRoute, NamedDeclaration};
-use crate::types::{Kind, SinkDecl};
+use crate::types::{Kind, ScheduleDecl, SinkDecl};
 use NamedDeclaration::{EventType, Route, Sink};
 
 /// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
@@ -127,10 +127,11 @@ impl OpenStore {
                         kind: Kind::Schedule,
                         name,
                         ..
-                    } => self.schedule_calls.make_void(name),
-                    Plan::DeclareNamed(NamedDeclaration::Schedule(d), _) => {
-                        self.schedule_calls.make_void(&d.name)
                     }
+                    | Plan::DeclareNamed(
+                        NamedDeclaration::Schedule(ScheduleDecl { name, .. }),
+                        _,
+                    ) => self.schedule_calls.make_void(name),
                     // The sink's code goes too, so a sink declared again under the name starts
                     // disconnected and counts from nothing.
                     Plan::DropNamed {
