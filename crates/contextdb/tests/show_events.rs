@@ -691,13 +691,17 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
     let pending = arrival.clone();
     let now = Arc::new(AtomicU64::new(100));
     let mut options = support::clock_options(Arc::new(support::At(now.clone())));
-    options.plugin = Some(support::refusing_plugin(move || {
-        let (caller, interrupted) = pending.lock().unwrap().take()?;
+    support::at_jobs(&mut options, move |_| {
+        if !support::runs(&["save_refused_write_counts"]) {
+            return;
+        }
+        let Some((caller, interrupted)) = pending.lock().unwrap().take() else {
+            return;
+        };
         let caller = caller.upgrade().unwrap();
         std::thread::scope(|s| s.spawn(|| refuse(&caller)).join().unwrap());
         assert!(!interrupted, "save panicked");
-        None
-    }));
+    });
     let db = support::open_with(&support::folder("show-events-access-denied"), options).unwrap();
     db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID)",

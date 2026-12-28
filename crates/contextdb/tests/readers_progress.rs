@@ -2,10 +2,7 @@
 #[path = "support/readmem.rs"]
 mod readmem;
 mod support;
-use contextdb::{
-    Database, DatabaseOpenOptions, DatabasePlugin, Error, QueryOutcome, ReadLimits, ReadProgress,
-    ReadProgressObserver, params,
-};
+use contextdb::{Database, Error, ReadLimits, ReadProgress, ReadProgressObserver, params};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Barrier, Mutex, Weak};
 use std::time::Duration;
@@ -68,12 +65,15 @@ fn progress_reports_the_read_and_time_or_cancel_ends_only_its_statement() {
     }
 }
 
-/// A host callback that erases the table once, after a read has built its answer. The firing
-/// thread is inside a callback, where PURGE is refused, so another thread asks and is waited for.
+/// Erases the table once, in the middle of a read: as a session tells it that the answer is built,
+/// or as a statement of the store reads the rows from the file. Another thread asks and is waited
+/// for.
 #[derive(Default)]
 struct Purger {
     db: Mutex<Weak<Database>>,
     armed: AtomicBool,
+    /// The statement read the clock, which it does once it has its view.
+    begun: AtomicBool,
     purged: AtomicU64,
 }
 impl Purger {
@@ -91,11 +91,10 @@ impl Purger {
         }
     }
 }
-impl DatabasePlugin for Purger {
-    fn post_query(&self, sql: &str, _: std::time::Duration, _: &QueryOutcome) {
-        if sql.starts_with("SELECT") {
-            self.purge();
-        }
+impl contextdb::Clock for Purger {
+    fn now(&self) -> std::time::SystemTime {
+        self.begun.store(self.armed.load(SeqCst), SeqCst);
+        std::time::UNIX_EPOCH
     }
 }
 impl ReadProgressObserver for Purger {
@@ -105,23 +104,55 @@ impl ReadProgressObserver for Purger {
     }
 }
 
+/// The statement reads the last page it needs from the file when the PURGE comes, so only its last
+/// check sees that its rows are gone.
 #[test]
-fn a_purge_between_building_an_answer_and_returning_it_cuts_the_read_off() {
+fn a_purge_while_a_statement_of_the_store_reads_its_rows_cuts_it_off() {
+    let folder = support::folder("final-cutoff-of-the-store");
+    support::close(support::open_with_rows(&folder, []));
+    for sql in ["SELECT id FROM t", "SELECT id / (id - id) FROM t"] {
+        for in_transaction in [false, true] {
+            let db = support::open(&folder);
+            support::insert_together(&db, 1..=500);
+            support::close(db);
+            let purger = Arc::new(Purger::default());
+            let mut options = support::clock_options(purger.clone());
+            let reads = purger.clone();
+            options.storage = Some(support::storage(move |call| {
+                if matches!(call, support::Call::Read(..)) && reads.begun.swap(false, SeqCst) {
+                    reads.purge();
+                }
+            }));
+            // Nothing of the table is in memory yet.
+            let db = Arc::new(support::open_with(&folder, options).unwrap());
+            *purger.db.lock().unwrap() = Arc::downgrade(&db);
+            let tx = in_transaction.then(|| db.transaction().unwrap());
+            purger.armed.store(true, SeqCst);
+            let result = match &tx {
+                Some(tx) => tx.execute(sql, &params! {}),
+                None => db.execute(sql, &params! {}),
+            };
+            assert_eq!(purger.purged.load(SeqCst), 1, "the PURGE did not run");
+            let told = format!("{:?}", result.map(drop));
+            assert_eq!(told, "Err(AuthoritativeErasure)", "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_purge_before_a_read_returns_its_answer_cuts_the_read_off() {
     let purger = Arc::new(Purger::default());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(purger.clone());
-    let db = Arc::new(support::open_with(&support::folder("final-cutoff"), options).unwrap());
+    let db = Arc::new(support::open(&support::folder("final-cutoff")));
     *purger.db.lock().unwrap() = Arc::downgrade(&db);
     support::declare(&db);
     let session = db
         .read_session_with_progress(ReadLimits::default(), purger.clone())
         .unwrap();
     let q = params! {};
-    let doors = ["database", "transaction", "session", "cursor"];
+    let doors = ["session", "cursor", "frozen session", "frozen cursor"];
     for sql in ["SELECT id FROM t", "SELECT id / (id - id) FROM t"] {
-        for door in doors.into_iter().chain(["frozen session", "frozen cursor"]) {
+        for door in doors {
             support::insert_together(&db, 1..=3);
-            let tx = (door == "transaction").then(|| db.transaction().unwrap());
             // A frozen session's own view, the one a successful purge's sweep empties.
             let frozen = door.starts_with("frozen").then(|| {
                 let read = db.read_session_with_progress(ReadLimits::default(), purger.clone());
@@ -133,21 +164,19 @@ fn a_purge_between_building_an_answer_and_returning_it_cuts_the_read_off() {
                 .then(|| session.open_cursor(sql, &q).unwrap());
             purger.armed.store(true, SeqCst);
             let result = match door {
-                "database" => db.execute(sql, &q).map(drop),
-                "transaction" => tx.as_ref().unwrap().execute(sql, &q).map(drop),
                 "session" | "frozen session" => session.execute(sql, &q).map(drop),
                 _ => cursor.as_mut().unwrap().fetch(None).map(drop),
             };
             assert_eq!(
                 purger.purged.swap(0, SeqCst),
                 1,
-                "{door}: the observer did not run"
+                "{door}: the PURGE did not run"
             );
             assert_eq!(
                 format!("{:?}", result.unwrap_err()),
                 "AuthoritativeErasure",
                 "{door} read of `{sql}` returned, after a PURGE, what it had read before it: the \
-                 last validity check must follow the work and the host's observation of it"
+                 last validity check must follow the work and the observer's hearing of it"
             );
         }
     }

@@ -2971,8 +2971,7 @@ fn a_build_chosen_to_run_alone_keeps_its_turn() {
     let (block, mut options) =
         stopping(|call| matches!(call, Call::Read(_, bytes) if bytes.len() > 32 << 10));
     options.clock = still_clock().1.clock;
-    let (save, plugin) = paused_commit();
-    options.plugin = plugin.plugin;
+    let save = paused_job(&mut options);
     let pause = save.clone();
     options.trigger("look", move |_, _| {
         pause.armed.store(true, SeqCst);
@@ -3027,10 +3026,10 @@ fn a_build_chosen_to_run_alone_keeps_its_turn() {
 #[cfg(target_os = "linux")]
 fn two_sinks<T>(
     name: &str,
-    during: impl FnOnce(&Database, &PausedHook, Sender<()>) -> T,
+    during: impl FnOnce(&Database, &PausedJob, Sender<()>) -> T,
 ) -> (T, Vec<bool>, Database) {
-    let (first, mut options) = paused_commit();
-    options.clock = still_clock().1.clock;
+    let mut options = still_clock().1;
+    let first = paused_job(&mut options);
     let (tell, attempts) = channel();
     let (go, wait) = channel();
     let wait = Mutex::new(wait);

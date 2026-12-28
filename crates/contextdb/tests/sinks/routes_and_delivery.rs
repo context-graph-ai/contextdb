@@ -1034,56 +1034,43 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
     drop((first, second));
     close(db);
 
-    // A refused save keeps the answer for the retry. The callback runs only once.
-    struct FailOnce(std::sync::atomic::AtomicBool);
-    impl contextdb::DatabasePlugin for FailOnce {
-        fn before_commit(
-            &self,
-            _: &contextdb::ChangeSet,
-            _: contextdb::CommitSource,
-        ) -> contextdb::Result<()> {
-            if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                return Err(Error::Raised {
-                    message: "flush refused".into(),
-                });
-            }
-            Ok(())
-        }
-    }
-    let fail = Arc::new(FailOnce(std::sync::atomic::AtomicBool::new(false)));
-    let (now, mut opts) = sink_clock();
-    opts.plugin = Some(fail.clone());
-    let db = open_with(&support::folder("answer-kept-on-flush-failure"), opts).unwrap();
+    // A save the disk limit refuses keeps the answer for the retry. The callback runs only once.
+    let path = support::folder("answer-kept-on-refused-save");
+    let db = open(&path);
     db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY)",
         "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK a TYPE callback",
+        "CREATE SINK a TYPE callback MAX_WAITING_BYTES 1M OVERFLOW_POLICY 'refuse-writes'",
         "CREATE FUNCTION noop AS 'SELECT $t.id'",
         "CREATE SINK b FUNCTION noop",
         "CREATE ROUTE to_a EVENT made TO a",
         "CREATE ROUTE to_b EVENT made TO b",
         "INSERT INTO t VALUES (1)",
+        "CREATE TABLE fill (id INTEGER PRIMARY KEY)",
     ]);
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
-    let (seen_cb, fail_cb) = (seen.clone(), fail.clone());
+    let (keep, answers) = mpsc::channel();
     let conn = db
-        .connect_sink("a", None, move |_, ev, answer| {
-            seen_cb.lock().unwrap().push(ev.clone());
-            fail_cb.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            answer.success()
-        })
+        .connect_sink("a", None, move |_, _, answer| keep.send(answer).unwrap())
         .unwrap();
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
+    // The transaction keeps the pages that a save frees.
+    let reads = db.transaction().unwrap();
+    db.set_disk_limit(data_file(&path)).unwrap();
+    fill_until_no_save_fits(&db);
+    answers.try_recv().unwrap().success();
     db.finish_background_work().unwrap();
     assert!(
-        matches!(sink_state(&db,"a"),contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::Raised { message: msg } if msg.as_ref() =="flush refused"))
+        matches!(sink_state(&db,"a"),contextdb::JobState::Waits(w) if matches!(&w[..],[contextdb::WaitsFor::DiskLimit]))
     );
-    assert_eq!(row_ids(&seen), [1]);
     assert_eq!(sink_row(&db, "a")["waiting"], Value::Int64(1));
-    next_poll(&now);
+    drop(reads);
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
-    assert_eq!(row_ids(&seen), [1], "callback is not called a second time");
+    assert!(
+        answers.try_recv().is_err(),
+        "callback is not called a second time"
+    );
     drop(conn);
     close(db);
 }
@@ -1093,7 +1080,7 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
 #[test]
 fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
     let folder = folder("erased-during-call");
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = store_with_one_sink(&folder, &clock);
     let (entered, done) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let (inside, after) = (entered.clone(), done.clone());

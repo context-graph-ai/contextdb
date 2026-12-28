@@ -15,7 +15,7 @@ pub mod workev;
 pub use process::*;
 pub use report::*;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::ops::RangeInclusive;
@@ -123,3 +123,5 @@ include!("helpers/fixtures.rs");
 include!("helpers/vector_search.rs");
 
 include!("helpers/inspection_and_faults.rs");
+
+include!("helpers/jobs.rs");

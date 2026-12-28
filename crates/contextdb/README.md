@@ -1072,7 +1072,7 @@ subscriptions carrying `CommitEvent`. `event_bus_status()` also reports
 `access_denials_dropped`, the number of refusals the engine had no memory to count.
 Each event type names its `source`, and each schedule the `state` that `SHOW SCHEDULES`
 gives. A reader in another program goes by what the writer has reported of its jobs.
-<!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see, scoped_commit_wakeups_coalesce_and_report_only_commit_numbers, events_status_says_what_show_schedules_says, another_program_sees_null_for_connected_in_both_reports, another_program_sees_a_suspended_schedule_in_both_reports, another_program_sees_a_sink_disconnect, another_program_sees_a_disconnect_with_a_response_outstanding -->
+<!-- enforced by: a_refused_commit_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see, scoped_commit_wakeups_coalesce_and_report_only_commit_numbers, events_status_says_what_show_schedules_says, another_program_sees_null_for_connected_in_both_reports, another_program_sees_a_suspended_schedule_in_both_reports, another_program_sees_a_sink_disconnect, another_program_sees_a_disconnect_with_a_response_outstanding -->
 
 ### Writing a program sink
 A program sink is Rust code of yours that contextdb calls with each event saved for it. Say a program keeps an embedding model in memory, and an agent

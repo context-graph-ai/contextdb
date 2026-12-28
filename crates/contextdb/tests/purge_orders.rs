@@ -16,9 +16,10 @@ fn has(bytes: &[u8], needle: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 mod index_builds {
     use super::*;
-    use contextdb::{ChangeSet, CommitSource, DatabaseOpenOptions};
+    use contextdb::DatabaseOpenOptions;
     use std::collections::BTreeSet;
     use std::sync::Barrier;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use support::records::{DIM, assert_derived, grouped, id_of, key_of, slots, under};
 
     /// Once armed, stops the next thread that comes by, until it is met twice.
@@ -41,13 +42,14 @@ mod index_builds {
         }
     }
 
-    /// Stops a commit that has the writer's turn and is not saved yet.
+    /// Stops a statement of its own that has the writer's turn and is not saved yet: it reads the
+    /// clock then.
     struct HeldTurn(Arc<Stop>);
 
-    impl contextdb::DatabasePlugin for HeldTurn {
-        fn before_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
+    impl contextdb::Clock for HeldTurn {
+        fn now(&self) -> SystemTime {
             self.0.pass();
-            Ok(())
+            UNIX_EPOCH
         }
     }
 
@@ -128,7 +130,7 @@ mod index_builds {
             // priority: there it stops, after the other jobs of its cycle have saved.
             let (turn, build) = (Stop::new(), Stop::new());
             let mut options = held();
-            options.plugin = Some(Arc::new(HeldTurn(turn.clone())));
+            options.clock = Some(Arc::new(HeldTurn(turn.clone())));
             let door = build.clone();
             options.storage = Some(storage(move |call| {
                 let lowest = || {
@@ -381,11 +383,10 @@ fn a_purge_clears_the_failure_text_in_a_jobs_state_too() {
     let now = Arc::new(AtomicU64::new(100));
     let mut options = clock_options(Arc::new(At(now.clone())));
     let asked = refuses.clone();
-    options.plugin = Some(refusing_plugin(move || {
-        asked
-            .load(SeqCst)
-            .then_some("not to be deleted: blue heron")
-    }));
+    at_jobs(&mut options, move |_| {
+        let fails = asked.load(SeqCst) && runs(&["ExpiredRows", "stage_events_of_commit"]);
+        assert!(!fails, "not to be deleted: blue heron");
+    });
     let db = open_with(&folder("purge-job-state"), options).unwrap();
     run(
         &db,

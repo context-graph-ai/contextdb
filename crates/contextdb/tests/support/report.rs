@@ -38,17 +38,55 @@ pub fn storage(watch: impl Fn(Call<'_>) + Send + Sync + 'static) -> WrapStorage 
 pub fn failing_storage(
     watch: impl Fn(Call<'_>) -> io::Result<()> + Send + Sync + 'static,
 ) -> WrapStorage {
+    watched(Arc::new(|file| Ok(Box::new(Plain(file)))), watch)
+}
+
+/// `door`, with `watch` told of every call before it.
+pub fn watched(
+    door: WrapStorage,
+    watch: impl Fn(Call<'_>) -> io::Result<()> + Send + Sync + 'static,
+) -> WrapStorage {
     let watch: Arc<dyn Fn(Call<'_>) -> io::Result<()> + Send + Sync> = Arc::new(watch);
     Arc::new(move |file| {
         Ok(Box::new(Watched {
-            file,
+            file: door(file)?,
             watch: watch.clone(),
         }) as Box<dyn StorageBackend>)
     })
 }
 
+/// The data file as it is.
+#[derive(Debug)]
+pub struct Plain(pub File);
+
+impl StorageBackend for Plain {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact_at(out, offset)
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.0.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write_all_at(data, offset)
+    }
+
+    fn close(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Watched {
-    file: File,
+    file: Box<dyn StorageBackend>,
     watch: Arc<dyn Fn(Call<'_>) -> io::Result<()> + Send + Sync>,
 }
 
@@ -60,11 +98,11 @@ impl fmt::Debug for Watched {
 
 impl StorageBackend for Watched {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.file.metadata()?.len())
+        self.file.len()
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        self.file.read_exact_at(out, offset)?;
+        self.file.read(offset, out)?;
         (self.watch)(Call::Read(offset, out))
     }
 
@@ -80,11 +118,12 @@ impl StorageBackend for Watched {
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         (self.watch)(Call::Write(offset, data))?;
-        self.file.write_all_at(data, offset)
+        self.file.write(offset, data)
     }
 
     fn close(&self) -> io::Result<()> {
-        (self.watch)(Call::Close)
+        (self.watch)(Call::Close)?;
+        self.file.close()
     }
 }
 

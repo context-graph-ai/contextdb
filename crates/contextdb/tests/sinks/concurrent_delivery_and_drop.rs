@@ -1,48 +1,3 @@
-/// The store's clock, which runs `action` at the `n`-th read after `arm_at(n)`. A pass reads
-/// it under the writer's turn after choosing a delivery, once a sink's code has answered. A
-/// statement reads it first to time itself and then, with every lock it takes held, to stamp
-/// what it declares.
-#[derive(Default)]
-struct Hooked {
-    ignore: std::sync::OnceLock<std::thread::ThreadId>,
-    reads_left: std::sync::atomic::AtomicU64,
-    action: Mutex<Option<Box<dyn FnMut() + Send>>>,
-}
-
-impl Hooked {
-    fn arm(&self) {
-        self.arm_at(1);
-    }
-
-    fn arm_at(&self, n: u64) {
-        self.reads_left
-            .store(n, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl contextdb::Clock for Hooked {
-    fn monotonic(&self) -> std::time::Duration {
-        crate::support::elapsed(self)
-    }
-
-    fn now(&self) -> std::time::SystemTime {
-        let ordering = std::sync::atomic::Ordering::SeqCst;
-        let left = self.reads_left.fetch_update(ordering, ordering, |n| {
-            if self.ignore.get() == Some(&std::thread::current().id()) {
-                None
-            } else {
-                n.checked_sub(1)
-            }
-        });
-        if left == Ok(1)
-            && let Some(action) = self.action.lock().unwrap().as_mut()
-        {
-            action();
-        }
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
-    }
-}
-
 /// A store opened with `options` whose notes each name an ACL list, every new note routed to
 /// callback sink `out`, grant 1 giving agent `a` list 1, `more` declared, and `notes` saved as
 /// (id, list).
@@ -85,12 +40,13 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let mut options = contextdb::DatabaseOpenOptions::default();
     let during_admission = Arc::new(Mutex::new(None::<SinkConnection>));
     let armed = during_admission.clone();
-    options.plugin = Some(refusing_plugin(move || {
-        if let Some(connection) = armed.lock().unwrap().take() {
+    at_jobs(&mut options, move |_| {
+        if runs(&["ProgramSink"])
+            && let Some(connection) = armed.lock().unwrap().take()
+        {
             connection.disconnect();
         }
-        None
-    }));
+    });
     // Agent `a` may see rows 1 and 3. Only the next connection may see row 2.
     let db = store_with_grants(&folder, options, &[], &[(1, 1), (2, 2), (3, 1)]);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -103,7 +59,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let code = code.expect("connect code that reads as agent a");
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     // The first call has returned. Its answer and the decision to pass over
-    // row 2 share the next save. Disconnect in that save's before_commit.
+    // row 2 share the next save. Disconnect under that save's commit lock.
     *during_admission.lock().unwrap() = Some(code);
     answers.try_recv().unwrap().success();
     let report = db.finish_background_work().unwrap();
@@ -124,7 +80,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     assert_eq!(row_ids(&next.events), [2, 3]);
     // After an idle gap the sink starts at its first new delivery. Disconnect this time
-    // from before_commit, after selection and the check under the turn but before the call.
+    // under the commit lock, after selection and the check under the turn but before the call.
     run(&db, "CREATE TABLE quiet (id INT PRIMARY KEY)");
     db.execute(
         "INSERT INTO notes VALUES (4, $acl)",
@@ -157,7 +113,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
 #[test]
 fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_over() {
     let folder = folder("grant-gone-before-mark");
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     // The trigger meets row 1's call holding the turn, then the pass's wait for the turn.
     let (inside, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let (meet, wait) = (inside.clone(), go.clone());
@@ -280,12 +236,11 @@ fn code_replaced_after_each_choice_is_never_called_and_the_job_finishes() {
     let arm = Arc::new(Mutex::new(None::<Box<dyn FnMut() + Send>>));
     let before = arm.clone();
     let mut options = contextdb::DatabaseOpenOptions::default();
-    options.plugin = Some(refusing_plugin(move || {
-        if let Some(replace) = before.lock().unwrap().as_mut() {
+    at_jobs(&mut options, move |_| {
+        if runs(&["ProgramSink"]) && let Some(replace) = before.lock().unwrap().as_mut() {
             std::thread::scope(|s| s.spawn(replace).join().unwrap());
         }
-        None
-    }));
+    });
     let db = Arc::new(open_with(&folder, options).unwrap());
     declare_out(&db);
     run(&*db, "CREATE ROUTE to_out EVENT made TO out");
@@ -475,7 +430,7 @@ fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
 }
 
 /// A store whose sink `out` is owed two rows by route `a`, opened with `clock`.
-fn store_with_one_sink(folder: &std::path::Path, clock: &Arc<Hooked>) -> Arc<Database> {
+fn store_with_one_sink(folder: &std::path::Path, clock: &Arc<Acting>) -> Arc<Database> {
     let options = clock_options(clock.clone());
     let db = Arc::new(open_with(folder, options).expect("open"));
     declare_out(&db);
@@ -490,7 +445,7 @@ fn store_with_one_sink(folder: &std::path::Path, clock: &Arc<Hooked>) -> Arc<Dat
 #[test]
 fn a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place() {
     let folder = folder("seek-during-drop");
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "DROP ROUTE a");
     // The drop, holding delivery and the writer's turn, waits until the seek is about to begin.
@@ -527,7 +482,7 @@ fn a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place() {
 #[test]
 fn code_connected_during_a_drop_sink_goes_with_it() {
     let folder = folder("connect-during-drop");
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "DROP ROUTE a");
     let during = Arc::new(Mutex::new(None));
@@ -576,7 +531,7 @@ impl Drop for DisconnectOnDrop {
 #[test]
 fn a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns() {
     let folder = folder("drop-sink-releases-code");
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "CREATE SINK spare TYPE callback");
     let spare = db
@@ -595,53 +550,34 @@ fn a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns() {
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// The code of a dropped sink is let go only after the plug-in's `post_query` has heard of the
-/// DROP SINK, and `post_query` hears of it even when that code panics as it is let go.
+/// A sink is dropped even when what its code captured panics as it is let go.
 #[test]
-fn the_plugin_hears_of_a_drop_sink_before_its_code_is_let_go_even_when_that_panics() {
-    #[derive(Clone, Default)]
-    struct Heard(Arc<Mutex<Vec<String>>>);
-    impl contextdb::DatabasePlugin for Heard {
-        fn post_query(&self, sql: &str, _: std::time::Duration, _: &contextdb::QueryOutcome) {
-            self.0.lock().unwrap().push(format!("post_query {sql}"));
-        }
-    }
-    struct LetGo(Heard, bool);
+fn a_sink_whose_code_panics_as_it_is_let_go_is_dropped() {
+    struct LetGo(mpsc::Sender<()>);
     impl Drop for LetGo {
         fn drop(&mut self) {
-            self.0.0.lock().unwrap().push("code let go".into());
-            assert!(!self.1, "this code panics as it is let go");
+            self.0.send(()).unwrap();
+            panic!("this code panics as it is let go");
         }
     }
-    for panics in [false, true] {
-        let heard = Heard::default();
-        let mut options = contextdb::DatabaseOpenOptions::default();
-        options.plugin = Some(Arc::new(heard.clone()));
-        let folder = folder(&format!("drop-sink-told-first-{panics}"));
-        let db = open_with(&folder, options).expect("open");
-        run(&db, "CREATE SINK out TYPE callback");
-        let held = LetGo(heard.clone(), panics);
-        let code = db.connect_sink("out", None, move |_, _, answer| {
-            let _held = &held;
-            answer.success()
-        });
-        // Dropping the connection leaves the code connected: the sink's registry is its only hold.
-        drop(code.expect("connect code that tells when it is let go"));
-        heard.0.lock().unwrap().clear();
-        // Whether the panic reaches the caller is not what this test holds.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            db.execute("DROP SINK out", &params! {}).map(drop)
-        }));
-        let order = std::mem::take(&mut *heard.0.lock().unwrap());
-        assert_eq!(
-            order,
-            ["post_query DROP SINK out", "code let go"],
-            "the plug-in hears the end of the DROP SINK before the sink's code runs its \
-             destructor (which panics: {panics})"
-        );
-        assert!(rows(&db, "SHOW SINKS").is_empty(), "the sink is dropped");
-        close(db);
-    }
+    let db = open(&folder("drop-sink-code-panics"));
+    run(&db, "CREATE SINK out TYPE callback");
+    let (tell, let_go) = mpsc::channel();
+    let held = LetGo(tell);
+    let code = db.connect_sink("out", None, move |_, _, answer| {
+        let _held = &held;
+        answer.success()
+    });
+    // Dropping the connection leaves the code connected: the sink's registry is its only hold.
+    drop(code.expect("connect code that tells when it is let go"));
+    assert!(let_go.try_recv().is_err(), "the code is still connected");
+    // Whether the panic reaches the caller is not what this test holds.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.execute("DROP SINK out", &params! {}).map(drop)
+    }));
+    assert_eq!(let_go.try_iter().count(), 1, "the drop let the code go");
+    assert!(rows(&db, "SHOW SINKS").is_empty(), "the sink is dropped");
+    close(db);
 }
 
 /// A place kept in the store for a sink that is not declared is damage to `verify`. A sink with
@@ -649,7 +585,7 @@ fn the_plugin_hears_of_a_drop_sink_before_its_code_is_let_go_even_when_that_pani
 /// code asks to retry, is damage to the delivery pass, which adds up what it leaves owed.
 #[test]
 fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     type Meets = fn(&Database) -> contextdb::Result<()>;
     let damaged = |name, places, change: fn(&mut [u8]), (meets, said): (Meets, &str)| {
         let folder = folder(name);
@@ -692,24 +628,22 @@ fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
 #[test]
 fn a_dropped_event_type_another_write_routed_since_is_refused_at_commit() {
     let folder = folder("drop-event-type-overtaken");
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "DROP ROUTE a");
     overtaken_drop(&db, || {});
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// A sink declared again while the DROP SINK of its name is still telling its plug-in starts
+/// A sink declared again while the DROP SINK of its name is still letting its code go starts
 /// with no code connected and counts from nothing: the drop took the old code and counters
 /// away before it let the writer's turn go. The code taken away is the dropping statement's
 /// alone: the statement declaring the sink again never lets it go, and the drop lets it go on
 /// its own thread once it holds no lock, so a destructor of what the code captured that runs a
 /// DROP SINK runs it.
 #[test]
-fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and_clean() {
-    let folder = folder("declared-again-during-drop-hook");
-    let (paused, options) = paused_commit();
-    let db = Arc::new(open_with(&folder, options).expect("open"));
+fn a_sink_declared_again_while_its_drop_lets_the_code_go_starts_disconnected_and_clean() {
+    let db = Arc::new(open(&folder("declared-again-during-drop")));
     declare_out(&db);
     run(&*db, "CREATE SINK spare TYPE callback");
     run(&*db, "CREATE ROUTE a EVENT made TO out");
@@ -720,10 +654,13 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
         sql: "DROP SINK spare",
         returned: returned.clone(),
     };
+    let meet = Arc::new(Barrier::new(2));
+    // Let go in this order: the drop first pauses, then runs its statement.
+    let held = (PausesWhenLetGo(meet.clone()), guard);
     let kept = Arc::new(Mutex::new(Vec::new()));
     let into = kept.clone();
     let code = db.connect_sink("out", None, move |_, event, answer| {
-        let _guard = &guard;
+        let _held = &held;
         into.lock().unwrap().push(event.clone());
         answer.success()
     });
@@ -732,19 +669,16 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(db.sink_metrics("out").unwrap().delivered, Some(1));
     run(&*db, "DROP ROUTE a");
-    paused
-        .armed
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (connected, delivered, during, dropper) = std::thread::scope(|scope| {
         let dropping = scope.spawn(|| run(&*db, "DROP SINK out"));
-        // The drop is saved and its plug-in is being told; the writer's turn is free.
-        paused.meet.wait();
+        // The drop is saved and lets the code go; the writer's turn is free.
+        meet.wait();
         run(&*db, "CREATE SINK out TYPE callback");
         let connected = sink_row(&db, "out")["connected"].clone();
         let delivered = db.sink_metrics("out").unwrap().delivered;
         let during = returned.lock().unwrap().is_some();
         let dropper = dropping.thread().id();
-        paused.meet.wait();
+        meet.wait();
         dropping.join().expect("the drop's thread");
         (connected, delivered, during, dropper)
     });
@@ -768,6 +702,16 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
     );
     assert_eq!(row_ids(&kept), [1]);
     close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// Meets the test twice at the barrier when it is let go.
+struct PausesWhenLetGo(Arc<Barrier>);
+
+impl Drop for PausesWhenLetGo {
+    fn drop(&mut self) {
+        self.0.wait();
+        self.0.wait();
+    }
 }
 
 /// What a `DROP SINK spare` run by a destructor returned, and the thread it ran on.
@@ -831,7 +775,7 @@ fn code_let_go_as_its_sink_is_replaced_may_run_a_statement() {
 #[test]
 fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentry() {
     let folder = folder("callback-destructor-drops-sink");
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "CREATE SINK spare TYPE callback");
     let returned = Arc::new(Mutex::new(None));
@@ -878,13 +822,12 @@ fn code_disconnected_while_a_pass_holds_the_turn_is_let_go_by_the_disconnect() {
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (inside, once) = (gate.clone(), armed.clone());
     let mut opts = contextdb::DatabaseOpenOptions::default();
-    opts.plugin = Some(refusing_plugin(move || {
-        if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    at_jobs(&mut opts, move |_| {
+        if runs(&["ProgramSink"]) && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
             inside.wait();
             inside.wait();
         }
-        None
-    }));
+    });
     let db = Arc::new(open_with(&folder, opts).unwrap());
     declare_out(&db);
     run(&*db, "CREATE ROUTE a EVENT made TO out");
@@ -1175,32 +1118,6 @@ fn pending_backlog(db: &Database, rows: usize, batch: usize) {
         .unwrap();
 }
 
-/// Refuses the first commit once armed, and arms its clock when it hears that refusal.
-#[derive(Default)]
-struct RefusesOnce {
-    armed: std::sync::atomic::AtomicBool,
-    clock: Arc<AfterRefusal>,
-}
-
-impl contextdb::DatabasePlugin for RefusesOnce {
-    fn before_commit(
-        &self,
-        _: &contextdb::ChangeSet,
-        _: contextdb::CommitSource,
-    ) -> contextdb::Result<()> {
-        match self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            true => Err(Error::Raised {
-                message: "refused by the host".into(),
-            }),
-            false => Ok(()),
-        }
-    }
-
-    fn commit_failed(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource, _: &Error) {
-        *self.clock.refused.lock().unwrap() = Some(std::thread::current().id());
-    }
-}
-
 /// A clock that runs its action at the refused thread's next reading.
 #[derive(Default)]
 struct AfterRefusal {
@@ -1233,13 +1150,24 @@ impl contextdb::Clock for AfterRefusal {
 #[test]
 fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean() {
     let folder = folder("function-replaced-during-refusal");
-    let plugin = Arc::new(RefusesOnce::default());
-    let mut options = support::clock_options(plugin.clock.clone());
-    options.plugin = Some(plugin.clone());
+    let clock = Arc::new(AfterRefusal::default());
+    let mut options = support::clock_options(clock.clone());
+    let (refusing, once) = (clock.clone(), std::sync::Once::new());
+    options.trigger("refuse_once", move |_, _| {
+        let mut answer = Ok(());
+        once.call_once(|| {
+            *refusing.refused.lock().unwrap() = Some(std::thread::current().id());
+            answer = Err(Error::Raised {
+                message: "refused by the trigger".into(),
+            });
+        });
+        answer
+    });
     let db = Arc::new(open_with(&folder, options).expect("open"));
     db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY)",
         "CREATE TABLE runs (id INT PRIMARY KEY)",
+        "CREATE TRIGGER refuse_once ON runs WHEN INSERT",
         "CREATE FUNCTION record_run AS 'INSERT INTO runs (id) VALUES ($jobs.id)'",
         "CREATE EVENT TYPE job_made WHEN INSERT ON jobs",
         "CREATE SINK runner FUNCTION record_run",
@@ -1248,15 +1176,12 @@ fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean()
     ]);
     let (handle, replaced) = (Arc::downgrade(&db), Arc::new(Mutex::new(None)));
     let into = replaced.clone();
-    *plugin.clock.action.lock().unwrap() = Some(Box::new(move || {
+    *clock.action.lock().unwrap() = Some(Box::new(move || {
         let db = handle.upgrade().expect("the store is open");
         let sql = "CREATE OR REPLACE FUNCTION record_run AS \
                    'INSERT INTO runs (id) VALUES ($jobs.id + 100)'";
         *into.lock().unwrap() = Some(db.execute(sql, &params! {}).map(drop));
     }));
-    plugin
-        .armed
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     let report = db.step_background_work().unwrap();
     let replaced = replaced.lock().unwrap().take();
     assert!(matches!(replaced, Some(Ok(()))), "{replaced:?}");
@@ -1348,9 +1273,7 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
     let function = "CREATE OR REPLACE SINK out FUNCTION noop";
     let callback = "CREATE OR REPLACE SINK out TYPE callback";
     for transaction in [false, true] {
-        let (paused, options) = paused_commit();
-        let path = folder(&format!("sink-change-release-{transaction}"));
-        let db = Arc::new(open_with(&path, options).unwrap());
+        let db = Arc::new(open(&folder(&format!("sink-change-release-{transaction}"))));
         declare_out(&db);
         db.run_all(&[
             "CREATE FUNCTION noop AS 'SELECT $t.id'",
@@ -1358,23 +1281,26 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
             "CREATE SINK spare",
             "CREATE SINK extra",
         ]);
-        let attach = |sink, sql| {
+        let meet = Arc::new(Barrier::new(2));
+        let attach = |sink, sql, pause: Option<PausesWhenLetGo>| {
             let returned = Arc::new(Mutex::new(None));
             let guard = RunsWhenLetGo {
                 db: Arc::downgrade(&db),
                 sql,
                 returned: returned.clone(),
             };
+            // Let go in this order.
+            let held = (pause, guard);
             let code = db
                 .connect_sink(sink, None, move |_, _, answer| {
-                    let _guard = &guard;
+                    let _held = &held;
                     answer.success()
                 })
                 .unwrap();
             (code, returned)
         };
-        let (out, first) = attach("out", "DROP SINK spare");
-        let (_second, second) = attach("second", "DROP SINK extra");
+        let (out, first) = attach("out", "DROP SINK spare", Some(PausesWhenLetGo(meet.clone())));
+        let (_second, second) = attach("second", "DROP SINK extra", None);
         let invalid = db.transaction().unwrap();
         run(&invalid, function);
         run(&*db, "DROP FUNCTION noop");
@@ -1388,11 +1314,8 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
         keep.commit().unwrap();
         assert!(first.lock().unwrap().is_none());
         assert_eq!(sink_row(&db, "out")["connected"], Value::Bool(true));
-        // While the replacement is notifying its host, switch back and reconnect. The old
-        // callback must already be detached, and its later release must spare the new code.
-        paused
-            .armed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // While the replacement lets the old callback go, switch back and reconnect. The old
+        // callback must already be detached, and the end of its release must spare the new code.
         let (connected, _new) = std::thread::scope(|scope| {
             let replacing = scope.spawn(|| {
                 if transaction {
@@ -1403,13 +1326,13 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
                     run(&*db, function);
                 }
             });
-            paused.meet.wait();
+            meet.wait();
             run(&*db, callback);
             let connected = sink_row(&db, "out")["connected"].clone();
             let new = db
                 .connect_sink("out", None, |_, _, answer| answer.success())
                 .unwrap();
-            paused.meet.wait();
+            meet.wait();
             replacing.join().unwrap();
             (connected, new)
         });
@@ -1437,9 +1360,9 @@ mod delivery_turn {
         write: &str,
         sql_sink: bool,
     ) -> Database {
-        let (paused, mut options) = paused_commit();
-        let clock = Arc::new(Hooked::default());
-        options.clock = Some(clock.clone());
+        let clock = Arc::new(Acting::default());
+        let mut options = clock_options(clock.clone());
+        let paused = paused_job(&mut options);
         let first = paused.clone();
         let waiting = Arc::new(Barrier::new(2));
         let release = waiting.clone();
@@ -1605,7 +1528,8 @@ mod delivery_turn {
 /// Admission saved the delivery, but the program has not been given its body yet.
 #[test]
 fn a_purge_before_the_callback_starts_keeps_the_erased_body_out_of_the_call() {
-    let (pause, options) = paused_commit();
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    let pause = paused_job(&mut options);
     let db = open_with(&folder("purge-before-callback"), options).unwrap();
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY, body TEXT)");
     run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
@@ -1618,6 +1542,8 @@ fn a_purge_before_the_callback_starts_keeps_the_erased_body_out_of_the_call() {
     std::thread::scope(|scope| {
         let pass = scope.spawn(|| db.finish_background_work());
         pause.meet.wait();
+        let examined = db.sink_metrics("out").unwrap().entries_examined;
+        assert_eq!(examined, Some(1), "the event of row 1 was chosen");
         run(&db, "PURGE FROM t WHERE id = 1");
         let before = seen.lock().unwrap().len();
         let left = row_events(&db);
@@ -1637,7 +1563,8 @@ fn bodies_given_after<R>(
     name: &str,
     meanwhile: impl FnOnce(&Database) -> R,
 ) -> (Database, R, Vec<Option<Value>>) {
-    let (pause, options) = paused_commit();
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    let pause = paused_job(&mut options);
     let db = open_with(&folder(name), options).unwrap();
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY, body TEXT)");
     run(&db, "CREATE TABLE other (id INT PRIMARY KEY)");
@@ -1652,6 +1579,8 @@ fn bodies_given_after<R>(
     let done = std::thread::scope(|scope| {
         let pass = scope.spawn(|| db.finish_background_work());
         pause.meet.wait();
+        let examined = db.sink_metrics("out").unwrap().entries_examined;
+        assert_eq!(examined, Some(1), "the event of row 1 was chosen");
         let done = meanwhile(&db);
         let before = seen.lock().unwrap().len();
         pause.meet.wait();

@@ -340,16 +340,8 @@ fn a_sink_is_blocked_on_an_event_only_after_a_first_call_did_not_succeed() {
     close(db);
 }
 
-/// Disconnects the sink it holds in the commit that hands the sink an event, before its code runs.
-#[derive(Default)]
-struct DisconnectBeforeTheCall(Mutex<Option<contextdb::SinkConnection>>);
-impl contextdb::DatabasePlugin for DisconnectBeforeTheCall {
-    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
-        if let Some(code) = self.0.lock().unwrap().take() {
-            code.disconnect();
-        }
-    }
-}
+/// The code to disconnect once the sink is handed an event, before that code is called.
+type DisconnectBeforeTheCall = Arc<Mutex<Option<contextdb::SinkConnection>>>;
 
 /// Ends another program in its call for the first event of the `delivery_queue` at `path`.
 fn end_in_the_first_call(path: &std::path::Path) {
@@ -364,10 +356,15 @@ fn end_in_the_first_call(path: &std::path::Path) {
 }
 
 /// The store at `path`, and what disconnects the code it is given before the call.
-fn open_with_early_disconnect(path: &std::path::Path) -> (Database, Arc<DisconnectBeforeTheCall>) {
-    let early = Arc::new(DisconnectBeforeTheCall::default());
+fn open_with_early_disconnect(path: &std::path::Path) -> (Database, DisconnectBeforeTheCall) {
+    let early = DisconnectBeforeTheCall::default();
+    let code = early.clone();
     let mut options = contextdb::DatabaseOpenOptions::default();
-    options.plugin = Some(early.clone());
+    at_jobs(&mut options, move |saved| {
+        if saved && let Some(code) = code.lock().unwrap().take() {
+            code.disconnect();
+        }
+    });
     let db = open_with(path, options).unwrap();
     db.finish_background_work().unwrap();
     (db, early)
@@ -385,9 +382,9 @@ fn a_call_cut_off_by_the_end_of_a_program_is_counted_uncertain_once() {
         let (db, early) = open_with_early_disconnect(&path);
         for _ in 0..disconnects {
             let code = db.connect_sink("outgoing", None, |_, _, _| panic!("it was called"));
-            *early.0.lock().unwrap() = Some(code.unwrap());
+            *early.lock().unwrap() = Some(code.unwrap());
             db.finish_background_work().unwrap();
-            assert!(early.0.lock().unwrap().is_none(), "{what}: disconnected");
+            assert!(early.lock().unwrap().is_none(), "{what}: disconnected");
         }
         // No later try comes: the first failure suspends the sink.
         run(
@@ -431,9 +428,9 @@ fn a_disconnect_before_the_code_was_called_is_no_attempt() {
             .unwrap()
         };
         for _ in 0..3 {
-            *early.0.lock().unwrap() = Some(connect_slow());
+            *early.lock().unwrap() = Some(connect_slow());
             db.finish_background_work().unwrap();
-            assert!(early.0.lock().unwrap().is_none(), "it was disconnected");
+            assert!(early.lock().unwrap().is_none(), "it was disconnected");
             assert!(answers.try_recv().is_err(), "its code was not called");
         }
         let retried = || db.sink_metrics("outgoing").unwrap().retried;

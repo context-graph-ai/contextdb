@@ -135,11 +135,10 @@ fn age_retention_runs_even_if_a_denial_flush_fails() {
         }
     }));
     let refuse = armed.clone();
-    options.plugin = Some(support::refusing_plugin(move || {
-        refuse
-            .swap(false, SeqCst)
-            .then_some("denial commit refused by host")
-    }));
+    support::at_jobs(&mut options, move |_| {
+        let fails = support::runs(&["save_refused_write_counts"]) && refuse.swap(false, SeqCst);
+        assert!(!fails, "the denial commit fails");
+    });
     let db = support::open_with(&support::folder("denial-after-retention"), options).unwrap();
     db.run_all(&[
         "SET EVENT_RETENTION_AGE '1 second'",
@@ -157,12 +156,7 @@ fn age_retention_runs_even_if_a_denial_flush_fails() {
     synced.store(false, SeqCst);
     armed.store(true, SeqCst);
     let report = db.finish_background_work().unwrap();
-    assert!(
-        report
-            .failure
-            .unwrap()
-            .contains("denial commit refused by host")
-    );
+    assert!(report.failure.unwrap().contains("the denial commit fails"));
     assert!(synced.load(SeqCst));
     assert!(!still_saved(&db, stale));
     assert!(support::shown(&db, DENIED_EVENTS).is_empty());
@@ -274,34 +268,18 @@ fn schedule_failures_leave_the_rest_of_maintenance_runnable_and_reported() {
 
 #[test]
 fn a_schedule_failure_keeps_progress_in_the_cycle_report() {
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct CommitBudget(Mutex<Option<u32>>);
-
-    impl contextdb::DatabasePlugin for CommitBudget {
-        fn before_commit(
-            &self,
-            _: &contextdb::ChangeSet,
-            _: contextdb::CommitSource,
-        ) -> contextdb::Result<()> {
-            let mut budget = self.0.lock().unwrap();
-            if let Some(left) = budget.as_mut() {
-                *left = left.checked_sub(1).ok_or(Error::DiskLimitExceeded {
-                    operation: "plug-in",
-                    current_bytes: 1,
-                    limit_bytes: 1,
-                    help: contextdb::DiskHelp::RaiseOnly,
-                })?;
-            }
-            Ok(())
-        }
-    }
-
     let now = Arc::new(AtomicU64::new(100));
-    let budget = Arc::new(CommitBudget::default());
+    // The saves the jobs may still make.
+    let left = Arc::new(AtomicU64::new(u64::MAX));
     let mut options = support::clock_options(Arc::new(support::At(now.clone())));
-    options.plugin = Some(budget.clone());
+    let budget = left.clone();
+    support::at_jobs(&mut options, move |saved| {
+        if saved {
+            budget.fetch_sub(1, SeqCst);
+        } else {
+            assert!(budget.load(SeqCst) > 0, "the save fails");
+        }
+    });
     options.schedule("fail", |_| {
         Err(Error::Raised {
             message: "schedule refused".into(),
@@ -317,12 +295,15 @@ fn a_schedule_failure_keeps_progress_in_the_cycle_report() {
     support::insert_doc(&db, 1, "a", Some(vec![1.0, 0.0])).unwrap();
 
     run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
-    // Two of the three independent saves fit. The third must wait for room.
-    *budget.0.lock().unwrap() = Some(2);
+    // One step runs the jobs one after another. Two of the three independent saves are made.
+    left.store(2, SeqCst);
     now.store(135, SeqCst);
-    let report = db.finish_background_work().unwrap();
+    let report = db.step_background_work().unwrap();
+    assert!(report.failure.unwrap().contains("the save fails"));
     let jobs = db.maintenance_jobs().unwrap();
-    assert_eq!(jobs.iter().filter(|j|matches!(&j.state,contextdb::JobState::Waits(on) if on.contains(&contextdb::WaitsFor::DiskLimit))).count(),1,"{jobs:?}");
+    let failed =
+        |job: &&contextdb::MaintenanceJob| matches!(job.state, contextdb::JobState::Failed(_));
+    assert_eq!(jobs.iter().filter(failed).count(), 1, "{jobs:?}");
     drop(jobs);
     let events = || {
         rows(
@@ -339,7 +320,8 @@ fn a_schedule_failure_keeps_progress_in_the_cycle_report() {
         report.vector.maintenance_vectors_remaining,
         Some(1 - report.vector.maintenance_vectors_done.unwrap())
     );
-    *budget.0.lock().unwrap() = None;
+    left.store(u64::MAX, SeqCst);
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     let next = db.finish_background_work().unwrap();
     assert_eq!(events(), 2);
     assert_eq!(
@@ -776,6 +758,7 @@ mod at_the_cap {
     use super::{support, verify_and_close};
     use contextdb::{Database, DatabaseOpenOptions, DiskLimit};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     const CAP: u64 = 64 << 20;
@@ -1165,41 +1148,56 @@ mod at_the_cap {
         assert!(support::raw::saved_event_numbers(&copy).1 <= 32 << 20);
     }
 
+    /// Tells which thread waits for the commit lock while a trigger's code holds it.
+    struct Waiting(std::sync::Mutex<std::sync::mpsc::Sender<std::thread::ThreadId>>);
+    impl contextdb::Clock for Waiting {
+        fn now(&self) -> std::time::SystemTime {
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+        }
+        fn monotonic(&self) -> std::time::Duration {
+            let _ = self.0.lock().unwrap().send(std::thread::current().id());
+            std::time::Duration::ZERO
+        }
+    }
+
     #[test]
-    fn a_commit_made_while_a_raise_tells_its_plugin_keeps_its_events_through_the_raises_giving_way()
-    {
+    fn a_commit_made_between_a_raise_and_its_deleting_keeps_its_events() {
         // The deleting of old events after a raise deletes only events saved before the raise,
         // never those of a commit another thread makes meanwhile, even one whose own event is
         // past the cap: a commit's own events are never deleted to make its room.
         let (folder, _) = backlog("cap-raise-and-another-commit", DiskLimit::Bytes(1 << 30));
-        let (paused, options) = support::paused_commit();
+        let (tell, waits) = std::sync::mpsc::channel();
+        let mut options = support::clock_options(Arc::new(Waiting(tell.into())));
+        let meet = Arc::new(std::sync::Barrier::new(2));
+        let holds = meet.clone();
+        options.trigger("hold", move |_, _| {
+            _ = (holds.wait(), holds.wait());
+            Ok(())
+        });
         let db = opened(&folder, options);
-        paused.armed.store(true, Ordering::SeqCst);
-        let (first, last) = std::thread::scope(|scope| {
+        support::run(&db, "CREATE TRIGGER hold ON h WHEN INSERT");
+        std::thread::scope(|scope| {
+            let wait_of = |thread| while waits.recv().unwrap() != thread {};
+            scope.spawn(|| support::run(&db, "INSERT INTO h VALUES (9, 9)"));
+            meet.wait();
             let raise = scope.spawn(|| db.set_disk_limit(DiskLimit::Bytes(2 << 30)));
-            // The raise is saved and its plug-in is being told; no old event is deleted yet.
-            paused.meet.wait();
-            drop_index_with_oversized_event(&db);
-            let own = support::saved_events(&db);
-            paused.meet.wait();
-            raise
-                .join()
-                .expect("the raise's thread")
-                .expect("the raise is saved");
-            (own[own.len() - 2], own[own.len() - 1])
+            wait_of(raise.thread().id());
+            // The lock is given in the order asked for: this one stands before the deleting, for
+            // which the raise asks once it is saved.
+            let other = scope.spawn(|| drop_index_with_oversized_event(&db));
+            wait_of(other.thread().id());
+            meet.wait();
+            let raised = raise.join().expect("the raise's thread");
+            raised.expect("the raise is saved");
         });
         assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(2 << 30));
         verify_and_close(db);
-        let kept = support::raw::saved_event_ids(&folder);
+        // The oldest events are deleted first, so without its large event little would be left.
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
-        assert!(
-            kept.contains(&first) && kept.contains(&last) && bytes > CAP,
-            "the commit made during the raise keeps its events {first:?} and {last:?}: the \
-             store keeps {:?}..={:?}, {bytes} bytes",
-            kept.first(),
-            kept.last()
-        );
-        verify_and_close(support::open(&folder));
+        assert!(bytes > CAP, "the commit keeps its event: {bytes} bytes");
+        let mut options = DatabaseOpenOptions::default();
+        options.without_code();
+        verify_and_close(opened(&folder, options));
     }
 }
 

@@ -111,19 +111,6 @@ fn reentries(folder: &Path) -> Vec<String> {
     answers
 }
 
-/// A host whose `on_open` opens its own store again, keeping what [`reentries`] answered.
-struct Reentering {
-    folder: std::path::PathBuf,
-    said: Mutex<Vec<String>>,
-}
-
-impl contextdb::DatabasePlugin for Reentering {
-    fn on_open(&self) -> contextdb::Result<()> {
-        *lock(&self.said) = reentries(&self.folder);
-        Ok(())
-    }
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -327,20 +314,21 @@ fn a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_
         [&*here, &here, &here],
         "an open from inside this process's own open, during its readers-gate wait"
     );
-    // The same from the host's `on_open`, run on the opening thread after the locks. Once the
-    // open has returned, a later open on this thread is refused as any other here is: at once
-    // with nothing to wait with, and by its deadline with one.
-    let plugin = Arc::new(Reentering {
-        folder: folder.clone(),
-        said: Mutex::new(Vec::new()),
-    });
+    // The same from the host's storage door, asked on the opening thread after the locks. Once the
+    // open has returned, a later open on this thread is refused as any other here is: at once with
+    // nothing to wait with, and by its deadline with one.
+    let (inside, reentered) = (nested.clone(), folder.clone());
     let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(plugin.clone());
+    options.storage = Some(Arc::new(move |file| {
+        *lock(&inside) = reentries(&reentered);
+        Ok(Box::new(support::Plain(file)))
+    }));
+    lock(&nested).clear();
     let db = support::open_with(&folder, options).expect("the outer open opens");
     assert_eq!(
-        *lock(&plugin.said),
+        *lock(&nested),
         [&*here, &here, &here],
-        "an open from the host's on_open, inside this process's own open"
+        "an open from the host's storage door, inside this process's own open"
     );
     let (outcome, _) = open_waiting(&folder, None, None, Box::new(|| {}));
     assert_eq!(

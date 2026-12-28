@@ -673,29 +673,20 @@ fn breaking_clock(broken: &Arc<AtomicBool>) -> DatabaseOpenOptions {
     })))
 }
 
-/// Calls `code` in `before_commit` of each commit a job makes, and in none of the test's own.
-fn at_job_commits(options: &mut DatabaseOpenOptions, code: impl Fn() + Send + Sync + 'static) {
-    struct AtCommit<F>(std::thread::ThreadId, F);
-    impl<F: Fn() + Send + Sync> contextdb::DatabasePlugin for AtCommit<F> {
-        fn before_commit(
-            &self,
-            _: &contextdb::ChangeSet,
-            _: contextdb::CommitSource,
-        ) -> contextdb::Result<()> {
-            if std::thread::current().id() != self.0 {
-                (self.1)();
-            }
-            Ok(())
+/// Calls `code` in each commit of the job that removes expired rows.
+fn at_expiry_commits(options: &mut DatabaseOpenOptions, code: impl Fn() + Send + Sync + 'static) {
+    support::at_jobs(options, move |_| {
+        if support::runs(&["ExpiredRows", "stage_events_of_commit"]) {
+            code();
         }
-    }
-    options.plugin = Some(Arc::new(AtCommit(std::thread::current().id(), code)));
+    });
 }
 
-/// Makes every commit of a job panic while the answer holds, as it does at first.
-fn failing_job_commits(options: &mut DatabaseOpenOptions) -> Arc<AtomicBool> {
+/// Makes every commit of expired rows panic while the answer holds, as it does at first.
+fn failing_expiry_commits(options: &mut DatabaseOpenOptions) -> Arc<AtomicBool> {
     let broken = Arc::new(AtomicBool::new(true));
     let fails = broken.clone();
-    at_job_commits(options, move || {
+    at_expiry_commits(options, move || {
         assert!(!fails.load(Ordering::SeqCst), "a maintenance commit fails");
     });
     broken
@@ -753,7 +744,7 @@ fn a_failed_second_batch_of_expiry_is_reported_keeps_the_first_and_a_later_run_f
     // Every batch after the first fails, however often it is tried, until more are allowed.
     let allowed = Arc::new(AtomicU64::new(1));
     let left = allowed.clone();
-    at_job_commits(&mut options, move || {
+    at_expiry_commits(&mut options, move || {
         let one = left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         assert!(one.is_ok(), "a maintenance commit fails");
     });
@@ -864,7 +855,7 @@ fn announced_looks(now: &Arc<AtomicU64>) -> (DatabaseOpenOptions, mpsc::Receiver
 fn the_poll_interval_alone_runs_a_failed_job_again_and_clears_its_failure() {
     let now = Arc::new(AtomicU64::new(1_700_000_000));
     let (mut options, looks) = announced_looks(&now);
-    let broken = failing_job_commits(&mut options);
+    let broken = failing_expiry_commits(&mut options);
     let folder = support::folder("worker-retry-interval");
     let db = Database::open_with_options(&folder, options).unwrap();
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 1 SECONDS");
@@ -926,7 +917,7 @@ fn a_last_handle_closed_on_the_worker_is_given_back_and_another_process_can_open
 fn a_batch_that_panics_is_published_and_its_rows_expire_when_it_runs_again() {
     let now = Arc::new(AtomicU64::new(1_700_000_000));
     let mut options = at_clock(&now);
-    let broken = failing_job_commits(&mut options);
+    let broken = failing_expiry_commits(&mut options);
     let db = support::open_with(&support::folder("panicking-batch"), options).unwrap();
     kept(&db, 10);
     now.fetch_add(10, Ordering::SeqCst);
@@ -963,12 +954,11 @@ fn a_batch_that_panics_is_published_and_its_rows_expire_when_it_runs_again() {
 fn a_failure_of_the_clock_after_a_sealing_run_is_told_and_a_wake_runs_it_again() {
     let broken = Arc::new(AtomicBool::new(false));
     let mut options = breaking_clock(&broken);
-    // A commit reads the clock after its plug-in: the first partition's commit is whole, and
-    // the clock fails in the second's.
-    let (commits, breaks) = (AtomicU64::new(0), broken.clone());
-    at_job_commits(&mut options, move || {
-        let second = commits.fetch_add(1, Ordering::SeqCst) == 1;
-        breaks.fetch_or(second, Ordering::SeqCst);
+    // Each commit of the job reads the clock: the first partition's commit is whole, and the
+    // clock fails in the second's.
+    let breaks = broken.clone();
+    support::at_jobs(&mut options, move |saved| {
+        breaks.fetch_or(saved, Ordering::SeqCst);
     });
     let db = support::open_with(&support::folder("worker-sealing-clock"), options).unwrap();
     support::declare_docs(&db, 16, "PARTITION_KEY (ctx)");

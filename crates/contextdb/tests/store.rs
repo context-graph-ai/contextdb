@@ -568,54 +568,18 @@ fn the_content_size_is_the_live_bytes_and_its_walk_reads_each_record_once() {
     }
 }
 
-/// A plug-in whose open or close hook fails as set; it counts its closes and keeps every
-/// statement it is shown.
-#[derive(Default)]
-struct Hooks {
-    open: bool,
-    close: bool,
-    closes: AtomicU64,
-    heard: std::sync::Mutex<Vec<String>>,
-}
-impl contextdb::DatabasePlugin for Hooks {
-    fn on_open(&self) -> contextdb::Result<()> {
-        self.open
-            .then(|| Error::Raised {
-                message: "open hook".into(),
-            })
-            .map_or(Ok(()), Err)
-    }
-    fn on_close(&self) -> contextdb::Result<()> {
-        self.closes.fetch_add(1, SeqCst);
-        self.close
-            .then(|| Error::Raised {
-                message: "close hook".into(),
-            })
-            .map_or(Ok(()), Err)
-    }
-    fn on_query(&self, sql: &str) -> contextdb::Result<()> {
-        self.heard.lock().unwrap().push(sql.into());
-        Ok(())
-    }
-}
-
 /// Who is told of a failed close: a holder that is not the last closes nothing
-/// and succeeds; the last holder's close returns the drive's failure, else the close hook's, else
-/// success; and the file is closed whatever failed before it.
+/// and succeeds; the last holder's close returns the drive's failure, else success; and the file
+/// is closed whatever failed before it.
 #[test]
 fn the_last_close_returns_the_first_failure_and_closes_the_file() {
-    for case in ["", "sync", "sync hook", "hook", "close"] {
-        let (fails, hook) = (case.trim_end_matches("hook").trim(), case.contains("hook"));
-        let folder = support::folder(&format!("last-close-{fails}-{hook}"));
+    for fails in ["", "sync", "close"] {
+        let folder = support::folder(&format!("last-close-{fails}"));
         let armed = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let (refusing, seen) = (armed.clone(), closed.clone());
         let refused = format!("the drive refused the {fails}");
         let mut options = DatabaseOpenOptions::default();
-        options.plugin = Some(Arc::new(Hooks {
-            close: hook,
-            ..Default::default()
-        }));
         options.storage = Some(support::failing_storage(move |call| {
             let call = match call {
                 support::Call::Sync => "sync",
@@ -650,20 +614,16 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
             "the store answers the last holder"
         );
         let result = last.close().map_err(contextdb::CloseError::into_error);
-        match (fails, hook) {
-            ("", false) => assert!(result.is_ok(), "a sound close succeeds: {result:?}"),
-            ("", true) => assert!(
-                matches!(&result, Err(Error::Raised { message: m }) if m.as_ref() == "close hook"),
-                "a hook that fails on a sound drive is what the last close returns: {result:?}"
-            ),
+        match fails {
+            "" => assert!(result.is_ok(), "a sound close succeeds: {result:?}"),
             _ => assert!(
                 matches!(&result, Err(Error::StoreIo { reason, .. }) if reason.contains(fails)),
-                "the drive's failure, which outranks the hook, is what the last close returns: {result:?}"
+                "the drive's failure is what the last close returns: {result:?}"
             ),
         }
         assert!(
             closed.load(SeqCst),
-            "{case}: the file is closed in any case"
+            "{fails}: the file is closed in any case"
         );
     }
     // A transaction that is never ended keeps the store open: the close is refused for as long
@@ -685,49 +645,17 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
     }
 }
 
-/// The handle's rules at open: a failed `on_open` runs no `on_close`, and
-/// `on_query` is shown every submitted statement, one that fails to parse included.
+/// The code of a trigger and of a schedule gets the refusal of each statement it sends, and goes
+/// on: a read after three refused statements answers.
 #[test]
-fn a_failed_open_hook_runs_no_close_hook_and_on_query_sees_every_statement() {
-    let failing = Arc::new(Hooks {
-        open: true,
-        ..Default::default()
-    });
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(failing.clone());
-    let opened = support::open_with(&support::folder("hook-open-fails"), options);
-    assert!(opened.is_err(), "the open hook's failure refuses the open");
-    assert_eq!(failing.closes.load(SeqCst), 0, "no close after failed open");
-    let hooks = Arc::new(Hooks::default());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(hooks.clone());
-    let folder = support::folder("hook-hears-all");
-    let db = support::open_with(&folder, options.clone()).unwrap();
-    support::refusal(&db, "SELEC 1");
-    let heard = hooks.heard.lock().unwrap().clone();
-    let saw_bad_sql = heard.iter().any(|s| s.contains("SELEC 1"));
-    assert!(saw_bad_sql, "on_query sees bad SQL: {heard:?}");
-    support::close(db);
-    let before = hooks.closes.load(SeqCst);
-    let db = support::open_with(&folder, options).unwrap();
-    drop(db);
-    assert_eq!(hooks.closes.load(SeqCst), before + 1);
-}
-
-/// `on_query` is shown each statement of `db.execute` and of a transaction, and the code of a
-/// trigger and of a schedule runs inside one: a statement refused before it is planned is shown
-/// too, once, in its turn.
-#[test]
-fn on_query_sees_each_statement_of_trigger_and_schedule_code_once_and_refused_ones_too() {
+fn the_code_of_a_trigger_and_of_a_schedule_gets_each_statements_own_answer() {
     const CODE: [&str; 4] = [
         "SELEC 1",
         "SET CASCADE_DEPTH_LIMIT 2",
         "DROP TRIGGER code",
         "SELECT id FROM t",
     ];
-    let hooks = Arc::new(Hooks::default());
     let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(hooks.clone());
     let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
     let run_all = |save: &contextdb::InSave<'_>, answers: &std::sync::Mutex<Vec<_>>| {
         let each = CODE.map(|sql| save.execute(sql, &params! {}).map(drop));
@@ -740,27 +668,19 @@ fn on_query_sees_each_statement_of_trigger_and_schedule_code_once_and_refused_on
     options.schedule("code", move |save| run_all(save, &told));
     let now = Arc::new(AtomicU64::new(100));
     options.clock = Some(Arc::new(support::At(now.clone())));
-    let db = support::open_with(&support::folder("hook-hears-code"), options).unwrap();
+    let db = support::open_with(&support::folder("answers-to-code"), options).unwrap();
     db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY)",
         "CREATE TRIGGER code ON t WHEN INSERT",
         "CREATE SCHEDULE timer EVERY '10 seconds' EXECUTE CALLBACK code",
     ]);
     for by in ["trigger", "schedule"] {
-        hooks.heard.lock().unwrap().clear();
-        let submitted: &[&str] = if by == "trigger" {
+        if by == "trigger" {
             run(&db, "INSERT INTO t VALUES (1)");
-            &["INSERT INTO t VALUES (1)"]
         } else {
             now.fetch_add(10, SeqCst);
             db.finish_background_work().unwrap();
-            &[]
-        };
-        assert_eq!(
-            *hooks.heard.lock().unwrap(),
-            [submitted, &CODE].concat(),
-            "a host that counts statements misses none of a {by}'s code, and counts none twice"
-        );
+        }
         let answers: Vec<_> = answers.lock().unwrap().drain(..).collect();
         assert!(
             matches!(
@@ -772,13 +692,13 @@ fn on_query_sees_each_statement_of_trigger_and_schedule_code_once_and_refused_on
                     Ok(()),
                 ] if set.starts_with("SET ") && dropped == "DROP TRIGGER"
             ),
-            "being heard changes no answer in a {by}'s code: {answers:?}"
+            "in a {by}'s code: {answers:?}"
         );
     }
     support::close(db);
 }
 
-/// An open that dropped a damaged newest commit and then fails (here, the host's `on_open`) still
+/// An open that dropped a damaged newest commit and then fails (here, for a definition it refuses) still
 /// tells the user: its error is `OpenedPastDamage`, naming the store and the cause. Without that
 /// the failed open would end the handle and the next open would stay silent.
 #[test]
@@ -792,10 +712,7 @@ fn an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_caus
     support::close(live);
 
     let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(Arc::new(Hooks {
-        open: true,
-        ..Default::default()
-    }));
+    options.definition("broken.sql", "CREATE ROUTE lost EVENT nothing TO nowhere;");
     match support::open_with(&store, options) {
         Err(Error::OpenedPastDamage { path, error }) => {
             assert!(
@@ -803,7 +720,8 @@ fn an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_caus
                 "the error names the store: {path:?}"
             );
             assert!(
-                matches!(*error, Error::Raised { message: ref cause } if cause.as_ref() == "open hook"),
+                matches!(&*error, Error::DefinitionLineRefused { definition, line: 1, error }
+                    if definition == "broken.sql" && matches!(**error, Error::DeclarationNotFound { .. })),
                 "the error carries the cause of the failed open: {error:?}"
             );
         }
@@ -1144,18 +1062,6 @@ fn store_identity_survives_reopen_and_backup_but_export_and_regeneration_are_dis
 
 #[test]
 fn an_open_refused_while_saving_the_disk_limit_reports_the_dropped_commit() {
-    struct Veto;
-    impl contextdb::DatabasePlugin for Veto {
-        fn before_commit(
-            &self,
-            _: &contextdb::ChangeSet,
-            _: contextdb::CommitSource,
-        ) -> contextdb::Result<()> {
-            Err(Error::Raised {
-                message: "limit refused".into(),
-            })
-        }
-    }
     let folder = support::folder("disk-limit-past-damage");
     let live = support::open(&folder.join("live"));
     support::declare(&live);
@@ -1163,9 +1069,7 @@ fn an_open_refused_while_saving_the_disk_limit_reports_the_dropped_commit() {
     let store = folder.join("store");
     support::damage::left_damaged(&folder.join("live"), &store);
     support::close(live);
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(Arc::new(Veto));
-    options.disk_limit = Some(contextdb::DiskLimit::from_mib(32));
+    let options = support::failing_limit_save(contextdb::DiskLimit::from_mib(32));
     let refused = support::open_with(&store, options)
         .err()
         .expect("saving the limit is refused");
@@ -1174,7 +1078,7 @@ fn an_open_refused_while_saving_the_disk_limit_reports_the_dropped_commit() {
     };
     assert_eq!(path, store);
     assert!(
-        matches!(*error, Error::Raised { message: ref cause } if cause.as_ref() == "limit refused"),
+        matches!(&*error, Error::StoreIo { reason, .. } if reason.contains("limit refused")),
         "{error:?}"
     );
 }

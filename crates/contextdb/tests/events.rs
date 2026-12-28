@@ -1126,10 +1126,19 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
 }
 
 #[test]
-fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
-    for outcome in ["plug-in", "disk"] {
+fn a_commit_a_trigger_or_the_disk_refuses_queues_and_delivers_nothing() {
+    for outcome in ["trigger", "disk"] {
         let path = folder(&format!("refused-{outcome}"));
-        close(delivery_queue(&path, 8, 0));
+        let db = delivery_queue(&path, 8, 0);
+        if outcome == "trigger" {
+            run(&db, "CREATE FUNCTION refuse AS 'SELECT RAISE(''refused'')'");
+            run(
+                &db,
+                "CREATE TRIGGER judge AFTER INSERT ON queued FOR EACH ROW \
+                 EXECUTE FUNCTION refuse()",
+            );
+        }
+        close(db);
         let (broken, mut options) = (
             Arc::new(AtomicBool::new(false)),
             DatabaseOpenOptions::default(),
@@ -1139,25 +1148,23 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
             Call::Sync if armed.load(SeqCst) => Err(std::io::Error::other("disk")),
             _ => Ok(()),
         }));
-        options.plugin = (outcome == "plug-in").then(|| {
-            refusing_plugin(|| {
-                std::hint::black_box(vec![1_u8; 8 << 20]); // memory the refusal must give back
-                Some("veto")
-            })
-        });
         let db = open_with(&path, options).unwrap();
         broken.store(outcome == "disk", SeqCst);
         let sql = "INSERT INTO queued VALUES (1, 'x')";
         // A refusal leaves the statement's form in the capped record, once; used is read after it.
-        let _ = (outcome == "plug-in").then(|| db.execute(sql, &params! {}));
+        let _ = (outcome == "trigger").then(|| db.execute(sql, &params! {}));
         let used = memory_used(&db);
         let insert = db.execute(sql, &params! {});
-        if outcome == "plug-in" {
+        if outcome == "trigger" {
             assert!(
-                matches!(insert, Err(Error::Raised { message: ref m }) if m.as_ref() == "veto"),
-                "its own error"
+                matches!(insert, Err(Error::TriggerFunctionFailed { .. })),
+                "the trigger's refusal: {insert:?}"
             );
-            assert_eq!(memory_used(&db), used, "the plug-in's memory is given back");
+            assert_eq!(
+                memory_used(&db),
+                used,
+                "the memory of the refused write is given back"
+            );
         }
         assert!(insert.is_err(), "{outcome}");
         // After the disk refused a sync the commit's outcome is unknown: once reopened the row and
@@ -1165,7 +1172,7 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
         // A close after the drive refused a sync returns that failure.
         let closed = db.close().map_err(contextdb::CloseError::into_error);
         assert!(
-            outcome == "plug-in" && closed.is_ok()
+            outcome == "trigger" && closed.is_ok()
                 || matches!(&closed, Err(Error::StoreIo { reason, .. }) if reason.contains("disk")),
             "{outcome}: {closed:?}"
         );

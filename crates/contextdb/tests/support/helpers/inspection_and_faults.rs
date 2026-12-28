@@ -287,34 +287,26 @@ pub fn sink_row(db: &Database, sink: &str) -> Shown {
     named.unwrap_or_else(|| panic!("SHOW SINKS lists {sink}"))
 }
 
-/// Refuse commits when the test supplies a reason.
-pub fn refusing_plugin(
-    reason: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
-) -> Arc<dyn contextdb::DatabasePlugin> {
-    struct Plugin<F>(F);
-    impl<F: Fn() -> Option<&'static str> + Send + Sync> contextdb::DatabasePlugin for Plugin<F> {
-        fn before_commit(
-            &self,
-            _: &contextdb::ChangeSet,
-            _: contextdb::CommitSource,
-        ) -> contextdb::Result<()> {
-            match self.0() {
-                Some(message) => Err(Error::Raised {
-                    message: message.into(),
-                }),
-                None => Ok(()),
-            }
-        }
-    }
-    Arc::new(Plugin(reason))
-}
-
 /// Fill the remaining pages at the current file size.
 pub fn fill_to_limit(db: &Database, path: &Path) {
     db.set_disk_limit(data_file(path)).unwrap();
     let refused = fill_until_refused(db, "fill", 3000, 1025);
     assert!(
         matches!(refused, Error::DiskLimitExceeded { .. }),
+        "{refused:?}"
+    );
+}
+/// Fills the table `fill (id INTEGER PRIMARY KEY)` until the disk refuses a row of a few bytes.
+pub fn fill_until_no_save_fits(db: &Database) {
+    let refused = (1i64..).find_map(|id| {
+        let insert = "INSERT INTO fill VALUES ($id)";
+        db.execute(insert, &params! { "id" => id }).err()
+    });
+    assert!(
+        matches!(
+            refused,
+            Some(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })
+        ),
         "{refused:?}"
     );
 }
@@ -335,32 +327,6 @@ pub fn filled(path: &Path, tables: &[&str]) -> Database {
     run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
     fill_to_limit(&db, path);
     db
-}
-
-/// Holds the first commit it is told of once armed: the commit's thread waits at the barrier
-/// until the test has done its work and meets it there again.
-pub struct PausedHook {
-    pub armed: std::sync::atomic::AtomicBool,
-    pub meet: std::sync::Barrier,
-}
-
-impl contextdb::DatabasePlugin for PausedHook {
-    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            self.meet.wait();
-            self.meet.wait();
-        }
-    }
-}
-
-pub fn paused_commit() -> (Arc<PausedHook>, DatabaseOpenOptions) {
-    let paused = Arc::new(PausedHook {
-        armed: AtomicBool::new(false),
-        meet: std::sync::Barrier::new(2),
-    });
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(paused.clone());
-    (paused, options)
 }
 
 pub fn clock_options(clock: Arc<dyn Clock>) -> DatabaseOpenOptions {
@@ -393,6 +359,26 @@ pub fn overtaken_drop(db: &Database, intervening: impl FnOnce()) {
     let route = status.routes.iter().find(|route| route.name == "b");
     let route = route.expect("route b stays");
     assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+}
+
+/// Options whose store fails the save of a disk limit given to the open.
+pub fn failing_limit_save(limit: contextdb::DiskLimit) -> DatabaseOpenOptions {
+    let mut options = DatabaseOpenOptions::default();
+    options.disk_limit = Some(limit);
+    options.storage = Some(failing_storage(|call| match call {
+        // The event of the change names the setting.
+        Call::Write(_, data) if holds(data, b"DISK_LIMIT") => {
+            Err(std::io::Error::other("limit refused"))
+        }
+        _ => Ok(()),
+    }));
+    options
+}
+
+/// Whether these bytes hold `word`, in capitals or not.
+pub fn holds(data: &[u8], word: &[u8]) -> bool {
+    data.windows(word.len())
+        .any(|at| at.eq_ignore_ascii_case(word))
 }
 
 pub fn assert_disk_refusal<T: fmt::Debug>(result: contextdb::Result<T>) {
@@ -453,4 +439,56 @@ pub fn first_page(folder: &Path) -> (Database, Arc<TwoClocks>, contextdb::Cursor
     let mut cursor = session.open_cursor(SCAN, &params! {}).unwrap();
     assert_eq!(cursor.fetch(None).unwrap().rows(), [row(1)]);
     (db, clock, cursor)
+}
+
+/// The store's clock, which runs `action` at the `n`-th read after `arm_at(n)`. A save reads it
+/// under the commit lock. A pass reads it under the writer's turn after choosing a delivery, once
+/// a sink's code has answered. A statement reads it with every lock it takes held, to date itself
+/// and then to stamp what it saves.
+#[derive(Default)]
+pub struct Acting {
+    pub ignore: std::sync::OnceLock<std::thread::ThreadId>,
+    reads_left: AtomicU64,
+    pub action: Mutex<Option<Box<dyn FnMut() + Send>>>,
+}
+
+impl Acting {
+    pub fn arm(&self) {
+        self.arm_at(1);
+    }
+
+    pub fn arm_at(&self, n: u64) {
+        self.reads_left.store(n, SeqCst);
+    }
+
+    /// Runs `action` at the next read.
+    pub fn at_next(&self, action: impl FnMut() + Send + 'static) {
+        *self.action.lock().unwrap() = Some(Box::new(action));
+        self.arm();
+    }
+}
+
+impl Clock for Acting {
+    fn monotonic(&self) -> Duration {
+        crate::support::elapsed(self)
+    }
+
+    fn now(&self) -> SystemTime {
+        let left = self.reads_left.fetch_update(SeqCst, SeqCst, |n| {
+            if self.ignore.get() == Some(&std::thread::current().id()) {
+                None
+            } else {
+                n.checked_sub(1)
+            }
+        });
+        if left == Ok(1) {
+            // Out of its place for the call, which may panic.
+            let action = self.action.lock().unwrap().take();
+            if let Some(mut action) = action {
+                action();
+                self.action.lock().unwrap().get_or_insert(action);
+            }
+        }
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
 }

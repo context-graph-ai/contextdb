@@ -4,12 +4,9 @@
 mod support;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use contextdb::{
-    ChangeSet, CommitSource, Create, Database, DatabaseOpenOptions, DatabasePlugin, DiskLimit,
-    Error, Value, params,
-};
+use contextdb::{Create, Database, DatabaseOpenOptions, DiskLimit, Error, Value, params};
 use support::*;
 
 /// Opens `folder` with these definitions, as named files.
@@ -306,19 +303,12 @@ fn an_overridden_declaration_needs_no_code_or_targets_and_saves_no_event() {
                    CREATE EVENT TYPE tick WHEN SCHEDULE timer;
                    CREATE ROUTE pulse EVENT tick TO audit_log;";
     let mut options = DatabaseOpenOptions::default();
-    let heard = Arc::new(Heard::default());
-    options.plugin = Some(heard.clone());
     options.definition("early.sql", early);
     for (name, sql) in CAMERA_FILES {
         options.definition(name, sql);
     }
     options.definition("timer.sql", "CREATE SCHEDULE timer EVERY 60 SECONDS;");
     let db = open_with(&path, options.clone()).unwrap();
-    assert_eq!(
-        heard.0.lock().unwrap().len(),
-        22,
-        "one query and DDL per winner"
-    );
     let events = shown(&db, "SHOW EVENTS WHERE type = 'schema.create'");
     assert_eq!(events.len(), 11);
     assert!(events.iter().all(|row| word(row, "principal") == "host"));
@@ -332,9 +322,7 @@ fn an_overridden_declaration_needs_no_code_or_targets_and_saves_no_event() {
     assert_eq!(note(&db, 1), text("Inspect camera cable"));
     let before = db.committed_watermark().unwrap();
     close(db);
-    heard.0.lock().unwrap().clear();
     let db = open_with(&path, options).unwrap();
-    assert!(heard.0.lock().unwrap().is_empty());
     assert_eq!(db.committed_watermark().unwrap(), before);
 }
 
@@ -356,113 +344,11 @@ CREATE TRIGGER on_update AFTER UPDATE ON marks FOR EACH ROW EXECUTE FUNCTION saw
     assert_eq!(rows(&db, "SELECT seen FROM marks")[0][0], text("updated"));
 }
 
-/// Refuse the requested commit attempt, counting from one, or none for zero.
-#[derive(Default)]
-struct Approvals {
-    refuse: usize,
-    calls: Mutex<Vec<&'static str>>,
-}
-
-impl DatabasePlugin for Approvals {
-    fn before_commit(&self, changes: &ChangeSet, source: CommitSource) -> contextdb::Result<()> {
-        assert!(!changes.is_empty());
-        assert_eq!(source, CommitSource::AutoCommit);
-        let mut calls = self.calls.lock().unwrap();
-        calls.push("before");
-        if calls.iter().filter(|call| **call == "before").count() == self.refuse {
-            return Err(Error::Raised {
-                message: "commit veto".into(),
-            });
-        }
-        Ok(())
-    }
-
-    fn after_commit(&self, _: &ChangeSet, _: CommitSource) {
-        self.calls.lock().unwrap().push("after");
-    }
-
-    fn commit_failed(&self, changes: &ChangeSet, source: CommitSource, error: &Error) {
-        assert!(!changes.is_empty());
-        assert_eq!(source, CommitSource::AutoCommit);
-        assert!(
-            matches!(error, Error::Raised { message: reason } if reason.as_ref() == "commit veto")
-        );
-        self.calls.lock().unwrap().push("failed");
-    }
-}
-
-/// A plug-in that keeps every statement its two hooks hear.
-#[derive(Default)]
-struct Heard(Mutex<Vec<String>>);
-
-impl DatabasePlugin for Heard {
-    fn on_ddl(&self, sql: &str) -> contextdb::Result<()> {
-        if sql.starts_with("CREATE SINK refused_by_host") || sql.starts_with("CREATE INDEX refused")
-        {
-            return Err(Error::Raised {
-                message: "refused by the host".into(),
-            });
-        }
-        self.0.lock().unwrap().push(format!(
-            "ddl {}",
-            sql.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
-        ));
-        Ok(())
-    }
-
-    fn on_query(&self, sql: &str) -> contextdb::Result<()> {
-        let words: Vec<_> = sql.split_whitespace().take(2).collect();
-        let heard = format!("query {}", words.join(" "));
-        self.0.lock().unwrap().push(heard);
-        match sql.starts_with("SELECT 'refuse me'") {
-            true => Err(Error::Raised {
-                message: "refused by the host".into(),
-            }),
-            false => Ok(()),
-        }
-    }
-}
-
 #[test]
-fn a_plug_in_hears_each_definition_and_each_function_it_runs() {
-    let path = folder("definitions-plug-in");
-    let heard = Arc::new(Heard::default());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(heard.clone());
-    for (name, text) in &CAMERA_FILES[..2] {
-        options.definition(name, text);
-    }
-    let db = open_with(&path, options).unwrap();
-    let ddl: Vec<String> = heard
-        .0
-        .lock()
-        .unwrap()
-        .drain(..)
-        .filter(|s| s.starts_with("ddl"))
-        .collect();
-    assert_eq!(ddl.len(), 8, "{ddl:?}");
-    assert_eq!(ddl[1], "ddl CREATE FUNCTION fill_camera_note");
-    // `on_ddl` may refuse a definition's statement, which refuses the open.
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(heard.clone());
-    options.definition("host.sql", "CREATE SINK refused_by_host;");
-    match open_with(&folder("definitions-plug-in-refused"), options) {
-        Err(error @ Error::DefinitionLineRefused { .. }) => {
-            let reason = error.to_string();
-            assert!(reason.starts_with("host.sql, line 1: "), "{reason}")
-        }
-        other => panic!("the plug-in refuses the open: {:?}", other.err()),
-    }
+fn a_write_its_function_refuses_saves_no_event_for_a_sink() {
+    let db = defined(&folder("definitions-function-refuses"), &CAMERA_FILES[..2]).unwrap();
     run(&db, &camera_insert(7, 4));
-    assert!(
-        heard
-            .0
-            .lock()
-            .unwrap()
-            .contains(&"query UPDATE camera_checks".to_owned())
-    );
-    // The plug-in may refuse a function's statement, which refuses the write.
-    let refuse = "CREATE OR REPLACE FUNCTION fill_camera_note AS 'SELECT ''refuse me'' FROM camera_checks WHERE id = $camera_checks.id'";
+    let refuse = "CREATE OR REPLACE FUNCTION fill_camera_note AS 'SELECT RAISE(''refused'')'";
     run(&db, refuse);
     let refused = refusal(&db, &camera_insert(8, 4));
     assert!(
@@ -489,7 +375,7 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
     ];
     close(filled(&path, &t));
     // Updates until the store is short of room when a writer's turn is taken, which a copy shows:
-    // a write there deletes the oldest events before a plug-in refuses it. In that same state,
+    // a write there deletes the oldest events before it is refused for its key. In that same state,
     // definitions refused for a missing event type, sink or function, a route's WHERE column, a
     // trigger on another table than its function reads, or a differing table delete none.
     let refused = [
@@ -521,30 +407,12 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
             );
         }
         std::fs::copy(path.join("data"), probe.join("data")).unwrap();
-        let mut options = DatabaseOpenOptions::default();
-        options.plugin = Some(refusing_plugin(|| Some("refused by the host")));
-        let db = open_with(&probe, options).unwrap();
-        let refused = db.execute("UPDATE t SET n = -1 WHERE id = 1", &params! {});
-        assert!(matches!(refused, Err(Error::Raised { .. })), "{refused:?}");
+        let db = open(&probe);
+        let refused = refusal(&db, "INSERT INTO t VALUES (1, -1)");
+        let there = matches!(refused, Error::UniqueViolation { .. });
+        assert!(there, "row 1 is there: {refused:?}");
         close(db);
         if raw::saved_event_numbers(&probe).0 > before {
-            let saved = raw::saved_event_ids(&path);
-            for limit in [None, Some(DiskLimit::Unlimited)] {
-                let host = Arc::new(Approvals {
-                    refuse: 1,
-                    ..Default::default()
-                });
-                let mut options = DatabaseOpenOptions::default();
-                options.disk_limit = limit;
-                options.plugin = Some(host.clone());
-                options.definition("veto.sql", "CREATE SINK extra;");
-                let error = open_with(&path, options).err();
-                assert!(
-                    matches!(error, Some(Error::Raised { message: s }) if s.as_ref() == "commit veto")
-                );
-                assert_eq!(*host.calls.lock().unwrap(), ["before", "failed"]);
-                assert_eq!(raw::saved_event_ids(&path), saved);
-            }
             return;
         }
         let db = open(&path);
@@ -577,8 +445,6 @@ fn an_open_with_definitions_short_of_room_is_refused_and_waits_for_no_maintenanc
     // and neither commit is repeated when the options are given again.
     let mut options = DatabaseOpenOptions::default();
     options.disk_limit = Some(DiskLimit::Unlimited);
-    let host = Arc::new(Approvals::default());
-    options.plugin = Some(host.clone());
     options.definition("sink.sql", "CREATE SINK extra;");
     let db = open_with(&raised, options.clone()).unwrap();
     let events = shown(&db, "SHOW EVENTS LIMIT 4");
@@ -590,55 +456,37 @@ fn an_open_with_definitions_short_of_room_is_refused_and_waits_for_no_maintenanc
     assert_eq!(db.disk_limit().unwrap(), DiskLimit::Unlimited);
     assert_eq!(db.committed_watermark().unwrap(), before);
     assert_eq!(db.declared_events().unwrap().sinks[0].name, "extra");
-    assert_eq!(
-        *host.calls.lock().unwrap(),
-        ["before", "before", "after", "after"],
-        "approve definitions, commit the raise, then confirm definitions"
-    );
 }
 
 #[test]
-fn a_plug_in_refuses_an_index_a_definition_adds_to_a_stored_table() {
-    let path = folder("definitions-plug-in-index");
+fn an_index_a_definition_adds_to_a_stored_table_is_filled_and_declared_once() {
+    let path = folder("definitions-added-index");
     let vectors = "CREATE TABLE notes (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, v VECTOR(2) PARTITION_KEY (ctx));";
     let files = [CAMERA_FILES[0], ("notes.sql", vectors)];
-    close(defined(&path, &files).unwrap());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(Arc::new(Heard::default()));
-    let index = "CREATE INDEX refused ON camera_checks (missed_checks);";
-    options.definition("index.sql", index);
-    match open_with(&path, options) {
-        Err(error @ Error::DefinitionLineRefused { .. }) => {
-            let reason = error.to_string();
-            assert!(reason.starts_with("index.sql, line 1: "), "{reason}")
-        }
-        other => panic!("the plug-in refuses the open: {:?}", other.err()),
-    }
-    // The same index without the plug-in is declared, and filled from the stored rows.
-    let db = open(&path);
+    let db = defined(&path, &files).unwrap();
     run(&db, "INSERT INTO camera_checks VALUES (1, 5, NULL)");
     run(&db, "CREATE INDEX notes_by_ctx ON notes (ctx)");
     run(&db, "DROP INDEX notes_by_ctx ON notes");
+    let commits = listed(&db, "commit");
     close(db);
-    let host = Arc::new(Approvals::default());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(host.clone());
-    options
-        .definition(files[1].0, files[1].1)
-        .definition("index.sql", index);
-    let db = open_with(&path, options.clone()).unwrap();
-    assert_eq!(*host.calls.lock().unwrap(), ["before", "after"]);
-    close(db);
-    let db = open_with(&path, options).unwrap();
-    assert_eq!(*host.calls.lock().unwrap(), ["before", "after"]);
-    assert_eq!(
-        ids(&db, "SELECT id FROM camera_checks WHERE missed_checks = 5"),
-        [1]
-    );
+    let index = "CREATE INDEX added ON camera_checks (missed_checks);";
+    let files = [files[1], ("index.sql", index)];
+    // The index is saved in one commit, and an open that finds it there commits nothing.
+    for _ in 0..2 {
+        let db = defined(&path, &files).unwrap();
+        assert_eq!(listed(&db, "commit"), commits + 1);
+        assert_eq!(
+            ids(&db, "SELECT id FROM camera_checks WHERE missed_checks = 5"),
+            [1]
+        );
+        close(db);
+    }
 }
 
 #[test]
 fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
     let path = folder("definitions-fresh-disk-count");
     let db = defined(&path, &CAMERA_FILES[..1]).unwrap();
     run(&db, "INSERT INTO camera_checks VALUES (1, 5, NULL)");
@@ -665,25 +513,29 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
         !path.join("disk_usage.creating").exists(),
         "its own page is removed"
     );
-    // The definition commits to the unnamed file, then the host refuses the
-    // disk limit. Even with an engine worker, neither temporary file survives.
+    // The definition commits to the unnamed file, then the save of the disk limit fails. Even
+    // with an engine worker, neither temporary file survives.
     let absent = folder("definitions-refused-limit");
     for (dir, create) in [(&path, Create::Fresh), (&absent, Create::IfMissing)] {
-        let host = Arc::new(Approvals {
-            refuse: 2,
-            ..Default::default()
-        });
-        let mut options = DatabaseOpenOptions::default();
+        let mut options = failing_limit_save(DiskLimit::from_mib(64));
+        // 1 once the definition was written, and then once it was synced.
+        let (saved, seen) = (Arc::new(AtomicU64::new(0)), AtomicU64::new(0));
+        let defined = saved.clone();
+        options.storage = Some(watched(options.storage.take().unwrap(), move |call| {
+            match call {
+                Call::Write(_, data) if holds(data, b"CREATE SINK extra") => {
+                    seen.store(1, SeqCst);
+                }
+                Call::Sync => defined.store(seen.load(SeqCst), SeqCst),
+                _ => {}
+            }
+            Ok(())
+        }));
         options.create = create;
-        options.disk_limit = Some(DiskLimit::from_mib(64));
-        options.plugin = Some(host.clone());
         options.definition("new.sql", "CREATE SINK extra;");
-        let error = Database::open_with_options(dir, options).err();
-        assert!(matches!(error, Some(Error::Raised { message: s }) if s.as_ref() == "commit veto"));
-        assert_eq!(
-            *host.calls.lock().unwrap(),
-            ["before", "after", "before", "failed"]
-        );
+        let refused = Database::open_with_options(dir, options).err().unwrap();
+        assert!(refused.to_string().contains("limit refused"), "{refused}");
+        assert_eq!(saved.load(SeqCst), 1, "the definition was saved first");
         for file in ["disk_usage.creating", "data.creating"] {
             assert!(!dir.join(file).exists(), "{:?}", listing(dir));
         }
@@ -709,48 +561,13 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
     close(db);
 }
 
-/// A declaration in a transaction of a handle that may not run it is refused before the
-/// plug-in's `on_ddl` hears it; one the handle may run reaches `on_ddl` once. `on_query` hears
-/// each statement.
-#[test]
-fn a_plug_in_never_hears_a_declaration_the_handle_may_not_run() {
-    let path = folder("definitions-plug-in-authority");
-    let heard = Arc::new(Heard::default());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(heard.clone());
-    let db = open_with(&path, options).unwrap();
-    let scoped = named(&db, agent("a"));
-    let tx = scoped.transaction().unwrap();
-    let denied = tx.execute("CREATE SINK denied TYPE callback", &params! {});
-    assert!(
-        matches!(&denied, Err(Error::AdminRequired { .. })),
-        "{denied:?}"
-    );
-    drop(tx);
-    let tx = db.transaction().unwrap();
-    tx.execute("CREATE SINK allowed TYPE callback", &params! {})
-        .unwrap();
-    tx.commit().unwrap();
-    let heard = heard.0.lock().unwrap().clone();
-    assert_eq!(
-        heard,
-        [
-            "query CREATE SINK",
-            "query CREATE SINK",
-            "ddl CREATE SINK allowed"
-        ],
-        "the denied declaration never reaches on_ddl"
-    );
-    drop(scoped);
-    close(db);
-}
-
 /// Told first to run the statement alone, he would do so and only then learn that he may not.
 #[test]
 fn a_handle_that_may_not_run_a_statement_is_told_so_in_a_transaction_too() {
     let db = open(&folder("definitions-authority-in-transaction"));
     let scoped = named(&db, agent("a"));
     for (sql, named) in [
+        ("CREATE SINK s TYPE callback", "CREATE SINK"),
         ("DROP SINK s", "DROP SINK"),
         ("ALTER SINK s SKIP EVENT '1.0'", "ALTER SINK"),
         ("ALTER SINK s SEEK OLDEST", "ALTER SINK"),
@@ -1039,6 +856,13 @@ fn of_two_compaction_ratios_that_disagree_the_later_line_is_refused() {
 }
 
 #[test]
+fn a_stop_ratio_above_the_start_ratio_that_nobody_set_is_refused() {
+    let path = folder("definitions-set-ratio-default");
+    let reason = refusal_of_file(&path, "SET STORAGE_COMPACTION STOP_RATIO 0.60;");
+    assert!(reason.starts_with("settings.sql, line 1: "), "{reason}");
+}
+
+#[test]
 fn of_two_disagreeing_ratios_the_later_line_is_refused_also_when_the_store_has_its_value() {
     let path = folder("definitions-set-ratio-stored");
     let stop = "SET STORAGE_COMPACTION STOP_RATIO 0.60;";
@@ -1071,51 +895,6 @@ fn a_memory_limit_given_to_the_open_goes_before_a_definitions() {
     assert_eq!(setting(&db, "MEMORY_LIMIT"), 96 << 20);
     close(db);
     assert_eq!(setting(&open(&path), "MEMORY_LIMIT"), 128 << 20);
-}
-
-#[test]
-fn a_plug_in_hears_each_set_that_changes_something_in_the_order_of_the_file() {
-    let path = folder("definitions-set-heard");
-    close(with_file(&path, "SET CASCADE_DEPTH_LIMIT 5;").unwrap());
-    let heard = Arc::new(Heard::default());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(heard.clone());
-    let text = "SET DISK_LIMIT 1G; SET CASCADE_DEPTH_LIMIT 5; CREATE SINK s ; \
-                SET EVENT_RETENTION_AGE '1 day';";
-    options.definition("settings.sql", text);
-    let _db = open_with(&path, options).unwrap();
-    let heard = heard.0.lock().unwrap();
-    let order = [
-        "query SET DISK_LIMIT",
-        "query CREATE SINK",
-        "ddl CREATE SINK s",
-        "query SET EVENT_RETENTION_AGE",
-    ];
-    assert_eq!(*heard, order);
-}
-
-/// A plug-in that keeps every statement it is told has succeeded.
-#[derive(Default)]
-struct Succeeded(Mutex<Vec<String>>);
-
-impl DatabasePlugin for Succeeded {
-    fn post_query(&self, sql: &str, _: std::time::Duration, outcome: &contextdb::QueryOutcome) {
-        if matches!(outcome, contextdb::QueryOutcome::Success { .. }) {
-            self.0.lock().unwrap().push(sql.to_owned());
-        }
-    }
-}
-
-#[test]
-fn a_plug_in_hears_no_success_for_a_set_that_the_open_refuses() {
-    let succeeded = Arc::new(Succeeded::default());
-    let mut options = DatabaseOpenOptions::default();
-    options.plugin = Some(succeeded.clone());
-    // Above the default start ratio, so refused beside it.
-    options.definition("ratio.sql", "SET STORAGE_COMPACTION STOP_RATIO 0.60;");
-    let refused = open_with(&folder("definitions-set-no-success"), options);
-    assert!(refused.is_err());
-    assert_eq!(*succeeded.0.lock().unwrap(), [""; 0]);
 }
 
 #[test]

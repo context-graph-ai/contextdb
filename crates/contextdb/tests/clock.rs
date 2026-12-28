@@ -370,31 +370,6 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
 }
 
 #[test]
-fn a_plug_in_is_told_how_long_a_statement_ran() {
-    #[derive(Default)]
-    struct Timer {
-        clock: Arc<support::TwoClocks>,
-        reported: std::sync::Mutex<Vec<Duration>>,
-    }
-    impl contextdb::DatabasePlugin for Timer {
-        fn on_query(&self, _: &str) -> contextdb::Result<()> {
-            self.clock.wall.fetch_add(3_600_000, Ordering::SeqCst);
-            self.clock.elapsed.fetch_add(17, Ordering::SeqCst);
-            Ok(())
-        }
-        fn post_query(&self, _: &str, elapsed: Duration, _: &contextdb::QueryOutcome) {
-            self.reported.lock().unwrap().push(elapsed);
-        }
-    }
-    let timer = Arc::new(Timer::default());
-    let mut options = support::clock_options(timer.clock.clone());
-    options.plugin = Some(timer.clone());
-    let db = workev::open_with(&support::folder("query-duration"), options).unwrap();
-    support::run(&db, support::TABLE);
-    assert_eq!(*timer.reported.lock().unwrap(), [Duration::from_millis(17)]);
-}
-
-#[test]
 fn a_write_waits_for_a_triggers_code_by_the_time_that_passed() {
     #[derive(Default)]
     struct Jumping {

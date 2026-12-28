@@ -193,7 +193,7 @@ fn an_old_purge_event_refuses_to_bind_a_missing_column() {
 
 #[test]
 fn a_sql_delivery_uses_the_function_current_at_its_turn() {
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = Arc::new(
         open_with(
             &folder("sql-sink-replaced-after-choice"),
@@ -232,7 +232,7 @@ fn a_sql_delivery_uses_the_function_current_at_its_turn() {
 
 #[test]
 fn a_sql_delivery_erased_after_selection_does_not_spend_the_call_budget() {
-    let clock = Arc::new(Hooked::default());
+    let clock = Arc::new(Acting::default());
     let db = Arc::new(
         open_with(
             &folder("sql-sink-gone-after-choice"),

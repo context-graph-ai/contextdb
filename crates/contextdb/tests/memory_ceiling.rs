@@ -1194,25 +1194,21 @@ fn refused_event(role: &support::Role) {
     });
 }
 
-/// Keeps the bytes this process had allocated when the last commit began.
+/// Keeps the bytes this process had allocated when the clock was last read.
 #[derive(Default)]
-struct AtCommit(AtomicUsize);
-impl contextdb::DatabasePlugin for AtCommit {
-    fn before_commit(
-        &self,
-        _: &contextdb::ChangeSet,
-        _: contextdb::CommitSource,
-    ) -> contextdb::Result<()> {
+struct AtReading(AtomicUsize);
+impl contextdb::Clock for AtReading {
+    fn now(&self) -> std::time::SystemTime {
         let now = ALLOCATED.now.load(Ordering::Relaxed);
         self.0.store(now, Ordering::Relaxed);
-        Ok(())
+        std::time::UNIX_EPOCH
     }
 }
 
 /// The text of the definition files is let go once what they declare is saved: neither the memory
 /// the store says it uses after the open nor what the process has allocated holds it. The second
-/// is read at the open's last commit, which saves a disk limit lower than the store's, and
-/// which the store's plug-in hears.
+/// is read at the open's last commit, which saves a disk limit lower than the store's and reads
+/// the store's clock.
 #[test]
 fn an_open_lets_go_of_the_text_of_its_definition_files() {
     const TEXT: usize = 8 << 20;
@@ -1221,12 +1217,12 @@ fn an_open_lets_go_of_the_text_of_its_definition_files() {
         while text.len() < role.number("text") as usize {
             text.push_str("-- What this site is, in words that declare nothing to the store.\n");
         }
-        let commit = std::sync::Arc::new(AtCommit::default());
+        let commit = std::sync::Arc::new(AtReading::default());
         let before = ALLOCATED.now.load(Ordering::Relaxed);
         let mut options = DatabaseOpenOptions::default();
         options.definition("site.sql", &text);
         options.disk_limit = Some(contextdb::DiskLimit::Bytes(role.number("limit")));
-        options.plugin = Some(commit.clone());
+        options.clock = Some(commit.clone());
         let db = support::open_with(&role.folder, options).unwrap();
         let at_commit = commit.0.load(Ordering::Relaxed);
         support::say(format!("allocated {}", at_commit.saturating_sub(before)));
