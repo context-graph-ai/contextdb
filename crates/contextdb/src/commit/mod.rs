@@ -30,7 +30,7 @@ pub(crate) use statement::{execute_in_own_transaction, execute_in_transaction};
 pub(crate) use transaction::{CommitKind, begin_statement, begin_transaction};
 pub use triggers::InSave;
 use triggers::fire;
-pub(crate) use triggers::{ScheduleAnswer, Triggers, is_in_callback};
+pub(crate) use triggers::{ScheduleAnswer, Triggers};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use crate::types::excerpt;

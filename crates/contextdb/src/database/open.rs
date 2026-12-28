@@ -75,12 +75,11 @@ pub(super) struct Writer {
 
 impl Writer {
     /// Whether this thread runs code the store's close would wait for: the worker's, a
-    /// trigger's, a schedule's, delivery code, a request listener's, or a request channel's
-    /// drain.
+    /// schedule's, delivery code, a request listener's, or a request channel's drain. A trigger
+    /// runs inside its save, which the owner, the statement gate or the job's thread covers.
     fn held_here(&self) -> bool {
         let retirements = &self.requests.retirements;
         self.open.maintenance_signal.notice.here()
-            || crate::commit::is_in_callback(&self.open)
             || listening_here(retirements)
             || retiring_here(retirements)
     }
