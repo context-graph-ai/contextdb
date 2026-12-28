@@ -859,7 +859,7 @@ fn changes_read_staged_settings_including_default_before_the_base() {
     let setting = Setting::StatementStatisticsLimit as usize;
     let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     changes.put_setting(setting, Declared::Value(17)).unwrap();
-    store.commit(changes).unwrap();
+    let _ = store.commit(changes).unwrap();
 
     for through in [false, true] {
         let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
@@ -903,7 +903,7 @@ fn save_and_delete_old(
     changes
         .stage_old_events_deletion(keep, cap, &mut Retention::default(), None, None, &|_| false)
         .expect("delete old events");
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
     let view = store.view().expect("a view");
     let oldest = view.oldest_event_mark().expect("the oldest-event mark");
     (saved, oldest, view.saved_event_bytes().expect("the bill"))
@@ -976,7 +976,7 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
             ticks.iter().map(|t| t.1).sum(),
         )
         .unwrap();
-    store.commit(changes).unwrap();
+    let _ = store.commit(changes).unwrap();
 
     let quota = Quota::new(Ceiling::Unlimited).unwrap();
     let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
@@ -1007,7 +1007,7 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
             )
             .unwrap_or_else(|err| panic!("retention fits in {folder}: {err:?}"))
     );
-    store
+    let _ = store
         .commit(changes)
         .expect("commit the write and retention");
 
@@ -1113,7 +1113,7 @@ pub(super) fn a_sink_owed_an_event_that_counts_nothing_waiting_is_damage_when_th
     let (tick, _) = tick.expect("stage the tick");
     let position = SinkPosition::new(tick);
     changes.put_sink_position("s", &position).expect("stage");
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
     save_and_delete_old(&held, (1, 40), (u64::MAX, ALL_EVENTS), false);
     let damaged = |outcome: Result<bool>| matches!(outcome, Err(Error::StoreCorrupted { .. }));
     // Deleted as the oldest, and erased, the event takes a delivery off a count of zero.
@@ -1205,7 +1205,7 @@ pub(super) fn a_commit_written_through_numbers_its_events_on_across_its_parts() 
         saved.push(changes.put_event(commit, change).expect("stage an event"));
         changes.put_part(false).expect("write a part");
     }
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
     let ids: Vec<_> = (0..3)
         .map(|index| EventId::new(commit.id(), index))
         .collect();
@@ -1271,7 +1271,7 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
     changes
         .put_event(commit, summary)
         .expect("stage the summary");
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
     // A newer summary is outside the age bound.
     let mut changes = ChangeSet::new(store.view().unwrap(), quota).unwrap();
     let later = Commit::new(changes.commit_number(), 44, Principal::HOST, None);
@@ -1286,7 +1286,7 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
             )
             .unwrap(),
     ];
-    store.commit(changes).unwrap();
+    let _ = store.commit(changes).unwrap();
     let layers = |below| {
         let (view, mut seen) = (store.view().expect("a view"), Vec::new());
         let mut lease = quota.lease(17, "walk").expect("a lease");
@@ -1339,7 +1339,7 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
     assert_eq!(layers(below_later), expected(&[4, 3, 2, 1, 0]));
     // The window spans two deletions and the pinned tick between them.
     assert!(delete(&mut changes, 3, 43, true));
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
     let view = store.view().expect("a view");
     assert_eq!(
         view.oldest_event_mark().expect("the mark"),
@@ -1353,7 +1353,7 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
         let mut changes = begin();
         let keys = if holds { 2 } else { 1 };
         assert!(delete(&mut changes, keys, 43, holds));
-        store.commit(changes).expect("commit");
+        let _ = store.commit(changes).expect("commit");
         assert_eq!(layers(below_later), expected(indices));
     }
     assert_eq!(

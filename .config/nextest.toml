@@ -30,7 +30,8 @@ threads-required = 2
 filter = 'not default()'
 slow-timeout = { period = "300s", terminate-after = 6 }
 
-# Only cargo-mutants stops a slow mutant; nextest reports progress without judging speed.
+# For cargo-mutants. A test that a mistake makes hang is stopped and fails, so the mistake is noticed.
+# The limit is five times the default one: the slowest hosted run seen of these tests took 53 seconds.
 [profile.mutants]
 retries = 0
-slow-timeout = { period = "300s" }
+slow-timeout = { period = "150s", terminate-after = 2 }

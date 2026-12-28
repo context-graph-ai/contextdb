@@ -317,7 +317,7 @@ fn centroids_read_back_in_records_of_a_block() {
     let (folder, store, quota) = a_store("centroids");
     let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
     put_centroids(&mut changes, COLUMN, 9, DIMENSION, &all).expect("stage the centroids");
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
 
     // One full record and the rest in the next.
     let view = store.view().expect("the newest commit");
@@ -1259,7 +1259,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
     let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     let sum = vector(77, 16).iter().map(|n| 2.0 * f64::from(*n)).collect();
     put_mean(&mut changes, COLUMN, 7, &(2, sum)).expect("stage the mean");
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
     let held = &mut quota.lease(0, "query").unwrap();
     let read = mean(&store.view().unwrap(), COLUMN, 7, 16, held).unwrap();
     assert_eq!(read, vector(77, 16));

@@ -19,6 +19,8 @@ mod events {
     mod retention;
     mod saved;
 }
+#[cfg(target_os = "linux")]
+mod group_commit;
 mod kept_counts;
 mod purge;
 mod purge_orders;

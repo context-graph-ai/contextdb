@@ -9,6 +9,11 @@ use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefiniti
 /// The storage library's bounded freed-page workspace, which every write transaction holds.
 pub const DRAIN_BYTES: usize = redb::WriteTransaction::DRAIN_BYTES;
 
+/// The refusal that a data file gives when it has no room to grow.
+pub fn no_room() -> std::io::Error {
+    std::io::Error::other(redb::FileSizeLimit(1, 1))
+}
+
 /// The first byte of a saved event's key, in the table that also holds the vector records.
 const SAVED_EVENT: u8 = 13;
 /// The first two bytes of a sink's position key, in that table too.

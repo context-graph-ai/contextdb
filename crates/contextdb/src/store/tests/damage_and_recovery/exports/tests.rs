@@ -22,7 +22,7 @@ fn each_export_batch_holds_one_drain_and_one_copy_of_each_record() {
         changes.put_vector(slot, body.as_bytes().to_vec()).unwrap();
         changes.put_schema(name, body.as_bytes().to_vec()).unwrap();
     }
-    source.commit(changes).unwrap();
+    let _ = source.commit(changes).unwrap();
     let view = source.view().unwrap();
     let id = view.store_id().unwrap();
     let (dest, _) = opened(&fresh_folder("batch-dest"));
@@ -110,7 +110,7 @@ fn writing_slices_preserves_staged_events_and_their_charges_until_commit() {
             held
         );
     }
-    store.commit(changes).unwrap();
+    let _ = store.commit(changes).unwrap();
     let view = store.view().unwrap();
     assert_eq!(view.saved_event_bytes().unwrap(), bill);
     for ((id, value), form) in events.into_iter().zip([3, 4]) {

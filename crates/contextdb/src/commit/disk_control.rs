@@ -7,8 +7,9 @@
 //! commit and its event. If an earlier write was refused for room, the target
 //! also covers the pages it missed.
 //!
-//! When too few pages are free, the reads give way first, see `policy::READS_GIVE`. When still too
-//! few are free, we delete the oldest events in batches. Each batch deletes the events that fill
+//! When too few pages are free, the writes that still wait for the disk are saved first: that frees
+//! pages and stops nobody. Then the reads give way, see `policy::READS_GIVE`. When still too few are
+//! free, we delete the oldest events in batches. Each batch deletes the events that fill
 //! the pages needed. We check the free space after each batch, and stop when the space is there or
 //! no event is eligible to delete.
 //!
@@ -101,57 +102,75 @@ pub(super) fn keeps(sink: &SinkDecl, why: DeletedFor) -> bool {
 
 /// What deleting old events for a write's room found: the disk usage when the write must wait
 /// for room, and whether any event was deleted.
+#[derive(Default)]
 struct DeletedForRoom {
     wait_usage: Option<crate::store::DiskUsage>,
     deleted_any: bool,
 }
 
+/// Whether work needs room on the disk before it begins.
+pub(super) enum Room {
+    Needed,
+    NotNeeded,
+}
+
 enum RoomStep {
     Deleted(u64),
+    GroupSaved,
     ReadsEnded,
     WaitForReads,
     Done,
 }
 
 impl OpenStore {
-    /// Takes the commit lock for a host write first, and then deletes old events while holding
-    /// it. Each time it takes the commit lock it runs `check`. If `check` fails, its error is
-    /// returned and nothing more is deleted. Otherwise, still holding the commit lock, it deletes
-    /// the oldest saved events, in commits of their own, while the disk is short of room or events
-    /// are past retention, and then returns the commit lock to the caller for the write. If there
-    /// is still no room, it runs `check` again when it deleted events, and otherwise the writer
-    /// waits outside the commit lock while a job can free space.
-    pub(super) fn acquire_commit_lock_with_room(
+    /// Takes the commit lock for `work` of a host first, and then deletes old events while holding
+    /// it. Each time it takes the commit lock, `decide` says with whom the work is saved, and then
+    /// `prepare` brings it up to date, checks it and says whether it needs room. If either refuses,
+    /// its error is returned and nothing more is deleted. Otherwise, still holding the commit lock,
+    /// it deletes the oldest saved events, in commits of their own, while the disk is short of room
+    /// or events are past retention, and then returns the commit lock to the caller for the write.
+    /// If there is still no room, it asks both again when it deleted events, and otherwise the
+    /// writer waits outside the commit lock while a job can free space. Work that needs no room
+    /// goes on at once: the commit that raises the disk limit uses the additional room.
+    ///
+    /// Whatever refuses, the memory of the work goes first: the next writer must find it given back,
+    /// and the refusal may wait for the disk.
+    pub(super) fn acquire_commit_lock_with_room<W>(
         &self,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Guard<'_>> {
-        self.acquire_commit_lock_after_check(&mut || Ok((false, check()?)))
-            .map(|(guard, ())| guard)
-    }
-
-    /// Checks the write under each newly acquired lock, and again after a deletion that left it
-    /// short of room. A disk-limit raise proceeds immediately so its commit can use the
-    /// additional room.
-    pub(super) fn acquire_commit_lock_after_check<T>(
-        &self,
-        check: &mut dyn FnMut() -> Result<(bool, T)>,
-    ) -> Result<(Guard<'_>, T)> {
+        mut work: W,
+        decide: &dyn Fn(&Guard<'_>, &W) -> Result<SaveWith>,
+        prepare: &dyn Fn(&Guard<'_>, &mut W) -> Result<Room>,
+    ) -> Result<(Guard<'_>, W)> {
         let (mut asked, mut events_deleted) = (false, false);
         loop {
-            let guard = self.acquire_commit_lock();
-            let guard = guard.map_err(|error| telling_deleted_events(error, events_deleted))?;
+            let guard = Lock::acquire(self, crate::policy::Kind::Write);
+            let mut guard = guard.map_err(|error| telling_deleted_events(error, events_deleted))?;
             guard.events_deleted.set(events_deleted);
             let usage = loop {
-                let (immediate, checked) = check()?;
-                if immediate {
-                    return Ok((guard, checked));
-                }
-                let made = self.delete_old_events_until_room(&guard, Retention::default())?;
-                let Some(usage) = made.wait_usage else {
-                    return Ok((guard, checked));
+                let made = self.finish_purge(&guard);
+                let made = made
+                    .and_then(|()| decide(&guard, &work))
+                    .and_then(|save_with| guard.share_wait_with(save_with))
+                    .and_then(|()| prepare(&guard, &mut work))
+                    .and_then(|room| match room {
+                        Room::Needed => {
+                            self.delete_old_events_until_room(&guard, Retention::default())
+                        }
+                        Room::NotNeeded => Ok(DeletedForRoom::default()),
+                    });
+                let made = match made {
+                    Ok(made) => made,
+                    Err(refusal) => {
+                        drop(work);
+                        let refusal = telling_deleted_events(refusal, guard.events_deleted.get());
+                        return Err(guard.refusal_once_saved(refusal));
+                    }
                 };
-                // A transaction holds the pages of the events just deleted until its check moves it
-                // onto the state without them.
+                let Some(usage) = made.wait_usage else {
+                    return Ok((guard, work));
+                };
+                // A transaction holds the pages of the events just deleted until it is moved onto
+                // the state without them.
                 if !made.deleted_any {
                     break usage;
                 }
@@ -165,6 +184,7 @@ impl OpenStore {
                 || self.maintenance_signal.stopped()
                 || !ordered(&self.disk_jobs).pending(self)
             {
+                drop(work);
                 return Err(no_room(usage, self.choose_disk_help()?));
             }
             events_deleted = guard.events_deleted.get();
@@ -226,6 +246,10 @@ impl OpenStore {
             let full = room.wait_usage.is_some();
             let step = match deleted_bytes {
                 _ if !room.below_target => RoomStep::Done,
+                _ if self.store.has_unsaved_commits()? => {
+                    guard.save_group()?;
+                    RoomStep::GroupSaved
+                }
                 0 if guard.end_reads(full)? => RoomStep::ReadsEnded,
                 0 if self.store.readers_hold()? || !full && self.store.temporary_files() => {
                     RoomStep::WaitForReads
@@ -239,7 +263,7 @@ impl OpenStore {
             match step {
                 RoomStep::Deleted(0) | RoomStep::Done => self.free_pages_target.store(0, Relaxed),
                 RoomStep::WaitForReads => {}
-                RoomStep::ReadsEnded => continue,
+                RoomStep::GroupSaved | RoomStep::ReadsEnded => continue,
                 RoomStep::Deleted(bytes) => {
                     deleted_bytes += bytes;
                     continue;
@@ -384,14 +408,15 @@ impl OpenStore {
 impl Guard<'_> {
     /// Ends the reads that hold disk this work is short of, the first of `READS_GIVE` that has any,
     /// gives back all that came free, and says whether that gave room. With `wait` it waits for
-    /// those at work.
+    /// those at work. A job ends them only for the writes that wait for the disk.
     fn end_reads(&self, wait: bool) -> Result<bool> {
         // A century is as good as no end, and a clock can hold it.
         let most = (self.open.callback_wait).min(Duration::from_secs(u32::MAX.into()));
         let end = || system::machine_clock().now() + most;
         let until = wait.then(|| *self.waits_until.get_or_init(end));
         for held in READS_GIVE {
-            if self.ends_reads && self.open.store.end_reads(held, until)? {
+            let ends = self.ends_reads || self.open.store.has_unsaved_commits()?;
+            if ends && self.open.store.end_reads(held, until)? {
                 self.reclaim_freed_pages(u64::MAX);
                 return Ok(true);
             }
@@ -399,25 +424,48 @@ impl Guard<'_> {
         Ok(false)
     }
 
-    /// Gives back what came free until this work finds `pages`.
+    /// Gives back the freed pages that nobody reads any more, 16 MiB in a commit, until this work
+    /// finds `pages` or a commit gave nothing back. Under a disk limit that work gives back the
+    /// last 16 MiB itself. The first of these commits saves those that wait.
     fn reclaim_freed_pages(&self, pages: u64) {
-        self.open.store.reclaim_freed_pages(pages);
-        // The pages were given back by a commit that a view opened before it does not see.
-        ordered(&self.open.last_committed_state).view = None;
+        let (store, mut last) = (&self.open.store, None);
+        // Held until the end: else each commit would find the few pages that the one before freed.
+        let _state_before = self.open.last_committed_state();
+        // Where a commit finds no room itself, the write that asked is refused.
+        while let Ok((free, waiting)) = store.reclaimable_pages()
+            && waiting > 0
+            && Some(free) > last
+            && free + crate::store::RELEASE_PAGES <= pages
+            && let Ok(saved) = store.commit_to_reclaim_freed_pages()
+        {
+            self.make_visible(
+                saved,
+                self.open.last_committed_catalog(),
+                Default::default(),
+            );
+            last = Some(free);
+        }
     }
 
-    /// Whether `error` refused a write for want of disk and reads gave way for it now. Nothing may
-    /// be begun in storage.
+    /// Makes way for a write that `error` refused for want of disk: the writes that still wait for
+    /// the disk are saved, or else reads end. Says whether anything gave way. Nothing may be begun
+    /// in storage.
+    pub(super) fn make_way_after(&self, error: &Error) -> Result<bool> {
+        if is_no_room(error) && self.open.store.has_unsaved_commits()? {
+            self.save_group()?;
+            return Ok(true);
+        }
+        self.end_reads_after(error)
+    }
+
+    /// Whether `error` refused a commit for want of disk and reads gave way for it now.
     pub(super) fn end_reads_after(&self, error: &Error) -> Result<bool> {
-        let for_disk = matches!(
-            error,
-            Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }
-        );
-        if for_disk {
+        let no_room = is_no_room(error);
+        if no_room {
             // Nothing gives way for a count that could not be made.
             self.open.store.recount_if_data_length_differs()?;
         }
-        Ok(for_disk && self.end_reads(true)?)
+        Ok(no_room && self.end_reads(true)?)
     }
 
     /// Makes room for a write that `error` refused, once all of it is rolled back: reads end, and
@@ -429,7 +477,7 @@ impl Guard<'_> {
         missing_pages: Option<NonZeroU64>,
     ) -> Result<bool> {
         let gave = match missing_pages {
-            _ if self.end_reads_after(error)? => DiskHelp::ReadEnded,
+            _ if self.make_way_after(error)? => DiskHelp::ReadEnded,
             Some(pages) if self.open.delete_old_events_for_room(self, pages)? => DiskHelp::RunAgain,
             Some(_) => {
                 if let Error::DiskLimitExceeded { help, .. } = error {
@@ -487,13 +535,21 @@ impl Guard<'_> {
                     keys /= 2;
                 }
                 done => {
-                    open.set_last_committed_state(done?, catalog, Default::default());
+                    self.make_visible(done?, catalog, Default::default());
                     open.maintenance_signal.name(FREED);
                     return Ok(count);
                 }
             }
         }
     }
+}
+
+/// Whether the disk, or its limit, had no room for a write.
+pub(super) fn is_no_room(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }
+    )
 }
 
 /// A refusal by a full disk says so when old events were `deleted` for the write before it.

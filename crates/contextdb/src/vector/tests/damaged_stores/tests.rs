@@ -481,7 +481,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
             changes
                 .put_row(table, key(id), row, compact, false, false)
                 .unwrap();
-            store.commit(changes).unwrap();
+            let _ = store.commit(changes).unwrap();
             Vec::new()
         }
         Damage::Header(sealed, at, number) => {
@@ -527,7 +527,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
             record[at + 4] = column;
             let mut changes = ChangeSet::new(view, &quota).expect("a change set");
             changes.put_schema("docs", record).expect("stage");
-            store.commit(changes).expect("commit the damage");
+            let _ = store.commit(changes).expect("commit the damage");
             let write: StageWith = &|changes, catalog, quota| {
                 let key = Key::from_values(&[Value::Int64(2)], &[]).expect("a key");
                 let (id, n) = (Value::Int64(2), Value::Int64(20));
@@ -577,7 +577,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                         };
                         changes.put_vector(moved, value).unwrap();
                     }
-                    store.commit(changes).unwrap();
+                    let _ = store.commit(changes).unwrap();
                 }
                 Damage::Building(_, change) => {
                     let held = &mut quota.lease(0, "query").expect("a lease");

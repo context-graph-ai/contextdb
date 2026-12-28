@@ -49,7 +49,7 @@ module event_delivery {
     },
   }
 
-  // commit/lock.rs: acquire_commit_lock_for_job
+  // commit/lock.rs: acquire_commit_lock_for_job, acquire_commit_lock_for_delivery
   action requestSink = all {
     s.phase == "bound",
     s' = { ...s, phase: "queued", queue: s.queue.append("sink") },

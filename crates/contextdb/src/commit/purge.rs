@@ -26,7 +26,7 @@ impl OpenStore {
     /// now. A `PURGE` commit leaves a mark that the rows it erased may still be in temporary files.
     /// This empties those, then writes an empty commit that clears the mark. Does nothing when no
     /// mark is set.
-    pub(super) fn finish_purge(&self, _guard: &Guard<'_>) -> Result<()> {
+    pub(super) fn finish_purge(&self, guard: &Guard<'_>) -> Result<()> {
         let CommittedState {
             view: cutoff,
             catalog,
@@ -42,8 +42,8 @@ impl OpenStore {
         }
         let mut empty = ChangeSet::new(cutoff, &self.quota)?;
         empty.set_purge_unfinished(false)?;
-        let after = self.store.commit(&mut empty)?;
-        self.set_last_committed_state(after, catalog, vector::Totals::default());
+        let saved = self.store.commit(&mut empty)?;
+        guard.make_visible(saved, catalog, vector::Totals::default());
         Ok(())
     }
 }

@@ -42,8 +42,8 @@ use crate::store::{
     Beside, Cell, ChangeSet, Compact, Entry, IndexId, KEY_LIMIT, Key, Read, Row, join_cells,
 };
 use crate::types::{
-    self, ColumnDefault, ColumnType, Error, IndexType, Reduced, Result, SortDirection, TxId, Value,
-    excerpt, listed, shown, typed,
+    self, ColumnDefault, ColumnType, Error, Reduced, Result, SortDirection, TxId, Value, excerpt,
+    listed, shown, typed,
 };
 use crate::user_texts::KeyHelp;
 use crate::vector::PartitionLimit;
@@ -330,14 +330,9 @@ impl<'a> Rules<'a> {
         let held = table.meta.indexes.iter().enumerate().zip(&table.index_ids);
         let held = held.filter(|((_, index), _)| !index.name.starts_with("__pk_"));
         let indexes = held.map(|((at, index), &id)| {
-            let columns = index.columns.iter().map(|(name, _)| table.column(name));
-            let mut columns: Vec<usize> = columns.collect::<Result<_>>()?;
-            if let IndexType::Words(_) = index.index_type {
-                columns.extend(table.rules.context_column);
-            }
             Ok(Index {
                 id,
-                columns,
+                columns: table.entry_columns(index)?,
                 table,
                 at,
                 unique: index.name.starts_with("__unique_"),

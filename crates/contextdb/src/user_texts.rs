@@ -1209,7 +1209,9 @@ io {
             that step too")]
     RowsErasedPurgeUnfinished { error: Box<Error> },
     #[error("a commit to the store at {path} did not finish")]
-    #[help("open the store again")]
+    #[note("the change is not known to be saved; the next commit that finds room may still save it")]
+    #[help("where there is no room, free space on the disk, or raise or clear DISK_LIMIT")]
+    #[help("if the store refuses every call, close it and open it again")]
     CommitNotFinished { path: PathBuf },
     #[error("staged on an older commit; nothing was written")]
     StagedOnOlderCommit,

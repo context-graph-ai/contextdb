@@ -14,6 +14,30 @@ pub(crate) enum Sent {
     Scoped(SyncSender<TxId>),
 }
 pub(crate) type Subscribers = (Vec<(Sent, Lease)>, u64, u64);
+
+/// What a commit has to tell once it is on the disk, made ready before it.
+pub(super) struct Announcement {
+    /// For the subscribers.
+    pub(super) event: CommitEvent,
+    pub(super) wake: JobsToWake,
+}
+
+/// The jobs a commit can unblock, with the tables whose rows expire and the sinks involved.
+pub(super) struct JobsToWake {
+    jobs: u32,
+    expiry: std::collections::BTreeMap<crate::store::TableId, i64>,
+    sinks: std::collections::BTreeSet<String>,
+}
+
+impl JobsToWake {
+    /// Only the commit itself knows whether it dropped old versions of rows.
+    pub(super) fn add_dropped(&mut self, versions_dropped: bool) {
+        if versions_dropped {
+            self.jobs |= DROPPED;
+        }
+    }
+}
+
 impl OpenStore {
     /// Counts a refused write under the principal a successful commit would record.
     pub(crate) fn note_denial(&self, reader: &query::Reader, error: &Error) {
@@ -40,16 +64,29 @@ impl OpenStore {
         });
     }
 
-    /// Names the jobs this commit can unblock, and records the sinks and tables involved.
-    pub(super) fn jobs_to_wake(&self, staged: &mut Staged, vectors: bool, delivery: bool) -> u32 {
+    pub(super) fn wake_jobs(&self, wake: JobsToWake) {
+        let mut due = locked(&self.expiry);
+        for (id, at) in wake.expiry {
+            let earliest = due.entry(id).or_insert(at);
+            *earliest = (*earliest).min(at);
+        }
+        drop(due);
+        locked(&self.routed).events.extend(wake.sinks);
+        if wake.jobs != 0 {
+            self.maintenance_signal.name(wake.jobs);
+        }
+    }
+}
+
+impl Staged {
+    /// The jobs its commit can unblock: `vectors` when an index build became due, `delivery` when
+    /// a route selected an event of it.
+    pub(super) fn jobs_to_wake(&mut self, vectors: bool, delivery: bool) -> JobsToWake {
         let mut wake = 0;
-        if !staged.declared.is_empty() || staged.kind == Staging::Schema {
+        if !self.declared.is_empty() || self.kind == Staging::Schema {
             wake = u32::MAX;
         }
-        let changes = &mut staged.changes;
-        if changes.versions_dropped {
-            wake |= DROPPED;
-        }
+        let changes = &mut self.changes;
         if changes.erasing
             || changes.reclaim.is_some()
             || changes
@@ -59,18 +96,14 @@ impl OpenStore {
             wake |= FREED;
         }
         if !changes.expiry.is_empty() {
-            let mut due = locked(&self.expiry);
-            for (id, at) in std::mem::take(&mut changes.expiry) {
-                let earliest = due.entry(id).or_insert(at);
-                *earliest = (*earliest).min(at);
-            }
             wake |= EXPIRY;
         }
         if vectors {
             wake |= VECTORS;
         }
+        let mut sinks = Default::default();
         if delivery {
-            locked(&self.routed).events.append(&mut changes.routed);
+            sinks = std::mem::take(&mut changes.routed);
             wake |= ROUTED;
         }
         if !changes.released.events.is_empty() || changes.retention_changed {
@@ -79,6 +112,10 @@ impl OpenStore {
         if changes.more_retention.is_some() {
             wake |= RETIRE;
         }
-        wake
+        JobsToWake {
+            jobs: wake,
+            expiry: std::mem::take(&mut changes.expiry),
+            sinks,
+        }
     }
 }

@@ -93,7 +93,7 @@ fn a_json_literal_is_read_once_for_one_statement() {
     changes
         .add_to_maintained_count(table.rules.counts[0].id, key, i64::MAX)
         .unwrap();
-    store.commit(changes).unwrap();
+    let _ = store.commit(changes).unwrap();
     drop(store);
     let db = Database::open_with_options(&folder, options).unwrap();
     for sql in [

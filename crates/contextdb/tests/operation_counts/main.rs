@@ -14,6 +14,8 @@ mod events {
 }
 mod explain;
 mod graph;
+#[cfg(target_os = "linux")]
+mod group_commit;
 mod kept_counts;
 mod long_keys;
 mod performance_bars;

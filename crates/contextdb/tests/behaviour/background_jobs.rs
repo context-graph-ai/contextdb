@@ -1419,7 +1419,7 @@ fn turns_of_three_sinks(name: &str, extra_mib: usize) {
 }
 
 /// A hundred answers have come when a row is inserted. The save under way is let go only once
-/// the insert stands in line, and the insert is saved right after it.
+/// the insert stands in line, and the insert has its answer after one save more.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_write_waits_for_one_background_save() {
@@ -1429,6 +1429,7 @@ fn a_write_waits_for_one_background_save() {
     let names = hundred();
     feed(&db, &names.iter().map(String::as_str).collect::<Vec<_>>());
     db.run_all(&[
+        "CREATE TABLE unheard (id INT PRIMARY KEY)",
         "CREATE TABLE aside (id INT PRIMARY KEY)",
         "CREATE EVENT TYPE put_aside WHEN INSERT ON aside",
         "CREATE SINK lone",
@@ -1446,6 +1447,8 @@ fn a_write_waits_for_one_background_save() {
     finish(&db);
     let one_save = std::mem::take(&mut *save.syncs.lock().unwrap()).len();
     assert!(one_save > 0, "an answer is saved");
+    std::thread::scope(|scope| scope.spawn(|| insert_row(&db, "unheard", 1)).join()).unwrap();
+    let one_insert = std::mem::take(&mut *save.syncs.lock().unwrap()).len();
 
     save.armed.store(true, SeqCst);
     for calls in &calls {
@@ -1453,21 +1456,20 @@ fn a_write_waits_for_one_background_save() {
     }
     save.reached.recv().unwrap();
     all_others_wait(); // the others that have answered wait for their turn
-    let writer = std::thread::scope(|scope| {
-        let write = scope.spawn(|| {
-            insert_row(&db, "fed", 2);
-            std::thread::current().id()
-        });
+    let syncs = std::thread::scope(|scope| {
+        let write = scope.spawn(|| insert_row(&db, "fed", 2));
         all_others_wait(); // the insert stands in line
+        save.step_until_answered(&write);
+        assert!(write.is_finished());
+        let syncs = save.syncs.lock().unwrap().len();
+        save.armed.store(false, SeqCst);
         save.go.send(()).unwrap();
-        write.join().unwrap()
+        syncs
     });
-    let syncs = save.syncs.lock().unwrap();
-    let before = syncs.iter().position(|&thread| thread == writer);
-    let before = before.expect("the insert is synced");
     assert!(
-        before <= one_save,
-        "{before} syncs before the insert's; one background save makes {one_save}"
+        syncs <= one_save + one_insert,
+        "the insert waited for {syncs} syncs; a background save makes {one_save} and an insert \
+         {one_insert}"
     );
 }
 
@@ -1488,7 +1490,7 @@ fn a_write_is_saved_between_two_batches_of_old_events_another_write_deletes() {
 
     save.syncs.lock().unwrap().clear();
     save.armed.store(true, SeqCst);
-    let writers = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let write = scope.spawn(|| large(2000));
         save.reached.recv().unwrap(); // the large write is at the save of its rows
         save.armed.store(true, SeqCst);
@@ -1496,19 +1498,11 @@ fn a_write_is_saved_between_two_batches_of_old_events_another_write_deletes() {
         save.reached.recv().unwrap(); // it is at its first deletion
         let behind = scope.spawn(|| insert_row(&db, "fed", 1999));
         all_others_wait(); // the insert stands in line
+        save.step_until_answered(&behind);
+        assert!(behind.is_finished() && !write.is_finished());
+        save.armed.store(false, SeqCst);
         save.go.send(()).unwrap();
-        let writers = [write.thread().id(), behind.thread().id()];
-        write.join().unwrap();
-        behind.join().unwrap();
-        writers
     });
-    let syncs = save.syncs.lock().unwrap().clone();
-    let [last_batch, insert] =
-        writers.map(|writer| syncs.iter().rposition(|&thread| thread == writer));
-    assert!(
-        insert.is_some() && insert < last_batch,
-        "the insert's last sync is {insert:?}, the large write's {last_batch:?}"
-    );
 }
 
 /// The first events are too large for the memory left, and the last is not. It waits behind
@@ -2439,8 +2433,9 @@ fn vacuum_goes_on_after_a_cancelled_search_for_free_pages() {
     assert!(matches!(search, JobState::Done), "{search:?}");
 }
 
-/// Half the file is free, and another thread saves a row before each step of `VACUUM`: when a
-/// step saves, the writer already waits for its turn.
+/// Two thirds of the file are free, and another thread saves a row before each step of `VACUUM`:
+/// when a step saves, the writer already waits for its turn. Writes that share a wait for the disk
+/// keep up to 1 MiB of it free.
 #[cfg(target_os = "linux")]
 #[test]
 fn vacuum_answers_beside_a_thread_that_writes() {
@@ -2455,10 +2450,13 @@ fn vacuum_answers_beside_a_thread_that_writes() {
     }));
     let (folder, db) = working("vacuum-beside-writes", options);
     run(&db, "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)");
+    run(&db, "CREATE TABLE more (id INT PRIMARY KEY, body TEXT)");
     run(&db, "CREATE TABLE kept (id INT PRIMARY KEY, body TEXT)");
     fill_table(&db, "big");
+    fill_table(&db, "more");
     fill_table(&db, "kept");
     run(&db, "DROP TABLE big");
+    run(&db, "DROP TABLE more");
     finish(&db);
     let file = std::fs::metadata(folder.join("data")).unwrap().len();
     let answer = std::thread::scope(|scope| {
@@ -2478,7 +2476,7 @@ fn vacuum_answers_beside_a_thread_that_writes() {
     });
     assert!(
         whole(&answer, "given_back_bytes") as u64 > file / 4,
-        "most of the free half goes back to the disk: {answer:?} of {file} bytes"
+        "most of what is free goes back to the disk: {answer:?} of {file} bytes"
     );
 }
 

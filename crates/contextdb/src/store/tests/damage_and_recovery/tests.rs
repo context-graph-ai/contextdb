@@ -88,7 +88,7 @@ fn sink_lookups_charge_exact_temporary_keys_and_release_them() {
     let mut setup = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     setup.put_sink_position(&sink, &position).unwrap();
     setup.put_sink_position(&long_sink, &long_position).unwrap();
-    store.commit(setup).unwrap();
+    let _ = store.commit(setup).unwrap();
 
     let view = store.view().unwrap();
     let mut held = quota.lease(100, "sink position").unwrap();
@@ -164,7 +164,7 @@ fn removing_pending_keys_fits_staging_plus_the_batch_slots() {
     for &id in &ids {
         setup.put_pending(id, PendingDelivery::FRESH).unwrap();
     }
-    store.commit(setup).unwrap();
+    let _ = store.commit(setup).unwrap();
 
     let quota = quota.for_statement();
     let mut individual = ChangeSet::new(store.view().unwrap(), &quota).unwrap();

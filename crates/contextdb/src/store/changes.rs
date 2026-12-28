@@ -119,6 +119,26 @@ pub(super) struct Kinds {
     pub(super) written_by: RowOps,
 }
 
+/// A commit that is on the disk, with all that waited for it. Whoever makes it hands it to
+/// `Guard::make_visible`: until then no reader begins from it and nobody who waits is told.
+#[must_use = "`Guard::make_visible` takes it, or those who wait for the disk are never told"]
+#[derive(Debug)]
+pub(crate) struct SavedCommit(pub(super) TxId);
+
+impl SavedCommit {
+    pub(crate) fn number(&self) -> TxId {
+        self.0
+    }
+}
+
+/// Which commit puts a commit on the disk.
+pub(crate) enum SavedBy {
+    /// It waited for the disk itself, and it and those that waited for it are there.
+    ThisCommit(SavedCommit),
+    /// The next one, which saves both or neither. Until then no other program sees it.
+    NextCommit,
+}
+
 /// The kinds of change a table's rows may have had. It can name a kind that a later statement
 /// undid, and it never leaves out one that happened.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -135,6 +155,10 @@ impl RowOps {
             RowOperation::Update => Self::UPDATE,
             RowOperation::Delete => Self::DELETE,
         }
+    }
+
+    pub(crate) fn with(self, operation: RowOperation) -> Self {
+        RowOps(self.0 | Self::bit(operation))
     }
 
     /// Whether this operation can be present.
@@ -463,7 +487,7 @@ impl ChangeSet {
         self.remember((Undo::Row(table.0, key, before, operation), bytes))?;
         // Held with the table's summary charged above, or by `tallied` for a write in parts.
         let kinds = &mut self.tally.entry(table).or_default().1;
-        kinds.ops.0 |= RowOps::bit(op);
+        kinds.ops = kinds.ops.with(op);
         kinds.written_by.0 |= operation.map_or(0, RowOps::bit);
         Ok(())
     }

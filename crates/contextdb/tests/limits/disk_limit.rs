@@ -1224,9 +1224,13 @@ fn set_disk_limit_charges_its_returned_row_until_dropped() {
     let reply = db.execute("SET DISK_LIMIT '64M'", &params! {}).unwrap();
     assert_eq!(reply.rows().len(), 1);
     let while_held = used();
-    assert!(
-        while_held > baseline,
-        "returned SET DISK_LIMIT row must hold a non-zero memory lease: baseline={baseline}, while_held={while_held}"
+    let names = reply.columns().iter();
+    let names: usize = names.map(|name| size_of_val(name) + name.len()).sum();
+    let row = size_of::<Vec<Value>>() + size_of_val(&reply.rows()[0][..]);
+    assert_eq!(
+        while_held - baseline,
+        (names + row) as u64,
+        "the names and the numbers of the answer are counted, and nothing more"
     );
     drop(reply);
     let after_drop = used();

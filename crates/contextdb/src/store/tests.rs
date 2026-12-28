@@ -944,7 +944,7 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
         changes
             .put_row(table, row_key.clone(), cells, Vec::new(), n == 0, n == 0)
             .expect("stage");
-        store.commit(changes).expect("commit");
+        let _ = store.commit(changes).expect("commit");
     };
     put(0);
     {
@@ -1238,7 +1238,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     let store = temp.writer(&quota, &Default::default()).unwrap();
     store.remember(|refused| refused.retry.1 = 1);
     let changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
-    store.commit(changes).unwrap();
+    let _ = store.commit(changes).unwrap();
     let bytes = store.publish(temp, &home.join("copy")).unwrap();
     let copy = moved.join("copy");
     assert_eq!(bytes, std::fs::metadata(copy.join("data")).unwrap().len());
@@ -1265,7 +1265,7 @@ fn a_store_is_opened_through_a_link_and_an_export_opens_nothing_through_one() {
     std::fs::File::create(elsewhere.join("data")).unwrap();
     symlink(elsewhere.join("data"), home.join("data")).unwrap();
     let (store, quota) = opened(&home);
-    store
+    let _ = store
         .commit(ChangeSet::new(store.view().unwrap(), &quota).unwrap())
         .unwrap();
     store.close().unwrap();

@@ -15,7 +15,7 @@ use std::path::Path;
 
 use contextdb::{CloseError, Database, DatabaseOpenOptions, Uuid, params};
 use support::Fallible;
-use support::events::{INSERT_NOTE, connect, note, notes, route};
+use support::events::{CHANGE_NOTE, INSERT_NOTE, connect, note, notes, route};
 
 #[global_allocator]
 static ALLOCATOR: support::Counting = support::Counting;
@@ -82,7 +82,7 @@ fn statement_store(folder: &Path) -> Fallible<()> {
     }
     db.execute("ALTER TABLE event_search_passages SET MAINTAIN COUNT (context_id, generation_id, is_current)", &params! {})?;
     db.close().map_err(CloseError::into_error)?;
-    for name in ["insert_one", "event_delivered"] {
+    for name in ["insert_one", "event_delivered", "update_by_key"] {
         let db = Database::open_with_options(folder.join(name), statement_options(true))?;
         notes(&db, -10_000..0)?;
         if name == "event_delivered" {
@@ -199,7 +199,7 @@ fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
     let removal = which.starts_with("vector_purge") || which.starts_with("parent_expiry");
     let writes = matches!(
         which,
-        "insert_one" | "event_delivered" | "insert_with_trigger"
+        "insert_one" | "event_delivered" | "insert_with_trigger" | "update_by_key"
     );
     let by_words = matches!(which, "word_find" | "best_match_page");
     let folder = folder.join(if removal || writes {
@@ -245,6 +245,12 @@ fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
                 if delivered {
                     assert_eq!(db.finish_background_work()?.delivered, Some(1));
                 }
+            }
+            return Ok(());
+        }
+        "update_by_key" => {
+            for id in -10_000..count as i64 - 10_000 {
+                db.execute(CHANGE_NOTE, &params! { "id" => id })?;
             }
             return Ok(());
         }

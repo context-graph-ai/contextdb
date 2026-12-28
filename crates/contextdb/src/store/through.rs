@@ -26,6 +26,10 @@ impl ChangeSet {
     pub(crate) fn streaming(&self) -> bool {
         self.data.is_some()
     }
+    /// The memory of what is staged: rows, entries, vectors, words and row guards.
+    pub(crate) fn bytes_staged(&self) -> u64 {
+        self.reserved.bytes() - (DRAIN_BYTES as u64 - self.drain_due())
+    }
     /// Ends a part through `part`, when one is given, once the set holds `PART_BYTES`. A part is
     /// given only at a row boundary of a set written through, where every rewind point of the
     /// rows before has expired (a callback's statement has none), so their undo goes.
@@ -125,8 +129,8 @@ impl ChangeSet {
             self.dropped_before.append(&mut self.dropped);
             self.copied = Vec::new();
             self.calls.clear();
-            let held_drain = if self.drain { DRAIN_BYTES as u64 } else { 0 };
-            let kept = held_drain + self.dropped_before.iter().map(Dropped::bytes).sum::<u64>();
+            let kept = DRAIN_BYTES as u64 - self.drain_due()
+                + self.dropped_before.iter().map(Dropped::bytes).sum::<u64>();
             self.reserved
                 .shrink(self.reserved.bytes().saturating_sub(kept));
         }

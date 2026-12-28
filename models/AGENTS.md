@@ -11,7 +11,8 @@ check and its use are such promises. A wrong answer from one thread needs a test
 ## You changed code that names a model
 
 A line such as `// Model: models/memory_limit/background_jobs.qnt` above a function means that the model
-describes it. **A green check says that the model is right, not that the Rust follows it.** So:
+describes it. **A green check says that the model is right, not that the Rust follows it.** The one
+exception is `Queue` in `commit/lock.rs`, which a test compares with `group_commit/line.qnt`. So:
 
 1. Read the model's action for that function, and compare it with your change.
 2. If the steps, their order, or what is held between them changed, change the model first and run it.
@@ -23,6 +24,21 @@ describes it. **A green check says that the model is right, not that the Rust fo
 The log shows the steps that lead to the fault, one state after another. Read them against the functions
 that the model names. Either the design is wrong, and the code with it, or the model no longer
 says what the code does. Never change a promise or a broken copy to make a check pass.
+
+## The kept steps differ, or the test that takes them fails
+
+`group_commit/line.qnt` and `Queue` say the same thing twice, once for the checker and once for users. When
+one of them changed, find out which of the two is right before you touch the other.
+
+- **You changed `Queue` on purpose:** change `line.qnt` too, and run `./models/check.sh group_commit`. The
+  promises have to hold with the new line.
+- **You changed `line.qnt`:** the code has to change with it, or the model now describes something else.
+- **Then** make the steps again with `./models/check.sh --keep group_commit`, and run
+  `cargo nextest run -p contextdb --lib -E 'test(its_model)'`. Making them again without a reason hides
+  the fault that they are there to show.
+
+The test names the rare cases, such as a job that follows while another still waits. It refuses steps in
+which one of these cases does not occur.
 
 ## Add a model
 

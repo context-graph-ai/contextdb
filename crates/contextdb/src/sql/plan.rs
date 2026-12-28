@@ -227,24 +227,29 @@ impl Statement {
         }
     }
 
+    /// The columns that an UPDATE, or an INSERT with `ON CONFLICT DO UPDATE`, sets in rows that
+    /// are there, with their new values.
+    pub(crate) fn assignments(&self) -> &[(String, Expr)] {
+        match self {
+            Statement::Insert(insert) => insert.conflict_assignments(),
+            Statement::Update(update) => &update.assignments,
+            _ => &[],
+        }
+    }
+
     /// The table an INSERT, UPDATE or DELETE names and every expression it holds: the VALUES,
     /// then the assignments of `ON CONFLICT`; the SET values, then WHERE; WHERE. `None` for
     /// any other statement.
     pub(crate) fn written(&self) -> Option<(&String, Vec<&Expr>)> {
         let table = self.written_table()?;
-        let expressions = match self {
-            Statement::Insert(insert) => {
-                let conflict = insert.conflict_assignments().iter();
-                let values = insert.values.iter().flatten();
-                values.chain(conflict.map(|(_, value)| value)).collect()
-            }
-            Statement::Update(update) => {
-                let set = update.assignments.iter().map(|(_, value)| value);
-                set.chain(&update.where_clause).collect()
-            }
-            Statement::Delete(delete) => delete.where_clause.iter().collect(),
-            _ => Vec::new(),
+        let (values, filter) = match self {
+            Statement::Insert(insert) => (&insert.values[..], &None),
+            Statement::Update(update) => (&[][..], &update.where_clause),
+            Statement::Delete(delete) => (&[][..], &delete.where_clause),
+            _ => (&[][..], &None),
         };
+        let set = self.assignments().iter().map(|(_, value)| value);
+        let expressions = values.iter().flatten().chain(set).chain(filter).collect();
         Some((table, expressions))
     }
 }

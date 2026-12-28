@@ -245,7 +245,13 @@ pub(super) fn of(
             ),
         ] {
             let columns = columns.map(str::to_owned).to_vec();
-            engine_index(table, meta, format!("__graph_edge_{name}"), columns, false)?;
+            engine_index(
+                table,
+                meta,
+                format!("{}{name}", super::GRAPH_EDGE),
+                columns,
+                false,
+            )?;
         }
     } else if !meta.dag.is_empty() {
         return Err(Error::DagWithoutEdges { table: named() });

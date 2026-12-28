@@ -597,6 +597,12 @@ the file that panicked part way, makes the handle refuse every call that reads o
 panic with `CommitNotFinished`), and after
 closing and reopening, the store shows the state before or after that commit.
 
+Small writes that come at the same time share one wait for the disk, and each returns once its own
+change is on it. For that wait up to 1 MiB of the file is kept free. When no room is found to end
+that wait, the writes whose changes are waiting return `CommitNotFinished` and the store stays
+usable. Those changes are saved by the next commit that finds room, or when the store is closed if
+there is room by then; otherwise they are gone.
+
 Two open transactions that take the same key, the same `UNIQUE` value, or change the same row do
 not wait for each other: the first to commit wins, and the other's `commit` is refused. The
 refusal is the kind the clash is: `UniqueViolation` for a key or a `UNIQUE` value,
@@ -1047,6 +1053,7 @@ still run. A write that needs an unregistered Rust trigger returns `CallbackMiss
 (`CommitSource::User` for a transaction or `AutoCommit` for an implicit commit), `commit` (the
 confirmed lean `TxId`), sorted `tables_changed` and `row_count`. Delivery is best-effort: a full
 channel or exhausted notification allowance drops the notification and never blocks the commit.
+Up to 64 commits can reach the disk in one wait, and their notifications then come at once.
 Receivers should use it to wake and re-query, rather than as a durable event log. A queued
 event retains its memory charge until dropped; disconnected channels are removed on publication.
 A scoped handle can call `subscribe_commit_ids()` for a `Receiver<TxId>` that holds at most one

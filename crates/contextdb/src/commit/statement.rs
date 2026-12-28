@@ -12,6 +12,13 @@ pub(crate) type Text<'t> = (&'t str, Lease, Option<Arc<str>>);
 #[derive(Default)]
 pub(crate) struct Ran(Option<Arc<str>>, query::Measurements, u64);
 
+impl Ran {
+    /// The same run for the record, of a statement that was refused behind it: no row is changed.
+    pub(super) fn of_a_refused(self) -> Ran {
+        Ran(self.0, self.1, 0)
+    }
+}
+
 pub(crate) type Params = HashMap<String, Value>;
 
 // ==== BEGIN .. COMMIT
@@ -99,7 +106,7 @@ pub(crate) fn execute_in_own_transaction(
                         parsing.shrink(parsing.bytes() - planned);
                         erase(staged, &plan, (&mut parsing, form.clone()))
                     };
-                    run_in_own_transaction(open, &plan, by, stage, after_purge)
+                    run_in_own_transaction(open, &plan, params, by, stage, after_purge)
                 } else {
                     let mut parsed = Some((parsing, form));
                     let stage = |staged: &mut StagedUnderLock<'_>| {
@@ -109,7 +116,7 @@ pub(crate) fn execute_in_own_transaction(
                         let (parsing, form) = parsed.take().map_or_else(again, Ok)?;
                         staged.run_without_undo(&plan, (sql, parsing, form), params, generation)
                     };
-                    run_in_own_transaction(open, &plan, by, stage, after_purge)
+                    run_in_own_transaction(open, &plan, params, by, stage, after_purge)
                 }
             }
         }

@@ -5,6 +5,7 @@ mod conflicts;
 mod declarations;
 mod definitions;
 mod disk_control;
+mod group;
 mod lock;
 mod observers;
 mod purge;
@@ -14,11 +15,16 @@ pub(crate) mod settings;
 mod staged;
 mod state;
 mod statement;
+#[cfg(test)]
+mod tests;
 mod transaction;
 mod triggers;
 mod write_parts;
 pub use crate::events::CommitEvent;
+use disk_control::Room;
+use group::SaveWith;
 pub(crate) use lock::Guard;
+use lock::Lock;
 pub(crate) use observers::Sent;
 pub use observers::SubscriptionMetrics;
 use save::ToStore;
@@ -300,6 +306,9 @@ pub(crate) struct OpenStore {
     pub(crate) cancels_so_far: std::sync::atomic::AtomicU64,
     /// A trigger in a save observes explicit cancellation, never shutdown.
     trigger_cancels: std::sync::atomic::AtomicU64,
+    /// What the commits that are not on the disk yet have to tell, in their order. Only
+    /// `Guard::make_visible` takes it out.
+    unannounced: Mutex<Vec<observers::Announcement>>,
     /// One count for each open transaction, beside this one.
     transactions: Arc<()>,
     /// The last field, so that the view above is dropped before the folder is let go.
@@ -475,6 +484,7 @@ impl OpenStore {
             ),
             deliveries,
             old_event_scan: Mutex::default(),
+            unannounced: Mutex::default(),
             storage: options.storage.clone(),
             vector_totals: Ordered::new(live),
             work_done: Ordered::new(WorkDone::default()),

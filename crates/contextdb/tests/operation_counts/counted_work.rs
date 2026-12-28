@@ -754,6 +754,38 @@ fn the_statement_record_lists_a_purge_with_the_old_rows_it_read() {
     assert_eq!(recorded(&db, "PURGE FROM t WHERE id < ?"), [(1, 2)]);
 }
 
+/// Up to 64 partitions are each read to their bound. For more, or beside a SELECT, all rows are
+/// numbered. The answer is the same.
+#[test]
+fn the_first_rows_of_64_partitions_are_read_alone_and_of_65_among_all() {
+    let db = support::open(&support::folder("window-partitions"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL)",
+        "CREATE INDEX notes_ctx ON notes (ctx, id)",
+    ]);
+    insert_notes(&db, 0..=199, |id| format!("({id}, {})", id % 100));
+    for (partitions, filter, read) in [
+        (64, "id >= 0", 64),
+        (65, "id >= 0", 200),
+        (1, "id >= (SELECT 0)", 200),
+    ] {
+        let asked: Vec<_> = (0..partitions)
+            .map(|ctx| format!("(ctx = {ctx} AND r <= 1)"))
+            .collect();
+        let sql = format!(
+            "WITH n AS (SELECT id, ctx, ROW_NUMBER() OVER (PARTITION BY ctx ORDER BY id) AS r \
+             FROM notes WHERE {filter}) SELECT id FROM n WHERE {} ORDER BY id",
+            asked.join(" OR ")
+        );
+        let found = support::run(&db, &sql);
+        let wanted: Vec<_> = (0..partitions)
+            .map(|id| [contextdb::Value::Int64(id)])
+            .collect();
+        assert_eq!(found.rows(), wanted, "{partitions} beside {filter}");
+        assert_eq!(found.rows_examined(), read, "{partitions} beside {filter}");
+    }
+}
+
 #[test]
 fn a_purge_counts_the_old_rows_it_read_in_the_work_done() {
     let db = support::open_with_rows(&support::folder("work-of-a-purge"), 1..=3);

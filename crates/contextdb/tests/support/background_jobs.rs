@@ -136,6 +136,21 @@ pub struct StoppedSave {
     pub peak: Arc<AtomicU64>,
 }
 
+#[cfg(target_os = "linux")]
+impl StoppedSave {
+    /// Lets the saves go on from call to call, until `write` has its answer or no save is left.
+    pub fn step_until_answered<T>(&self, write: &std::thread::ScopedJoinHandle<'_, T>) {
+        loop {
+            self.armed.store(true, SeqCst);
+            self.go.send(()).unwrap();
+            all_others_wait();
+            if write.is_finished() || self.reached.try_recv().is_err() {
+                return;
+            }
+        }
+    }
+}
+
 pub fn stopping(at: fn(&support::Call<'_>) -> bool) -> (StoppedSave, DatabaseOpenOptions) {
     let ((told, reached), (go, let_go)) = (channel(), channel());
     let (armed, syncs) = (Arc::new(AtomicBool::new(false)), Arc::default());

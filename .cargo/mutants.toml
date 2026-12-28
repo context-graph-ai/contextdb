@@ -1,7 +1,22 @@
 # A mistake that no test can notice because it changes nothing a program is told or finds stored.
-# Each entry says why. Keep every other candidate.
+# Each entry says why. Keep every other candidate: where a function has more of the same kind, the
+# entry names the column, so that a moved line is told as missed and looked at again.
 exclude_re = [
     # The row as it was is then also read for a new row, which has none, and for a table that no
     # other references, where nothing looks at it. Only the time of a commit grows.
     "replace && with \\|\\| in check_rows_against_others$",
+    # `RUNS_AGAIN`: two and two are four either way.
+    "policy\\.rs:\\d+:55: replace \\+ with \\*$",
+    # `free > last`: the pages that wait run out, as each commit takes some and what it frees is not
+    # counted. At most one commit of nothing is made more.
+    "disk_control\\.rs:\\d+:27: replace > with >= in Guard<'_>::reclaim_freed_pages$",
+    # `FEW_BYTES`: a write of 512 KiB to the byte is saved alone, as one a byte longer is.
+    "replace > with >= in SaveWith::of_statement$",
+    "group\\.rs:\\d+:85: replace > with >= in SaveWith::of_transaction$",
+    # `Staged::keep_declaration` alone keeps a declaration and alone makes the kind `Schema`, both
+    # at once, and no row is written after it: the two sides are always the same.
+    "observers\\.rs:\\d+:38: replace \\|\\| with && in Staged::jobs_to_wake$",
+    # The bytes still due are 0 once anything is staged, and before that no memory is held that a
+    # part could give back.
+    "replace - with \\+ in ChangeSet::put_part$",
 ]

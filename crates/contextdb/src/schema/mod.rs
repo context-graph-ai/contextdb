@@ -107,10 +107,31 @@ pub(crate) struct Table {
     shapes: Arc<[IndexShape]>,
 }
 
+/// How the names of the two indexes of a table of edges begin.
+const GRAPH_EDGE: &str = "__graph_edge_";
+
+impl IndexDecl {
+    /// Whether the edges of a table are found by it.
+    pub(crate) fn is_graph_edge(&self) -> bool {
+        self.name.starts_with(GRAPH_EDGE)
+    }
+}
+
 impl Table {
     /// Where the column a statement or an index names is in a row of the table.
     pub(crate) fn column(&self, name: &str) -> Result<usize> {
         rules::position(&self.name, &self.meta, name)
+    }
+
+    /// Where the columns of an index are in a row, in index order. A word index also keeps the
+    /// Context of a row, so that column follows its own.
+    pub(crate) fn entry_columns(&self, index: &IndexDecl) -> Result<Vec<usize>> {
+        let columns = index.columns.iter().map(|(name, _)| self.column(name));
+        let mut columns: Vec<usize> = columns.collect::<Result<_>>()?;
+        if let IndexType::Words(_) = index.index_type {
+            columns.extend(self.rules.context_column);
+        }
+        Ok(columns)
     }
 
     /// Where each column a statement writes is in a row; one named twice is refused.
@@ -723,7 +744,7 @@ impl Catalog {
             };
         }
         let mut indexes = table.meta.indexes.iter();
-        if indexes.any(|index| index.name.starts_with("__graph_edge_")) {
+        if indexes.any(|index| index.is_graph_edge()) {
             let mut edges = Vec::clone(&self.edges);
             toggle(&mut edges, table.id, put);
             let held = quota.lease(size_of_val(&edges[..]) as u64, "a declaration")?;
