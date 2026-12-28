@@ -1524,22 +1524,39 @@ fn a_purge_of_a_deleted_row_leaves_the_event_of_the_row_put_in_its_place() {
     );
 }
 
-#[test]
-fn rows_put_in_the_place_of_deleted_ones_by_a_write_in_parts_are_saved_as_deletes_and_inserts() {
-    let db = store_that_saves_every_change("delete-and-insert-in-parts");
+/// The table `p` with 20,000 rows, more than a write keeps in memory, whose SQL trigger on
+/// `operation` runs `sql` for each row. A write of all rows goes to the store in parts.
+fn rows_written_in_parts(name: &str, operation: &str, sql: &str) -> contextdb::Database {
+    let db = store_that_saves_every_change(name);
     let name = "n".repeat(900);
     let rows: Vec<_> = (0..20_000).map(|id| format!("({id}, '{name}')")).collect();
     for part in rows.chunks(500) {
         run(&db, &format!("INSERT INTO p VALUES {}", part.join(", ")));
     }
+    run(&db, &format!("CREATE FUNCTION again AS '{sql}'"));
     run(
         &db,
-        "CREATE FUNCTION again AS 'INSERT INTO p VALUES ($p.id, ''new'')'",
+        &format!(
+            "CREATE TRIGGER put_again AFTER {operation} ON p FOR EACH ROW EXECUTE FUNCTION again()"
+        ),
     );
-    run(
-        &db,
-        "CREATE TRIGGER put_again AFTER DELETE ON p FOR EACH ROW EXECUTE FUNCTION again()",
-    );
+    db
+}
+
+#[test]
+fn rows_changed_twice_by_a_write_in_parts_are_each_saved_as_one_update() {
+    let sql = "UPDATE p SET name = ''again'' WHERE id = $p.id";
+    let db = rows_written_in_parts("updated-twice-in-parts", "UPDATE", sql);
+    let before = listed(&db, "row.insert");
+    run(&db, "UPDATE p SET name = 'once'");
+    let saved = ["row.delete", "row.insert", "row.update"].map(|kind| listed(&db, kind));
+    assert_eq!(saved, [0, before, 20_000]);
+}
+
+#[test]
+fn rows_put_in_the_place_of_deleted_ones_by_a_write_in_parts_are_saved_as_deletes_and_inserts() {
+    let sql = "INSERT INTO p VALUES ($p.id, ''new'')";
+    let db = rows_written_in_parts("delete-and-insert-in-parts", "DELETE", sql);
     let before = listed(&db, "row.insert");
     run(&db, "DELETE FROM p");
     let saved = ["row.delete", "row.insert", "row.update"].map(|kind| listed(&db, kind));
