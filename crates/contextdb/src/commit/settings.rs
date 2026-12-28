@@ -72,7 +72,7 @@ fn stage_and_save(
     to_store: ToStore,
 ) -> Result<Option<DiskMeasurement>> {
     let (guard, (memory_limit, raised_disk_limit)) =
-        open.acquire_commit_lock_after_check(&|| {
+        open.acquire_commit_lock_after_check(&mut || {
             let checked = check_setting(open, setting, value)?;
             Ok((checked.1.is_some(), checked))
         })?;

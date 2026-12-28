@@ -86,18 +86,14 @@ impl OpenStore {
 
     /// At the commit: do all the declarations of this transaction fit together? What waits for a
     /// sink is looked at even if the declarations changed nothing.
-    pub(super) fn check_declarations(
-        &self,
-        declared: &[Declaration],
-        catalog: &Catalog,
-        view: &View,
-        stored: &Catalog,
-    ) -> Result<()> {
-        for declaration in declared {
+    pub(super) fn check_declarations(&self, staged: &Staged) -> Result<()> {
+        let (catalog, view) = (&*staged.catalog, staged.changes.base());
+        for declaration in &staged.declared {
             check_declared(&declaration.plan, catalog)?;
         }
-        for declaration in declared {
-            self.check_sink_kind_may_change(view, stored, &declaration.plan, Some(catalog))?;
+        for declaration in &staged.declared {
+            let stored = self.last_committed_catalog();
+            self.check_sink_kind_may_change(view, &stored, &declaration.plan, Some(catalog))?;
         }
         Ok(())
     }
@@ -171,22 +167,21 @@ impl OpenStore {
     }
 
     /// Runs declarations again, in order, over `catalog`, staging what they stage in `changes`,
-    /// and answers the catalog they make. Each declaration's effect on the catalog is written
-    /// where one is named. A refusal of any one refuses them all.
-    pub(super) fn declare_again<'d>(
-        declared: impl Iterator<Item = (&'d Plan, i64, Option<&'d mut CatalogEffect>)>,
+    /// and answers the catalog they make. Each keeps its effect on the catalog. A refusal
+    /// of any one refuses them all.
+    pub(super) fn declare_again(
+        declared: &mut [Declaration],
         mut catalog: Arc<Catalog>,
         changes: &mut ChangeSet,
         quota: &Quota,
     ) -> Result<Arc<Catalog>> {
         // The commit that asks for them has begun: no cancel is looked at.
         let work = query::Work::engine(query::Stop::Never);
-        for (plan, now, effect) in declared {
-            let declared = Self::stage_declaration(plan, &catalog, changes, (quota, now, &work))?;
-            if let Some(effect) = effect {
-                *effect = declared.effect;
-            }
-            catalog = Arc::new(declared.catalog);
+        for declaration in declared {
+            let context = (quota, declaration.now, &work);
+            let staged = Self::stage_declaration(&declaration.plan, &catalog, changes, context)?;
+            declaration.effect = staged.effect;
+            catalog = Arc::new(staged.catalog);
         }
         Ok(catalog)
     }

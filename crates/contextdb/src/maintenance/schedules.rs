@@ -182,7 +182,7 @@ impl CallbackJob for ScheduleCallback {
     ) -> Result<JobState> {
         // Only a refused save needs this verdict. A trigger may yet supply a parent.
         let own = match &answer {
-            ScheduleAnswer::Wrote(draft) => draft.check_rows(None).err().map(|e| e.to_string()),
+            ScheduleAnswer::Wrote(draft) => draft.check_rows().err().map(|e| e.to_string()),
             _ => None,
         };
         let open = step.store;

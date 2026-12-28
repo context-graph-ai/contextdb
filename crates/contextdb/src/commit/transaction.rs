@@ -38,9 +38,11 @@ impl OpenTransaction {
     /// `COMMIT`: takes the commit lock, then checks and saves the work, or rolls it back.
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
         let OpenTransaction {
-            staged, _counted, ..
+            mut staged,
+            _counted,
+            ..
         } = self;
-        let guard = open.acquire_commit_lock_for_staged(&staged)?;
+        let guard = open.acquire_commit_lock_for_staged(&mut staged)?;
         StagedUnderLock { staged, guard }.commit(CommitKind::User)
     }
 }
@@ -76,7 +78,7 @@ pub(super) fn run_in_own_transaction(
         open.deliveries.check_not_in_sink_call(statement)?;
     }
     let guard =
-        open.acquire_commit_lock_with_room(&|| open.check_may_run_on_its_own(plan, &work))?;
+        open.acquire_commit_lock_with_room(&mut || open.check_may_run_on_its_own(plan, &work))?;
     let (quota, (result, saved)) = guard.run_until_it_fits(|guard| {
         let mut staged = begin_statement(guard, plan, reader)?;
         let staging_result = stage(&mut staged);
@@ -178,10 +180,9 @@ impl<'a> StagedUnderLock<'a> {
         to_store: ToStore,
     ) -> std::result::Result<(T, SavedUnderLock<'a>), Refused<'a>> {
         let (guard, open, staged) = (&self.guard, self.guard.open, &mut self.staged);
-        let mut overtaken = None;
         let saved = staging_result.and_then(|value| {
-            settle_rows(open, staged, &mut overtaken)?;
-            let written = save(guard, staged, overtaken.take(), kind, to_store);
+            settle_rows(open, staged)?;
+            let written = save(guard, staged, kind, to_store);
             open.count_rows_read(staged);
             Ok((value, written?))
         });
@@ -204,7 +205,6 @@ impl<'a> StagedUnderLock<'a> {
         // and old events would free.
         let missing_pages =
             roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
-        drop(overtaken);
         let made_room = guard.make_room_after_refusal(&mut error, missing_pages)?;
         Err(Refused {
             error,
@@ -213,10 +213,9 @@ impl<'a> StagedUnderLock<'a> {
     }
 }
 
-/// Brings the rows up to the last committed state and runs the triggers. `overtaken` gets the
-/// state the transaction began on when another commit got in since.
-fn settle_rows(open: &OpenStore, staged: &mut Staged, overtaken: &mut Option<View>) -> Result<()> {
-    *overtaken = open.move_onto_last_committed_state(staged)?;
+/// Brings the rows up to the last committed state and runs the triggers.
+fn settle_rows(open: &OpenStore, staged: &mut Staged) -> Result<()> {
+    open.move_onto_last_committed_state(staged)?;
     // Ended twice, so that the triggers see every row, and the checks see what the triggers wrote.
     let end_part = |staged: &mut Staged| {
         let (changes, passes) = (&mut staged.changes, &mut staged.passes);
@@ -232,7 +231,6 @@ fn settle_rows(open: &OpenStore, staged: &mut Staged, overtaken: &mut Option<Vie
 fn save(
     guard: &Guard<'_>,
     staged: &mut Staged,
-    overtaken: Option<View>,
     kind: CommitKind<'_>,
     to_store: ToStore,
 ) -> Result<Option<Written>> {
@@ -250,12 +248,8 @@ fn save(
     {
         return Ok(None);
     }
-    if !staged.declared.is_empty() {
-        let (declared, before) = (&staged.declared, open.last_committed_catalog());
-        open.check_declarations(declared, &staged.catalog, staged.changes.base(), &before)?;
-    }
-    staged.check_rows(overtaken.as_ref())?;
-    drop(overtaken);
+    open.check_declarations(staged)?;
+    staged.check_rows()?;
     let kind = match kind {
         CommitKind::Admission(sink, generation) => {
             if !open.deliveries.connected_as(sink, generation) {

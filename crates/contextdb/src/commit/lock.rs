@@ -144,14 +144,18 @@ impl OpenStore {
     }
 
     /// For a transaction that is to commit. With nothing staged it needs no room: only its row
-    /// guards are checked. Otherwise its declarations are checked against the last committed ones
-    /// before any old event is deleted for room. One that staged nothing can still change the
-    /// catalog when it runs again.
-    pub(super) fn acquire_commit_lock_for_staged(&self, staged: &Staged) -> Result<Guard<'_>> {
+    /// guards are checked. Otherwise it is moved onto the last committed state before any old
+    /// event is deleted for room, so that it keeps no older page from being used again, and its
+    /// declarations, guards and changed rows are checked. One that staged nothing can still change
+    /// the catalog when it runs again.
+    pub(super) fn acquire_commit_lock_for_staged(&self, staged: &mut Staged) -> Result<Guard<'_>> {
         if staged.changes.is_empty() && staged.declared.is_empty() {
             return self.acquire_commit_lock();
         }
-        self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))
+        self.acquire_commit_lock_with_room(&mut || {
+            self.move_onto_last_committed_state(staged)?;
+            self.check_declarations(staged)
+        })
     }
 
     pub(crate) fn acquire_commit_lock_for_job(&self, priority: Priority) -> Result<Guard<'_>> {

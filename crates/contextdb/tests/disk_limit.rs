@@ -433,6 +433,32 @@ fn a_transaction_refused_for_room_gives_one_batch_of_the_oldest_events_way_and_i
 }
 
 #[test]
+fn a_transaction_at_the_disk_limit_goes_in_though_a_vacuum_ran_while_it_was_open() {
+    // The state a transaction is on holds the pages that VACUUM moved since, and those of the
+    // events deleted for its room. With 221 rows the first leave it no room, with 228 the second.
+    // With 1,508 one batch of events does not fill the room, and the next needs the pages of the
+    // first.
+    for rows in [221, 228, 1_508] {
+        let folder = support::folder("vacuum-in-a-transaction");
+        let db = support::open(&folder);
+        support::declare_out(&db);
+        for id in 1..=rows {
+            support::run(&db, &format!("INSERT INTO t VALUES ({id})"));
+        }
+        support::run(&db, "VACUUM");
+        db.set_disk_limit(support::data_file(&folder)).unwrap();
+        let oldest = support::saved_events(&db)[0];
+        let tx = db.transaction().unwrap();
+        support::run(&tx, "INSERT INTO t VALUES (0)");
+        support::run(&db, "VACUUM");
+        assert!(support::still_saved(&db, oldest));
+        tx.commit().unwrap();
+        assert!(!support::still_saved(&db, oldest), "it gave way");
+        assert_eq!(support::int(&db, "SELECT id FROM t WHERE id = 0"), 0);
+    }
+}
+
+#[test]
 fn growing_writes_at_a_spent_disk_limit_are_refused_only_once_every_saved_event_gave_way() {
     // Rows added at a full disk take the room of the oldest saved events, batch by batch, and a
     // write is refused for room only when none is left to give.

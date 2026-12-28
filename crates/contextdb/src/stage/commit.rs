@@ -67,9 +67,7 @@ pub(crate) fn put_expiry_entries(
 
 /// Checks everything a transaction staged against the moment its change set is laid over.
 ///
-/// The commit function calls this, under its lock, for every commit. `before` is the moment
-/// the change set was laid over until another commit overtook it, and `None` for a
-/// transaction that none overtook.
+/// The commit function calls this, under its lock, for every commit.
 ///
 /// For every commit, a reference is checked both ways over the complete set, so a parent may
 /// be written after the row that names it: a staged row whose reference has no NULL must find
@@ -92,7 +90,6 @@ pub(crate) fn put_expiry_entries(
 pub(crate) fn check_rows_against_others(
     changes: &ChangeSet,
     gateway: Gateway<'_>,
-    before: Option<&View>,
     quota: &Quota,
     visit: impl FnOnce(
         &mut dyn FnMut((TableId, &Key, Option<StagedValues<'_>>, bool)) -> Result<()>,
@@ -123,18 +120,18 @@ pub(crate) fn check_rows_against_others(
             return Ok(());
         };
         let named = !new_key && !children.is_empty();
-        let there = match before.is_some() || named {
+        let there = match changes.overtaken || named {
             true => base.row(id, key, &mut cover)?,
             false => None,
         };
-        if let (Some(_), true, Some((row, _)), Some(_)) = (before, new_key, row, &there) {
+        if let (true, true, Some((row, _)), Some(_)) = (changes.overtaken, new_key, row, &there) {
             return Err(rules.violation(&rules.table.key, row));
         }
         let was = there.as_ref().filter(|_| named);
         // The large values a reference reads stay taken until the row is checked in full.
         let mut loaded = quota.lease(0, "query")?;
         check_references(rules, children, changes, row, was, &mut loaded)?;
-        let (Some(_), Some((row, _))) = (before, row) else {
+        let (true, Some((row, _))) = (changes.overtaken, row) else {
             return Ok(());
         };
         rules.acyclic(changes, rules.edge(None, row)?)?;

@@ -23,9 +23,10 @@
 //! started before the deletion is still open, because that reader may still
 //! read them. A read session or a cursor is ended for the write, unless it is at work and does not
 //! let go in time. The write's own transaction, and what runs on the writing handle, are such
-//! readers too, and are not ended. So a reader that stays stops the deletion at two points only.
-//! Before the first batch, deleting would free nothing the write could use yet. Once the events
-//! deleted fill the pages needed, the pages exist, and the write can use them when it runs again.
+//! readers too, and are not ended. The transaction is moved onto the last commit before room is
+//! made, and once more when the events deleted for it left no page that it can use. So a reader
+//! that stays stops the deletion before the first batch, which would free nothing the write could
+//! use yet, and after any batch: the next one would need pages itself, which the reader holds.
 //!
 //! # After a refusal
 //!
@@ -115,35 +116,45 @@ enum RoomStep {
 impl OpenStore {
     /// Takes the commit lock for a host write first, and then deletes old events while holding
     /// it. Each time it takes the commit lock it runs `check`. If `check` fails, its error is
-    /// returned and nothing is deleted. Otherwise, still holding the commit lock, it deletes the
-    /// oldest saved events, in commits of their own, while the disk is short of room or events
+    /// returned and nothing more is deleted. Otherwise, still holding the commit lock, it deletes
+    /// the oldest saved events, in commits of their own, while the disk is short of room or events
     /// are past retention, and then returns the commit lock to the caller for the write. If there
-    /// is still no room, the writer waits outside the commit lock while a job can free space.
+    /// is still no room, it runs `check` again when it deleted events, and otherwise the writer
+    /// waits outside the commit lock while a job can free space.
     pub(super) fn acquire_commit_lock_with_room(
         &self,
-        check: &dyn Fn() -> Result<()>,
+        check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Guard<'_>> {
-        self.acquire_commit_lock_after_check(&|| Ok((false, check()?)))
+        self.acquire_commit_lock_after_check(&mut || Ok((false, check()?)))
             .map(|(guard, ())| guard)
     }
 
-    /// Checks the write under each newly acquired lock. A disk-limit raise proceeds
-    /// immediately so its commit can use the additional room.
+    /// Checks the write under each newly acquired lock, and again after a deletion that left it
+    /// short of room. A disk-limit raise proceeds immediately so its commit can use the
+    /// additional room.
     pub(super) fn acquire_commit_lock_after_check<T>(
         &self,
-        check: &dyn Fn() -> Result<(bool, T)>,
+        check: &mut dyn FnMut() -> Result<(bool, T)>,
     ) -> Result<(Guard<'_>, T)> {
         let (mut asked, mut events_deleted) = (false, false);
         loop {
             let guard = self.acquire_commit_lock();
             let guard = guard.map_err(|error| telling_deleted_events(error, events_deleted))?;
             guard.events_deleted.set(events_deleted);
-            let (immediate, checked) = check()?;
-            if immediate {
-                return Ok((guard, checked));
-            }
-            let Some(usage) = self.delete_old_events_before_write(&guard)? else {
-                return Ok((guard, checked));
+            let usage = loop {
+                let (immediate, checked) = check()?;
+                if immediate {
+                    return Ok((guard, checked));
+                }
+                let made = self.delete_old_events_until_room(&guard, Retention::default())?;
+                let Some(usage) = made.wait_usage else {
+                    return Ok((guard, checked));
+                };
+                // A transaction holds the pages of the events just deleted until its check moves it
+                // onto the state without them.
+                if !made.deleted_any {
+                    break usage;
+                }
             };
             if !asked && !self.held {
                 self.maintenance_signal.name(MAKE_ROOM);
@@ -161,18 +172,6 @@ impl OpenStore {
             self.maintenance_signal
                 .wait(seen, Duration::from_millis(self.interval.load(Relaxed)));
         }
-    }
-
-    /// Under the commit lock, deletes the oldest saved events while the disk is short of room or
-    /// the log is past its retention limits. Answers the disk usage when there is still no room.
-    pub(super) fn delete_old_events_before_write(
-        &self,
-        guard: &Guard<'_>,
-    ) -> Result<Option<crate::store::DiskUsage>> {
-        let wait = self
-            .delete_old_events_until_room(guard, Retention::default())?
-            .wait_usage;
-        Ok(wait)
     }
 
     /// What can be done for a write once nothing gives way for it any more: what still holds the
@@ -207,12 +206,11 @@ impl OpenStore {
     /// - an open reader that was not ended still uses the pages deletion would free, and no event
     ///   is deleted yet.
     ///   A batch now would free pages the write cannot use until that reader ends;
-    /// - an open reader still uses the freed pages, and the deleted bytes already fill the pages
-    ///   needed. The pages exist; they become reusable when the reader, often the write's own
-    ///   transaction, ends.
+    /// - a batch was deleted, and an open reader still uses its pages. They become reusable when
+    ///   the reader ends, or when it is the write's own transaction and is moved onto the last
+    ///   commit. Another batch before that could itself be refused for room.
     ///
-    /// The extra free-space target is cleared once enough pages are free, once deleting events
-    /// has freed enough pages that only an open reader keeps from reuse, or once no eligible
+    /// The extra free-space target is cleared once enough pages are free, or once no eligible
     /// saved events remain.
     fn delete_old_events_until_room(
         &self,
@@ -224,8 +222,7 @@ impl OpenStore {
         let mut deleted_bytes = 0;
         loop {
             let room = self.store.measure_write_room(need)?;
-            // Only check for open readers before the first batch, or once the events deleted
-            // fill the pages needed. Those at work are waited for when the write cannot go on.
+            // Readers at work are waited for when the write cannot go on.
             let full = room.wait_usage.is_some();
             let step = match deleted_bytes {
                 _ if !room.below_target => RoomStep::Done,
@@ -233,12 +230,10 @@ impl OpenStore {
                 0 if self.store.readers_hold()? || !full && self.store.temporary_files() => {
                     RoomStep::WaitForReads
                 }
-                bytes if bytes >= filling && self.store.readers_hold()? => {
-                    match guard.end_reads(full)? {
-                        true => RoomStep::ReadsEnded,
-                        false => RoomStep::Done,
-                    }
-                }
+                1.. if self.store.readers_hold()? => match guard.end_reads(full)? {
+                    true => RoomStep::ReadsEnded,
+                    false => RoomStep::WaitForReads,
+                },
                 _ => RoomStep::Deleted(self.delete_oldest_events(guard, filling, &mut scan)?),
             };
             match step {
@@ -527,7 +522,8 @@ impl Guard<'_> {
     /// maintenance, and otherwise answers this same lock.
     pub(super) fn make_room_without_waiting(self) -> Result<Self> {
         let open = self.open;
-        match open.delete_old_events_before_write(&self)? {
+        let made = open.delete_old_events_until_room(&self, Retention::default())?;
+        match made.wait_usage {
             None => Ok(self),
             Some(usage) => Err(no_room(usage, open.choose_disk_help()?)),
         }

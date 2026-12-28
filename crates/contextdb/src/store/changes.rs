@@ -12,6 +12,8 @@ use redb::ReadableTable as _;
 pub(crate) struct ChangeSet {
     pub(crate) rows_read: Counter<u64>,
     pub(super) base: View,
+    /// Whether another commit got in since these changes began.
+    pub(crate) overtaken: bool,
     /// State retained across the parts of one private storage transaction.
     pub(super) data: Option<Arc<redb::Database>>,
     pub(super) first: Option<View>,
@@ -237,6 +239,7 @@ impl ChangeSet {
         Ok(ChangeSet {
             rows_read: Counter::default(),
             base,
+            overtaken: false,
             data: None,
             first: None,
             write: None,
@@ -320,9 +323,10 @@ impl ChangeSet {
     }
 
     /// Lays the same staged changes over a newer moment and returns the moment they were laid
-    /// over before. The commit function does this, under its lock, when another transaction
-    /// committed first, and then asks `write` to check the rules again.
+    /// over before. The commit function does this, under its lock, and checks the rules again when
+    /// another transaction committed first.
     pub(crate) fn rebase(&mut self, newest: View) -> View {
+        self.overtaken |= newest.commit() != self.base.commit();
         std::mem::replace(&mut self.base, newest)
     }
 

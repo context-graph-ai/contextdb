@@ -238,6 +238,21 @@ fn a_row_transaction_overtaken_by_ddl_leaves_expired_events_saved() {
 }
 
 #[test]
+fn a_declaration_is_refused_when_a_purge_ran_since_its_transaction_began() {
+    let db = support::open(&support::folder("purge-before-a-declaration"));
+    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    support::run(&db, "INSERT INTO t VALUES (1)");
+    let tx = db.transaction().unwrap();
+    support::run(&tx, "CREATE TABLE q (id INTEGER PRIMARY KEY)");
+    support::run(&db, "PURGE FROM t WHERE id = 1");
+    let refused = tx.commit().unwrap_err();
+    assert!(
+        matches!(refused, Error::AuthoritativeErasure),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn a_schema_transaction_refuses_to_remove_a_column_its_new_function_reads() {
     let db = open(&folder("function-column-removed-in-transaction"));
     db.run_all(&[

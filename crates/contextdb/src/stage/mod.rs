@@ -753,7 +753,7 @@ impl<'a> Rules<'a> {
             self.remove(changes, Some(partitions), visible, &key, cells)?;
             if parent
                 && let Err(err) =
-                    check_rows_against_others(changes, given.gateway, None, given.quota, |each| {
+                    check_rows_against_others(changes, given.gateway, given.quota, |each| {
                         each((table.id, &key, None, false))
                     })
             {
