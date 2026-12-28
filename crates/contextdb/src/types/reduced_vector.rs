@@ -18,9 +18,9 @@ impl Reduced {
     /// codes would give infinity or NaN instead of the original numbers.
     ///
     /// `scale` is the largest size among the numbers over 127; each code is its number over the
-    /// scale, rounded. `Reduced::of(&r.numbers())` is `r` to the bit: for every 32-bit number `x`,
-    /// `scale = x / 127.0` is given back by `(scale * 127.0) / 127.0`. The caller has reserved a
-    /// byte for each number before it calls.
+    /// scale, rounded. `Reduced::of(&r.numbers())` is `r` to the bit: `(scale * 127.0) / 127.0`
+    /// gives `scale` back for every finite largest number but `f32::MAX`, which is kept whole. The
+    /// caller has reserved a byte for each number before it calls.
     pub(crate) fn of(vector: &[f32]) -> Option<Reduced> {
         let largest = vector.iter().fold(0.0_f32, |most, x| most.max(x.abs()));
         let scale = largest / 127.0;
