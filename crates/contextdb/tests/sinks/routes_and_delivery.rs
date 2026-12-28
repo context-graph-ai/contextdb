@@ -681,6 +681,9 @@ fn a_callback_can_write_past_the_trigger_limit_without_leaking_its_cause() {
         if full {
             run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
             fill_to_limit(&db, &folder);
+            // With a page left, no compaction begins beside the callback: the saved place of its
+            // pass would take the page the last write needs.
+            db.set_disk_limit(data_file(&folder) + 4096).unwrap();
         }
         let parent = Mutex::new(None);
         let checked = Arc::new(Mutex::new(false));
