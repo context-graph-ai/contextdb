@@ -1247,8 +1247,7 @@ impl Jobs {
             Some((serde_json::to_vec(&self.rows(open, jobs)).ok()?, named))
         };
         let report = snapshot();
-        // A write that fails can leave the new report in the folder, beside the old one.
-        *names_values = true;
+        *names_values |= matches!(report, Some((_, true)));
         *names_values = match report {
             Some((bytes, named)) if open.store.write_jobs(&bytes).is_ok() => named,
             _ => {

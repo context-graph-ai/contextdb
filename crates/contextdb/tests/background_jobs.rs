@@ -3703,6 +3703,7 @@ fn a_purge_leaves_a_report_that_names_no_value_as_it_is() {
     feed(&db, &["asked"]);
     insert_row(&db, "fed", 1);
     std::fs::create_dir(folder.join("jobs")).unwrap();
+    finish(&db);
     run(&db, "PURGE FROM fed");
     close(db);
 }
