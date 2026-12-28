@@ -79,6 +79,18 @@ fn select_stands(select: &Select) -> Result<()> {
     for expr in before_groups.clone() {
         calls_stand(expr, false)?;
     }
+    // best_match stands alone: nothing is worked out from it, and the SELECT neither groups nor
+    // numbers its rows.
+    let scored = |expr: &Expr| matches!(expr, Expr::BestMatch(_));
+    let clean = |expr| try_inside(expr, |inner| calls_stand(inner, false)).is_ok();
+    let alone = |expr| clean(expr) && (scored(expr) || calls_stand(expr, false).is_ok());
+    let grouped = !select.group_by.is_empty() || select.having.is_some();
+    if after_groups.clone().any(|expr| holds(expr, scored))
+        && (grouped || !after_groups.clone().all(alone))
+    {
+        let function = "best_match";
+        return Err(Error::FunctionMisplaced { function });
+    }
     let mut having = select.having.iter();
     having.try_for_each(|expr| calls_stand(expr, true))?;
     let written = before_groups.chain(&select.having).chain(after_groups);
@@ -93,8 +105,9 @@ fn select_stands(select: &Select) -> Result<()> {
             because => Error::NotAVectorSearch { clause, because },
         });
     }
-    let distance = |key: &OrderByItem| matches!(key.expr, Expr::Distance { .. });
-    if select.use_vector.is_some() && !select.order_by.iter().any(distance) {
+    let by_vector =
+        |key: &OrderByItem| matches!(key.expr, Expr::Distance { .. } | Expr::BestMatch(_));
+    if select.use_vector.is_some() && !select.order_by.iter().any(by_vector) {
         return Err(Error::UseVectorRequiresVectorOrder);
     }
     let named = select.with.iter().map(|(_, select)| select);
@@ -122,14 +135,16 @@ pub(crate) fn graph_expressions(select: &Select) -> impl Iterator<Item = &Expr> 
 pub(crate) fn find_vector_search(
     select: &Select,
 ) -> std::result::Result<(&String, &ColumnRef, &Expr), NotASearch> {
-    use NotASearch::{Distinct, GroupBy, Join, RowNumber, Union};
+    use NotASearch::{BestMatch, Distinct, GroupBy, Join, RowNumber, Union};
     let listed = select.columns.iter().map(|column| &column.expr);
     let mut written = listed.chain(select.order_by.iter().map(|key| &key.expr));
     match find_asked_vector(select) {
         Err(because @ (Join | Union | GroupBy | Distinct)) => Err(because),
-        _ if written.any(|expr| holds(expr, |e| matches!(e, Expr::RowNumber { .. }))) => {
+        _ if (written.clone()).any(|expr| holds(expr, |e| matches!(e, Expr::RowNumber { .. }))) => {
             Err(RowNumber)
         }
+        // Every value of best_match counts over all rows.
+        _ if written.any(|expr| matches!(expr, Expr::BestMatch(_))) => Err(BestMatch),
         asked => asked,
     }
 }
@@ -140,6 +155,28 @@ pub(crate) fn find_vector_search(
 pub(crate) fn find_asked_vector(
     select: &Select,
 ) -> std::result::Result<(&String, &ColumnRef, &Expr), NotASearch> {
+    // A rank takes the place of the distance, so no other sort key goes with it.
+    let ranked_and_more = select.use_rank.is_some() && select.order_by.len() > 1;
+    let (table, (column, vector)) = find_first_rows(select, |first| {
+        let Expr::Distance { left, right } = first else {
+            return None;
+        };
+        let Expr::Column(column) = &**left else {
+            return None;
+        };
+        let of_the_row = holds(right, |expr| matches!(expr, Expr::Column(_)));
+        (!ranked_and_more && !of_the_row).then_some((column, &**right))
+    })?;
+    Ok((table, column, vector))
+}
+
+/// The table and the first sort key of a SELECT of the first rows of one table, its least first:
+/// what `by` makes of that key, `None` when it is another. Or the first other part of it that no
+/// such SELECT has.
+pub(crate) fn find_first_rows<'a, T>(
+    select: &'a Select,
+    by: impl Fn(&'a Expr) -> Option<T>,
+) -> std::result::Result<(&'a String, T), NotASearch> {
     if !select.joins.is_empty() {
         return Err(NotASearch::Join);
     }
@@ -152,26 +189,14 @@ pub(crate) fn find_asked_vector(
     if select.distinct {
         return Err(NotASearch::Distinct);
     }
-    let Some(OrderByItem {
-        expr: Expr::Distance { left, right },
-        direction: Asc,
-    }) = select.order_by.first()
-    else {
-        return Err(NotASearch::OrderBy);
-    };
-    let Expr::Column(column) = &**left else {
-        return Err(NotASearch::OrderBy);
-    };
-    // A rank takes the place of the distance, so no other sort key goes with it.
-    let ranked_and_more = select.use_rank.is_some() && select.order_by.len() > 1;
-    if ranked_and_more || holds(right, |expr| matches!(expr, Expr::Column(_))) {
-        return Err(NotASearch::OrderBy);
-    }
+    let first = (select.order_by.first()).filter(|key| matches!(key.direction, Asc));
+    let first = first.and_then(|key| by(&key.expr));
+    let first = first.ok_or(NotASearch::OrderBy)?;
     if select.limit.is_none() && select.limit_name.is_none() {
         return Err(NotASearch::Limit);
     }
     match select.from.as_slice() {
-        [FromItem::Table { name, .. }] => Ok((name, column, right)),
+        [FromItem::Table { name, .. }] => Ok((name, first)),
         _ => Err(NotASearch::From),
     }
 }
@@ -185,19 +210,20 @@ pub(crate) fn only_in_a_search(select: &Select) -> Option<&'static str> {
     }
 }
 
-/// Refuses a window, and an aggregate unless `grouped`, in a clause that is worked out before
-/// the rows are grouped (JOIN ... ON, WHERE, GROUP BY) or, for a window, before they are numbered
-/// (HAVING).
+/// Refuses a window, a best_match, and an aggregate unless `grouped`, in a clause that is worked
+/// out before the rows are grouped (JOIN ... ON, WHERE, GROUP BY) or, for a window, before they are
+/// numbered (HAVING).
 fn calls_stand(expr: &Expr, grouped: bool) -> Result<()> {
     let refused = match expr {
         Expr::RowNumber { .. } => Some("ROW_NUMBER() OVER"),
+        Expr::BestMatch(_) => Some("best_match"),
         Expr::FunctionCall { name, .. } if !grouped => AGGREGATES
             .into_iter()
             .find(|known| name.eq_ignore_ascii_case(known)),
         _ => None,
     };
     if let Some(function) = refused {
-        return Err(Error::AggregateMisplaced { function });
+        return Err(Error::FunctionMisplaced { function });
     }
     try_inside(expr, |inner| calls_stand(inner, grouped))
 }
@@ -212,6 +238,7 @@ macro_rules! visitors {
         ) -> std::result::Result<(), E> {
             match expr {
                 Expr::BinaryOp { left, right, .. } | Expr::Distance { left, right }
+                | Expr::Contains { text: left, words: right, .. } | Expr::Fit { text: left, words: right }
                 | Expr::Like { expr: left, pattern: right, .. }
                 | Expr::Field { json: left, key: right, .. } => {
                     visit(left)?;
@@ -219,7 +246,7 @@ macro_rules! visitors {
                 }
                 Expr::UnaryOp { operand, .. } | Expr::IsNull { expr: operand, .. }
                 | Expr::Cast { expr: operand, .. } | Expr::InSubquery { expr: operand, .. } => visit(operand)?,
-                Expr::FunctionCall { args, .. } | Expr::Row(args) => {
+                Expr::FunctionCall { args, .. } | Expr::Row(args) | Expr::BestMatch(args) => {
                     for arg in args {
                         visit(arg)?;
                     }
@@ -271,21 +298,25 @@ pub(crate) fn any_inside<'a>(expr: &'a Expr, mut is: impl FnMut(&'a Expr) -> boo
     try_inside(expr, |child| if is(child) { Err(()) } else { Ok(()) }).is_err()
 }
 
-/// What an expression of an UPDATE or DELETE must pass: [`forms_stand`], and no distance, which
-/// a write does not carry. Refused here, the statement is refused whatever its table holds.
+/// What an expression of an UPDATE or DELETE must pass: [`forms_stand`], and no distance, no fit
+/// and no best_match, which a write does not carry. Refused here, the statement is refused
+/// whatever its table holds.
 fn in_a_write(expr: &Expr) -> Result<()> {
     forms_stand(expr)?;
-    match holds(expr, |expr| matches!(expr, Expr::Distance { .. })) {
-        true => Err(Error::DistanceInWriteNotSupported),
-        false => Ok(()),
+    let refused = |written| Err(Error::NotSupportedInWrite { written });
+    match expr {
+        _ if holds(expr, |expr| matches!(expr, Expr::BestMatch(_))) => refused("best_match"),
+        _ if holds(expr, |expr| matches!(expr, Expr::Distance { .. })) => refused("<=>"),
+        _ if holds(expr, |expr| matches!(expr, Expr::Fit { .. })) => refused("<@>"),
+        _ => Ok(()),
     }
 }
 
 /// Refuses what is refused whatever the tables hold: a row value that stands anywhere but on
 /// either side of `=`, `<>` and `IN`, one there that has another number of values than its
 /// partner, a quoted text there that is no JSON beside a JSON field, which reads it as JSON,
-/// and ROW_VECTOR, which no version has. A SELECT inside the expression is checked as the
-/// statement it is.
+/// words of `<@>` that a row would give, and ROW_VECTOR, which no version has. A SELECT inside
+/// the expression is checked as the statement it is.
 fn forms_stand(expr: &Expr) -> Result<()> {
     let (left, list) = match expr {
         Expr::InList { expr, list, .. } => (&**expr, list.as_slice()),
@@ -304,6 +335,9 @@ fn forms_stand(expr: &Expr) -> Result<()> {
         Expr::Subquery(query) => return select_stands(query),
         Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("row_vector") => {
             return Err(Error::RowVectorNotSupported);
+        }
+        Expr::Fit { words, .. } if !matches!(**words, Expr::Literal(_) | Expr::Parameter(_)) => {
+            return Err(Error::FitWordsNotFixed);
         }
         _ => return try_inside(expr, forms_stand),
     };

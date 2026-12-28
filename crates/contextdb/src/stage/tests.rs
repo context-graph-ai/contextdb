@@ -52,6 +52,7 @@ fn a_value_of_another_type_is_refused_naming_the_type_expected_and_the_one_given
             primary_key: false,
             unique: false,
             default: None,
+            word_search: Default::default(),
         };
         typed("t", &column, value)
     };

@@ -877,6 +877,68 @@ fn a_kill_during_a_purge_of_an_earlier_row_keeps_or_erases_it_whole() {
     }
 }
 
+/// The words that a note had before, and those it has now, are erased together: killed at each write
+/// that the PURGE makes, the store holds all of them or none, and is sound.
+#[test]
+fn a_kill_during_a_purge_keeps_or_erases_every_word_of_a_note() {
+    let purge = "PURGE FROM notes WHERE id = 1";
+    if let Some(role) = role() {
+        let (db, calls) = open_stopping(&role);
+        say(format!("purging {}", calls.load(Ordering::SeqCst)));
+        run(&db, purge);
+        say("purged");
+        close(db);
+        say(format!("calls {}", calls.load(Ordering::SeqCst)));
+        return;
+    }
+    let test = "purge::a_kill_during_a_purge_keeps_or_erases_every_word_of_a_note";
+    let store = |name| {
+        let folder = support::folder(name);
+        let db = open(&folder);
+        run(
+            &db,
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        );
+        for (id, text) in (1..).zip(["heronqx", "other", "other", "other"]) {
+            run(&db, &format!("INSERT INTO notes VALUES ({id}, '{text}')"));
+        }
+        run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+        run(&db, "UPDATE notes SET body = 'ploverqx' WHERE id = 1");
+        for id in 5..254 {
+            run(&db, &format!("INSERT INTO notes VALUES ({id}, 'other')"));
+        }
+        close(db);
+        folder
+    };
+    let words = |db: &Database, copy: &Path| -> Vec<bool> {
+        let records = snapshot(db, copy);
+        let has = |word: &str| records.keys().any(|key| key.ends_with(word.as_bytes()));
+        ["heronqx", "ploverqx"].map(has).to_vec()
+    };
+    let (begins, calls, _) = learned(test, "all", &store("purge-words-count"), Some("purging"));
+    assert!(calls > begins, "the PURGE writes");
+    let source = store("purge-words-kill");
+    for_each_stop(
+        test,
+        "all",
+        begins + 1..=calls,
+        source,
+        |k, folder, before| {
+            let db = open(folder);
+            let left = words(&db, &folder.join("opened"));
+            let purged = before.iter().any(|line| line == "purged");
+            assert!(
+                left == [false; 2] || left == [true; 2] && !purged,
+                "killed at storage call {k}: both texts or neither, and neither once it returned: \
+                 {left:?}"
+            );
+            run(&db, purge);
+            let left = words(&db, &folder.join("again"));
+            assert_eq!(left, [false; 2], "a PURGE after the kill at {k}");
+        },
+    );
+}
+
 /// A PURGE is what a user runs when the store is full, so a kill in the middle of one must not shut
 /// the store: with `data` as long as its DISK_LIMIT, the PURGE is killed at each write it makes,
 /// and the open after it at each write that one makes. The next open answers, with all of the

@@ -666,3 +666,220 @@ fn the_kept_count_that_explain_advises_is_declared_by_its_own_words() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
+
+#[test]
+fn a_word_index_serves_no_order_and_no_comparison_of_its_column() {
+    // The same rows in a store with and in one without word indexes: alone on its column, and
+    // before an index by value.
+    for by_value in [false, true] {
+        let [without, with] = ["without", "with"].map(|word_indexes| {
+            let name = format!("explain-word-index-{by_value}-{word_indexes}");
+            let db = support::open(&support::folder(&name));
+            let word_index = |sql| {
+                if word_indexes == "with" {
+                    support::run(&db, sql);
+                }
+            };
+            support::run(
+                &db,
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT) \
+                 MAINTAIN COUNT ALL PREFIXES",
+            );
+            word_index("CREATE INDEX a_words ON notes USING words (body)");
+            if by_value {
+                support::run(&db, "CREATE INDEX by_body ON notes (body)");
+            }
+            support::run(
+                &db,
+                "INSERT INTO notes VALUES (1, 'z', 'pear'), (2, 'y', 'apple pie'), (3, 'x', NULL), \
+                 (4, 'z', 'pear'), (5, 'w', 'Zoo'), (6, NULL, '')",
+            );
+            // Over rows that are there.
+            word_index(
+                "CREATE INDEX b_words ON notes USING words (title) WITH (language = 'english')",
+            );
+            db
+        });
+        for sql in [
+            "SELECT id, body FROM notes ORDER BY body",
+            "SELECT id FROM notes ORDER BY body DESC LIMIT 2",
+            "SELECT id FROM notes WHERE body = 'pear'",
+            "SELECT id FROM notes WHERE title = 'z' ORDER BY id",
+            "SELECT id FROM notes WHERE body LIKE 'pe%' ORDER BY id",
+            "SELECT id FROM notes WHERE body IS NULL",
+            "SELECT body, COUNT(*) FROM notes GROUP BY body ORDER BY body",
+            "SELECT COUNT(*) FROM notes WHERE body = 'pear'",
+            "SELECT MIN(body), MAX(body) FROM notes",
+            "SELECT a.id, b.id FROM notes a JOIN notes b ON a.body = b.body ORDER BY a.id, b.id",
+        ] {
+            let [wanted, found] = [&without, &with].map(|db| {
+                let answer = support::run(db, sql);
+                // `indexes_considered` is compared too: a word index is not one of them.
+                (
+                    answer.rows().to_vec(),
+                    answer.rows_examined(),
+                    explained(db, sql),
+                )
+            });
+            assert_eq!(
+                found, wanted,
+                "{sql}\nis answered, read and explained as without the word index, which holds \
+                 words and no order of texts (index by value: {by_value})"
+            );
+        }
+    }
+}
+
+#[test]
+fn explaining_a_word_search_reads_no_text() {
+    const LENGTH: usize = 256 << 10;
+    let folder = support::folder("explain-word-search");
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+    ]);
+    let values = params! { "body" => support::letters(1, LENGTH) };
+    db.execute("INSERT INTO notes VALUES (1, 'refund', $body)", &values)
+        .unwrap();
+    support::close(db);
+    let (storage, bytes) = support::counting_bytes_read();
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.storage = Some(storage);
+    let db = support::open_with(&folder, options).unwrap();
+    for sql in [
+        "SELECT id FROM notes WHERE body @@ 'refund'",
+        "SELECT id, body <@> 'refund' AS fit FROM notes ORDER BY body <@> 'refund' LIMIT 5",
+        "WITH told AS (SELECT id, body FROM notes) SELECT id FROM told WHERE body <@> 'refund' < 0",
+    ] {
+        bytes.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(!explained(&db, sql).is_empty(), "{sql}\nis explained");
+        let read = bytes.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            read < LENGTH as u64,
+            "{sql}\nis explained without the one text of {LENGTH} bytes, and read {read}"
+        );
+    }
+    let refused = db.explain("SELECT body <@> title FROM notes").map(drop);
+    assert_eq!(
+        refused.map_err(|error| error.name()),
+        Err("FitWordsNotFixed"),
+        "what the statement is refused as, its EXPLAIN says"
+    );
+}
+
+/// Under its path a statement with `@@` says whether a word index may stand in for that path.
+#[test]
+fn a_word_search_says_under_its_path_whether_a_word_index_may_serve_it() {
+    let db = support::open(&support::folder("explain-by-words"));
+    let columns = "id INTEGER PRIMARY KEY, topic TEXT, body TEXT, v VECTOR(2)";
+    db.run_all(&[
+        &format!("CREATE TABLE plain ({columns})"),
+        &format!("CREATE TABLE notes ({columns}, at UUID CONTEXT_ID)"),
+        &format!("CREATE TABLE labelled ({columns}, at TEXT SCOPE_LABEL_READ ('a') WRITE ('a'))"),
+        "CREATE INDEX notes_topic ON notes (topic)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+        "CREATE INDEX labelled_words ON labelled USING words (body)",
+    ]);
+    let indexed = "by_words: index notes_words, in place of this path when that costs less";
+    let none = "by_words: none (no word index on plain.body)";
+    let narrowed = "by_words: none (this reader is narrowed)";
+    let in_context = &support::in_contexts(&db, &[1]);
+    let labelled = &support::with_labels(&db, &["a"]);
+    let beside = "notes WHERE topic = 'b' AND body @@ 'a'";
+    let nearest = "notes WHERE body @@ 'a' ORDER BY v <=> [1.0, 0.0] LIMIT 5";
+    for (reader, asked, path, line) in [
+        (&db as &dyn Run, "notes WHERE body @@ 'a'", "Scan", indexed),
+        (in_context, "notes WHERE body @@ 'a'", "Scan", indexed),
+        (&db, beside, "IndexScan", indexed),
+        (&db, nearest, "filter_path: ", indexed),
+        (&db, "plain WHERE body @@ 'a'", "Scan", none),
+        (labelled, "labelled WHERE body @@ 'a'", "Scan", narrowed),
+    ] {
+        let rows = support::rows(&reader, &format!("EXPLAIN SELECT id FROM {asked}"));
+        let line_of = |row: &Vec<contextdb::Value>| match &row[0] {
+            contextdb::Value::Text(text) => format!("{text}\n"),
+            other => panic!("{asked} is told in text, not {other:?}"),
+        };
+        let text: String = rows.iter().map(line_of).collect();
+        let mut lines = text.lines().map(str::trim_start);
+        assert!(lines.any(|said| said.starts_with(path)), "{path}:\n{text}");
+        let said: Vec<_> = lines.filter(|said| said.contains("by_words")).collect();
+        assert_eq!(said, [line], "{asked}\nsays it once under {path}:\n{text}");
+    }
+}
+
+#[test]
+fn an_order_of_clues_says_how_many_they_are_and_why_every_row_is_read() {
+    const REASONS: &str = "\
+has a UNION|SELECT id, $both AS lacks FROM notes UNION ALL SELECT id, $both FROM notes ORDER BY lacks LIMIT 5
+has GROUP BY|SELECT body, COUNT(*) FROM notes GROUP BY body ORDER BY $fit LIMIT 5
+has ROW_NUMBER()|SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS place FROM notes ORDER BY $fit LIMIT 5
+has DISTINCT|SELECT DISTINCT id, $fit AS fit FROM notes ORDER BY fit LIMIT 5
+has no LIMIT|SELECT id FROM notes ORDER BY $both
+names no table of the store in FROM|WITH told AS (SELECT v FROM notes) SELECT v FROM told ORDER BY best_match($near) LIMIT 5
+does not begin its ORDER BY with best_match or <@>|SELECT id, $both AS lacks FROM notes ORDER BY id LIMIT 5
+a sort key or a condition can fail|SELECT id FROM notes ORDER BY $both, id + 0 LIMIT 5
+a sort key or a condition can fail|SELECT id FROM notes WHERE id + 1 > 1 ORDER BY $both LIMIT 5";
+    let db = support::open(&support::folder("explain-best-match"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, v VECTOR(2))",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+        "CREATE TABLE sounds (id INTEGER PRIMARY KEY, sound VECTOR(2))",
+        "CREATE TABLE filed (id INTEGER PRIMARY KEY, ctx UUID CONTEXT_ID, state TEXT NOT NULL, \
+         v VECTOR(2) INDEXING_THRESHOLD 1) STATE MACHINE (state: active -> [replaced]) \
+         PROPAGATE ON STATE replaced EXCLUDE VECTOR",
+    ]);
+    let says = |sql: &str, words: &[&str]| {
+        let sql = sql.replace("$both", "best_match($fit, $near)");
+        let sql = sql.replace("$fit", "body <@> 'refund'");
+        assert_says(&db, &sql.replace("$near", "v <=> [1.0, 0.0]"), words);
+    };
+    let clues = "best_match: 2 clues
+rows: only those that can still come onto the page
+search: notes.v\n";
+    let page = "SELECT id FROM notes ORDER BY $both";
+    for rest in ["", ", $near", " USE VECTOR EXACT"] {
+        let sql = format!("{page}{rest} LIMIT 5");
+        says(&sql, &[clues, "\nmay_miss: nothing"]);
+    }
+    // Only a search that goes by a vector index can miss a row. A narrowed reader is not told
+    // whether it does, and may miss one whenever it does not ask for EXACT.
+    let nothing = "\nmay_miss: nothing";
+    let missed = "\nmay_miss: a row that the vector index of filed.v passed over; \
+                  USE VECTOR EXACT compares every vector";
+    let near = "ORDER BY best_match(v <=> [1.0, 0.0])";
+    let page = format!("SELECT id FROM filed {near} LIMIT 5");
+    let exact = format!("SELECT id FROM filed {near} USE VECTOR EXACT LIMIT 5");
+    // The vectors of rows in this state are in no index.
+    let replaced = format!("SELECT id FROM filed WHERE state = 'replaced' {near} LIMIT 5");
+    let narrowed = support::in_contexts(&db, &[1]);
+    for (route, told) in [("exact", nothing), ("indexed", missed)] {
+        if route == "indexed" {
+            let ctx = support::context(1);
+            let row = |n| format!("({n}, '{ctx}', 'active', [1.0, {n}.0])");
+            let rows = Vec::from_iter((0..1000).map(row)).join(", ");
+            support::run(&db, &format!("INSERT INTO filed VALUES {rows}"));
+            support::index_all(&db);
+            assert_says(&db, &page, &["\n  route: indexed"]);
+        }
+        assert_says(&db, &page, &[told]);
+        assert_says(&narrowed, &page, &[missed]);
+        for sql in [&exact, &replaced] {
+            assert_says(&db, sql, &[nothing]);
+            assert_says(&narrowed, sql, &[nothing]);
+        }
+    }
+    let joined = "SELECT n.id FROM notes n LEFT JOIN sounds s ON n.id = s.id \
+                  ORDER BY best_match(n.v <=> [1.0, 0.0], s.sound <=> [1.0, 0.0]) LIMIT 5";
+    let every = "best_match: 2 clues
+rows: every row that passes WHERE (has a JOIN)
+may_miss: nothing";
+    says(joined, &[every]);
+    for (because, sql) in REASONS.lines().filter_map(|line| line.split_once('|')) {
+        says(
+            sql,
+            &[&format!("rows: every row that passes WHERE ({because})")],
+        );
+    }
+}

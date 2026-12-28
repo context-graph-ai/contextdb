@@ -279,7 +279,16 @@ CREATE INDEX by_doc ON people (doc DESC);
 ----
 error: ColumnNotIndexable
 
+CREATE INDEX by_path ON people ((score -> 'k'));
+----
+error: ColumnNotIndexable | column not indexable: people.score has type REAL
+
 CREATE INDEX by_score ON people (score DESC);
+# A misspelt column is told before a name that is taken, or a user drops a good index for it.
+CREATE INDEX by_score ON people (nosuch);
+----
+error: ColumnNotFound | column not found: people.nosuch
+
 CREATE TABLE ratios (id INTEGER PRIMARY KEY, ratio REAL UNIQUE);
 ----
 error: ColumnNotIndexable

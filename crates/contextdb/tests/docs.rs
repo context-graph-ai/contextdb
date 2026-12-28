@@ -1,5 +1,5 @@
 //! Runs every fenced `sql` block from the workspace and library README files and the
-//! Markdown pages under `docs/`. Each page runs top to bottom in a fresh store.
+//! Markdown pages under `docs/` and `skills/`. Each page runs top to bottom in a fresh store.
 //!
 //! A statement ends at a `;` that ends a line, and a new one begins at an unindented line that
 //! starts with a statement's first word (the unindented `SELECT` that closes a `WITH` belongs to
@@ -29,10 +29,12 @@ const FIRST_WORDS: [&str; 16] = [
 /// The value every `$name` of the pages is bound to. A name that is not listed is an id.
 fn bound(name: &str) -> Value {
     match name {
-        "query" | "query_vector" => Value::Vector(unit_vector()),
+        "query" | "query_vector" | "question" | "photo" | "recording" => {
+            Value::Vector(unit_vector())
+        }
         name if name.ends_with("embedding") => Value::Vector(unit_vector()),
         "data" => Value::Json(json!({"region": "us-east-1"})),
-        "name" | "name1" | "name2" | "session" => Value::Text(name.to_string()),
+        "name" | "name1" | "name2" | "session" | "text" => Value::Text(name.to_string()),
         "edge_type" => Value::Text("CITES".to_string()),
         "cutoff" => Value::Timestamp(0),
         "n" | "m" => Value::Int64(1),
@@ -75,6 +77,7 @@ fn every_sql_example_of_the_documentation_does_what_its_page_shows() {
         .map(String::from)
         .to_vec();
     markdown_pages(&root, "docs", &mut pages);
+    markdown_pages(&root, "skills", &mut pages);
     pages.sort();
     let mut expected = expected();
     let (mut blocks, mut failures) = (0, Vec::new());

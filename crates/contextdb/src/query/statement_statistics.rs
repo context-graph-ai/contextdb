@@ -12,7 +12,7 @@ use super::{Measurements, Push};
 use crate::memory::{Lease, Quota};
 use crate::sql::ast::Show;
 use crate::system::locked;
-use crate::types::{Result, Value};
+use crate::types::{Result, Value, beginning};
 use crate::user_texts::WhyUnused;
 
 /// The most bytes of a form the record keeps.
@@ -89,8 +89,7 @@ impl Statements {
         let limit = self.limit.load(Relaxed) as usize;
         if !lines.contains_key(&hash) {
             evict(&mut lines, limit.saturating_sub(1));
-            let end = (0..=form.len().min(KEPT_TEXT)).rfind(|&at| form.is_char_boundary(at));
-            let text: Box<str> = form[..end.unwrap_or(0)].into();
+            let text: Box<str> = beginning(form, KEPT_TEXT).into();
             let bytes = (size_of::<Line>() + text.len()) as u64;
             let held = self.quota.lease(bytes, "statement statistics");
             let (Ok(held), true) = (held, limit > 0) else {

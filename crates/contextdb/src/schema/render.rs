@@ -4,8 +4,8 @@ use super::rules::Reference;
 use super::{Compaction, Quantization, Table, alter};
 use crate::sql::ast::{DeclaredRoute, EdgeDiscard, Propagation};
 use crate::types::{
-    ColumnDefault, ConflictPolicy, History, KeptCounts, RetainUnit, RouteDecl, SortDirection,
-    SyncDirection, Value, VectorSearchMode,
+    ColumnDefault, ConflictPolicy, History, IndexType, KeptCounts, RetainUnit, RouteDecl,
+    SortDirection, SyncDirection, Value, VectorSearchMode,
 };
 
 /// A table's declaration as SQL: the CREATE TABLE, then one CREATE INDEX for each index the
@@ -124,14 +124,20 @@ pub(super) fn declaration(table: &Table) -> String {
     }
     text.push_str(";\n");
     for index in meta.indexes.iter().filter(|index| !alter::engine(index)) {
-        let mut columns = sorted(&index.columns);
-        if !index.json_path.is_empty() {
-            let path = index.json_path.iter().map(|key| quoted(key));
-            let path: Vec<String> = path.collect();
-            columns = format!("({columns} -> {})", path.join(" -> "));
-        }
+        let columns = sorted(&index.columns);
+        let over = match &index.index_type {
+            IndexType::Values => format!("({columns})"),
+            IndexType::JsonPath(path) => {
+                let path: Vec<String> = path.iter().map(|key| quoted(key)).collect();
+                format!("(({columns} -> {}))", path.join(" -> "))
+            }
+            IndexType::Words(language) => {
+                let with = language.map(|of| format!(" WITH (language = '{}')", of.name()));
+                format!("USING words ({columns}){}", with.unwrap_or_default())
+            }
+        };
         let index = name(&index.name);
-        text.push_str(&format!("CREATE INDEX {index} ON {table} ({columns});\n"));
+        text.push_str(&format!("CREATE INDEX {index} ON {table} {over};\n"));
     }
     text
 }

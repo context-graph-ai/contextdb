@@ -15,9 +15,12 @@ pest = "=2.9.6"
 pest_derive = "=2.9.6"
 # contextdb-redb 1.0.0+redb.5.0.0
 redb = { package = "contextdb-redb", git = "https://github.com/context-graph-ai/redb", rev = "e2122b3293177199c971a06049bf94ceee96ddf2", version = "=1.0.0", features = ["cache_metrics"] }
+rust-stemmers = { version = "2.0.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # Numbers in a stored JSON value are read back exactly as they were written.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14.0"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [features]

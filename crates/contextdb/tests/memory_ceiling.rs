@@ -1290,3 +1290,63 @@ fn the_first_select_of_a_union_is_not_copied() {
          {one} alone"
     );
 }
+
+/// `CREATE INDEX .. USING words` holds the texts of one batch, 8 MB at most and the text that
+/// fills it, and a check of a store one text and the most that one of its words takes: 18 MB in
+/// texts of 2 MB, nearly all spaces, are filled in under 24 MB and checked under 16 MB.
+#[test]
+fn a_word_index_over_long_texts_is_filled_and_verified_within_its_memory() {
+    let folder = support::folder("words-of-long-texts");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    for id in 1..=9 {
+        let body = format!("refund{id}{}printer", " ".repeat(2 << 20));
+        let note = params! { "id" => id, "body" => body };
+        db.execute("INSERT INTO notes VALUES ($id, $body)", &note)
+            .expect("save a long note");
+    }
+    support::close(db);
+    let db = support::open_limited(&folder, 24 << 20);
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    support::close(db);
+    let db = support::open_limited(&folder, 16 << 20);
+    db.verify()
+        .expect("a text of 2 MB, whose words are short, is checked in 16 MB");
+    support::close(db);
+    assert!(
+        !support::word_records(&folder).is_empty(),
+        "the notes stand in blocks"
+    );
+}
+
+/// A statement written in parts gives the memory of a part's word records back with the part:
+/// one UPDATE of 15,000 notes, each with a word of its own, runs under 16 MB.
+#[test]
+fn a_statement_over_15_000_notes_keeps_no_word_records_of_the_parts_behind_it() {
+    let folder = support::folder("words-in-parts");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, next TEXT)",
+    );
+    let tx = db.transaction().unwrap();
+    for id in 1..=15_000 {
+        let note = params! { "id" => id, "body" => format!("order{id}"), "next" => format!("refund for order{id} of ref{id}") };
+        tx.execute("INSERT INTO notes VALUES ($id, $body, $next)", &note)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    support::close(db);
+    let db = support::open_limited(&folder, 16 << 20);
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    support::run(&db, "UPDATE notes SET body = next");
+    db.verify().expect("every note is indexed by its new text");
+    support::close(db);
+    assert!(
+        !support::word_records(&folder).is_empty(),
+        "the notes stand in blocks"
+    );
+}

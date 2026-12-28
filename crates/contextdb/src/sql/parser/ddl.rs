@@ -9,7 +9,10 @@ use super::{
     signed, string, two_idents, unexpected,
 };
 use crate::sql::ast::*;
-use crate::types::{CatchUpRange, Error, MissedTickPolicy, Result, RowOperation, excerpt};
+use crate::types::{
+    CatchUpRange, Error, IndexType, LANGUAGES, Language, MissedTickPolicy, Result, RowOperation,
+    excerpt,
+};
 use crate::user_texts::{Quantity, SqlStatement, Takes};
 
 /// A clause written twice is refused.
@@ -407,26 +410,37 @@ pub(super) fn column_def(pair: Pair<'_>) -> Result<ColumnDef> {
     Ok(column)
 }
 
-pub(super) fn create_index(pair: Pair<'_>) -> CreateIndex {
+pub(super) fn create_index(pair: Pair<'_>) -> Result<CreateIndex> {
     let [name, table] = two_idents(pair.clone());
-    let mut index = CreateIndex {
-        name,
-        table,
-        columns: Vec::new(),
-        json_path: Vec::new(),
-    };
+    let (mut columns, mut index_type) = (Vec::new(), IndexType::Values);
     for part in pair.into_inner() {
         match part.as_rule() {
-            Rule::indexed_column => index.columns.push(indexed_column(part)),
+            Rule::indexed_column => columns.push(indexed_column(part)),
             Rule::json_path => {
-                index.json_path = strings(part.clone());
-                index.columns.push((first_ident(part), SortDirection::Asc));
+                index_type = IndexType::JsonPath(strings(part.clone()));
+                columns.push((first_ident(part), SortDirection::Asc));
+            }
+            Rule::word_index => {
+                let named = child(part.clone(), Rule::language).map(language);
+                index_type = IndexType::Words(named.transpose()?);
+                let names = idents(part).into_iter();
+                columns.extend(names.map(|name| (name, SortDirection::Asc)));
             }
             // The index's name and its table's, read above.
             _ => {}
         }
     }
-    index
+    let index = IndexDecl {
+        name,
+        columns,
+        index_type,
+    };
+    Ok(CreateIndex { table, index })
+}
+
+fn language(clause: Pair<'_>) -> Result<Language> {
+    let name = string(&first(clause));
+    Language::named(&name).ok_or_else(|| Error::invalid_value("language", name, words(&LANGUAGES)))
 }
 
 /// The row operation one `INSERT`, `UPDATE` or `DELETE` word names.

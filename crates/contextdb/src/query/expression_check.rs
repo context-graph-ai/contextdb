@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 
 use super::expression::{Bindings, Scalar, Scope, cast, refused, scalar, type_of, unbound};
-use crate::schema::Table;
+use crate::schema::{Table, render};
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef, UnaryOp};
 use crate::types::ColumnType::{Integer, Json, Real, Timestamp, Uuid, Vector};
-use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt};
+use crate::types::{ColumnDef, ColumnType, Error, Result, Value, WordSearch, excerpt};
+use crate::user_texts::qualified;
 
 #[derive(PartialEq)]
 enum Inferred {
@@ -38,6 +39,43 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
     infer(expr, scope, bindings).map(Inferred::known)
 }
 
+/// The value of an expression that is a literal or a `$name`.
+pub(super) fn constant<'a>(
+    expr: &'a Expr,
+    params: &'a HashMap<String, Value>,
+) -> Option<&'a Value> {
+    match expr {
+        Expr::Literal(value) => Some(value),
+        Expr::Parameter(name) => params.get(name),
+        _ => None,
+    }
+}
+
+/// The type of `@@` or of `<@>`, when the words of `text` can be read for it. Beside [`infer`],
+/// whose frame stands on the stack once for each level of an expression.
+fn words_read(expr: &Expr, text: &Expr, scope: &Scope) -> Result<ColumnType> {
+    let (table, column) = match text {
+        Expr::Column(of) => (scope.qualifier(of), &*of.column),
+        _ => ("", ""),
+    };
+    let create = |table: &str| {
+        let index = render::name(&format!("{table}_{column}_words"));
+        let [table, column] = [table, column].map(render::name);
+        format!("CREATE INDEX {index} ON {table} USING words ({column})")
+    };
+    match (expr, scope.word_search(text)) {
+        (Expr::Fit { .. }, WordSearch::Indexed(_)) => Ok(Real),
+        (Expr::Fit { .. }, _) => Err(Error::NoSingleWordIndex {
+            column: excerpt(qualified(table, column)),
+            create: (scope.stored.filter(|_| !column.is_empty())).map_or_else(String::new, create),
+        }),
+        (_, WordSearch::LanguagesDiffer) => Err(Error::UnionLanguagesDiffer {
+            column: excerpt(column),
+        }),
+        _ => Ok(ColumnType::Boolean),
+    }
+}
+
 fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
     use Inferred::{Bound, Deferred};
     let params = bindings.params;
@@ -49,13 +87,6 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
     // Only check_function's private plan has a parameter with no table
     // before the dot. Its TEXT value can be converted only when the row fires.
     let unknown_text = |expr: &Expr| matches!(expr, Expr::Parameter(name) if name.starts_with('.'));
-    fn constant<'a>(expr: &'a Expr, params: &'a HashMap<String, Value>) -> Option<&'a Value> {
-        match expr {
-            Expr::Literal(value) => Some(value),
-            Expr::Parameter(name) => params.get(name),
-            _ => None,
-        }
-    }
     // Quoted or bound text is read as the UUID, TIMESTAMP, VECTOR or JSON value it is compared
     // with, the column `name` if it is one; JSON, and a VECTOR of no known length, with a row.
     let read = |text: &Expr, with: Option<ColumnType>, name: &Expr| {
@@ -82,6 +113,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
                 primary_key,
                 unique,
                 default,
+                word_search: Default::default(),
             };
             crate::types::typed(table.unwrap_or_default(), &column, value.clone())?;
         }
@@ -153,6 +185,14 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
                 Scalar::Now | Scalar::Uuidv7 if !args.is_empty() => return Err(refused(name)),
                 Scalar::Now => Some(ColumnType::Timestamp),
                 Scalar::Uuidv7 => Some(ColumnType::Uuid),
+                Scalar::AbsDiff => {
+                    let known: Vec<_> = args.into_iter().filter_map(Inferred::known).collect();
+                    match known[..] {
+                        [] | [Integer | Real | Timestamp] | [Timestamp, Timestamp] => Some(Real),
+                        [Integer | Real, Integer | Real] => Some(Real),
+                        _ => return Err(Error::ArithmeticNeedsNumbers),
+                    }
+                }
                 _ if args.contains(&Deferred) => return Ok(Deferred),
                 Scalar::Arithmetic(_) if args.contains(&Bound(Some(Real))) => Some(Real),
                 Scalar::Arithmetic(_) => {
@@ -175,17 +215,22 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
             }
             Some(ColumnType::Boolean)
         }
-        Expr::Row(items) => {
+        Expr::Row(items) | Expr::BestMatch(items) => {
             for item in items {
                 kind(item)?;
             }
-            None
+            matches!(expr, Expr::BestMatch(_)).then_some(Real)
         }
         Expr::Distance { left, right } => {
             for side in [left, right] {
                 comparable(read(side, Some(Vector(0)), side)?, Some(Vector(0)))?;
             }
             Some(Real)
+        }
+        Expr::Contains { text, words, .. } | Expr::Fit { text, words } => {
+            comparable(kind(text)?, Some(ColumnType::Text))?;
+            comparable(kind(words)?, Some(ColumnType::Text))?;
+            Some(words_read(expr, text, scope)?)
         }
         Expr::Like { expr, pattern, .. } => {
             comparable(kind(expr)?, Some(ColumnType::Text))?;

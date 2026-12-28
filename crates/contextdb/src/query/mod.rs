@@ -7,6 +7,7 @@
 //! It never changes anything.
 
 mod aggregate;
+mod best_match;
 mod cursor_rows;
 mod explain;
 mod expression;
@@ -15,12 +16,14 @@ mod filter;
 mod graph;
 mod join;
 mod maintained_count;
+mod question;
 mod rank;
 mod read_limits;
 mod result;
 mod row_visibility;
 mod rows_for_write;
 mod select;
+mod shortlist;
 mod show;
 mod show_events;
 mod sort;
@@ -47,7 +50,9 @@ pub(crate) use result::{row_bytes, row_overhead};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible, admin};
-pub(crate) use rows_for_write::{Asked, Found, batch_for_write, named_keys, walk_for_write};
+pub(crate) use rows_for_write::{
+    Asked, Found, batch_for_write, named_keys, path_by_words, walk_for_write,
+};
 pub(crate) use select::run;
 pub(crate) use show::{DISK_LIMIT_FIELDS, Push, disk_row};
 pub(crate) use statement_statistics::Statements;

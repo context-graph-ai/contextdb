@@ -15,7 +15,7 @@ use super::row_visibility::Visible;
 use super::select::{self, Cut, Each, Given, Rows, Source};
 use super::sort::{Key, casts_a_text, infallible_predicate, meet_on_disk};
 use super::spill::Keyed as Kept;
-use super::subquery::Named;
+use super::subquery::{Named, excluded_states};
 use super::subquery_values::List;
 use super::table::{self, as_key};
 use crate::memory::Lease;
@@ -237,10 +237,13 @@ pub(super) fn from<'a, 'c: 'a>(
             Of::Table(table) => {
                 let (filtered, wanted) = (&held.read.0[start..], &held.read.1[start..]);
                 let visible = Visible::new(table, given.gateway, seeing)?;
-                let table = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
+                let excluded = excluded_states(table, relation.qualifier, select, given)?;
+                let table =
+                    table::Source::new(filter.as_ref(), &given.ctx, given.read, visible, excluded);
                 // What the statement reads of a joined row is settled above the join.
                 let table = table.named(relation.qualifier);
-                Side::Table(Box::new(table.reading(filtered[..width].to_vec(), wanted)))
+                let table = table.reading(filtered[..width].to_vec(), wanted);
+                Side::Table(Box::new(table), Cell::default())
             }
             // A statement that reads nothing but the name hands its WHERE to the name.
             Of::Named(named) => {
@@ -250,7 +253,7 @@ pub(super) fn from<'a, 'c: 'a>(
             }
         };
         let Some(left) = rows else {
-            if let Side::Table(table) = &right {
+            if let Side::Table(table, _) = &right {
                 table.say(&[], &[], &[])?;
             }
             rows = Some(right);
@@ -283,6 +286,7 @@ pub(super) fn from<'a, 'c: 'a>(
                     before[usize::from(right)].push(*part);
                 }
             }
+            let casts_text = |key: &Expr| casts_a_text(key, &scope, &given.ctx);
             for part in parts {
                 let Expr::BinaryOp {
                     left,
@@ -303,7 +307,7 @@ pub(super) fn from<'a, 'c: 'a>(
                     (Some(true), Some(false)) => (&**right, &**left),
                     _ => continue,
                 };
-                if let (true, Expr::Column(right)) = (casts_a_text(left), right) {
+                if let (true, Expr::Column(right)) = (casts_text(left), right) {
                     casts.push((scope.find(right)?.0 - start, left));
                 }
                 // A WITH name's column may hold values of more than the type it is given.
@@ -319,12 +323,12 @@ pub(super) fn from<'a, 'c: 'a>(
                 pins.clear();
                 casts.clear();
             }
-            let cast = |(l, r): &&(&Expr, &Expr)| casts_a_text(l) || casts_a_text(r);
+            let cast = |(l, r): &&(&Expr, &Expr)| casts_text(l) || casts_text(r);
             if equal.iter().filter(cast).count() < refusing {
                 equal.clear();
             }
         }
-        if let Side::Table(table) = &right {
+        if let Side::Table(table, _) = &right {
             let columns = pins.iter().map(|pin| pin.0);
             let columns = columns.chain(casts.iter().map(|cast| cast.0));
             table.say(&columns.collect::<Vec<_>>(), &[], &[])?;
@@ -332,12 +336,13 @@ pub(super) fn from<'a, 'c: 'a>(
         // Keep the written scope, but let a WITH output pin a stored-first INNER join.
         let (left, right, pins, width, swapped): (Box<dyn Source>, _, _, _, _) = match (left, right)
         {
-            (Side::Table(table), right @ Side::Named(..))
+            (Side::Table(table, path), right @ Side::Named(..))
                 if !join.left_outer && !pins.is_empty() && casts.is_empty() =>
             {
                 let pins = pins.into_iter().map(|(a, b)| (b, a)).collect();
                 equal.clear();
-                (Box::new(right), Side::Table(table), pins, start, true)
+                let right = Box::new(right);
+                (right, Side::Table(table, path), pins, start, true)
             }
             (left, right) => (Box::new(left), right, pins, width, false),
         };
@@ -369,7 +374,8 @@ pub(super) fn from<'a, 'c: 'a>(
 /// One relation as a join reads it: a stored table through its source, or a WITH name.
 enum Side<'a> {
     Joined(Box<Join<'a>>),
-    Table(Box<table::Source<'a>>),
+    /// With the path its rows are read by, chosen once.
+    Table(Box<table::Source<'a>>, Cell<Option<table::Path>>),
     Named(&'a Named<'a>, &'a Given<'a>, Option<&'a Expr>, usize),
 }
 
@@ -377,9 +383,14 @@ impl Source for Side<'_> {
     fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         match self {
             Side::Joined(join) => join.rows(lease, each),
-            Side::Table(table) => {
-                let path = table.choose(&[], &[])?;
-                table.walk(&path, lease, |_, row, bytes, lease| each(row, bytes, lease))
+            Side::Table(table, chosen) => {
+                let path = match chosen.take() {
+                    Some(path) => path,
+                    None => table.by_words(table.choose(&[], &[])?)?,
+                };
+                let done = table.walk(&path, lease, |_, row, bytes, lease| each(row, bytes, lease));
+                chosen.set(Some(path));
+                done
             }
             Side::Named(named, given, bound, depth) => {
                 named.rows(given, *bound, *depth, lease, each)
@@ -449,7 +460,7 @@ impl<'a> Source for Join<'a> {
         // serves the join when a left row's values give it more, or its whole key; the right
         // side is held only when no path would.
         let served = match &self.right {
-            Side::Table(table) if !(self.pins.is_empty() && self.casts.is_empty()) => {
+            Side::Table(table, _) if !(self.pins.is_empty() && self.casts.is_empty()) => {
                 let own = table.choose(&[], &[])?.pinned;
                 let any = self.pins.iter().map(|pin| (pin.0, None));
                 let any: Vec<_> = any.chain(self.casts.iter().map(|c| (c.0, None))).collect();
@@ -619,6 +630,7 @@ pub(super) struct Firsts<'c> {
     /// For each partition asked for: the SELECT's filter with the partition's value, how
     /// many of its rows are asked for, and what the reader's filter of its source holds.
     parts: Vec<(Expr, usize, Lease)>,
+    excluded_states: Option<(usize, Vec<String>)>,
 }
 
 /// For the SELECT of a WITH name that numbers the rows of one stored table in partitions of
@@ -746,6 +758,7 @@ pub(super) fn firsts<'c>(
         order,
         wanted: wanted(select, &Scope::of(qualifier, &table.meta.columns)),
         parts: parts.collect::<Result<_>>()?,
+        excluded_states: excluded_states(table, qualifier, select, given)?,
     }))
 }
 
@@ -777,7 +790,8 @@ pub(super) fn first<'a, 'c: 'a>(
         let mut filtered = vec![false; width];
         reads(filter, &scope, &given.ctx, &mut filtered)?;
         let visible = Visible::new(table, given.gateway, seeing)?;
-        let table = table::Source::new(Some(filter), &given.ctx, given.read, visible);
+        let excluded = firsts.excluded_states.clone();
+        let table = table::Source::new(Some(filter), &given.ctx, given.read, visible, excluded);
         let table = table.named(qualifier).reading(filtered, &firsts.wanted);
         let path = table.choose(order, &[])?;
         if !path.in_order {
@@ -785,7 +799,11 @@ pub(super) fn first<'a, 'c: 'a>(
         }
         table.say(&[], order, &[])?;
         parts.push(Box::new(Cut {
-            input: Box::new(Rows { table, path }),
+            input: Box::new(Rows {
+                table,
+                path,
+                keyed: false,
+            }),
             offset: 0,
             limit: *most,
         }));

@@ -90,6 +90,7 @@ fn made_as(table: Option<&str>, name: &str, column_type: ColumnType) -> (ColumnD
         primary_key: false,
         unique: false,
         default: None,
+        word_search: Default::default(),
     };
     let read = Expr::Column(ColumnRef {
         table: table.map(str::to_owned),
@@ -126,7 +127,9 @@ impl Groups {
             let column_type = kind(key, scope, ctx.into())?.unwrap_or(ColumnType::Text);
             mark(key, scope, wanted);
             let name = groups.columns.len().to_string();
-            groups.columns.push(made_as(None, &name, column_type).0);
+            let (mut column, _) = made_as(None, &name, column_type);
+            column.word_search = scope.word_search(key);
+            groups.columns.push(column);
             let at = match key {
                 Expr::Column(column) => Some(scope.find(column)?.0),
                 _ => None,
@@ -358,7 +361,11 @@ fn over_group(
         }
         (_, _, kind) => function.result_type().or(kind).unwrap_or(ColumnType::Text),
     };
-    let (column, read) = made_as(None, &columns.len().to_string(), column_type);
+    let (mut column, read) = made_as(None, &columns.len().to_string(), column_type);
+    // Looking for the `*` of a COUNT(*) among the columns costs a kept count 1.5 %.
+    if column_type == ColumnType::Text {
+        column.word_search = scope.word_search(of);
+    }
     columns.push(column);
     calls.push(Call {
         function,

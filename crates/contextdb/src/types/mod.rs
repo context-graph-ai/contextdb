@@ -158,16 +158,22 @@ impl From<Vec<f32>> for Value {
     }
 }
 
+/// As much of the beginning of a text as `most` bytes hold, ending on a whole character.
+pub(crate) fn beginning(text: &str, most: usize) -> &str {
+    let mut end = text.len().min(most);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Text cut after so many bytes: what is kept, how long all of it was, and the most that is kept.
 struct Brief(String, usize, usize);
 impl fmt::Write for Brief {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let mut end = text.len().min(self.2.saturating_sub(self.1));
+        self.0
+            .push_str(beginning(text, self.2.saturating_sub(self.1)));
         self.1 = self.1.saturating_add(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.0.push_str(&text[..end]);
         Ok(())
     }
 }
@@ -300,6 +306,9 @@ pub(crate) fn json_bytes(text: &[u8]) -> u64 {
 mod error;
 pub use error::{Damage, Error};
 pub(crate) mod event;
+mod language;
+pub(crate) use language::LANGUAGES;
+pub use language::Language;
 mod principal;
 pub use principal::{IssuedSubject, Principal, Subject};
 
@@ -1016,6 +1025,15 @@ pub struct DeclaredEvents {
     pub sinks: Vec<SinkDecl>,
     pub routes: Vec<RouteDecl>,
 }
+/// A table's number inside one store. `schema` gives it when the table is declared, and a
+/// number is never given twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct TableId(pub u32);
+
+/// An index's number inside one store, given by `schema` like a [`TableId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct IndexId(pub u32);
+
 /// One column of a table as it was declared.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -1026,17 +1044,76 @@ pub struct ColumnDef {
     pub primary_key: bool,
     pub unique: bool,
     pub default: Option<ColumnDefault>,
+    /// Worked out from the table's indexes and never stored.
+    pub(crate) word_search: WordSearch,
 }
 
-/// One declared index: its name and its columns in order.
+/// How a TEXT column can be searched by words, and in which language.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WordSearch {
+    /// `@@` works and `<@>` is refused.
+    WithoutIndex(Option<Language>),
+    /// Both work.
+    Indexed(WordIndex),
+    /// A `UNION` whose `SELECT`s read words in different languages: both are refused.
+    LanguagesDiffer,
+}
+
+impl Default for WordSearch {
+    fn default() -> WordSearch {
+        WordSearch::WithoutIndex(None)
+    }
+}
+
+impl WordSearch {
+    /// The language the words are read in, if it is one: `Some(None)` reads them as written.
+    pub(crate) fn language(self) -> Option<Option<Language>> {
+        match self {
+            WordSearch::WithoutIndex(language) => Some(language),
+            WordSearch::Indexed(index) => Some(index.language),
+            WordSearch::LanguagesDiffer => None,
+        }
+    }
+}
+
+/// The word index of a column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WordIndex {
+    pub table: TableId,
+    pub index: IndexId,
+    pub language: Option<Language>,
+}
+
+/// One declared index: its name, its columns in order and what it keeps of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IndexDecl {
     pub name: String,
     pub columns: Vec<(String, SortDirection)>,
-    /// The keys of `(column -> 'key' -> ...)` when the index is over a path into its one JSON
-    /// column; empty for an index over columns.
-    pub json_path: Vec<String>,
+    pub index_type: IndexType,
+}
+
+impl IndexDecl {
+    /// Whether rows are found by the value of `column` through this index: it keeps values, and
+    /// `column` is its first.
+    pub(crate) fn finds_by(&self, column: &str) -> bool {
+        let first = self.columns.first();
+        self.index_type == IndexType::Values && first.is_some_and(|(name, _)| name == column)
+    }
+}
+
+/// What an index keeps of its columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IndexType {
+    /// The values of its columns, in order.
+    Values,
+    /// The field at `(column -> 'key' -> ...)` of its one JSON column, by these keys.
+    JsonPath(Vec<String>),
+    /// The words of its one TEXT column, `USING words (column)`. With a language the forms of
+    /// a word are one word, so that `refund` finds `refunded`. With `None` a word is found only as
+    /// it is written.
+    Words(Option<Language>),
 }
 
 /// A table's columns, indexes and declared options. `Database::declaration` also returns

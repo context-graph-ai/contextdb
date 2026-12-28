@@ -25,9 +25,7 @@ use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{EdgeDirection, EdgeStep, GraphTable, NodePattern};
-use crate::types::{
-    ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt, heap_bytes,
-};
+use crate::types::{ColumnDef, ColumnType, Error, Result, Uuid, Value, excerpt, heap_bytes};
 use crate::user_texts::PlanLine;
 
 /// The columns that hold the two ends of an edge: where it leaves, then where it arrives.
@@ -50,6 +48,7 @@ static REACHED: LazyLock<[ColumnDef; 2]> = LazyLock::new(|| {
         primary_key: false,
         unique: false,
         default: None,
+        word_search: Default::default(),
     };
     [
         column("id", ColumnType::Uuid),
@@ -254,6 +253,7 @@ impl<'a> Graph<'a> {
                 primary_key: false,
                 unique: false,
                 default: None,
+                word_search: Default::default(),
             });
             picks.push(at);
         }
@@ -283,7 +283,7 @@ impl<'a> Graph<'a> {
                 ctx.params = at.as_ref().map_or(ctx.params, |(_, bound)| bound);
                 let visible = Visible::new(edges, gateway, &mut seeing)?;
                 let filter = at.as_ref().map(|(filter, _)| filter);
-                Source::new(filter, &ctx, given.read, visible).say(&[], &[], &[])?;
+                Source::new(filter, &ctx, given.read, visible, None).say(&[], &[], &[])?;
             }
             let table = edges.name.clone();
             let unpinned = PlanLine::VertexNotPinned { table }.to_string();
@@ -541,10 +541,11 @@ impl<'a> Graph<'a> {
                 table,
                 filter: Some(&filter),
                 keys: None,
+                path: None,
                 assigned: &[],
                 needed: &vec![false; table.meta.columns.len()],
                 gateway: given.gateway,
-                ctx: EvalContext::new(&bound, 0, &kept),
+                ctx: EvalContext::new(&bound, 0, &kept, given.gateway.breaker()),
             };
             if asked.raw().rows(None, given.read, given.quota)?.is_some() {
                 return Ok(true);
@@ -579,7 +580,7 @@ impl<'a> Graph<'a> {
         let given = self.given;
         // What evaluating its filter keeps is let go once the read is done.
         let kept = Kept::new(given.quota.peak_lease("expression evaluation")?);
-        let ctx = EvalContext::new(params, 0, &kept);
+        let ctx = EvalContext::new(params, 0, &kept, given.gateway.breaker());
         let width = table.meta.columns.len();
         let (mut filtered, mut taken) = (vec![false; width], vec![false; width]);
         if let Some(filter) = filter {
@@ -591,7 +592,7 @@ impl<'a> Graph<'a> {
         // What the reader's filter holds for this read is given back with it.
         let mut seeing = given.quota.lease(0, "query")?;
         let visible = Visible::new(table, given.gateway, &mut seeing)?;
-        let source = Source::new(filter, &ctx, given.read, visible).reading(filtered, &taken);
+        let source = Source::new(filter, &ctx, given.read, visible, None).reading(filtered, &taken);
         let path = source.choose(&[], &[])?;
         let mut more = true;
         source.walk(&path, lease, |_, row, bytes, lease| {
@@ -607,11 +608,8 @@ impl<'a> Graph<'a> {
 pub(super) fn node_id(table: &Table) -> Option<(usize, bool)> {
     let columns = &table.meta.columns;
     let id = (columns.iter()).position(|c| c.name == "id" && c.column_type == ColumnType::Uuid)?;
-    let leads = |index: &IndexDecl| {
-        let first = index.columns.first();
-        index.json_path.is_empty() && first.is_some_and(|(name, _)| name == "id")
-    };
-    let keyed = table.key.first() == Some(&id) || table.meta.indexes.iter().any(leads);
+    let mut indexes = table.meta.indexes.iter();
+    let keyed = table.key.first() == Some(&id) || indexes.any(|index| index.finds_by("id"));
     Some((id, keyed))
 }
 

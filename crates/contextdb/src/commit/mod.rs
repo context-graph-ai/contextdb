@@ -53,6 +53,7 @@ use crate::system::{self, Clock, Ordered, locked, ordered};
 pub use crate::types::CommitSource;
 use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Value};
 use crate::vector::{self, PartitionLimit};
+use crate::words;
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
 /// Work a committed change may have left.

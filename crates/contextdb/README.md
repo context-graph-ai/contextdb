@@ -21,6 +21,7 @@ This is the first version of contextdb 2. What it has:
   vectors that a column may keep in partitions; exact on request, and through an index that
   contextdb builds and updates as the column grows. A
   search can be ranked by a formula the column declares (`USE RANK`);
+- word search, and one order out of words, vectors, facts and nearness (`best_match`);
 - `EXPLAIN` of any `SELECT`, `INSERT`, `UPDATE` or `DELETE`, which says how it would be answered;
 - transactions, whose conflicts are decided when they commit;
 - the older versions of a row, kept unless a table declares `HISTORY CURRENT ONLY` and read
@@ -230,6 +231,7 @@ ALTER TABLE table ALTER COLUMN vector_column SET MAX_PARTITIONS m
 DROP TABLE [IF EXISTS] table
 CREATE INDEX name ON table (column [ASC | DESC], ...)
 CREATE INDEX name ON table ((column -> 'key' [-> 'key' ...]))
+CREATE INDEX name ON table USING WORDS (column) [WITH (LANGUAGE = 'english')]
 DROP INDEX [IF EXISTS] name [ON table]
 SELECT [DISTINCT] expression [AS name], ... | *
   [FROM source [[INNER | LEFT] JOIN source ON condition | CROSS JOIN source] ...]
@@ -237,6 +239,9 @@ SELECT [DISTINCT] expression [AS name], ... | *
   [ORDER BY expression [ASC | DESC], ...] [LIMIT n] [OFFSET m]
 SELECT column, ... | * FROM table [WHERE condition] ORDER BY column <=> [0.1, 0.2, ...]
   [USE VECTOR AUTO | EXACT | INDEXED] [USE RANK name] [LIMIT n] [OFFSET m]    -- USE RANK needs a LIMIT
+SELECT column, ... | * FROM table [WHERE column @@ 'words'] ORDER BY column <@> 'words' [LIMIT n]
+SELECT column, ... | * FROM table [WHERE condition] ORDER BY best_match(column <@> 'words',
+  column <=> [0.1, 0.2, ...], column <-> value, condition, ...) [LIMIT n]
 SELECT ... FROM GRAPH_TABLE (edge_table MATCH (a)-[:TYPE]->{1,n}(b) [WHERE condition]
   COLUMNS (a.id AS name, b.id AS name, depth AS name))
 WITH name AS (select), ... SELECT ...
@@ -319,8 +324,11 @@ REGENERATE STORE_ID
   folded to lower case, as in Postgres; a state or an edge type is a value and is kept as written.
 - A condition or a value is built from column names (`table.column` or `alias.column` when
   tables are joined), literals, `$name` values, `=  !=  <>  <  <=  >  >=`, `AND`, `OR`, `NOT`,
-  `IS NULL`, `IS NOT NULL`, `+  -  *  /  %`, parentheses, `NOW()`, `COALESCE(a, b, ...)` and
-  `RAISE('message')`; no other function is read. `RAISE` refuses the statement with
+  `IS NULL`, `IS NOT NULL`, `+  -  *  /  %`, parentheses, `NOW()`, `UUIDV7()` (a new id at each call),
+  `CAST(x AS UUID)`, `COALESCE(a, b, ...)`, `RAISE('message')`, `@@` and `<@>`
+  ([Word search](#word-search)), `<=>` ([Vector search](#vector-search)) and `a <-> b`, how far apart
+  two numbers are, or two times in seconds, as a `REAL`; no other function is read. A time beside
+  `<->` is a column, `NOW()` or a bound `Value::Timestamp`, never quoted text. `RAISE` refuses the statement with
   `Raised`, whose display is the message, when it is evaluated: `COALESCE(x, RAISE('x is
   missing'))` raises only for a NULL `x`, and a WHERE stops at the first row that reaches it. `%` is the remainder of two whole numbers, with the sign of the
   dividend, as in Postgres. A comparison with NULL is not true, as in standard SQL.
@@ -390,7 +398,9 @@ REGENERATE STORE_ID
   wrong type or width, and a table with an access list and no principal (`PrincipalRequired`),
   are refused as a run refuses them.
   What a similarity search prints is described under [Vector search](#vector-search).
-- `ORDER BY` puts NULL last ascending and first descending.
+- `ORDER BY` puts NULL last ascending and first descending. Only when its first key has a `<=>`,
+  `<@>` or `best_match` does it leave out the rows for which that key is NULL, in either direction;
+  as a further key each of them keeps those rows, and sorts NULL as any other key does.
 - The vector search form, the clauses of a `VECTOR` column and the two `SHOW` statements are
   described under [Vector search](#vector-search).
 - A JSON field read with `->` can be compared with a quoted JSON literal, as in
@@ -483,7 +493,9 @@ CREATE TABLE chunks (
   STATE`), 10 when not written; `ABORT ON FAILURE` refuses the whole statement when a row cannot move, where otherwise that row
   stays.
 - **`PROPAGATE ON STATE s EXCLUDE VECTOR`** keeps the vector of a row in state `s` out of every
-  search and every count of `SHOW VECTOR_*`. It is refused on a table with no state machine, and
+  vector index and every count of `SHOW VECTOR_*`. A `SELECT` that uses `<=>`, `@@`, `<@>` or
+  `best_match` on the table leaves out the rows in that state, unless its `WHERE` or `ON` names the
+  state with `=` or `IN`; `@@` in a write reaches the rows in every state. The clause is refused on a table with no state machine, and
   naming a state the machine does not have.
 
 Run in the shell, the rules answer as they are broken (`chunks` row 12 names a document that is
@@ -1273,7 +1285,7 @@ What a narrowed handle gets:
   handle: its Context column must lead the partition key, and no label or access rule may hide
   rows in them. Otherwise `VectorIndexedNarrowed` refuses the request; use `AUTO` or `EXACT`.
   Its `explain` of a search prints the declaration lines (`search`, `requested_mode`
-  as declared), `filter_path` and `recovery`, and no `resolved_mode`, `key`, partition, `route`,
+  as declared), `filter_path`, `by_words` and `recovery`, and no `resolved_mode`, `key`, partition, `route`,
   `filter_route`, `direct_cost` or `walk_cost` line, and a `refusal` line only for the refusal above, which the handle alone decides. The work counters a result carries (`rows_examined`,
   `distance_evaluations`) count only rows the handle may see that the statement read, including reads for writes.
   A narrowed search counts only comparisons of visible stored rows. It receives no
@@ -1469,6 +1481,34 @@ CREATE TABLE docs (
 `table_meta` reports every column of the primary key as not nullable, however the key was
 written.
 
+## Word search
+
+[Finding things again](../../docs/search.md) says when to search by words, when by meaning and what a word index
+costs, and the [search skill](../../skills/search/SKILL.md) has the statement for each kind of question.
+
+- **`body @@ 'words'`** is TRUE for a text that has all the words, whole, in any order and in upper
+  or lower case; `plainto_tsquery('words')` behind `@@` is the same, and `phraseto_tsquery('words')`
+  asks for them side by side and in this order. A code, pieces joined by one of `-`, `_`, `.`, `'`,
+  `/` and `:` with a digit among them, is found whole and by each piece. NULL on either side gives
+  NULL. `@@` needs no index and stands wherever a condition does, in a write too.
+- **`body <@> 'words'`** says how well a text fits the words: a `REAL` below 0, less is better, NULL
+  for a text with none of them. A word that few texts have counts for more. It needs a word index on
+  the column (`NoSingleWordIndex`) and one text for the whole statement (`FitWordsNotFixed`).
+- **`best_match(clue, ...)`** makes one order out of `<@>`, `<=>`, conditions and `<->`. A condition
+  and a `<->` lift only the rows among the 100 nearest of a vector clue or the 2,000 best of a word
+  clue. It is a whole item of the select list or a whole sort key (`FunctionMisplaced`); out of a
+  `WITH` it is a number like any other. In a write it is refused, as `<@>` is (`NotSupportedInWrite`).
+- **The word index**, `CREATE INDEX name ON table USING WORDS (column)`, is over one `TEXT` column,
+  which has one at most (`WordIndexColumnInvalid`). With a `LANGUAGE`, `@@` and `<@>` find a word in
+  its other forms: in `english`, `refund` finds `refunded`. Without one, words are found as written.
+- **What is read.** For an `@@` that `AND` joins to the rest of a `WHERE`, no row in the index is read
+  that lacks one of its words, unless the rest leaves fewer than 100 rows. A `COUNT(*)` by the `@@`
+  alone reads only the texts that wait to be put into the index. A page by `<@>` or `best_match`
+  reads only the rows that can still come onto it when the `SELECT` begins its `ORDER BY`
+  with it, has a `LIMIT` and reads one table, without `JOIN`, `UNION`, `GROUP BY`, `DISTINCT` or
+  `ROW_NUMBER()`, and no condition or sort key can fail; otherwise it reads every row that passes
+  `WHERE`. The index serves no reader whose rows a label or a grant decides on. `EXPLAIN` says which it is.
+
 ## Vector search
 
 A `VECTOR(n)` column is searched by ordering its rows by their distance from a vector and
@@ -1490,9 +1530,8 @@ FROM notes ORDER BY distance LIMIT 10;
   opposite ones, as Postgres with pgvector reads the operator. Rows come nearest first, and
   rows at the same distance in primary-key order.
 - `<=>` is an ordinary SQL expression: in `WHERE` it filters rows as the table is scanned, while
-  `ORDER BY column <=> vector LIMIT k` is the nearest-row search, the one form the column's
-  vector index can answer. On a table that declares `EXCLUDE VECTOR` states, a statement that
-  uses `<=>` is accepted only when it is that search.
+  `ORDER BY column <=> vector LIMIT k` is the nearest-row search, which the column's vector index
+  can answer; it can also give the nearest rows to a [`best_match`](#word-search) with a `LIMIT`.
 - A search returns the columns the statement wrote and no other. To get a row's distance, write
   the expression in the select list, alone or inside another expression, and name it as you
   like: `1 - (embedding <=> $q) AS similarity` is a similarity. `ORDER BY` takes the expression
@@ -1503,30 +1542,32 @@ FROM notes ORDER BY distance LIMIT 10;
   `.001`, `5e2` and `1.925e-3` are all numbers, so a vector the shell prints with an exponent
   pastes back as it is. Hexadecimal, underscores and a leading `+` are not read.
 - `WHERE` is applied first: the answer is the `k` nearest of the rows that pass it. A row whose
-  vector is NULL is in no answer. The distance to a vector of all zeros is 1.
+  vector is NULL is in no answer of a search. The distance to a vector of all zeros is 1.
 - How much of the column a search compares with `$q` is the search's mode: `EXACT` compares
   every stored vector and returns the true nearest rows; `INDEXED` chooses among them through
   the column's index (a narrowed handle needs wholly visible partitions, as described above); `AUTO`, the default, is `EXACT` until a column is large and then uses the
   index (the paragraph on modes below).
 
-Only `<=>`, cosine, is here: pgvector's `<->` and `<#>` do not read. A distance is a value
+Vectors are compared by `<=>`, cosine, alone: pgvector's `<#>` does not read, and `<->`, which
+compares numbers and times, refuses two vectors. A distance is a value
 of the row, so `<=>` stands wherever an expression may in a `SELECT`: in `WHERE`, in the select
 list, farthest first (`DESC`), as one of several sort keys, between two columns, and with no
-`LIMIT`, which orders every row that has a vector. A search takes `OFFSET` after its `LIMIT`. It is
-refused in an `UPDATE`'s value and in a `DELETE`'s filter, and on a table that
-declares `PROPAGATE ON STATE ... EXCLUDE VECTOR` it is answered only as
-`ORDER BY column <=> vector LIMIT n`. `USE VECTOR AUTO` and `EXACT` on an `ORDER BY` with no distance are refused (`UseVectorRequiresVectorOrder`).
+`LIMIT`, which orders every row that has a vector. A search takes `OFFSET` after its `LIMIT`. `<=>` is
+refused in an `UPDATE`, `DELETE` or `PURGE` (`NotSupportedInWrite`), but not in a `(SELECT ...)` inside it.
+`USE VECTOR AUTO` and `EXACT` on an `ORDER BY` with no distance and no `best_match` are refused (`UseVectorRequiresVectorOrder`).
 
 `USE VECTOR INDEXED` is answered by the index or refused, never ignored: a `SELECT` that is no search for
 the nearest rows of one table is refused before a row is read (`NotAVectorSearch`), and the error names what stops it,
-the first of a `JOIN`, a `UNION`, `GROUP BY`, `DISTINCT`, `ROW_NUMBER()`, an `ORDER BY` that does not begin with
-`column <=> vector` nearest first, no `LIMIT`, and a `FROM` that names no table of the store, such as a `WITH` name. Write the search as
+the first of a `JOIN`, a `UNION`, `GROUP BY`, `DISTINCT`, `ROW_NUMBER()`, `best_match`, an `ORDER BY` that does not begin with
+`column <=> vector` nearest first, no `LIMIT`, a `FROM` that names no table of the store, such as a `WITH` name,
+and a `WHERE` that names a state its table leaves out of searches (`EXCLUDE VECTOR`). Write the search as
 a `SELECT` of its own and put it into a `WITH` to do more with its rows, or leave the clause out: then every
 row is compared. `USE RANK` is refused the same way; without it the rows come in the order of their distance.
 
 Typed search refusals (`UnknownVectorIndex`, `VectorIndexDimensionMismatch`,
 `InvalidVectorValue`) apply to a single-table, nearest-first distance search with `LIMIT`,
-without joins, unions, grouping or `DISTINCT`, whose query vector reads no row column.
+without joins, unions, grouping or `DISTINCT`, whose query vector reads no row column, and to a
+vector in the `best_match` of a `SELECT` from one table.
 Quoted vectors with non-finite components give `VectorNotFinite`, including in nearest-first searches.
 Other distance expressions give `DistanceNeedsVectors`, `VectorNotFinite` or `VectorLengthsDiffer`
 when the distance is evaluated. An empty result can leave a mismatch undetected.
@@ -1776,12 +1817,12 @@ partition: {}
   lists: 45
   probes: 8
   live_rows: 2000
-  unindexed_rows: 0
+  vectors_since_build: 0
 refusal: none
 ```
 
 `search` is the table and the column searched, `lists` the groups of the IVF in force and `probes` the most of them a search scanned
-for the questions its build made, `unindexed_rows` the slots in blocks written since (stale ones
+for the questions its build made, `vectors_since_build` the slots in blocks written since (stale ones
 included) plus the vectors still unindexed, and `route` is `exact` or `indexed`; `refusal` is `none` or, for INDEXED over a partition that is
 behind its writes, or whose filter on rows no index or key serves, what the search would be
 refused with, its advice on a line of its own behind `help:`; a narrowed handle is given a
@@ -1800,7 +1841,11 @@ similarity search, `explain` says the path each table is read by: `IndexScan { i
 columns it pushes into the index and why each other index was passed over, or `Scan`. A range
 read from its far end, because the order asked is the reverse of the index's (or of the key's), is
 `IndexScan Backward { index: name }`. A filter no row can pass is `NoScan { filter: false }`
-and reads nothing. `Sort` stands once for each sort the statement makes: of its rows, of its groups, of the rows
+and reads nothing. For `body @@ 'words'` a line `by_words:` stands under the path, or under
+`filter_path`: the word index that leaves out the rows without the words and may take the path's place, or `none` and why. A `SELECT` with
+`best_match` prints `best_match:` and the number of its clues, and it, or an `ORDER BY` that begins
+with `<@>`, prints `rows:`, whether only the rows that can still come onto the page are read or
+every row that passes `WHERE`, and why, and `may_miss:`, `nothing` or the rows a vector index passed over. `Sort` stands once for each sort the statement makes: of its rows, of its groups, of the rows
 `ROW_NUMBER()` numbers, or of a `UNION`. The reasons an index was passed over are `fewer predicate columns matched
 than chosen index`, `lower selectivity than chosen index`, `does not supply requested order`,
 `tied with chosen index; lost by creation order`, `gives the order asked` when the path read does not give it, and,

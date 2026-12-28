@@ -14,8 +14,8 @@ use crate::sql::{self, Plan};
 use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorId, VectorNumber};
 use crate::types::excerpt;
 use crate::types::{
-    ColumnDefault, ColumnType, Error, IndexDecl, KeptCounts, Quantization, Reduced, Result, Value,
-    VectorIndexRef, listed,
+    ColumnDefault, ColumnType, Error, IndexDecl, IndexType, KeptCounts, Quantization, Reduced,
+    Result, Value, VectorIndexRef, listed,
 };
 use crate::user_texts::Takes;
 
@@ -91,9 +91,7 @@ pub(super) fn declare(
                 };
             };
             ranked(catalog, name, |_, policy| {
-                let leads = index.columns.first();
-                let joins = policy.policy.table == *name
-                    && leads.is_some_and(|(column, _)| *column == policy.policy.column);
+                let joins = policy.policy.table == *name && index.finds_by(&policy.policy.column);
                 Ok(joins.then(|| policy.policy.column.clone()))
             })?;
             let without = |_: &mut CreateTablePlan, made: &mut Vec<(IndexDecl, IndexId)>| {
@@ -548,11 +546,9 @@ fn again(
     // A count over columns that are all still there is the count it was.
     let had = old.rules.counts.iter().filter_map(|count| {
         let columns = &old.meta.indexes[count.index].columns[..count.prefix];
-        let index = table
-            .meta
-            .indexes
-            .iter()
-            .position(|i| i.json_path.is_empty() && i.columns.starts_with(columns))?;
+        let led =
+            |i: &IndexDecl| i.index_type == IndexType::Values && i.columns.starts_with(columns);
+        let index = table.meta.indexes.iter().position(led)?;
         Some(Count {
             id: count.id,
             index,
@@ -579,16 +575,21 @@ pub(super) fn number(
         let id = prior.iter().position(|(had, _)| {
             engine_kind(had) == engine_kind(index)
                 && had.columns == index.columns
-                && had.json_path == index.json_path
+                && had.index_type == index.index_type
         });
         table.index_ids.push(match id {
             Some(at) => prior.remove(at).1,
             None => next_index()?,
         });
     }
+    // The blocks of a word index keep the Context of each row, so a table that gains or loses its
+    // CONTEXT_ID column has its word indexes filled anew.
+    let has_context = |table: &Table| table.rules.context_column.is_some();
+    let stays = old.is_none_or(|old| has_context(old) == has_context(table));
     for (index, id) in made {
+        let stays = stays || !matches!(index.index_type, IndexType::Words(_));
+        table.index_ids.push(if stays { id } else { next_index()? });
         table.meta.indexes.push(index);
-        table.index_ids.push(id);
     }
     if table.meta.retain.is_some() {
         fn expiry(t: &Table) -> Option<&str> {

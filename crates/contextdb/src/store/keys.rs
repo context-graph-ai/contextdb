@@ -11,7 +11,8 @@
 
 use std::ops::Bound;
 
-use super::{Key, VectorId, VectorRecord};
+use super::disk::WORDS;
+use super::{IndexId, Key, VectorId, VectorRecord, WordRecord};
 use crate::byte_reader;
 use crate::types::{ColumnType, Error, Result, SortDirection, Value};
 
@@ -124,7 +125,7 @@ const CUT_BYTES: usize = 2 + 16;
 
 /// The FNV-1a 128-bit digest of a text, most significant byte first. It is written out here
 /// because a stored digest must be the same bytes in every build.
-fn digest(text: &str) -> [u8; 16] {
+pub(crate) fn digest(text: &str) -> [u8; 16] {
     let mut digest: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     for byte in text.bytes() {
         digest ^= u128::from(byte);
@@ -261,7 +262,8 @@ pub(super) fn stored(id: u32, key: &[u8]) -> Vec<u8> {
 
 /// The first byte of the stored key of a record of the vector part: its kind. Blocks, centroids
 /// and binary codes are kept in a table of their own. The bytes from 10 to 36 begin the event
-/// records and the marks of dropped ranges, which are no record of this part.
+/// records, the records of word indexes and the marks of dropped ranges, which are no record of
+/// this part.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Block = 0,
@@ -392,6 +394,46 @@ pub(super) fn vector_of<'a>(stored: &[u8], key: &'a mut Key) -> Option<VectorRec
                 _ => VectorRecord::SlotPlaces(column, partition, key),
             }
         }
+    })
+}
+
+/// A record of a word index as the data file keys it: the byte of word indexes, the index, one byte
+/// for the record's kind, and then the rest of its fields in order. So the records of one index are
+/// one run of keys, in it those of one kind, and among those the words of one block. The number of
+/// a block is counted down in its own record, so the last block is met first.
+pub(super) fn word(record: WordRecord<'_>) -> Vec<u8> {
+    let (index, kind, rest) = match record {
+        WordRecord::Block(index, block) => (index, 0, (!block).to_be_bytes().to_vec()),
+        WordRecord::KeyOf(index, number) => (index, 1, number.to_be_bytes().to_vec()),
+        WordRecord::NumberOf(index, row) => (index, 2, row.0.clone()),
+        WordRecord::Word(index, block, word) => (index, 3, stored(block, word.as_bytes())),
+        WordRecord::Departed(index, row, number) => {
+            (index, 4, [&row.0[..], &number.to_be_bytes()].concat())
+        }
+    };
+    [&[WORDS][..], &index.0.to_be_bytes(), &[kind], &rest].concat()
+}
+
+/// The record a stored key of a word index stands for. A row key is read into `key`, which the
+/// record then borrows.
+pub(super) fn word_of<'a>(stored: &'a [u8], key: &'a mut Key) -> Option<WordRecord<'a>> {
+    let ([_, index @ .., kind], rest) = stored.split_first_chunk::<6>()?;
+    let index = IndexId(u32::from_be_bytes(*index));
+    let number = || Some(u32::from_be_bytes(*rest.first_chunk()?));
+    Some(match kind {
+        0 => WordRecord::Block(index, !number()?),
+        1 => WordRecord::KeyOf(index, number()?),
+        2 => {
+            *key = Key::from_bytes(rest);
+            WordRecord::NumberOf(index, key)
+        }
+        3 => WordRecord::Word(index, number()?, std::str::from_utf8(&rest[4..]).ok()?),
+        4 => {
+            let (row, number) = rest.split_last_chunk()?;
+            *key = Key::from_bytes(row);
+            WordRecord::Departed(index, key, u32::from_be_bytes(*number))
+        }
+        _ => return None,
     })
 }
 

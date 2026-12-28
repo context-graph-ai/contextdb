@@ -18,15 +18,14 @@ pub(crate) use parser::{
 pub use parser::{read_identifier, read_session_answers};
 pub(crate) use plan::Effect;
 pub(crate) use planner::{
-    AGGREGATES, any_inside, find_asked_vector, find_vector_search, graph_expressions, holds,
-    inside, inside_mut, only_in_a_search, try_inside, try_inside_mut,
+    AGGREGATES, any_inside, find_asked_vector, find_first_rows, find_vector_search,
+    graph_expressions, holds, inside, inside_mut, only_in_a_search, try_inside, try_inside_mut,
 };
 
 use std::sync::Arc;
 
 use crate::memory::{Lease, Quota};
-use crate::types::excerpt;
-use crate::types::{Definition, Error, Result};
+use crate::types::{Definition, Error, Result, beginning, excerpt};
 
 /// Reads one SQL statement. Refuses text that does not read, and a statement or a
 /// clause that a later version of the library reads. Costs time in proportion
@@ -190,9 +189,5 @@ impl BlockComment {
 
 /// The first 63 bytes of an identifier, ending on a whole UTF-8 character.
 pub(crate) fn truncate_identifier(text: &str) -> &str {
-    let mut end = text.len().min(63);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    beginning(text, 63)
 }

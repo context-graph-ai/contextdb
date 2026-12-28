@@ -6,7 +6,7 @@ use std::collections::btree_map::Entry;
 
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
-use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
+use crate::store::{self, ChangeSet, Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Result};
 
 use super::calculation::block::{BLOCK_BYTES, MAX_SLOTS, MIN_SLOT_BYTES};
@@ -233,19 +233,14 @@ pub(super) fn for_each(
     })
 }
 
-/// What `read` gives for the value of one record of the vector part at the committed moment,
-/// `None` when the record is not there.
+/// What `read` gives for the value of one record of the vector part, `None` when the record is not
+/// there.
 pub(super) fn kept<T>(
     from: &dyn Read,
     record: VectorRecord<'_>,
-    mut read: impl FnMut(&[u8]) -> T,
+    read: impl FnMut(&[u8]) -> T,
 ) -> Result<Option<T>> {
-    let mut found = None;
-    from.vectors(record, &mut |first, value| {
-        found = (first == record).then(|| read(value));
-        Ok(false)
-    })?;
-    Ok(found)
+    store::kept(from, &record.key(), read)
 }
 
 /// Bytes [`selected`] reserves for each partition it answers, beside its key tuple: its entry

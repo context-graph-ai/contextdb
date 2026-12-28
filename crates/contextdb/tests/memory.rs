@@ -1091,3 +1091,151 @@ fn a_read_sessions_statement_lines_are_charged_to_the_writer_and_survive_closing
         assert!(forms.contains(&Value::Text(support::form_of(sql))), "{sql}");
     }
 }
+
+#[test]
+fn the_words_of_a_long_text_are_read_within_the_memory_limit() {
+    let db = support::open(&support::folder("memory-one-long-word"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let values = params! { "body" => support::letters(1, MIB) };
+    db.execute("INSERT INTO notes VALUES (1, $body)", &values)
+        .unwrap();
+    let limited = |condition: &str, lengths: f64| {
+        let sql = format!("SELECT id FROM notes WHERE body {condition}");
+        // The first time, the statement record takes its line for the form.
+        db.set_memory_limit(MemoryLimit::Unlimited).unwrap();
+        drop(support::run(&db, &sql));
+        let room = (lengths * MIB as f64) as usize + support::statement_text_bytes(&sql);
+        let limit = support::used(&db) + room;
+        db.set_memory_limit(limit as u64).unwrap();
+        (db.execute(&sql, &params! {}), limit)
+    };
+    let (compared, _) = limited("= 'x'", 2.5);
+    assert!(
+        compared.is_ok_and(|answer| answer.rows().is_empty()),
+        "two and a half lengths of the text are enough to read it"
+    );
+    let (searched, limit) = limited("@@ 'x'", 2.5);
+    over_the_limit(
+        searched.expect_err("one word may need three more lengths"),
+        limit,
+    );
+    let (searched, _) = limited("@@ 'x'", 5.0);
+    assert!(
+        searched.is_ok_and(|answer| answer.rows().is_empty()),
+        "the text and three lengths beside it are enough to read its words"
+    );
+}
+
+/// 5,000 rows have the word, and a ticket names 5 or 500 of them. The keys of all take 2 MB.
+#[test]
+fn what_a_word_index_finds_is_held_once_and_only_while_the_statement_runs() {
+    let folder = support::folder("memory-found-by-words");
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, ticket INTEGER, body TEXT)",
+        "CREATE INDEX notes_ticket ON notes (ticket)",
+        "CREATE TABLE sites (id INTEGER PRIMARY KEY)",
+        "INSERT INTO sites VALUES (1), (2)",
+    ]);
+    let tx = db.transaction().unwrap();
+    for n in 1..=5_000_i64 {
+        let ticket = match n {
+            _ if n % 1_000 == 0 => 7,
+            _ if n % 10 == 1 => 8,
+            _ => 0,
+        };
+        let note = params! { "id" => format!("{n:0>400}"), "ticket" => ticket };
+        tx.execute("INSERT INTO notes VALUES ($id, $ticket, 'rare')", &note)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    let reader = support::open_reader(&folder, Some(16 * MIB));
+    for (sql, count) in [
+        (
+            "SELECT id FROM notes WHERE ticket = 7 AND {rare} ORDER BY id",
+            5,
+        ),
+        (
+            "SELECT id FROM notes WHERE ticket = 8 AND {rare} ORDER BY id",
+            500,
+        ),
+        ("SELECT id FROM notes WHERE {rare} LIMIT 5", 5),
+        (
+            "SELECT s.id, n.id FROM sites s JOIN notes n ON n.ticket = 7 AND s.id = 1 WHERE n.{rare}",
+            5,
+        ),
+        (
+            "SELECT s.id, n.id FROM sites s JOIN notes n ON n.ticket = 8 AND s.id = 1 WHERE n.{rare}",
+            500,
+        ),
+    ] {
+        let [with, without] = ["body @@ 'rare'", "body LIKE '%rare%'"].map(|rare| {
+            let sql = sql.replace("{rare}", rare);
+            let rows = support::rows(&reader, &sql);
+            assert_eq!(rows.len(), count, "{sql}, within 16 MB");
+            let before = support::used(&db);
+            let answer = support::run(&db, &sql);
+            let held = support::used(&db) - before;
+            drop(answer);
+            (rows, held)
+        });
+        assert_eq!(with.0, without.0, "{sql}: the same rows");
+        assert!(
+            with.1 < without.1 + 100_000,
+            "{sql}: its answer holds {} bytes, and {} without the word index",
+            with.1,
+            without.1
+        );
+    }
+}
+
+#[test]
+fn an_order_of_clues_fits_a_reader_of_16_mb_however_many_rows_have_the_word() {
+    let folder = support::folder("memory-best-match");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE notes (name TEXT PRIMARY KEY, body TEXT, alike TEXT, ok BOOLEAN, v VECTOR(2))",
+    );
+    // The names of all rows take 18 MB, those of the 2,000 a fact can lift 3.6 MB. As `alike` all
+    // fit equally well, so no list of the best fits shows that the next row fits worse.
+    let tx = db.transaction().unwrap();
+    for id in 1..=10_000_usize {
+        let row = params! {
+            "name" => format!("{id:0>1800}"),
+            "body" => format!("refund{}", " x".repeat(id % 20)),
+            "ok" => id % 2 == 0,
+            "v" => Value::Vector(vec![1.0, id as f32]),
+        };
+        let sql = "INSERT INTO notes VALUES ($name, $body, 'red', $ok, $v)";
+        tx.execute(sql, &row).unwrap();
+    }
+    tx.commit().unwrap();
+    db.run_all(&[
+        "CREATE INDEX notes_words ON notes USING words (body)",
+        "CREATE INDEX notes_alike ON notes USING words (alike)",
+    ]);
+    let reader = support::open_reader(&folder, Some(16 * MIB));
+    let near = "body <@> 'refund', v <=> [1.0, 0.0]";
+    let fact = format!("{near}, ok");
+    let cases: [(&str, &[usize]); 3] = [
+        ("alike <@> 'red'", &[1, 2, 3, 4, 5]),
+        (near, &[1]),
+        (&fact, &[2]),
+    ];
+    for (clues, first) in cases {
+        let sql = format!("SELECT name FROM notes ORDER BY best_match({clues}) LIMIT 5");
+        let rows = support::rows(&reader, &sql);
+        let names = first.iter().map(|id| format!("{id:0>1800}"));
+        let first: Vec<_> = names.map(|name| vec![support::text(&name)]).collect();
+        assert!(
+            rows.len() == 5 && rows.starts_with(&first),
+            "{clues}: the best row is near and its text short, and of equal rows the lowest names \
+             come first: {rows:?}"
+        );
+    }
+}

@@ -38,8 +38,8 @@ stmt = _{
 // (IVF and SEARCH). It is recognised by its first words alone and the rest of the text is left
 // unread, so that the statement is refused by that name and not as a syntax error. `later`
 // stands only where nothing this version reads can begin with one of these words: after a whole
-// statement or clause, and after an expression, where ILIKE and the two other distances would
-// follow. A statement that begins with WITH is a SELECT.
+// statement or clause, and after an expression, where ILIKE and `<#>` would follow. A statement
+// that begins with WITH is a SELECT.
 later = { later_name ~ ANY* }
 later_name = @{
     (
@@ -52,7 +52,7 @@ later_name = @{
         | (^"NOT" ~ SPACE+)? ~ ^"ILIKE"
         | ^"SEARCH" | ^"IVF"
     ) ~ !ident_char
-    | "<->" | "<#>"
+    | "<#>"
 }
 // The word a SELECT in parentheses opens with. It is looked ahead for, so that what stands in
 // parentheses is read once: as a SELECT or as expressions.
@@ -269,8 +269,11 @@ discard_when = { ^"NEVER" | ^"AFTER" ~ ^"OUTCOME" | ^"ALWAYS" }
 
 create_index_stmt = {
     ^"CREATE" ~ ^"INDEX" ~ identifier ~ ^"ON" ~ identifier
-    ~ "(" ~ (json_path | indexed_column ~ ("," ~ indexed_column)*) ~ ")"
+    ~ (word_index | "(" ~ (json_path | indexed_column ~ ("," ~ indexed_column)*) ~ ")")
 }
+// `!sort_dir`: a direction is refused at its own word, and not at the column before it.
+word_index = { ^"USING" ~ ^"words" ~ "(" ~ identifier ~ ("," ~ identifier)* ~ !sort_dir ~ ")" ~ language? }
+language = { ^"WITH" ~ "(" ~ ^"language" ~ "=" ~ string ~ ")" }
 // A path into a JSON column, written as an expression in its own parentheses.
 json_path = { "(" ~ identifier ~ ("->" ~ string)+ ~ ")" }
 indexed_column = { identifier ~ sort_dir? }
@@ -352,17 +355,17 @@ in_suffix = { not_op? ~ ^"IN" ~ "(" ~ (&subquery ~ select_stmt | expr ~ ("," ~ e
 // The AND between the two ends belongs to BETWEEN: it is read here, before `expr` looks for one.
 between_suffix = { not_op? ~ between_op ~ distance_expr ~ and_op ~ distance_expr }
 like_suffix = { not_op? ~ like_op ~ distance_expr }
-// A full-text search, which no version has: it is read so that it is refused by its own kind.
+// MATCH, which no version has: it is read so that it is refused by its own kind.
 match_suffix = { match_op ~ distance_expr }
 // Whole words, so that a name that begins with one is still a name.
 between_op = @{ ^"BETWEEN" ~ !ident_char }
 like_op = @{ ^"LIKE" ~ !ident_char }
 match_op = @{ ^"MATCH" ~ !ident_char }
 
-// The distance operator and the two that read a field of a JSON value bind alike, as in
+// The operators of a distance, of a word search and of a field of a JSON value bind alike, as in
 // Postgres: tighter than a comparison, looser than `+` and `-`, from left to right.
 distance_expr = { additive_expr ~ (other_op ~ additive_expr)* }
-other_op = { "<=>" | "->>" | "->" }
+other_op = { "<=>" | "<->" | "<@>" | "@@" | "->>" | "->" }
 
 additive_expr = { unary_minus* ~ cast_expr ~ (math_op ~ unary_minus* ~ cast_expr)* }
 math_op = { "+" | "-" | "*" | "/" | "%" }

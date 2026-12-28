@@ -1311,3 +1311,409 @@ fn a_read_session_keeps_more_forms_again_when_the_writer_takes_its_limit_back() 
         "a form read by a cursor has its line too once the writer took the limit back"
     );
 }
+
+/// A check of a store with a word index reads a large text that is still pending once, as it does
+/// without the index: whether it is NULL is all the index asks of it.
+#[test]
+fn verify_reads_a_large_text_that_is_pending_in_a_word_index_once() {
+    const TEXT: usize = 8 << 20;
+    let read = ["", "CREATE INDEX notes_words ON notes USING words (body)"].map(|index| {
+        let folder = support::folder("verify-a-large-text");
+        let db = support::open(&folder);
+        support::run(
+            &db,
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        );
+        if !index.is_empty() {
+            support::run(&db, index);
+        }
+        let note = params! { "body" => support::letters(1, TEXT) };
+        db.execute("INSERT INTO notes VALUES (1, $body)", &note)
+            .expect("save the note");
+        support::close(db);
+        let (storage, bytes) = support::counting_bytes_read();
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        options.storage = Some(storage);
+        // Too small for the storage library to keep the text in its cache.
+        options.memory_limit = contextdb::MemoryLimit::Bytes(32 << 20);
+        options.hold_background_work();
+        let db = support::open_with(&folder, options).expect("open the store");
+        let before = bytes.load(Ordering::SeqCst);
+        db.verify().expect("a sound store");
+        bytes.load(Ordering::SeqCst) - before
+    });
+    assert!(
+        read[0] >= TEXT as u64,
+        "the text is read from the file: {read:?}"
+    );
+    assert!(
+        read[1] < read[0] + TEXT as u64 / 2,
+        "the index makes verify read the text again: {read:?}"
+    );
+}
+
+/// What a word index keeps of a note is 3 bytes for each of its words, 2 for its Context, a
+/// number of 4 bytes and its key, and a changed note is marked in its own block, whatever the
+/// number of notes. A store without a word index keeps none of its records.
+#[test]
+fn a_word_index_costs_a_fixed_count_of_bytes_a_note() {
+    let read = [4_096, 12_288].map(|notes: usize| {
+        let folder = support::folder("bytes-of-a-word-index");
+        let kept = || -> usize { support::word_records(&folder).values().map(Vec::len).sum() };
+        let db = support::open(&folder);
+        support::run(
+            &db,
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        );
+        let tx = db.transaction().unwrap();
+        for id in 1..=notes as i64 {
+            let own = support::letters(id, 100);
+            let body = format!("refund printer invoice {own}");
+            let note = params! { "id" => id, "body" => body };
+            tx.execute("INSERT INTO notes VALUES ($id, $body)", &note)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        support::close(db);
+        assert_eq!(kept(), 0, "without a word index there is no record of one");
+        let db = support::open(&folder);
+        support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+        support::close(db);
+        // A key of a whole number is at most 16 bytes; 64 a block are for the block itself.
+        let least = notes * (4 * 3 + 2 + 4);
+        let most = least + notes * 16 + notes / 4_096 * 64;
+        assert!(
+            (least..=most).contains(&kept()),
+            "{least} to {most}: {}",
+            kept()
+        );
+        let (storage, bytes) = support::counting_bytes_read();
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        options.storage = Some(storage);
+        options.hold_background_work();
+        let db = support::open_with(&folder, options).expect("open the store");
+        let before = bytes.load(Ordering::SeqCst);
+        support::run(&db, "UPDATE notes SET body = 'paid' WHERE id = 77");
+        bytes.load(Ordering::SeqCst) - before
+    });
+    // The 8,192 further notes have over 800,000 bytes of words; a deeper tree adds a few pages.
+    assert!(
+        read[1] < read[0] + (256 << 10),
+        "one changed note reads more in a larger table: {read:?}"
+    );
+}
+
+/// Stores these rows of `notes`, a thousand to a statement, each as `row` writes it.
+fn insert_notes(db: &Database, rows: std::ops::RangeInclusive<i64>, row: impl Fn(i64) -> String) {
+    for some in rows.map(row).collect::<Vec<_>>().chunks(1000) {
+        support::run(db, &format!("INSERT INTO notes VALUES {}", some.join(",")));
+    }
+}
+
+/// Of 1,000 notes 3 hold "gate" and 500 "refund", and a ticket has 10. Behind each statement: how
+/// many rows it gives, and how many it reads. The word index is not asked beside a condition that
+/// names only a few rows: to read them costs less.
+#[test]
+fn a_statement_reads_the_rows_with_the_words_or_the_fewer_that_another_condition_names() {
+    let db = support::open(&support::folder("counted-words"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, ticket INTEGER, body TEXT)",
+        "CREATE INDEX notes_ticket ON notes (ticket)",
+        "CREATE TABLE sites (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO sites VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+    ]);
+    insert_notes(&db, 1..=1000, |n| {
+        let body = ["refund", "invoice"][n as usize % 2];
+        let gate = if n % 400 == 100 { "gate" } else { "" };
+        format!("({n}, {}, '{body} {gate}')", n / 10)
+    });
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    // The right side of the join is read once for the 4 sites: 4 + 3.
+    let asked = "\
+SELECT id FROM notes WHERE body @@ 'gate' | 3 | 3
+SELECT id FROM notes WHERE body @@ $words | 3 | 3
+SELECT id FROM notes WHERE body @@ 'nowhere' | 0 | 0
+SELECT id FROM notes WHERE ticket = 7 AND body @@ 'refund' | 5 | 10
+SELECT id FROM notes WHERE ticket > 79 AND body @@ 'refund' | 101 | 101
+SELECT id FROM notes WHERE ticket = 50 AND body @@ 'gate' | 1 | 10
+SELECT id FROM notes WHERE ticket > 50 AND body @@ 'gate' | 1 | 3
+SELECT id FROM notes WHERE id IN (100, 101) AND body @@ 'refund' | 1 | 2
+SELECT id FROM notes WHERE body @@ 'gate' OR body @@ 'nowhere' | 3 | 1000
+SELECT s.id, n.id FROM sites s JOIN notes n ON n.body <> s.name WHERE n.body @@ 'gate' | 12 | 7";
+    for line in asked.lines() {
+        let sql = line.split(" | ").next().unwrap();
+        let found = db.execute(sql, &params! { "words" => "gate" }).expect(sql);
+        let told = format!("{sql} | {} | {}", found.rows().len(), found.rows_examined());
+        assert_eq!(told, line, "the rows given | the rows read");
+    }
+    let changed = support::run(&db, "UPDATE notes SET ticket = 0 WHERE body @@ 'gate'");
+    assert_eq!(changed.rows_affected(), 3, "an UPDATE of the rows with it");
+    assert_eq!(changed.rows_examined(), 3, "an UPDATE reads no other row");
+}
+
+/// However many rows have a word, no other row is read for it: a page still has its row, and a
+/// DELETE takes them all and no other.
+#[test]
+fn past_50_000_rows_with_a_word_only_those_are_read_and_a_delete_takes_them_all() {
+    let folder = support::folder("counted-many-words");
+    let db = support::open(&folder);
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, at INTEGER)";
+    support::run(&db, table);
+    support::run(&db, "CREATE INDEX notes_at ON notes (at)");
+    let save = |ids: std::ops::RangeInclusive<i64>| {
+        let tx = db.transaction().unwrap();
+        for id in ids {
+            let body = match id {
+                777 => "invoice",
+                50_002 => "refund late",
+                _ => "refund",
+            };
+            let note = params! { "id" => id, "body" => body, "at" => id - 20_000 };
+            tx.execute("INSERT INTO notes VALUES ($id, $body, $at)", &note)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    save(1..=50_001);
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    let refunds = || {
+        let count = support::run(&db, "SELECT COUNT(*) FROM notes WHERE body @@ 'refund'");
+        format!("{:?}, read {}", count.rows()[0][0], count.rows_examined())
+    };
+    assert_eq!(refunds(), "Int64(50000), read 50000", "all but one row");
+    // One row more, and not yet in a block.
+    save(50_002..=50_002);
+    assert_eq!(refunds(), "Int64(50001), read 50001", "again all but one");
+    support::close(db);
+    let measured = |sql: &str| {
+        let (db, bytes) = open_counting(&folder);
+        let before = bytes.load(Ordering::SeqCst);
+        let answer = support::run(&db, sql);
+        (answer, bytes.load(Ordering::SeqCst) - before)
+    };
+    let (_, all) = measured("SELECT COUNT(*) FROM notes WHERE body LIKE '%refund%'");
+    // Behind each statement: its first row, and the most rows it reads, one of them to see that
+    // there are more. The first 20,000 rows are outside the range.
+    for (rest, first, most) in [
+        ("LIMIT 10", 1, 11),
+        ("ORDER BY id LIMIT 10", 1, 11),
+        ("ORDER BY id DESC LIMIT 10", 50_002, 11),
+        ("AND at > 0 LIMIT 10", 20_001, 11),
+        ("AND at > 0 ORDER BY at DESC LIMIT 10", 50_002, 11),
+    ] {
+        let sql = format!("SELECT id FROM notes WHERE body @@ 'refund' {rest}");
+        let (page, read) = measured(&sql);
+        assert_eq!(page.rows()[0], [contextdb::Value::Int64(first)], "{sql}");
+        let rows = page.rows_examined();
+        assert!(rows <= most, "{sql} reads {rows} rows, for a page of 10");
+        assert!(
+            read < all / 2,
+            "{sql} reads {read} bytes, every row is {all}"
+        );
+    }
+    let (_, read) = measured("SELECT COUNT(*) FROM notes WHERE body @@ 'refund'");
+    assert!(
+        read < all / 2,
+        "a count reads {read} bytes, every row is {all}"
+    );
+    let db = support::open(&folder);
+    let last = "SELECT id FROM notes WHERE body LIKE '%late' ORDER BY best_match(body <@> 'refund') LIMIT 1";
+    let found = support::ids(&db, last);
+    assert_eq!(found, [50_002], "a page has the row that fits least of all");
+    let deleted = support::run(&db, "DELETE FROM notes WHERE body @@ 'refund'");
+    assert_eq!(deleted.rows_affected(), 50_001, "all rows with the word");
+    let left = support::ids(&db, "SELECT id FROM notes");
+    assert_eq!(left, [777], "the row without the word stays");
+}
+
+fn open_counting(folder: &std::path::Path) -> (Database, Arc<AtomicU64>) {
+    let (storage, bytes) = support::counting_bytes_read();
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(storage);
+    options.hold_background_work();
+    let db = support::open_with(folder, options).expect("open the store");
+    (db, bytes)
+}
+
+/// A word index has the words of the rows in its blocks, so none of their texts is read again: not to
+/// count them, and not for a row that another index names and that does not have the word.
+#[test]
+fn a_count_by_a_word_reads_only_the_texts_that_are_not_in_a_block_yet() {
+    const TEXT: usize = 8_000;
+    let folder = support::folder("bytes-of-a-count-by-words");
+    let db = support::open(&folder);
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, ticket INTEGER, body TEXT, at UUID CONTEXT_ID)";
+    support::run(&db, table);
+    support::run(&db, "CREATE INDEX notes_ticket ON notes (ticket)");
+    // Tickets below 200 have the word in 20 notes, the others in every note.
+    let save = |ids: std::ops::Range<i64>| {
+        let tx = db.transaction().unwrap();
+        for id in ids {
+            let word = if id < 200 && id % 10 != 0 {
+                "gate"
+            } else {
+                "refund"
+            };
+            let body = format!("{word} {}", support::letters(id, TEXT));
+            let at = support::context(1 + id as u128 % 2);
+            let note = params! { "id" => id, "body" => body, "at" => at };
+            tx.execute("INSERT INTO notes VALUES ($id, $id, $body, $at)", &note)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    save(0..600);
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    save(600..604);
+    support::close(db);
+    // The count for everybody and for a reader of one Context, and how many texts may be read: the 4
+    // outside the blocks, and those of rows with the word that a range names. A range names fewer
+    // rows than have the word, or more, and each condition fails for rows that have the other.
+    for (filter, counts, texts) in [
+        ("body @@ 'refund'", [424, 202], 4),
+        ("ticket < 200 AND body @@ 'refund'", [20, 0], 24),
+        ("ticket >= 50 AND body @@ 'refund'", [419, 202], 604),
+        ("ticket >= 210 AND body @@ 'refund'", [394, 197], 604),
+    ] {
+        for (narrowed, count) in [false, true].into_iter().zip(counts) {
+            let (db, bytes) = open_counting(&folder);
+            let reader = support::in_contexts(&db, &[2]);
+            let before = bytes.load(Ordering::SeqCst);
+            let sql = format!("SELECT COUNT(*) FROM notes WHERE {filter}");
+            let found = match narrowed {
+                false => support::ids(&db, &sql),
+                true => support::ids(&reader, &sql),
+            };
+            let read = bytes.load(Ordering::SeqCst) - before;
+            assert_eq!(found, [count], "{sql}, one Context: {narrowed}");
+            // Beside the texts: the records of the index, and rows without their texts.
+            let most = ((texts + 40) * TEXT) as u64;
+            assert!(
+                read < most,
+                "{sql}, one Context: {narrowed}, read {read} of at most {most}"
+            );
+        }
+    }
+}
+
+/// A few rows are read and asked for the word, and nothing of the word index, whether many rows or
+/// few have the word.
+#[test]
+fn a_word_beside_a_condition_that_names_a_few_rows_reads_nothing_of_the_word_index() {
+    let folder = support::folder("counted-few-beside-a-word");
+    let db = support::open(&folder);
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, ticket INTEGER, body TEXT)";
+    support::run(&db, table);
+    support::run(&db, "CREATE INDEX notes_ticket ON notes (ticket)");
+    insert_notes(&db, 1..=10_000, |n| {
+        let gate = if n % 1_000 == 7 { "gate" } else { "" };
+        format!("({n}, {}, 'refund {gate}')", n % 2_000)
+    });
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    support::close(db);
+    for word in ["refund", "gate"] {
+        let [with, without] = [format!("@@ '{word}'"), format!("LIKE '%{word}%'")].map(|asked| {
+            let (db, bytes) = open_counting(&folder);
+            let before = bytes.load(Ordering::SeqCst);
+            let sql = format!("SELECT id FROM notes WHERE ticket = 7 AND body {asked}");
+            let found = support::ids(&db, &sql);
+            assert_eq!(found, [7, 2_007, 4_007, 6_007, 8_007], "{sql}");
+            bytes.load(Ordering::SeqCst) - before
+        });
+        assert_eq!(
+            with, without,
+            "{word}: as many bytes read as without the word index"
+        );
+    }
+}
+
+/// Beside `ORDER BY v <=> $q LIMIT 5` few rows with the word are read by their keys. When they are
+/// many the nearest rows are asked for the word, and no more are read when twice as many have it.
+#[test]
+fn a_word_beside_the_nearest_rows_reads_the_few_rows_with_it_or_the_nearest() {
+    let db = support::open(&support::folder("counted-words-nearest"));
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, v VECTOR(2))";
+    support::run(&db, table);
+    let row = |n: i64| {
+        let gate = if n % 200 == 0 { "gate" } else { "" };
+        // The angle to the question grows with the number of the row.
+        let (y, x) = (n as f32 / 5000.0).sin_cos();
+        format!("({n}, 'refund {gate}', [{x}, {y}])")
+    };
+    insert_notes(&db, 1..=2000, row);
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    let nearest = |filter: &str| {
+        support::index_all(&db);
+        let sql = format!("SELECT id FROM notes {filter} ORDER BY v <=> [1.0, 0.0] LIMIT 5");
+        let found = support::run(&db, &sql);
+        (found.rows().to_vec(), found.rows_examined())
+    };
+    let named = nearest("WHERE id IN (200, 400, 600, 800, 1000, 1200, 1400, 1600, 1800, 2000)");
+    let few = nearest("WHERE body @@ 'gate'");
+    assert_eq!(few, named, "10 rows have it: as if named by their keys");
+    let many = nearest("WHERE body @@ 'refund'");
+    assert_eq!(many, nearest(""), "all have it: as without the word");
+    insert_notes(&db, 2001..=4000, row);
+    let more = nearest("WHERE body @@ 'refund'");
+    assert_eq!(more, many, "twice as many have it: no more are read");
+}
+
+#[test]
+fn an_order_by_clues_or_by_nearness_reads_the_rows_that_can_still_come_onto_the_page() {
+    // What is read, the most rows or nothing for the same in 3,000 rows and in 6,000, the first
+    // values, and the statement.
+    const CASES: &str = "\
+a hundred by the vector and by the words||2|SELECT id FROM notes ORDER BY best_match($fit, $near) LIMIT 5
+the list of the words is the order|5|50 100 200 250 350|SELECT id FROM notes ORDER BY $fit LIMIT 5
+2,000 by the words that a fact can lift||3|SELECT id FROM notes ORDER BY best_match($fit, $near, n = 3) LIMIT 5
+not every row for words in WHERE|2999|150|SELECT id FROM notes WHERE body @@ '4711' ORDER BY best_match($fit, $near) LIMIT 5
+100, 400 and 1,600 by the words, then the 1,200 the index on n picks out|3300|3 2003|SELECT id FROM notes WHERE n = 3 AND m = 3 ORDER BY best_match($fit) LIMIT 5
+the nearest, though it has no such word||1|SELECT id FROM notes ORDER BY $near, $fit LIMIT 1
+500, with the one note of a person at place 301||1 2 3|WITH found AS (SELECT of, $near AS far FROM notes ORDER BY far LIMIT 500) SELECT of FROM found GROUP BY of ORDER BY MIN(far)
+the span, with the one picture of a visit at place 301||1 2 3|WITH found AS (SELECT of, $near AS far FROM notes WHERE id <= 2000 ORDER BY far LIMIT 500) SELECT of FROM found GROUP BY of ORDER BY MIN(far)";
+    let db = support::open(&support::folder("counted-best-match"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, of INTEGER, body TEXT, n INTEGER, m INTEGER, \
+         v VECTOR(2))",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+        "CREATE INDEX notes_n ON notes (n)",
+    ]);
+    // Each note is a little farther from [1, 0] than the one before it. The texts are of fifty
+    // lengths, and longer from 3,001 on.
+    let row = |id: i64| {
+        let more = " x".repeat((id % 50 + id / 3_001 * 50) as usize);
+        let code = if id % 150 == 0 && id <= 3_000 {
+            " 4711"
+        } else {
+            ""
+        };
+        let (word, v) = (
+            if id == 1 { "printer" } else { "refund" },
+            id as f64 / 1000.0,
+        );
+        let of = 1 + i64::from(id > 300) + i64::from(id > 301);
+        let (n, m) = (id % 5, id % 2_000);
+        format!("({id}, {of}, '{word}{more}{code}', {n}, {m}, [1.0, {v:?}])")
+    };
+    let [fewer, more] = [1..=3_000, 3_001..=6_000].map(|ids| {
+        let rows = ids.map(row).collect::<Vec<_>>().join(", ");
+        support::run(&db, &format!("INSERT INTO notes VALUES {rows}"));
+        let read = |case: &str| {
+            let (first, sql) = case.rsplit_once('|').unwrap();
+            let sql = sql
+                .replace("$fit", "body <@> 'refund'")
+                .replace("$near", "v <=> [1.0, 0.0]");
+            let first = first.rsplit('|').next().unwrap().split(' ');
+            let first: Vec<i64> = first.map(|id| id.parse().unwrap()).collect();
+            assert!(support::ids(&db, &sql).starts_with(&first), "{case}");
+            support::run(&db, &sql).rows_examined()
+        };
+        CASES.lines().map(read).collect::<Vec<_>>()
+    });
+    for ((case, fewer), more) in CASES.lines().zip(fewer).zip(more) {
+        match case.split('|').nth(1).unwrap().parse() {
+            Ok(most) => assert!(fewer.max(more) <= most, "read {fewer}, then {more}: {case}"),
+            Err(_) => assert_eq!(fewer, more, "read in 3,000 rows and in 6,000: {case}"),
+        }
+    }
+}

@@ -3,7 +3,7 @@ use super::ReadLimits;
 use crate::memory::{Lease, Quota};
 use crate::system::locked;
 use crate::system::{self, Clock};
-use crate::types::{Ceiling, Error, Result, StoreFormat, excerpt};
+use crate::types::{Ceiling, Error, Result, StoreFormat, beginning, excerpt};
 use crate::user_texts::{Diagnostic, MemoryHelp, OpenOption};
 use std::cell::RefCell;
 use std::fs::{File, Permissions};
@@ -570,18 +570,11 @@ fn sent<'a>(
     let held = charge(quota, bytes)?;
     let mut sent = Vec::with_capacity(bytes);
     for part in parts {
-        let Some(mut end) = (bytes - sent.len()).checked_sub(1) else {
+        let Some(room) = (bytes - sent.len()).checked_sub(1) else {
             break;
         };
-        end = end.min(part.len());
-        while !part.is_char_boundary(end) {
-            end -= 1;
-        }
-        sent.extend(
-            part.bytes()
-                .take(end)
-                .map(|b| if b == 0 { b' ' } else { b }),
-        );
+        let kept = beginning(part, room).bytes();
+        sent.extend(kept.map(|b| if b == 0 { b' ' } else { b }));
         sent.push(0);
     }
     Ok((sent, held))

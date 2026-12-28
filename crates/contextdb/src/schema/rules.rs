@@ -9,8 +9,8 @@ use crate::sql::ast;
 use crate::sql::plan::CreateTablePlan;
 use crate::store::CountId;
 use crate::types::{
-    ColumnType, ConflictPolicy, Error, History, IndexDecl, KeptCounts, Result, SortDirection,
-    SyncDirection, TableMeta, VectorIndexRef, excerpt, listed,
+    ColumnType, ConflictPolicy, Error, History, IndexDecl, IndexType, KeptCounts, Result,
+    SortDirection, SyncDirection, TableMeta, VectorIndexRef, excerpt, listed,
 };
 
 /// What a table keeps of its declaration beside `TableMeta`. A column is its place in
@@ -378,7 +378,7 @@ pub(crate) fn count_index(
         let (table, columns) = named();
         return Err(Error::CountColumnTwice { table, columns });
     }
-    let led = |i: &IndexDecl| i.json_path.is_empty() && i.columns.starts_with(list);
+    let led = |i: &IndexDecl| i.index_type == IndexType::Values && i.columns.starts_with(list);
     let Some(index) = meta.indexes.iter().position(led) else {
         let (table, columns) = named();
         let looked: Vec<&str> = column_indexes(meta).map(|i| i.name.as_str()).collect();
@@ -404,7 +404,7 @@ fn counts_one_row(meta: &TableMeta, list: &[(String, SortDirection)]) -> bool {
 fn column_indexes(meta: &TableMeta) -> impl Iterator<Item = &IndexDecl> {
     meta.indexes
         .iter()
-        .filter(|index| index.json_path.is_empty())
+        .filter(|index| index.index_type == IndexType::Values)
 }
 
 fn column_names(list: &[(String, SortDirection)]) -> Vec<&str> {
@@ -446,10 +446,7 @@ fn rank_policy(
             column: excerpt(on),
         });
     }
-    let leads = |index: &IndexDecl| {
-        index.json_path.is_empty() && index.columns.first().is_some_and(|(name, _)| name == on)
-    };
-    if other.is_some_and(|other| !other.indexes.iter().any(leads)) {
+    if other.is_some_and(|other| !other.indexes.iter().any(|index| index.finds_by(on))) {
         return Err(Error::RankPolicyNotIndexed {
             index: index(),
             joined: excerpt(joined),

@@ -166,11 +166,11 @@ pub(crate) fn stage(
         let taken = rowless(open, changes, &given, &first, table, rules, filter)?;
         count.set(count.get() + taken);
     }
-    // Nobody reads the vector that a deleted or changed row left in a block, and nothing there tells
-    // whose it was, so all such go in each table reached, whoever asks. Only under a key in use may
-    // one stay: with the version its row left.
+    // Nobody reads the vector or the words that a deleted or changed row left in a block, and
+    // nothing there tells whose they were, so all such go in each table reached, whoever asks. Only
+    // under a key in use may they stay: with the version their row left.
     for &table in &tables {
-        crate::vector::for_each_departed_key(&first, table, &mut |key| {
+        let mut left_behind = |key: &Key| {
             given.gateway.breaker().passed(1, 0)?;
             if table.keeps_deleted()
                 && first.contains(table.id, key)?
@@ -179,7 +179,9 @@ pub(crate) fn stage(
                 return Ok(());
             }
             changes.note(b'V', table.id, key)
-        })?;
+        };
+        crate::vector::for_each_departed_key(&first, table, &mut left_behind)?;
+        crate::words::for_each_departed_key(&first, table, &mut left_behind)?;
     }
     given.gateway.breaker().last_look()?;
     Ok(count.get())

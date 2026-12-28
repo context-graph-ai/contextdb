@@ -4,7 +4,7 @@
 //! its storage door sees each page of rows as the walk reaches it.
 mod support;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use contextdb::{Database, DatabaseOpenOptions, Error, ReadSession, Value, WrapStorage, params};
@@ -139,15 +139,26 @@ fn a_cancelled_purge_stops_reading_saved_events_and_erases_none() {
 fn a_cancelled_create_index_leaves_no_index() {
     let folder = support::folder("cancel-create-index");
     support::close(support::open_with_rows(&folder, 1..=ROWS));
-    let (walk, db) = Walk::writer(&folder);
-    let create = "CREATE INDEX t_name ON t (name)";
-    cancelled(&walk, &db, &*db, create);
-    let table = db.table_meta("t").unwrap();
-    assert!(
-        table.indexes.iter().all(|index| index.name != "t_name"),
-        "a cancelled CREATE INDEX leaves the table without the index"
-    );
-    run(&*db, create);
+    for on in ["(name)", "USING words (name)"] {
+        let (walk, db) = Walk::writer(&folder);
+        let create = format!("CREATE INDEX t_by ON t {on}");
+        cancelled(&walk, &db, &*db, &create);
+        let table = db.table_meta("t").unwrap();
+        assert!(
+            table.indexes.iter().all(|index| index.name != "t_by"),
+            "{on}: a cancelled CREATE INDEX leaves the table without the index"
+        );
+        db.verify().expect("a sound store after the cancel");
+        support::close(Arc::into_inner(db).expect("the one handle"));
+        let records = support::word_records(&folder);
+        assert!(records.is_empty(), "{on}: it leaves records of no index");
+        let db = support::open(&folder);
+        run(&db, &create);
+        db.verify()
+            .expect("the same statement then makes the index");
+        run(&db, "DROP INDEX t_by ON t");
+        support::close(db);
+    }
 }
 
 /// A cancel, and then the time limit, meets a session at row `ACT` of a walk.
@@ -282,4 +293,67 @@ fn a_cancel_after_a_save_took_hold_does_not_tell_the_statement_as_cancelled() {
     support::assert_rows_are(&*db, 1..=4);
     let limit = support::rows(&*db, "SHOW DISK_LIMIT")[0][0].clone();
     assert_eq!(limit, Value::Int64(16 << 20), "the limit saved");
+}
+
+/// Counts how often a session asks for the time, and cancels it at one of them.
+struct Looks {
+    seen: AtomicU64,
+    cancel_at: u64,
+    session: Mutex<Weak<ReadSession>>,
+}
+
+impl contextdb::Clock for Looks {
+    fn monotonic(&self) -> Duration {
+        support::elapsed(self)
+    }
+
+    fn now(&self) -> std::time::SystemTime {
+        let seen = self.seen.fetch_add(1, SeqCst) + 1;
+        if seen == self.cancel_at {
+            self.session.lock().unwrap().upgrade().unwrap().cancel();
+        }
+        std::time::UNIX_EPOCH
+    }
+}
+
+#[test]
+fn a_cancel_ends_a_statement_inside_one_long_text() {
+    let folder = support::folder("cancel-long-text");
+    let db = support::open(&folder);
+    let create = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)";
+    run(&db, create);
+    let body = support::large_text(support::Kind::Words, 1, 2 << 20);
+    let values = params! { "body" => body };
+    db.execute("INSERT INTO notes VALUES (1, $body)", &values)
+        .unwrap();
+    support::close(db);
+    // The answer, and how often the time was asked for.
+    let looks = |condition: &str, cancel_at: u64| {
+        let clock = Arc::new(Looks {
+            seen: AtomicU64::new(0),
+            cancel_at,
+            session: Mutex::default(),
+        });
+        let mut options = support::reader_options(None);
+        options.limits.statement_timeout = Some(Duration::from_secs(1));
+        options.clock = Some(clock.clone());
+        let session = Arc::new(ReadSession::open_with_options(&folder, options).unwrap());
+        *clock.session.lock().unwrap() = Arc::downgrade(&session);
+        clock.seen.store(0, SeqCst);
+        let sql = format!("SELECT id FROM notes WHERE body {condition}");
+        let answer = session.execute(&sql, &params! {});
+        (answer, clock.seen.load(SeqCst))
+    };
+    // What reads the text and not its words looks this often, so a look beyond is inside the words.
+    let (compared, reading) = looks("= 'refund'", u64::MAX);
+    assert!(compared.is_ok_and(|answer| answer.rows().is_empty()));
+    let (answer, seen) = looks("@@ 'refund'", reading + 2);
+    assert!(
+        matches!(answer, Err(Error::QueryCanceled)),
+        "the cancel ends the statement among the words of the text: {answer:?}"
+    );
+    assert!(
+        seen <= reading + 4,
+        "the rest of two megabytes is not read: {seen} looks, {reading} without the words"
+    );
 }

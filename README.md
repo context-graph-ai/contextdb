@@ -55,14 +55,16 @@ The workflow also checks file lengths, test-only names, ignored tests, allow att
 named documentation guards. The 1,500-line file limit covers the two workspace members' source
 trees, excluding `tests.rs`.
 
-The default nextest filter in `.config/nextest.toml` leaves out 18 terms: the million-row
+The default nextest filter in `.config/nextest.toml` leaves out 21 terms: the million-row
 load and the million-row append, the 100,000- and million-sighting scale tests, the whole
 `performance_bars` binary, every `streaming::` and every `at_the_cap::` test, the two damage
 tables of `store::tests` and `schema::tests`, the standalone `DELETE` membership comparison, the
 test that verifies `PURGE` leaves no copy in either commit slot, the same-rows size test, the
 vector-build kill test, the event-route kill test, the test of the pages a killed store's open
-reads, the two bound tests of `bound_find.rs` and the auto-over-ten-thousand test of
-`vectors_index.rs`. This runs exactly the tests it leaves out:
+reads, the count of the rows read past 50,000 with a word, the memory of a word index over long
+texts, the `PURGE` of more numbers of a word index than are gathered at once, the two bound
+tests of `bound_find.rs` and the auto-over-ten-thousand test of `vectors_index.rs`. This runs
+exactly the tests it leaves out:
 
 ```sh
 cargo nextest run --workspace --locked --cargo-profile release --ignore-default-filter -E 'not default()'

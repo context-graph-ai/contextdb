@@ -235,6 +235,8 @@ const EVERY_CLAUSE: &[&str] = &[
     "CREATE INDEX projects_by_name ON projects (name DESC, id)",
     "CREATE INDEX projects_by_kind ON projects ((doc -> 'kind'))",
     "CREATE INDEX projects_by_owner ON projects ((doc -> 'owner' -> 'name'))",
+    "CREATE INDEX projects_words ON projects USING words (note) WITH (language = 'english')",
+    "CREATE INDEX projects_name_words ON projects USING words (name)",
     "CREATE TABLE memos (id INTEGER PRIMARY KEY, \
      scope TEXT SCOPE_LABEL_READ ('reader', 'writer') WRITE ('writer'), body TEXT) \
      SYNC PULL ONLY SYNC CONFLICT KEEP LATEST HISTORY CURRENT ONLY RETAIN 90 SECONDS",

@@ -6,6 +6,13 @@ use std::collections::HashMap;
 use super::{Database, DatabaseOpenOptions, Transaction};
 use crate::types::{Ceiling, Error, Value};
 
+impl Transaction<'_> {
+    /// What it has staged, over the moment it began at.
+    pub(crate) fn staged(&self) -> std::cell::Ref<'_, crate::commit::OpenTransaction> {
+        self.staged.borrow()
+    }
+}
+
 fn shared<T: Send + Sync>() {}
 fn sent<T: Send>() {}
 

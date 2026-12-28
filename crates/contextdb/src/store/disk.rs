@@ -6,10 +6,10 @@
 //! the slices of one value are under consecutive places, and its row says how many bytes there
 //! are and which place is the first. The vector part's blocks have a table to themselves.
 //! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), sinks' places in the
-//! log (`SINK_POS`, 14), schedules, and dropped ranges, each under its own first byte. Maintained
-//! counts and versions have one table each. `NUMBERS` holds the store id and scalar counters:
-//! newest commit, schema commit, next free place, settings, per-table row counts, vector counters,
-//! and saved-event accounting (oldest event and total event bytes).
+//! log (`SINK_POS`, 14), word indexes (`WORDS`, 15), schedules, and dropped ranges, each under its
+//! own first byte. Maintained counts and versions have one table each. `NUMBERS` holds the store id
+//! and scalar counters: newest commit, schema commit, next free place, settings, per-table row
+//! counts, vector counters, and saved-event accounting (oldest event and total event bytes).
 
 use crate::settings::{Declared, RESET, Setting, UNLIMITED};
 use std::cell::Cell;
@@ -26,8 +26,8 @@ use redb::{
 use super::failure::{Failed, Stored, failed};
 use super::keys::{self, Span, stored};
 use super::{
-    Beside, CountId, EntryIter, IndexId, Joined, Key, Keys, MaintainedCountIter, Read, Row,
-    RowIter, TableId, UnitIter, View,
+    Beside, CountId, EachRecord, EntryIter, IndexId, Joined, Key, Keys, MaintainedCountIter, Read,
+    Row, RowIter, TableId, UnitIter, View, WordRecord,
 };
 use super::{VectorId, VectorNumber, VectorRecord};
 use super::{drop, locked, maintained_count, record, split};
@@ -56,7 +56,8 @@ pub(super) const NUMBERS: TableDefinition<u64, u64> = TableDefinition::new("numb
 /// leaf by bytes, so a small record that shared a leaf with a block of 256 KiB would have the
 /// block rewritten every time it changed.
 pub(super) const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vector_blocks");
-/// Vector metadata, events, sink positions, schedules and dropped ranges, keyed by record kind.
+/// Vector metadata, events, sink positions, word indexes, schedules and dropped ranges, keyed by
+/// record kind.
 pub(super) const VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vectors");
 pub(crate) const SCHEDULE: u8 = 11;
 /// The first byte of a saved event, then its commit's number in eight bytes and its index in
@@ -64,9 +65,11 @@ pub(crate) const SCHEDULE: u8 = 11;
 pub(crate) const EVENT: u8 = 13;
 /// The first byte of a sink's place in the saved events and of its pending deliveries.
 pub(crate) const SINK_POS: u8 = 14;
+/// The first byte of a record of a word index, then its index in four bytes.
+pub(crate) const WORDS: u8 = 15;
 /// The first byte of the mark of a dropped range: what `drop::VECTOR` and the kinds after it
 /// name, then the number of what was dropped, to the commit or the end place that bounds it in
-/// eight bytes and the key the next batch goes on after. Kinds 15 to 35 are free.
+/// eight bytes and the key the next batch goes on after. Bytes 16 to 35 are free.
 pub(crate) const DROPPED_RANGE: u8 = 36;
 /// The oldest saved event kept, as its commit's number and its index; and the bytes of the
 /// events kept, 13 for each key and the stored value.
@@ -528,28 +531,22 @@ impl Read for View {
         Ok(())
     }
 
-    fn vectors(
-        &self,
-        from: VectorRecord<'_>,
-        each: &mut dyn FnMut(VectorRecord<'_>, &[u8]) -> Result<bool>,
-    ) -> Result<()> {
+    fn records(&self, from: &[u8], each: &mut EachRecord<'_>) -> Result<()> {
         let moment = &*self.tables;
         // Every key of a kind begins with the kind's byte, so the kind ends before the next.
-        let start = keys::vector(from);
-        let end = [start[0] + 1];
-        let table = if keys::with_blocks(start[0]) {
+        let end = [from[0] + 1];
+        let table = if keys::with_blocks(from[0]) {
             &moment.blocks
         } else {
             &moment.vectors
         };
         let read = |error| self.mark(failed(&moment.folder, "read", error));
-        let records = table.range(start.as_slice()..end.as_slice());
+        let records = table.range(from..end.as_slice());
         let mut records = records.map_err(read)?;
-        let mut key = Key(Vec::new());
         // The key and the value are lent by the storage library until the walk moves on.
         while let Some((stored, value)) = records.next_lent().map_err(read)? {
-            let record = keys::vector_of(stored, &mut key).ok_or(Damage::Record);
-            if !each(self.told(record).map_err(|e| self.mark(e))?, value)? {
+            self.valid().map_err(|e| self.mark(e))?;
+            if !each(stored, value)? {
                 break;
             }
         }
@@ -586,6 +583,7 @@ pub(crate) enum Record<'a> {
     Schedule(&'a str, &'a [u8]),
     Event(EventId, &'a [u8]),
     Vector(VectorId, bool, VectorRecord<'a>, &'a [u8]),
+    Word(IndexId, WordRecord<'a>),
 }
 
 impl View {

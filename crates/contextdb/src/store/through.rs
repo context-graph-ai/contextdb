@@ -1,5 +1,6 @@
 //! Parts of one storage transaction and reads of its complete private view.
 use super::changes::Kinds;
+use super::disk::WORDS;
 use super::*;
 use crate::types::Damage;
 use redb::ReadableTable as _;
@@ -64,6 +65,11 @@ impl ChangeSet {
             return Ok(());
         }
         self.written |= !matches!(&undo, Undo::Vector(k, _) if k.0[0] >= NOTE);
+        // A full part has thousands of word records, which leave many at a time.
+        let least = match &undo {
+            Undo::Vector(key, _) if key.0[0] == WORDS => PART_BYTES / 8,
+            _ => 1,
+        };
         // A part's rows are undone as in memory; derived records leave with each full part.
         match undo {
             Undo::Vector(..) | Undo::Number(..) => self.derived += bytes,
@@ -75,7 +81,7 @@ impl ChangeSet {
                 self.calls.push((undo, bytes));
             }
         }
-        if self.derived == 0 || self.reserved.bytes() < PART_BYTES {
+        if self.derived < least || self.reserved.bytes() < PART_BYTES {
             return Ok(());
         }
         self.put_part(false)
@@ -215,7 +221,7 @@ impl ChangeSet {
         read().map_err(|e| failure::failed(self.base.folder(), "read", e))?
     }
     /// The first key from `from` of `table` noted under `kind`: `N` a taken key, `V` a key
-    /// whose vectors alone an erase takes.
+    /// whose vectors and words alone an erase takes.
     pub(crate) fn noted_from(
         &self,
         kind: u8,
@@ -233,6 +239,27 @@ impl ChangeSet {
                 key.drain(..5);
                 (Key(key), held)
             }))
+    }
+    /// The first key from `from` on whose vectors and words this erase takes: one it took, or one
+    /// whose row was deleted earlier and whose vectors and words left behind it selected.
+    pub(crate) fn erased_from(
+        &self,
+        table: TableId,
+        from: &Key,
+        quota: &Quota,
+    ) -> Result<Option<Key>> {
+        let taken = self.noted_from(b'N', table, from, quota)?;
+        let left = self.noted_from(b'V', table, from, quota)?;
+        Ok(match (taken, left) {
+            (Some((a, _)), Some((b, _))) => Some(a.min(b)),
+            (a, b) => a.or(b).map(|(key, _)| key),
+        })
+    }
+    /// The entries this write staged for an index, the removed ones too, which [`Read::index`]
+    /// hides. Each is joined to the key of its row; an entry of a word index is that key alone.
+    pub(crate) fn staged_entries(&self, index: IndexId) -> impl Iterator<Item = &Key> {
+        let entries = self.index.get(&index.0).into_iter();
+        entries.flat_map(|entries| entries.keys())
     }
     pub(crate) fn has_note(&self, kind: u8, table: TableId, quota: &Quota) -> Result<bool> {
         let from = [&[kind][..], &table.0.to_be_bytes()].concat();
@@ -282,10 +309,10 @@ impl ChangeSet {
         }
         Ok(())
     }
-    /// Notes a key: `N` one the statement took, `V` one whose vectors and deliveries alone go,
-    /// `E` a version of a key in use that goes, `O` the end or the start of a row under such a key
-    /// in the saved events, `M` the values a follower reference names. A `V` note names its table among those the
-    /// commit changed, by no row, so the commit reaches what it notes.
+    /// Notes a key: `N` one the statement took, `V` one whose vectors, words and deliveries alone
+    /// go, `E` a version of a key in use that goes, `O` the end or the start of a row under such a
+    /// key in the saved events, `M` the values a follower reference names. A `V` note names its
+    /// table among those the commit changed, by no row, so the commit reaches what it notes.
     pub(crate) fn note(&mut self, kind: u8, table: TableId, key: &Key) -> Result<()> {
         let note = [&[kind][..], &keys::stored(table.0, &key.0)].concat();
         self.put_temp(NOTE, &note, &[])?;
@@ -467,26 +494,15 @@ impl Read for ChangeSet {
         Ok(())
     }
 
-    fn vectors(
-        &self,
-        from: VectorRecord<'_>,
-        each: &mut dyn FnMut(VectorRecord<'_>, &[u8]) -> Result<bool>,
-    ) -> Result<()> {
+    fn records(&self, from: &[u8], each: &mut EachRecord<'_>) -> Result<()> {
         if self.vectors.is_empty() {
-            return self.base.vectors(from, each);
+            return Read::records(&self.base, from, each);
         }
-        let start = Key(keys::vector(from));
-        let end = Key(vec![start.0[0] + 1]);
+        let (start, end) = (Key::from_bytes(from), Key(vec![from[0] + 1]));
         let mut staged = self.vectors.range(start..end).peekable();
         let mut visiting = true;
-        let mut key = Key(Vec::new());
-        let mut show = |stored: Key, bytes: &[u8]| {
-            let record = keys::vector_of(&stored.0, &mut key)
-                .ok_or_else(|| self.damaged(Damage::StagedVector))?;
-            each(record, bytes)
-        };
-        self.base.vectors(from, &mut |record, value| {
-            let stored = Key(keys::vector(record));
+        Read::records(&self.base, from, &mut |stored, value| {
+            let stored = Key::from_bytes(stored);
             let before = std::iter::from_fn(|| staged.next_if(|(key, _)| *key <= &stored));
             let before = before.map(|(key, value)| (key, value.as_deref()));
             for found in overlay(
@@ -496,7 +512,7 @@ impl Read for ChangeSet {
                 |_, value| Ok(value),
             ) {
                 let (key, value) = found?;
-                visiting = show(key, value)?;
+                visiting = each(&key.0, value)?;
                 if !visiting {
                     break;
                 }
@@ -511,7 +527,7 @@ impl Read for ChangeSet {
                 |_, value| Ok(value),
             ) {
                 let (key, value) = found?;
-                if !show(key, value)? {
+                if !each(&key.0, value)? {
                     break;
                 }
             }

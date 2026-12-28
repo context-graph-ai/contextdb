@@ -368,3 +368,155 @@ fn rows_are_sorted_by_the_made_ids_they_show() {
         );
     }
 }
+
+#[test]
+fn how_well_a_text_fits_is_one_number_whatever_the_statement_lets_through() {
+    let folder = support::folder("values-word-fit");
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english')",
+        "INSERT INTO notes VALUES (1, 'Kowalski says the printer jams again'), \
+         (2, 'Kowalski paid his invoice'), \
+         (3, 'The man from Kraków is angry about streaks on every page'), (4, NULL)",
+    ]);
+    let question = "Did Kowalski complain about the printer?";
+    // For each word of the question that the note holds: ln(1 + (3 - with + 0.5) / (with + 0.5)),
+    // with 3 texts and `with` of them holding it, times the note's strength for it, which is
+    // 1 / (1 + 1.2 * (0.25 + 0.75 * words / 120)) up to the next 255th. The sum is below zero.
+    // Of 6, 4 and 11 words the strengths are 190, 192 and 185 of 255; "Kowalski" and "the" are
+    // each in two of the texts, "printer" and "about" each in one. The NULL is no text.
+    let (in_one, in_two) = ((1.0_f64 + 2.5 / 1.5).ln(), (1.0_f64 + 1.5 / 2.5).ln());
+    let fits = [
+        (1, -(in_one + 2.0 * in_two) * 190.0 / 255.0),
+        (2, -in_two * 192.0 / 255.0),
+        (3, -(in_one + in_two) * 185.0 / 255.0),
+    ];
+    let check = |db: &contextdb::Database, when: &str| {
+        for (id, wanted) in fits {
+            for from in [
+                format!("FROM notes WHERE id = {id}"),
+                format!("FROM notes WHERE id >= {id} AND body IS NOT NULL ORDER BY id LIMIT 1"),
+                format!("FROM (SELECT id, body FROM notes WHERE id = {id}) one"),
+                format!(
+                    "FROM notes n JOIN (SELECT id AS i FROM notes) m ON m.i = n.id AND n.id = {id}"
+                ),
+            ] {
+                let sql = format!("SELECT body <@> '{question}' {from}");
+                let given = support::rows(db, &sql);
+                assert!(
+                    matches!(given[0][0], Value::Float64(given) if (given - wanted).abs() < 1e-9),
+                    "{when}: note {id} fits by {wanted}, counted over every text of the table \
+                     and not over the rows of the statement, not by {given:?}: {sql}"
+                );
+            }
+        }
+        let best_first =
+            format!("SELECT id FROM notes WHERE id < 4 ORDER BY body <@> '{question}'");
+        assert_eq!(
+            support::ids(db, &best_first),
+            [1, 3, 2],
+            "{when}: the note about the printer first, the one that only names Kowalski last"
+        );
+        assert_eq!(
+            support::rows(
+                db,
+                &format!("SELECT body <@> '{question}' FROM notes WHERE id = 4")
+            ),
+            [[Value::Null]],
+            "{when}: a row without a text has no fit"
+        );
+        // One aggregate to a statement: a second one could prepare the question for the first.
+        let [first, second, third] = fits.map(|(_, fit)| fit);
+        let sum = first + second + third;
+        for (call, wanted) in [
+            ("AVG", sum / 3.0),
+            ("SUM", sum),
+            ("MIN", first),
+            ("MAX", second),
+        ] {
+            let sql = format!("SELECT {call}(body <@> '{question}') FROM notes");
+            let given = support::rows(db, &sql);
+            assert!(
+                matches!(given[0][0], Value::Float64(given) if (given - wanted).abs() < 1e-9),
+                "{when}: {wanted} over the three fits, and the NULL not among them: {given:?}: {sql}"
+            );
+        }
+        let count = format!("COUNT(body <@> '{question}')");
+        assert_eq!(
+            support::int(db, &format!("SELECT {count} FROM notes")),
+            3,
+            "{when}: three of the four notes have a text and so a fit"
+        );
+        assert_eq!(
+            support::ids(
+                db,
+                &format!("SELECT id FROM notes GROUP BY id HAVING {count} > 0 ORDER BY id")
+            ),
+            [1, 2, 3],
+            "{when}: the notes that have a fit, asked for in HAVING alone"
+        );
+        assert_eq!(
+            support::ids(db, "SELECT id FROM notes WHERE body @@ 'jam'"),
+            [1],
+            "{when}: the index reads its words in English, so 'jam' finds \"jams\""
+        );
+    };
+    check(&db, "as saved");
+    support::close(db);
+    check(&support::open(&folder), "after a restart");
+}
+
+#[test]
+fn how_near_two_numbers_or_two_times_are_is_exact_past_the_whole_numbers_of_a_real() {
+    const NOW: u64 = 1_800_000_000;
+    let clock = support::TwoClocks {
+        wall: AtomicU64::new(NOW * 1000),
+        elapsed: AtomicU64::new(0),
+    };
+    let db = support::open_with(
+        &support::folder("values-nearness"),
+        support::clock_options(Arc::new(clock)),
+    )
+    .unwrap();
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, created_at TIMESTAMP)",
+        "INSERT INTO notes VALUES (1, NOW())",
+    ]);
+    let time = |seconds: u64| Value::Timestamp(seconds as i64 * 1000);
+    let real = Value::Float64;
+    let int = Value::Int64;
+    let past = 1_i64 << 53;
+    for (a, b, wanted) in [
+        (int(past), int(past + 1), real(1.0)),
+        (int(past), int(past), real(0.0)),
+        (int(i64::MIN), int(i64::MAX), real(u64::MAX as f64)),
+        (int(3), real(5.5), real(2.5)),
+        (time(NOW - 90), time(NOW), real(90.0)),
+        (real(f64::INFINITY), int(1), real(f64::INFINITY)),
+        (int(3), Value::Null, Value::Null),
+    ] {
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let values = params! { "a" => a.clone(), "b" => b.clone() };
+            let sql = "SELECT $a <-> $b FROM notes";
+            let given = db.execute(sql, &values).unwrap();
+            assert_eq!(
+                given.rows(),
+                [[wanted.clone()]],
+                "{a:?} <-> {b:?} is how far apart they are, never below zero, the same either \
+                 way round, and in seconds between times"
+            );
+        }
+    }
+    let values = params! { "then" => time(NOW - 60) };
+    db.execute("INSERT INTO notes VALUES (2, $then)", &values)
+        .unwrap();
+    assert_eq!(
+        support::rows(
+            &db,
+            "SELECT id, created_at <-> NOW() FROM notes ORDER BY created_at <-> NOW()"
+        ),
+        [[int(1), real(0.0)], [int(2), real(60.0)]],
+        "the newer note is the nearer one, the other 60 seconds away"
+    );
+}

@@ -3,23 +3,24 @@
 //! then the statement itself over them. What such a statement borrows lives while its rows
 //! are read, so it is bound once when it is planned and put together when it is run.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::expression::{EvalContext, Kept, Scope};
+use super::expression::{EvalContext, Kept, Scope, mark};
 use super::expression_check::{bind, kind};
+use super::filter::{Columns, Fact, said};
 use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
 use super::{Gateway, Visible, aggregate, join, subquery_values::List, union};
 use crate::memory::{Lease, Quota};
 use crate::policy::Kind;
-use crate::schema::Catalog;
-use crate::sql::ast::{OnConflict, Select};
+use crate::schema::{Catalog, Table};
+use crate::sql::ast::{BinOp, OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
 use crate::sql::{
-    Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, inside,
+    Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, holds, inside,
 };
 use crate::store::{Read, StatementSpill};
-use crate::types::{ColumnDef, ColumnType, Error, Result, Value, heap_bytes};
+use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt, heap_bytes};
 
 /// A prepared subquery's values or a refusal deferred until it is reached.
 pub(crate) enum SubqueryResult {
@@ -119,6 +120,219 @@ pub(super) struct Named<'a> {
     /// Its rows and the bytes each holds, when the statement reads the name more than once.
     kept: Option<Rows<'static>>,
     before: Option<&'a Named<'a>>,
+}
+
+/// What a SELECT asks of a column.
+#[derive(Clone, PartialEq)]
+enum Asked {
+    /// That it is searched.
+    Searched,
+    /// That it is this value, by `=` or `IN`.
+    State(Value),
+    /// That it, as it stands, is one of values nobody knows yet, as those of a SELECT.
+    AnyState,
+}
+
+/// One reading of the rows of a WITH name, or of a table.
+#[derive(PartialEq)]
+pub(super) struct ItemReading {
+    name: String,
+    /// The SELECT that gives the rows and the one that reads them, each by its address.
+    of: usize,
+    by: usize,
+    /// What `by` asks of the columns, each by its place.
+    asked: Vec<(usize, Asked)>,
+    /// A column of what `by` gives, one that it comes from, and whether it is that one as it
+    /// stands, which alone can name a state.
+    comes: Vec<(usize, usize, bool)>,
+}
+
+impl ItemReading {
+    /// How `select` reads the item of its FROM that it calls `name`.
+    fn new(
+        select: &SelectPlan,
+        (name, columns): (&str, &[ColumnDef]),
+        (of, called): (usize, &str),
+        given: &Given,
+    ) -> Result<ItemReading> {
+        let (scope, mut asked) = (Scope::of(name, columns), Vec::new());
+        for SelectExpression { expr, .. } in expressions(select) {
+            ask(expr, false, &scope, &given.ctx, &mut asked);
+        }
+        let on = select.joins.iter().filter_map(|join| join.on.as_ref());
+        for condition in on.chain(&select.filter) {
+            ask(condition, true, &scope, &given.ctx, &mut asked);
+        }
+        let mut comes = Vec::new();
+        if let Some(list) = select::list(select) {
+            for (at, ProjectColumn { expr, .. }) in list.iter().enumerate() {
+                let plain = matches!(expr, Expr::Column(_));
+                comes.extend(columns_in(expr, &scope).map(|from| (at, from, plain)));
+            }
+        } else {
+            let mut start = 0;
+            for (_, of) in tables(select).take_while(|(qualifier, _)| *qualifier != name) {
+                start += match Named::find(given, of) {
+                    Some(named) => named.columns.len(),
+                    None => given.gateway.policy().require_table(of)?.meta.columns.len(),
+                };
+            }
+            comes.extend((0..columns.len()).map(|from| (start + from, from, true)));
+        }
+        Ok(ItemReading {
+            name: called.to_owned(),
+            of,
+            by: std::ptr::from_ref(select).addr(),
+            asked,
+            comes,
+        })
+    }
+
+    /// What is asked of the columns when `around` is asked of what `by` gives.
+    fn within(&self, around: &[(usize, Asked)]) -> Vec<(usize, Asked)> {
+        let mut all = self.asked.clone();
+        for &(at, from, plain) in &self.comes {
+            let theirs = around
+                .iter()
+                .filter(|(of, asked)| *of == at && (plain || *asked == Asked::Searched));
+            all.extend(theirs.map(|(_, asked)| (from, asked.clone())));
+        }
+        all
+    }
+}
+
+/// Adds what `expr` searches and, when it `decides` which rows count, compares.
+fn ask(
+    expr: &Expr,
+    decides: bool,
+    scope: &Scope,
+    ctx: &EvalContext,
+    asked: &mut Vec<(usize, Asked)>,
+) {
+    let all = |of: &Expr, what| columns_in(of, scope).map(move |at| (at, Asked::clone(&what)));
+    match expr {
+        Expr::Contains { text, .. } | Expr::Fit { text, .. } => {
+            asked.extend(all(text, Asked::Searched));
+        }
+        Expr::Distance { .. } => asked.extend(all(expr, Asked::Searched)),
+        Expr::BinaryOp { op: BinOp::Eq, .. }
+        | Expr::InList { negated: false, .. }
+        | Expr::InSubquery { negated: false, .. }
+            if decides =>
+        {
+            let columns = &Columns { scope, table: None };
+            let cases = said(expr, columns, ctx, &mut Vec::new(), &mut None);
+            let cases = cases.unwrap_or_default();
+            let unread = matches!(expr, Expr::InList { .. }) && cases.iter().any(Vec::is_empty);
+            let select = |of: &Expr| matches!(of, Expr::Subquery(_) | Expr::InSubquery { .. });
+            if unread || holds(expr, select) {
+                let mut operand = |of: &Expr| {
+                    let columns = of.sides().iter();
+                    let columns = columns.filter(|side| matches!(side, Expr::Column(_)));
+                    asked.extend(columns.flat_map(|column| all(column, Asked::AnyState)));
+                };
+                match expr {
+                    Expr::InList { expr: left, .. } => operand(left),
+                    _ => inside(expr, operand),
+                }
+            }
+            for (at, fact) in cases.into_iter().flatten() {
+                if let Fact::Among { values, .. } = fact {
+                    asked.extend(values.into_iter().map(|value| (at, Asked::State(value))));
+                }
+            }
+        }
+        _ => {}
+    }
+    inside(expr, |inner| ask(inner, decides, scope, ctx, asked));
+}
+
+/// The places of the columns that `expr` reads.
+fn columns_in(expr: &Expr, scope: &Scope) -> impl Iterator<Item = usize> + use<> {
+    let mut read = vec![false; scope.columns().count()];
+    mark(expr, scope, &mut read);
+    (0..read.len()).filter(move |at| read[*at])
+}
+
+/// Notes how `select` reads each WITH name of its FROM, for [`excluded_states`].
+fn note_readings(select: &SelectPlan, given: &Given) -> Result<()> {
+    let mut declared = given.gateway.policy().tables().into_iter();
+    if declared.all(|table| table.rules.exclude_vector_states.is_empty()) {
+        return Ok(());
+    }
+    for (qualifier, name) in tables(select) {
+        let Some(named) = Named::find(given, name) else {
+            continue;
+        };
+        // Each SELECT of a UNION gives the columns of the whole.
+        let arms = named.plan.union.iter().map(|(_, arm)| arm);
+        for plan in arms.chain([named.plan]) {
+            let of = (std::ptr::from_ref(plan).addr(), name.as_str());
+            let reading = ItemReading::new(select, (qualifier, &named.columns), of, given)?;
+            let mut readings = given.ctx.kept.readings.borrow_mut();
+            if !readings.contains(&reading) {
+                readings.push(reading);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The state column of `table`, and the states whose rows `select`, which calls the table `name`,
+/// leaves out: when it searches a column of the table, those declared `EXCLUDE VECTOR` that it
+/// does not name. What is asked around `select` of a column that comes from the table counts too.
+/// Refused when the readings of a WITH name, whose rows are read once, do not all leave out the
+/// same.
+pub(super) fn excluded_states(
+    table: &Table,
+    name: &str,
+    select: &SelectPlan,
+    given: &Given,
+) -> Result<Option<(usize, Vec<String>)>> {
+    let declared = &table.rules.exclude_vector_states;
+    let machine = table.meta.state_machine.as_ref();
+    let Some(machine) = machine.filter(|_| !declared.is_empty()) else {
+        return Ok(None);
+    };
+    let state = table.column(&machine.column)?;
+    let own = ItemReading::new(select, (name, &table.meta.columns), (0, ""), given)?;
+    let readings = given.ctx.kept.readings.borrow();
+    // What is asked of the rows of each SELECT, alike ones once, and the last name on the way to
+    // it that is read more than once. A name is read by what is bound, and noted, after it.
+    let mut around = BTreeMap::<usize, (&str, Vec<Vec<_>>)>::new();
+    for reading in readings.iter().rev().chain([&own]) {
+        let theirs = around.get(&reading.by).cloned();
+        let (twice, theirs) = theirs.unwrap_or(("", vec![Vec::new()]));
+        let known = around.entry(reading.of).or_insert((twice, Vec::new()));
+        if !known.1.is_empty() {
+            known.0 = &reading.name;
+        }
+        for asked in theirs.iter().map(|theirs| reading.within(theirs)) {
+            if !known.1.contains(&asked) {
+                known.1.push(asked);
+            }
+        }
+    }
+    let (twice, asked) = around.remove(&0).unwrap_or_default();
+    let left_out = asked.iter().map(|asked| {
+        let named = |one: &String| {
+            asked.contains(&(state, Asked::AnyState))
+                || asked.contains(&(state, Asked::State(Value::Text(one.clone()))))
+        };
+        let searched = asked.iter().any(|(_, asked)| *asked == Asked::Searched);
+        let states = declared.iter().filter(|one| searched && !named(one));
+        states.cloned().collect::<Vec<_>>()
+    });
+    let mut left_out: Vec<_> = left_out.collect();
+    left_out.dedup();
+    if left_out.len() > 1 {
+        return Err(Error::StatesExcludedFromSearch {
+            table: excerpt(&table.name),
+            name: excerpt(twice),
+        });
+    }
+    let states = left_out.pop().filter(|states| !states.is_empty());
+    Ok(states.map(|states| (state, states)))
 }
 
 impl<'a> Named<'a> {
@@ -234,8 +448,14 @@ fn frame<R>(
     if !select.union.is_empty() {
         return union::after(select, depth, given, pass, then);
     }
+    if !pass.run {
+        note_readings(select, given)?;
+    }
     let around = given.ctx.outer.iter().copied();
-    let outer: Vec<_> = relations(select).chain(around).collect();
+    let outer: Vec<_> = tables(select)
+        .map(|(qualifier, _)| qualifier)
+        .chain(around)
+        .collect();
     let values = values(&subqueries(select), &outer, depth, given, pass, false)?;
     let taken = pass.lease.bytes() - start;
     let given = Given {
@@ -387,7 +607,7 @@ impl Writing<'_> {
     /// given for, as `run` would read them from `read`, each read once before the write changes a row
     /// and held in `held`.
     pub(crate) fn written(self, plan: &Plan, read: &dyn Read, held: &mut Lease) -> Result<Values> {
-        let mut ctx = EvalContext::new(self.params, self.now, self.kept);
+        let mut ctx = EvalContext::new(self.params, self.now, self.kept, self.gateway.breaker());
         let room = StatementSpill::of(Kind::Write, read.committed());
         ctx.disk = Some(&room);
         let given = Given {
@@ -416,13 +636,18 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
         .quota
         .lease(table.heap + 32 * table.meta.columns.len() as u64, "query")?;
     Visible::new(table, given.gateway, &mut filter_lease)?;
-    let mut found = Vec::new();
-    exprs.iter().for_each(|expr| gather(expr, &mut found));
+    let mut selects = Vec::new();
+    exprs.iter().for_each(|expr| gather(expr, &mut selects));
     let mut pass = Pass {
         lease: held,
-        run: given.ctx.said.is_none(),
+        run: false,
     };
-    let found = values(&found, &[name], 0, given, &mut pass, true)?;
+    // All of them are bound before a row is read, as those of a SELECT are.
+    let mut found = values(&selects, &[name], 0, given, &mut pass, true)?;
+    if given.ctx.said.is_none() {
+        pass.run = true;
+        found = values(&selects, &[name], 0, given, &mut pass, true)?;
+    }
     let plain = match plan {
         Plan::Insert(insert) => insert.values.iter().map(Vec::len).sum(),
         _ => 0,
@@ -664,12 +889,7 @@ pub(super) fn gather<'s>(expr: &'s Expr, found: &mut Vec<(&'s Select, Purpose)>)
 /// How many FROM items and joins name `name` in the WITH SELECTs of `select` from `from` on, in
 /// `select` itself, and in the SELECTs of its UNION and inside its expressions, at any depth.
 fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
-    let items = select
-        .from
-        .iter()
-        .chain(select.joins.iter().map(|join| &join.item));
-    let own =
-        items.filter(|item| matches!(item, FromItem::Table { name: read, .. } if read == name));
+    let own = tables(select).filter(|(_, read)| *read == name);
     let with = select.with.iter().skip(from).map(|(_, select)| select);
     let inner = with.chain(select.union.iter().map(|(_, select)| select));
     let expressions = subqueries(select);
@@ -677,12 +897,13 @@ fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
     own.count() + inner.map(|select| reads(select, 0, name)).sum::<usize>()
 }
 
-/// The names FROM gives the relations of a SELECT that is no UNION.
-fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
-    let items = select.from.iter();
-    let items = items.chain(select.joins.iter().map(|join| &join.item));
+/// The tables and WITH names of FROM and its joins, in written order: what each is called in the
+/// SELECT, and its own name.
+fn tables(select: &SelectPlan) -> impl Iterator<Item = (&String, &String)> {
+    let joined = select.joins.iter().map(|join| &join.item);
+    let items = select.from.iter().chain(joined);
     items.filter_map(|item| match item {
-        FromItem::Table { name, alias } => Some(alias.as_ref().unwrap_or(name)),
+        FromItem::Table { name, alias } => Some((alias.as_ref().unwrap_or(name), name)),
         FromItem::Graph(_) => None,
     })
 }
@@ -711,6 +932,7 @@ pub(super) fn columns(
             primary_key: false,
             unique: false,
             default: None,
+            word_search: scope.word_search(&expr),
         })
     });
     typed.collect()

@@ -551,7 +551,7 @@ fn vector_query_errors_are_typed() {
         from_writer
     };
     let plan_error = |sql: &str, names: &[&str]| match refusal(sql, &good, &good) {
-        error @ Error::DistanceInWriteNotSupported => {
+        error @ Error::NotSupportedInWrite { .. } => {
             let text = error.message();
             for name in names {
                 assert!(
@@ -1151,7 +1151,7 @@ fn a_distance_in_the_where_of_a_write_is_refused_on_a_table_with_no_row() {
             ];
             for (door, outcome) in doors {
                 match outcome {
-                    Err(error @ Error::DistanceInWriteNotSupported)
+                    Err(error @ Error::NotSupportedInWrite { .. })
                         if error.message().contains("<=>") => {}
                     Err(other) => wrong.push(format!(
                         "{sql}\nwith {rows} rows, through {door}, was refused as {other:?}, not \

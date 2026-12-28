@@ -53,8 +53,8 @@ pub struct ChangeSet {
     pub(super) number: TxId,
     /// A batch of the removal loop to run in this commit, and what it did.
     pub(crate) reclaim: Option<Arc<Mutex<Reclaim>>>,
-    /// Staged records of the vector part by their stored key: the value, or `None` for a
-    /// removal.
+    /// Staged records of the vector part and of word indexes by their stored key: the value, or
+    /// `None` for a removal.
     pub(super) vectors: BTreeMap<Key, Option<Vec<u8>>>,
     /// Staged numbers of the vector part, by their place among the store's numbers.
     pub(super) numbers: BTreeMap<u64, u64>,
@@ -590,25 +590,29 @@ impl ChangeSet {
     /// value's bytes are charged to the change set's lease until it is committed or
     /// dropped.
     pub(crate) fn put_vector(&mut self, record: VectorRecord<'_>, value: Vec<u8>) -> Result<()> {
-        self.stage_vector(record, Some(value))
+        self.stage_vector(record.key(), Some(value))
     }
 
     /// Stages the removal of a record of the vector part. Removing a record that is not there
     /// changes nothing.
     pub(crate) fn delete_vector(&mut self, record: VectorRecord<'_>) -> Result<()> {
-        self.stage_vector(record, None)
+        self.stage_vector(record.key(), None)
     }
 
-    pub(super) fn stage_vector(
-        &mut self,
-        record: VectorRecord<'_>,
-        value: Option<Vec<u8>>,
-    ) -> Result<()> {
-        let key = Key(keys::vector(record));
+    pub(super) fn stage_vector(&mut self, key: Key, value: Option<Vec<u8>>) -> Result<()> {
         let held = value.as_ref().map_or(0, Vec::len);
         let bytes = self.counted(&key, held as u64)?;
         self.stage_record(key, value, bytes)?;
         Ok(())
+    }
+
+    /// Stages a record of a word index, or its removal, as one of the vector part is staged.
+    pub(crate) fn stage_word(
+        &mut self,
+        record: WordRecord<'_>,
+        value: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.stage_vector(record.key(), value)
     }
 
     pub(super) fn stage_record(

@@ -1,7 +1,9 @@
 //! The expression evaluator, and how two values compare and sort.
 
+use super::question::{KeptQuestion, question_bytes};
+use super::subquery::ItemReading;
 use super::subquery_values::List;
-use super::{Subquery, SubqueryResult};
+use super::{Breaker, Subquery, SubqueryResult};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -16,9 +18,10 @@ use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
 use crate::sql::{Expr, Plan, holds};
 use crate::store::ChangedValues;
 use crate::types::{
-    ColumnDef, ColumnType, Error, Result, Uuid, Value, excerpt, heap_bytes, json_bytes,
-    json_heap_bytes, timestamp_millis, vector_numbers,
+    ColumnDef, ColumnType, Error, IndexId, Language, Result, Uuid, Value, WordSearch, excerpt,
+    heap_bytes, json_bytes, json_heap_bytes, timestamp_millis, vector_numbers,
 };
+use crate::words::{Question, contains, fit, most_word_bytes, question, strengths};
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -34,10 +37,14 @@ pub(crate) fn scope(table: &Table) -> Scope<'_> {
 #[derive(Default, Clone)]
 pub(crate) struct Scope<'a> {
     relations: Vec<(&'a str, &'a [ColumnDef])>,
+    /// The stored table that is the whole FROM, whatever name the statement gives it.
+    pub(super) stored: Option<&'a str>,
     /// Whether the statement's own names meet here, so a name two columns answer to is refused.
     pub(super) checked: bool,
     /// The `$name`s an explained search binds nothing to, each of no known type.
     pub(super) open: Vec<String>,
+    /// Where a row holds its best_match, or for a sort what sorts it, once it is worked out.
+    pub(super) best_match: Option<usize>,
 }
 
 impl<'a> Scope<'a> {
@@ -111,20 +118,39 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// The refusal of a column that is not in reach, under the qualifier it was written with or
-    /// else the first table.
-    fn missing(&self, column: &ColumnRef) -> Error {
+    /// How a text can be searched by words: a column as it says, any other text without an index.
+    pub(super) fn word_search(&self, text: &Expr) -> WordSearch {
+        let at = match text {
+            Expr::Column(column) => self.find(column).ok(),
+            _ => None,
+        };
+        let declared = at.and_then(|(at, _)| self.columns().nth(at));
+        declared.map_or_else(WordSearch::default, |declared| declared.word_search)
+    }
+
+    /// What a refusal calls the table of a column: the qualifier it was written with, or else the
+    /// first table.
+    pub(super) fn qualifier<'c>(&'c self, column: &'c ColumnRef) -> &'c str {
         let first = self.relations.first().map(|(qualifier, _)| *qualifier);
+        column.table.as_deref().or(first).unwrap_or_default()
+    }
+
+    /// The refusal of a column that is not in reach.
+    fn missing(&self, column: &ColumnRef) -> Error {
         Error::ColumnNotFound {
-            table: excerpt(column.table.as_deref().or(first).unwrap_or_default()),
+            table: excerpt(self.qualifier(column)),
             column: excerpt(&column.column),
         }
     }
 }
 
-/// The statement's parsed comparison operands and simultaneously live computed values.
+/// The statement's parsed comparison operands, the questions of its word searches and
+/// simultaneously live computed values.
 pub(crate) struct Kept {
     values: RefCell<Vec<(String, Json)>>,
+    pub(super) questions: RefCell<Vec<KeptQuestion>>,
+    /// The readings of its WITH names, a name's before those of the names written before it.
+    pub(super) readings: RefCell<Vec<ItemReading>>,
     bytes: Cell<u64>,
     live: Cell<u64>,
     cover: RefCell<PeakLease>,
@@ -133,6 +159,8 @@ impl Kept {
     pub(crate) fn new(cover: PeakLease) -> Self {
         Self {
             values: RefCell::default(),
+            questions: RefCell::default(),
+            readings: RefCell::default(),
             bytes: Cell::new(0),
             live: Cell::new(0),
             cover: RefCell::new(cover),
@@ -142,7 +170,7 @@ impl Kept {
     pub(super) fn lease(&self) -> Lease {
         self.cover.borrow_mut().lease()
     }
-    fn cover(&self, bytes: u64) -> Result<()> {
+    pub(super) fn cover(&self, bytes: u64) -> Result<()> {
         self.cover
             .borrow_mut()
             .cover(self.bytes.get() + self.live.get() + bytes)
@@ -175,6 +203,27 @@ impl Kept {
             }
         };
         Ok(read(&entries[at].1))
+    }
+    /// The question of a `@@`, or with an `index` of a `<@>`, whose words are the same for every
+    /// row.
+    pub(super) fn with_question<T>(
+        &self,
+        text: &str,
+        language: Option<Language>,
+        index: Option<IndexId>,
+        passed: &dyn Fn(u64) -> Result<()>,
+        read: impl FnOnce(&KeptQuestion) -> T,
+    ) -> Result<T> {
+        let mut kept = self.questions.borrow_mut();
+        let at = kept.iter().position(|one| one.is(text, language, index));
+        let at = match at {
+            Some(at) => at,
+            None => {
+                kept.push(KeptQuestion::cut(text, language, self, passed)?);
+                kept.len() - 1
+            }
+        };
+        Ok(read(&kept[at]))
     }
 }
 
@@ -234,10 +283,17 @@ pub(crate) struct EvalContext<'a> {
     pub(super) disk: Option<&'a crate::store::StatementSpill<'a>>,
     /// The changed row that a route's WHERE is asked of, in place of a row's values.
     changed: Option<&'a ChangedValues<'a>>,
+    /// What can stop the statement inside a long text whose words are read.
+    breaker: &'a Breaker<'a>,
 }
 
 impl<'a> EvalContext<'a> {
-    pub(crate) fn new(params: &'a HashMap<String, Value>, now: i64, kept: &'a Kept) -> Self {
+    pub(crate) fn new(
+        params: &'a HashMap<String, Value>,
+        now: i64,
+        kept: &'a Kept,
+        breaker: &'a Breaker<'a>,
+    ) -> Self {
         EvalContext {
             params,
             subqueries: &[],
@@ -250,7 +306,13 @@ impl<'a> EvalContext<'a> {
             membership: None,
             disk: None,
             changed: None,
+            breaker,
         }
+    }
+
+    /// Tells the breaker of so many bytes of a text whose words are read.
+    pub(super) fn passed(&self, bytes: u64) -> Result<()> {
+        self.breaker.passed(0, bytes)
     }
 
     /// Uses results prepared once for this statement's expression subqueries.
@@ -322,7 +384,8 @@ pub(crate) fn eval<'a>(
 /// Whether a route's WHERE is true for a changed row; unknown is not.
 pub(crate) fn takes(condition: &Expr, scope: &Scope, changed: &ChangedValues<'_>) -> Result<bool> {
     let (params, kept) = (HashMap::new(), Kept::new(changed.peak_lease()?));
-    let mut ctx = EvalContext::new(&params, 0, &kept);
+    let work = super::Work::engine(super::Stop::Never);
+    let mut ctx = EvalContext::new(&params, 0, &kept, &work.breaker);
     ctx.changed = Some(changed);
     Ok(*eval(condition, scope, &[], &ctx)? == Value::Bool(true))
 }
@@ -436,6 +499,7 @@ fn worked<'a>(
             (Some(Scalar::Arithmetic(op)), [left, right]) => {
                 arithmetic(op, &*value(left)?, &*value(right)?)?
             }
+            (Some(Scalar::AbsDiff), [left, right]) => abs_diff(left, right, value)?,
             (Some(Scalar::Now), []) => Value::Timestamp(ctx.now),
             (Some(Scalar::Uuidv7), []) => Value::Uuid(crate::system::new_row_id(ctx.now)),
             (Some(Scalar::Coalesce), args) => {
@@ -502,21 +566,13 @@ fn worked<'a>(
         Expr::Row(_) => {
             return Err(Error::RowValueMisplaced);
         }
-        Expr::Distance { left, right } => {
-            match (numbers(&*value(left)?)?, numbers(&*value(right)?)?) {
-                (Some(left), Some(right)) if left.clone().count() == right.clone().count() => {
-                    let distance = crate::vector::distance(left, right);
-                    if !distance.is_finite() {
-                        return Err(Error::VectorNotFinite);
-                    }
-                    Value::Float64(distance)
-                }
-                (Some(_), Some(_)) => {
-                    return Err(Error::VectorLengthsDiffer);
-                }
-                _ => Value::Null,
-            }
-        }
+        Expr::Distance { left, right } => distance(left, right, value)?,
+        Expr::Contains {
+            text,
+            words,
+            side_by_side,
+        } => has_words((text, words), *side_by_side, scope, value, ctx)?,
+        Expr::Fit { text, words } => how_well((text, words), scope, value, ctx)?,
         Expr::Like {
             expr,
             pattern,
@@ -563,9 +619,14 @@ fn worked<'a>(
             }
         }
         Expr::RowNumber { .. } => {
-            return Err(Error::AggregateMisplaced {
+            return Err(Error::FunctionMisplaced {
                 function: "ROW_NUMBER() OVER",
             });
+        }
+        Expr::BestMatch(_) => {
+            let function = "best_match";
+            let held = scope.best_match.map(|at| Cow::Borrowed(&row[at]));
+            return held.ok_or(Error::FunctionMisplaced { function });
         }
     }))
 }
@@ -773,6 +834,7 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
             // A field is no larger than the JSON value it is taken from.
             _ => most_bytes(json, scope, row, ctx).saturating_mul(if *as_text { 18 } else { 1 }),
         },
+        Expr::BestMatch(_) => scope.best_match.map_or(0, |at| heap_bytes(&row[at])),
         // Everything else gives a number, a truth, a time or NULL.
         _ => 0,
     }
@@ -845,6 +907,8 @@ pub(super) enum Scalar {
     Uuidv7,
     /// The first of its values that is not NULL.
     Coalesce,
+    /// `a <-> b`, which arrives as the call `__abs_diff(a, b)`.
+    AbsDiff,
 }
 
 /// The five operators as the parser names them: `a + b` arrives as the call `__add(a, b)`.
@@ -866,6 +930,7 @@ pub(super) fn scalar(name: &str) -> Option<Scalar> {
         ("__mul", Scalar::Arithmetic(Arithmetic::Mul)),
         ("__div", Scalar::Arithmetic(Arithmetic::Div)),
         ("__mod", Scalar::Arithmetic(Arithmetic::Rem)),
+        ("__abs_diff", Scalar::AbsDiff),
         ("now", Scalar::Now),
         ("uuidv7", Scalar::Uuidv7),
         ("coalesce", Scalar::Coalesce),
@@ -907,6 +972,96 @@ pub(super) fn arithmetic(op: Arithmetic, left: &Value, right: &Value) -> Result<
             })
         }
     })
+}
+
+/// `text @@ words`. Beside [`worked`], whose frame stands on the stack once for each level of an
+/// expression, so `value` works the two out from here.
+fn has_words<'a>(
+    (text, words): (&'a Expr, &'a Expr),
+    side_by_side: bool,
+    scope: &Scope,
+    value: impl Fn(&'a Expr) -> Result<Cow<'a, Value>>,
+    ctx: &EvalContext,
+) -> Result<Value> {
+    let language = scope.word_search(text).language().flatten();
+    let (Value::Text(text), Value::Text(asked)) = (&*value(text)?, &*value(words)?) else {
+        return Ok(Value::Null);
+    };
+    let passed = |bytes| ctx.passed(bytes);
+    let holds = |asked: &Question| {
+        ctx.kept.cover(most_word_bytes(text))?;
+        contains(text, language, asked, side_by_side, &passed)
+    };
+    Ok(Value::Bool(match words {
+        Expr::Literal(_) | Expr::Parameter(_) => {
+            let holds = |kept: &KeptQuestion| holds(&kept.question);
+            (ctx.kept).with_question(asked, language, None, &passed, holds)??
+        }
+        // Words that a row gives are cut for that row and never kept.
+        _ => {
+            (ctx.kept).cover(question_bytes(asked) + most_word_bytes(text))?;
+            holds(&question(asked, language, &passed)?)?
+        }
+    }))
+}
+
+/// `text <@> words`, beside [`worked`] as [`has_words`] is.
+fn how_well<'a>(
+    (text, words): (&'a Expr, &'a Expr),
+    scope: &Scope,
+    value: impl Fn(&'a Expr) -> Result<Cow<'a, Value>>,
+    ctx: &EvalContext,
+) -> Result<Value> {
+    let by = scope.word_search(text);
+    let (Value::Text(text), Value::Text(asked), WordSearch::Indexed(by)) =
+        (&*value(text)?, &*value(words)?, by)
+    else {
+        return Ok(Value::Null);
+    };
+    let passed = |bytes| ctx.passed(bytes);
+    let fits = |kept: &KeptQuestion| {
+        let (_, rarity) = kept.rarity.as_ref().expect("a prepared question");
+        let mut held = Vec::new();
+        ctx.kept.cover(most_word_bytes(text))?;
+        strengths(text, by.language, &kept.question, &mut held, &passed)?;
+        Ok(fit(rarity, &held).map_or(Value::Null, Value::Float64))
+    };
+    (ctx.kept).with_question(asked, by.language, Some(by.index), &passed, fits)?
+}
+
+/// `left <=> right`, beside [`worked`] as [`has_words`] is.
+fn distance<'a>(
+    left: &'a Expr,
+    right: &'a Expr,
+    value: impl Fn(&'a Expr) -> Result<Cow<'a, Value>>,
+) -> Result<Value> {
+    match (numbers(&*value(left)?)?, numbers(&*value(right)?)?) {
+        (Some(left), Some(right)) if left.clone().count() == right.clone().count() => {
+            let distance = crate::vector::distance(left, right);
+            if !distance.is_finite() {
+                return Err(Error::VectorNotFinite);
+            }
+            Ok(Value::Float64(distance))
+        }
+        (Some(_), Some(_)) => Err(Error::VectorLengthsDiffer),
+        _ => Ok(Value::Null),
+    }
+}
+
+/// How far apart two numbers are, or two times in seconds. Whole numbers are subtracted before they
+/// become a REAL, which past 2^53 cannot tell one from the next.
+fn abs_diff<'a>(
+    left: &'a Expr,
+    right: &'a Expr,
+    value: impl Fn(&'a Expr) -> Result<Cow<'a, Value>>,
+) -> Result<Value> {
+    let (left, right) = (value(left)?, value(right)?);
+    Ok(Value::Float64(match (&*left, &*right) {
+        (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
+        (Value::Int64(left), Value::Int64(right)) => left.abs_diff(*right) as f64,
+        (Value::Timestamp(left), Value::Timestamp(right)) => left.abs_diff(*right) as f64 / 1000.0,
+        _ => (real(&left)? - real(&right)?).abs(),
+    }))
 }
 
 pub(super) fn real(value: &Value) -> Result<f64> {

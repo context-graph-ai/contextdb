@@ -64,7 +64,7 @@ impl<'a> Rank<'a> {
         read[ranked.anchor] = true;
         let width = joined.meta.columns.len();
         let visible = Visible::new(joined, given.gateway, seeing)?;
-        let lookup = Source::new(None, &given.ctx, given.read, visible);
+        let lookup = Source::new(None, &given.ctx, given.read, visible, None);
         let lookup = lookup.reading(vec![false; width], rest);
         Ok(Rank {
             formula,

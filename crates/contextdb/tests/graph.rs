@@ -420,6 +420,36 @@ fn a_hidden_node_reached_on_the_way_is_left_out_with_no_error(
     }
 }
 
+/// A search leaves out a node in a state with EXCLUDE VECTOR. The walk beside it does not: such a
+/// node is hidden from nobody.
+#[test]
+fn a_walk_passes_through_a_node_that_a_search_leaves_out_for_its_state() {
+    let notes = "CREATE TABLE notes (id UUID PRIMARY KEY, context_id UUID CONTEXT_ID, \
+                 status TEXT NOT NULL, body TEXT) STATE MACHINE (status: active -> [replaced]) \
+                 PROPAGATE ON STATE replaced EXCLUDE VECTOR";
+    let db = store("graph-excluded-state", &[EDGES, notes]);
+    let row = |n| format!("('{}', '{}', 'active', 'login')", node(n), context(1));
+    let replaced = format!(
+        "UPDATE notes SET status = 'replaced' WHERE id = '{}'",
+        node(2)
+    );
+    let both = format!("INSERT INTO notes VALUES {}, {}", row(2), row(3));
+    db.run_all(&[&both, &replaced]);
+    edge(&db, 1, 1, 2, 1);
+    edge(&db, 2, 2, 3, 1);
+    let sql = format!(
+        "WITH near AS ({}) SELECT near.b_id, n.id FROM near LEFT JOIN notes n \
+         ON n.id = near.b_id AND n.body @@ 'login' ORDER BY near.depth",
+        from(1, "(a)-[:E]->{1,2}(b)")
+    );
+    let [two, three] = [2, 3].map(|n| Value::Uuid(node(n)));
+    let wanted = [[two, Value::Null], [three.clone(), three]];
+    for handle in [&db as &dyn Run, &in_contexts(&db, &[1])] {
+        let found = support::rows(&handle, &sql);
+        assert_eq!(found, wanted, "the walk passes 2, no word finds it");
+    }
+}
+
 #[test]
 fn a_pattern_pinned_to_a_hidden_node_matches_nothing() {
     // Hidden by its Context.

@@ -41,11 +41,12 @@ use crate::store::{
     Beside, Cell, ChangeSet, Compact, Entry, IndexId, KEY_LIMIT, Key, Read, Row, join_cells,
 };
 use crate::types::{
-    self, ColumnDefault, ColumnType, Error, Reduced, Result, SortDirection, TxId, Value, excerpt,
-    listed, shown, typed,
+    self, ColumnDefault, ColumnType, Error, IndexType, Reduced, Result, SortDirection, TxId, Value,
+    excerpt, listed, shown, typed,
 };
 use crate::user_texts::KeyHelp;
 use crate::vector::PartitionLimit;
+use crate::words;
 
 /// What a statement that writes rows is run with.
 pub(crate) struct Given<'a> {
@@ -61,6 +62,13 @@ pub(crate) struct Given<'a> {
     pub number: TxId,
     /// How a change set written through ends a part; with none, the statement stays in memory.
     pub part: Option<Part<'a>>,
+}
+
+impl<'a> Given<'a> {
+    /// What the statement's expressions are worked out with, `params` bound.
+    fn context(&self, params: &'a HashMap<String, Value>) -> query::EvalContext<'a> {
+        query::EvalContext::new(params, self.now, self.kept, self.gateway.breaker())
+    }
 }
 
 /// Ends a part of a change set written through.
@@ -165,8 +173,8 @@ pub(crate) fn apply(
 }
 
 /// Stages an entry in a new index for every row the table already has, a batch of rows at a
-/// time, so that what is held here does not grow with the table. The primary key's index,
-/// which holds no entries, is passed over.
+/// time, so that what is held here does not grow with the table. A word index has the rows put
+/// into its blocks instead. The primary key's index, which holds no entries, is passed over.
 pub(crate) fn fill_index(
     table: &Table,
     index: IndexId,
@@ -189,7 +197,26 @@ pub(crate) fn fill_index(
     }
     let asked = rules.asked(None, &params, &[], &needed);
     let mut cover = quota.peak_lease("index row")?;
+    // A word index takes its rows into blocks, many at a time.
+    let over_words = words::indexes(table).find(|(_, known)| known.index == id);
+    let (mut notes, mut held) = (Vec::new(), quota.lease(0, "word index")?);
+    let passed = |bytes| gateway.breaker().passed(0, bytes);
     rules.each(&asked, changes, |changes, key, cells| {
+        if let Some((column, index)) = over_words {
+            let row = Row {
+                cells,
+                ..Default::default()
+            };
+            let note = words::text_and_context(changes, table, column, &row, &mut held.split(0))?;
+            if let Some((text, context)) = note
+                && words::add_to_batch(&mut notes, (key, context, text), &mut held)?
+            {
+                words::write_blocks(changes, index, &notes, &passed, &mut held)?;
+                notes = Vec::new();
+                held.shrink(held.bytes());
+            }
+            return Ok(());
+        }
         let row = split(cells).0;
         let entry = match index {
             Some(index) => index.entry(&row)?,
@@ -203,7 +230,13 @@ pub(crate) fn fill_index(
             return Err(rules.violation(&index.columns, &row));
         }
         entry.map_or(Ok(()), |entry| changes.put_index(id, entry, key))
-    })
+    })?;
+    if let Some((_, index)) = over_words
+        && !notes.is_empty()
+    {
+        words::write_blocks(changes, index, &notes, &passed, &mut held)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn delete_expired_rows(
@@ -272,7 +305,8 @@ type Lifted<'a> = (&'a Key, bool);
 /// One index of a table as a write uses it.
 struct Index<'a> {
     id: IndexId,
-    /// Where its columns are in a row, in index order.
+    /// Where its columns are in a row, in index order. A word index also keeps the Context of a
+    /// row, so that column follows its own.
     columns: Vec<usize>,
     /// Its table, and where it is among the table's indexes: how its entries are made.
     table: &'a Table,
@@ -287,9 +321,13 @@ impl<'a> Rules<'a> {
         let held = held.filter(|((_, index), _)| !index.name.starts_with("__pk_"));
         let indexes = held.map(|((at, index), &id)| {
             let columns = index.columns.iter().map(|(name, _)| table.column(name));
+            let mut columns: Vec<usize> = columns.collect::<Result<_>>()?;
+            if let IndexType::Words(_) = index.index_type {
+                columns.extend(table.rules.context_column);
+            }
             Ok(Index {
                 id,
-                columns: columns.collect::<Result<_>>()?,
+                columns,
                 table,
                 at,
                 unique: index.name.starts_with("__unique_"),
@@ -338,12 +376,12 @@ impl<'a> Rules<'a> {
         query::Asked {
             table: self.table,
             keys: None,
+            path: None,
             filter,
             assigned,
             needed,
             gateway: self.given.gateway,
-            ctx: query::EvalContext::new(params, self.given.now, self.given.kept)
-                .over(&self.values),
+            ctx: self.given.context(params).over(&self.values),
         }
     }
 
@@ -362,10 +400,18 @@ impl<'a> Rules<'a> {
         changes: &mut ChangeSet,
         mut each: impl FnMut(&mut ChangeSet, Key, Vec<Cell>) -> Result<()>,
     ) -> Result<()> {
+        let mut held = self.given.quota.lease(0, "query_decode")?;
+        // A word index knows only the newest row of a key, and a PURGE takes the earlier ones too.
+        let parts = self.part(changes).is_some();
+        let path = match asked.keys {
+            None if !changes.erasing => query::path_by_words(asked, changes, parts, &mut held)?,
+            _ => None,
+        };
+        let path = path.as_ref();
+        let asked = &query::Asked { path, ..*asked };
         if let Some(part) = self.part(changes) {
             let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let first = changes.first().counting(&read);
-            let mut held = self.given.quota.lease(0, "query_decode")?;
             let walked = query::walk_for_write(
                 asked,
                 None,
@@ -425,7 +471,7 @@ impl<'a> Rules<'a> {
 
         let (mut stored, mut updated) = (0, 0_u64);
         let scope = crate::query::scope(table);
-        let ctx = query::EvalContext::new(given.params, given.now, given.kept).over(&self.values);
+        let ctx = given.context(given.params).over(&self.values);
         // A reader that can see a row without any of its values can see every row in the table.
         let hides_rows = matches!(conflict, Some(OnConflict::DoNothing(_)))
             && !visible.sees(changes, |_| None)?;
@@ -498,7 +544,7 @@ impl<'a> Rules<'a> {
             if crate::store::encoded_len(&values) <= KEY_LIMIT {
                 let key = Key::from_values(&values, &[])?;
                 let found = match visible.as_deref_mut() {
-                    Some(visible) => self.sees_key(read, &key, visible)?,
+                    Some(visible) => visible.sees_key(read, &key)?,
                     None => read.contains(table.id, &key)?,
                 };
                 if found {
@@ -516,37 +562,6 @@ impl<'a> Rules<'a> {
             }
         }
         Ok(false)
-    }
-
-    /// Whether a stored row at `key` is visible to the reader.
-    fn sees_key(&self, read: &dyn Read, key: &Key, visible: &mut Visible<'_>) -> Result<bool> {
-        let mut cover = self.given.quota.peak_lease("query_decode")?;
-        let Some(row) = read.row(self.table.id, key, &mut cover)? else {
-            return Ok(false);
-        };
-        let kept = std::cell::Cell::new(None);
-        let value = |at| match row.cells.get(at) {
-            Some(Cell::Here(value)) => Some(value),
-            Some(Cell::Beside(beside)) => {
-                kept.set(Some((at, beside)));
-                None
-            }
-            None => self.table.missing.get(at),
-        };
-        let seen = visible.sees(read, value)?;
-        // Only a label can be kept beside the row. Load it if the filter asked for it.
-        let Some((at, beside)) = kept.get() else {
-            return Ok(seen);
-        };
-        let mut loaded = cover.lease();
-        let label = read.load(beside, &mut loaded)?;
-        visible.sees(read, |column| {
-            if column == at {
-                Some(&label)
-            } else {
-                value(column)
-            }
-        })
     }
 
     /// Changes every row that passes `filter`, whose parameters are `params`, by the
@@ -596,7 +611,7 @@ impl<'a> Rules<'a> {
             held + size_of_val(row) as u64
         };
         // New values are worked out from the row as it was.
-        let ctx = query::EvalContext::new(given.params, given.now, given.kept).over(&self.values);
+        let ctx = given.context(given.params).over(&self.values);
         // The row a value is worked out for is held until the next: it is staged or lifted.
         let assign = |old: &[Value], cover: &mut Lease| {
             let most = set.iter().map(|(_, v)| most_bytes(v, &scope, old, &ctx));
@@ -1000,7 +1015,7 @@ impl<'a> Rules<'a> {
         mut visible: Option<&mut Visible<'_>>,
     ) -> Result<bool> {
         let mut seen = |key: &Key| match visible.as_deref_mut() {
-            Some(visible) => self.sees_key(read, key, visible),
+            Some(visible) => visible.sees_key(read, key),
             None => Ok(true),
         };
         let at = Bound::Included(&entry.key);

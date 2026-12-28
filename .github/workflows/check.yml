@@ -126,12 +126,12 @@ jobs:
           fork=$(cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.name == "contextdb-redb") | .manifest_path | rtrimstr("/Cargo.toml")')
           { cargo nextest list --color never --workspace --locked --ignore-default-filter -T oneline | sed 's/.*[: ]//'; find "$fork/src" "$fork/tests" -name '*.rs' -exec awk '/#\[test\]/ {t=1; next} t && /fn [a-z]/ {sub(/.*fn /, ""); sub(/[(<].*/, ""); print; t=0}' {} +; find crates/contextdb/tests/sql -name '*.sql' -exec basename {} .sql \;; } | sort -u > "$RUNNER_TEMP/listed-guards"
           tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" AGENTS.md docs/performance/README.md | tr -d '\140' > "$RUNNER_TEMP/named-guards"
-          grep -rhoE --include='*.md' '<!-- enforced by: [^>]*-->' README.md AGENTS.md docs crates | sed -E 's/^<!-- enforced by: //; s/ -->$//' | tr ',' '\n' | sed -E 's/^ +//; s/\.sql$//' >> "$RUNNER_TEMP/named-guards"
+          grep -rhoE --include='*.md' '<!-- enforced by: [^>]*-->' README.md AGENTS.md docs skills crates | sed -E 's/^<!-- enforced by: //; s/ -->$//' | tr ',' '\n' | sed -E 's/^ +//; s/\.sql$//' >> "$RUNNER_TEMP/named-guards"
           sort -u -o "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/named-guards"
           {
             # Each page's anchor names the tests or SQL scripts that hold the sentence above it; an
             # anchor is one line, so a malformed one fails here rather than being read as none.
-            grep -rnE --include='*.md' '<!--[^>]*enforced' README.md AGENTS.md docs crates | grep -vE ':[0-9]+: *<!-- enforced by: [a-z0-9_.]+(, [a-z0-9_.]+)* -->$' | sed 's/.*/error: this line cannot be read: &\nhelp: write it on one line, as <!-- enforced by: name_of_a_test, script.sql -->/' || true
+            grep -rnE --include='*.md' '<!--[^>]*enforced' README.md AGENTS.md docs skills crates | grep -vE ':[0-9]+: *<!-- enforced by: [a-z0-9_.]+(, [a-z0-9_.]+)* -->$' | sed 's/.*/error: this line cannot be read: &\nhelp: write it on one line, as <!-- enforced by: name_of_a_test, script.sql -->/' || true
             comm -23 "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/listed-guards" | sed 's/.*/error: a page names the test &, and there is none\nhelp: if you renamed or split it, write the new names on the page/'
             grep -hoE "${tick}[^${tick}]+\.sql${tick}" AGENTS.md docs/performance/README.md | tr -d '\140' | sort -u | while IFS= read -r path; do test -f "$path" || test -f "crates/contextdb/tests/sql/$path" || printf 'error: a page names the script %s, and it is not there\nhelp: write its new place on the page\n' "$path"; done
             grep -q '^| \*\*' docs/performance/README.md || printf 'error: docs/performance/README.md has no table of performance bars\nhelp: put the table back; a bar is a line that begins with | **\n'

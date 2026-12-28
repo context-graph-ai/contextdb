@@ -21,10 +21,10 @@ use crate::sql::{self, ast};
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
     CatchUpRange, ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Damage, Error, EventSource,
-    EventTypeDecl, FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain,
-    RetainUnit, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl, SinkOverflowPolicy, SinkType,
-    SortDirection, StateMachine, SyncDirection, TableMeta, TriggerDecl, TriggerType, Value,
-    VectorSearchMode,
+    EventTypeDecl, FunctionDecl, History, IndexDecl, IndexType, KeptCounts, Language,
+    MissedTickPolicy, Result, Retain, RetainUnit, RowOperation, ScheduleDecl, ScheduleKind,
+    SinkDecl, SinkOverflowPolicy, SinkType, SortDirection, StateMachine, SyncDirection, TableMeta,
+    TriggerDecl, TriggerType, Value, VectorSearchMode,
 };
 
 /// The kind of a table's record, and the only one this code reads.
@@ -123,7 +123,7 @@ fn agrees(table: &Table) -> bool {
         && rules.counts.iter().all(|c| {
             c.id.0 != u32::MAX
                 && meta.indexes.get(c.index).is_some_and(|i| {
-                    c.prefix > 0 && c.prefix <= i.columns.len() && i.json_path.is_empty()
+                    c.prefix > 0 && c.prefix <= i.columns.len() && i.index_type == IndexType::Values
                 })
         })
         && table.vectors.iter().all(|v| {
@@ -317,8 +317,8 @@ fields! {
         columns, unique_constraints, indexes, immutable, state_machine, dag, retain, history,
         sync, conflict, kept_counts; immutable_columns, event_excluded_columns, expires_column, delivery_manifest, edge_discard, propagation_rules, propagate_edges, exclude_vector_states, vectors, scope_label
     }
-    ColumnDef { name, column_type, nullable, primary_key, unique, default }
-    IndexDecl { name, columns, json_path }
+    ColumnDef { name, column_type, nullable, primary_key, unique, default; word_search }
+    IndexDecl { name, columns, index_type }
     VectorColumn {
         id, column, partition_key, max_partitions, search_mode, indexing_threshold, probes, compaction,
         quantization
@@ -363,6 +363,38 @@ kinds! {
     SyncDirection { Off, PushOnly, PullOnly, TwoWay }
     ConflictPolicy { KeepFirst, KeepLatest }
     ast::EdgeDiscard { Never, AfterOutcome, Always }
+}
+
+impl Stored for Language {
+    fn put(&self, out: &mut Encoded<impl Write>) {
+        self.name().to_owned().put(out);
+    }
+
+    fn get(read: &mut Reader) -> Option<Self> {
+        Language::named(&String::get(read)?)
+    }
+}
+
+impl Stored for IndexType {
+    fn put(&self, out: &mut Encoded<impl Write>) {
+        match self {
+            IndexType::Values => 0u8.put(out),
+            IndexType::JsonPath(path) => {
+                1u8.put(out);
+                path.put(out);
+            }
+            IndexType::Words(language) => (2u8, *language).put(out),
+        }
+    }
+
+    fn get(read: &mut Reader) -> Option<Self> {
+        match u8::get(read)? {
+            0 => Some(IndexType::Values),
+            1 => Stored::get(read).map(IndexType::JsonPath),
+            2 => Stored::get(read).map(IndexType::Words),
+            _ => None,
+        }
+    }
 }
 
 impl Stored for ColumnType {

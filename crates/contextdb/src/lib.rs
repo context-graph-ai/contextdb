@@ -19,6 +19,7 @@ mod system;
 mod types;
 mod user_texts;
 mod vector;
+mod words;
 
 pub use database::{
     CloseError, CommitEvent, CommitSource, CorePlugin, Create, Database, DatabaseOpenOptions,
@@ -47,18 +48,18 @@ pub use system::Clock;
 pub use types::event::{CommitCause, EventId, PrincipalRef};
 pub use types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, Damage, DeclaredEvents,
-    DiskLimit, Error, EventTypeDecl, History, IndexDecl, IssuedSubject, KeptCounts, MemoryLimit,
-    Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, ScopeLabel, SinkDecl,
-    SinkError, SinkEvent, SinkOverflowPolicy, SortDirection, StateMachine, StoreFormat, StoreId,
-    Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl, TxId, Uuid, Value,
-    VectorIndexRef, VectorOptions, VectorSearchMode,
+    DiskLimit, Error, EventTypeDecl, History, IndexDecl, IndexType, IssuedSubject, KeptCounts,
+    Language, MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl,
+    ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkOverflowPolicy, SortDirection, StateMachine,
+    StoreFormat, StoreId, Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl, TxId,
+    Uuid, Value, VectorIndexRef, VectorOptions, VectorSearchMode,
 };
 /// Event sources, row operations, host deliveries, trigger/sink types and schedule state.
 pub use types::{EventSource, RowOperation, ScheduleState, SinkPayload, SinkType, TriggerType};
 
 pub use user_texts::{
     AvailabilityReason, Diagnostic, DiskHelp, EventsForRoom, HeldByRead, HelpEntry, KeyHelp,
-    MemoryHelp, NotASearch, OpenOption, Quantity, SqlStatement, Takes,
+    MemoryHelp, NotAClue, NotASearch, NotAWordIndex, OpenOption, Quantity, SqlStatement, Takes,
 };
 #[doc(hidden)]
 pub use user_texts::{GapValue, OptionName};

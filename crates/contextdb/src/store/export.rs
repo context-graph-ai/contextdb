@@ -9,7 +9,7 @@ use redb::ReadableTable;
 
 use super::disk::{
     COMMIT, DROPPED_RANGE, EVENT, NEXT_PLACE, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
-    STORE_ID_LOW, check_key, checked_entry, entry_of,
+    STORE_ID_LOW, WORDS, check_key, checked_entry, entry_of,
 };
 use super::file_lock::Locked;
 use super::open_for_writing::{self, WriteOpenOptions};
@@ -23,8 +23,8 @@ use crate::system::{self, Folder, Opening};
 use crate::types::{Damage, Result, StoreId};
 
 /// Where a record walk found a pair, in the walk's order: a table of the store, the vectors table
-/// told apart by a key's first byte into its records, event records and the marks of dropped
-/// ranges, then what an export copies after the walk.
+/// told apart by a key's first byte into its records, event records, those of word indexes and the
+/// marks of dropped ranges, then what an export copies after the walk.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Walked {
     Rows,
@@ -33,6 +33,7 @@ pub(super) enum Walked {
     Blocks,
     Vectors,
     Events,
+    Words,
     DroppedRanges,
     Versions,
     Schema,
@@ -66,13 +67,13 @@ impl View {
             }
             // A record under a dropped range is no table's and is passed by.
             let vector = matches!(kind, Blocks | Vectors);
-            let at = usize::from(vector);
+            let at = usize::from(vector || kind == Words);
             let id = key
                 .get(at..)
                 .and_then(<[u8]>::first_chunk::<4>)
                 .ok_or_else(|| m.damaged(Damage::KeyOwner))?;
             let source = match kind {
-                Index => drop::INDEX,
+                Index | Words => drop::INDEX,
                 Counts => drop::MAINTAINED_COUNT,
                 Blocks | Vectors => drop::VECTOR,
                 _ => drop::ROWS,
@@ -105,6 +106,12 @@ impl View {
                 return Ok(());
             }
             let id = u32::from_be_bytes(*id);
+            if kind == Words {
+                let record = keys::word_of(key, &mut lent)
+                    .filter(|record| keys::word(*record) == key)
+                    .ok_or_else(|| m.damaged(Damage::KeyOwner))?;
+                return f(Record::Word(IndexId(id), record), bytes);
+            }
             let key = &stored[4..];
             if matches!(kind, Rows | Versions) {
                 self.told(check_key(key))?;
@@ -159,6 +166,7 @@ impl View {
                 let kind = match (kind, key.first()) {
                     (Vectors, Some(&DROPPED_RANGE)) => DroppedRanges,
                     (Vectors, Some(&(SCHEDULE | EVENT | SINK_POS))) => Events,
+                    (Vectors, Some(&WORDS)) => Words,
                     _ => kind,
                 };
                 each(kind, key, value)?;

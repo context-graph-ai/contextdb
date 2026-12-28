@@ -11,7 +11,7 @@ use super::table::as_key;
 use crate::schema::{Table, field_key};
 use crate::sql::ast::BinOp;
 use crate::sql::{Expr, holds};
-use crate::types::{ColumnType, Result, Value, heap_bytes};
+use crate::types::{ColumnType, IndexType, Result, Value, heap_bytes};
 use crate::user_texts::WhyUnused;
 
 /// The most alternatives a filter is read into; a part that would pass it is left unread.
@@ -123,7 +123,7 @@ fn charge(cases: &[Case], ctx: &EvalContext) -> Result<()> {
 }
 
 /// The cases one expression passes a row in: one empty case, and why in `kept`, when unread.
-fn said(
+pub(super) fn said(
     expr: &Expr,
     columns: &Columns,
     ctx: &EvalContext,
@@ -360,9 +360,9 @@ fn field(mut json: &Expr, value: &Expr, columns: &Columns, ctx: &EvalContext) ->
         return Err(why(json, value));
     };
     let name = &table.meta.columns[at].name;
-    let place = table.meta.indexes.iter().position(|index| {
-        index.json_path.iter().eq(path.iter().copied()) && index.columns[0].0 == *name
-    });
+    let path = IndexType::JsonPath(path.into_iter().cloned().collect());
+    let place = (table.meta.indexes.iter())
+        .position(|index| index.index_type == path && index.columns[0].0 == *name);
     let none = WhyUnused::NoJsonIndex;
     let (place, found) = (place.ok_or(none)?, eval(value, &Scope::default(), &[], ctx));
     let key = match found.ok().as_deref() {

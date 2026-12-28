@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use redb::{ReadableTable, Table};
 
-use super::disk::{self, DROPPED_RANGE};
+use super::disk::{self, DROPPED_RANGE, WORDS};
 use super::failure::Stored;
 use super::keys::{self, stored};
 use super::record;
@@ -50,9 +50,9 @@ pub(crate) enum Dropped {
 }
 
 /// What a dropped range holds, the byte after [`DROPPED_RANGE`] in its mark, before the number it
-/// names: a VECTOR column's records, an index's entries, a maintained count's records, a table's
-/// versions and then its rows, versions up to the commit the mark holds (of a table, or of one
-/// row's stored key), and the slices of a large value from a place to the end the mark holds.
+/// names: a VECTOR column's records, an index's entries and words, a maintained count's records, a
+/// table's versions and then its rows, versions up to the commit the mark holds (of a table, or of
+/// one row's stored key), and the slices of a large value from a place to the end the mark holds.
 pub(crate) const VECTOR: u8 = 0;
 pub(crate) const INDEX: u8 = 1;
 pub(crate) const MAINTAINED_COUNT: u8 = 2;
@@ -216,17 +216,24 @@ fn take(
     let besides = |bytes: &[u8], cover: &mut PeakLease| -> Stored<Vec<Beside>> {
         Ok(record::decode_record(bytes, cover)?.besides().collect())
     };
+    let under = |first: u8| {
+        [id, id + 1]
+            .map(|at| [&[first][..], &at.to_be_bytes()].concat())
+            .into()
+    };
     let mut done = true;
     match source {
         VECTOR => {
             for kind in keys::kinds() {
-                let range = [id, id + 1].map(|at| [&[kind][..], &at.to_be_bytes()].concat());
                 let table = if keys::with_blocks(kind) { 3 } else { 4 };
-                done &= b.clear(t[table], range.into(), |_| Ok(()), write)?;
+                done &= b.clear(t[table], under(kind), |_| Ok(()), write)?;
             }
         }
         INDEX | MAINTAINED_COUNT => {
-            done = b.clear(t[usize::from(source)], all(id), |_| Ok(()), write)?
+            done = b.clear(t[usize::from(source)], all(id), |_| Ok(()), write)?;
+            if source == INDEX {
+                done &= b.clear(t[4], under(WORDS), |_| Ok(()), write)?;
+            }
         }
         _ => {
             let (from, end) = match named.len() {

@@ -306,7 +306,7 @@ id | distance  (read 3, compared 0)
 
 SELECT id FROM points ORDER BY v <=> '[1,0,0,0]', id DESC LIMIT 1;
 ----
-id  (read 17, compared 16)
+id  (read 12, compared 16)
 2
 
 CREATE TABLE pairs (id INTEGER PRIMARY KEY, a VECTOR(2), b VECTOR(2));
@@ -338,22 +338,22 @@ id  (read 4, compared 2)
 2
 3
 
-# On a table with EXCLUDE VECTOR states <=> is answered only as ORDER BY v <=> q LIMIT n.
+# Row 1 is left out wherever <=> stands.
 SELECT id FROM held ORDER BY v <=> [1.0, 0.0];
 ----
-error: StatesExcludedFromSearch
+*
+2
+3
 
 SELECT id FROM held ORDER BY v <=> [1.0, 0.0] DESC LIMIT 5;
 ----
-error: StatesExcludedFromSearch
-
-SELECT id FROM held ORDER BY (v <=> [1.0, 0.0]) + 0 LIMIT 5;
-----
-error: StatesExcludedFromSearch
+*
+3
+2
 
 SELECT id, v <=> [1.0, 0.0] AS distance FROM held WHERE id = 1;
 ----
-error: StatesExcludedFromSearch
+id | *
 
 # Row 6 has no vector: in no answer, however the sort key is wrapped or followed.
 SELECT id FROM points ORDER BY (v <=> [1.0, 0.0, 0.0, 0.0]) + 0 LIMIT 10;

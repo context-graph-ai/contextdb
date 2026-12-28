@@ -1,9 +1,9 @@
 //! A statement as it was written: what `parse` returns and `plan` reads.
 
 pub use crate::types::{
-    ColumnType as DataType, ConflictPolicy, EdgeDiscard, EdgePropagation, History, KeptCounts,
-    Propagation, Reference, Retain, RetainUnit, ScopeLabels, SortDirection, StateMachine,
-    SyncDirection, VectorSearchMode,
+    ColumnType as DataType, ConflictPolicy, EdgeDiscard, EdgePropagation, History, IndexDecl,
+    KeptCounts, Propagation, Reference, Retain, RetainUnit, ScopeLabels, SortDirection,
+    StateMachine, SyncDirection, VectorSearchMode,
 };
 
 #[derive(Debug, Clone)]
@@ -197,6 +197,7 @@ impl SelectColumn {
                 name.to_lowercase()
             }
             (None, Expr::RowNumber { .. }) => "row_number".to_owned(),
+            (None, Expr::BestMatch(_)) => "best_match".to_owned(),
             (None, Expr::Subquery(query)) => {
                 let first = query.union.first().map_or(&**query, |(_, first)| first);
                 match first.columns.as_slice() {
@@ -230,7 +231,8 @@ pub(crate) enum Expr {
         operand: Box<Expr>,
     },
     /// A call by name. `a + b` arrives as the call `__add(a, b)`, and likewise `__sub`, `__mul`,
-    /// `__div` and `__mod`. The `*` of `COUNT(*)` is a column named `*`.
+    /// `__div` and `__mod`; `a <-> b` as `__abs_diff(a, b)`. The `*` of `COUNT(*)` is a column
+    /// named `*`.
     FunctionCall {
         name: String,
         args: Vec<Expr>,
@@ -248,6 +250,22 @@ pub(crate) enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// `text @@ words`: whether the text holds all the words, `side_by_side` as a phrase.
+    Contains {
+        text: Box<Expr>,
+        words: Box<Expr>,
+        side_by_side: bool,
+    },
+    /// `text <@> words`: how well the text fits the words, a REAL that is lower for a better fit.
+    /// The planner refuses words that are no text and no `$name`.
+    Fit {
+        text: Box<Expr>,
+        words: Box<Expr>,
+    },
+    /// `best_match(clue, ..)`: what a row lacks of a full score on every clue, among all rows that
+    /// pass WHERE. A whole item of the select list or a whole sort key: the planner refuses any
+    /// other place.
+    BestMatch(Vec<Expr>),
     /// A row value, `(a, b)`: two or more expressions in parentheses. It is read wherever an
     /// expression is, and has a meaning only on either side of `IN`: the planner refuses it
     /// anywhere else.
@@ -519,12 +537,8 @@ pub(crate) enum CompactionClause {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CreateIndex {
-    pub name: String,
     pub table: String,
-    pub columns: Vec<(String, SortDirection)>,
-    /// The keys of an index over a path into a JSON column, `((column -> 'key' -> ...))`, whose
-    /// one column is that column; empty for an index over columns.
-    pub json_path: Vec<String>,
+    pub index: IndexDecl,
 }
 
 #[derive(Debug, Clone)]

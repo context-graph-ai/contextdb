@@ -172,6 +172,23 @@ pub(crate) mod search {
         }
     }
 
+    /// How many rows of a vector clue of best_match a fact or a nearness can lift: the distance of
+    /// the last of them ends the scale of the vector.
+    pub(crate) const VECTOR_CLUE_ROWS: usize = 100;
+    /// How many rows of a word clue a fact or a nearness can lift.
+    pub(crate) const WORD_CLUE_ROWS: usize = 2_000;
+    /// Rows in one block of a word index.
+    pub(crate) const WORD_BLOCK_ROWS: u32 = 4_096;
+    /// Pending rows at which a commit puts them into blocks.
+    pub(crate) const WORD_PENDING_ROWS: u64 = 250;
+    /// Bytes of text held at most while blocks of a word index are filled.
+    pub(crate) const WORD_TEXT_BYTES: u64 = 8 << 20;
+    /// Rows a path reaches at least before a word index is asked about them: to read and to cut
+    /// fewer costs less than to go through the blocks of a million rows.
+    pub(crate) const FEWEST_ROWS_BY_WORDS: u64 = 100;
+    /// The most rows that are read by the keys a word index gives for `@@`.
+    pub(crate) const MOST_KEYS_BY_WORDS: usize = 50_000;
+
     /// All vectors that a search is asked for: fewer than INDEXING_THRESHOLD, or not.
     #[derive(Clone, Copy)]
     pub(crate) enum Size {

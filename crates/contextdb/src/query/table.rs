@@ -5,24 +5,34 @@ use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Bound;
+use std::rc::Rc;
 use std::slice;
 
 use super::expression::{EvalContext, Scope, eval, sort_order};
+use super::expression_check::constant;
 use super::filter::{self, Case, Columns, Fact, MOST_CASES, Part, Reading};
+use super::question::KeptQuestion;
 use super::row_overhead;
-use super::row_visibility::{Gateway, Purpose, Visible};
+use super::row_visibility::{Gateway, Purpose, Visible, sees_context};
 use super::spill::{Rows as Rest, Sorted};
 use crate::memory::{Lease, PeakLease};
+use crate::policy::search::{FEWEST_ROWS_BY_WORDS, MOST_KEYS_BY_WORDS};
 use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef, SortDirection as Asked};
 use crate::sql::plan::SortKey;
 use crate::store::{Cell, Entry, Key, Keys, Read, Row, Span, cells_end, span};
-use crate::types::{ColumnType, Damage, Result, SortDirection, Value, timestamp_millis};
-use crate::user_texts::WhyUnused;
+use crate::types::{
+    ColumnType, Damage, IndexType, Result, SortDirection, Value, WordIndex, WordSearch,
+    timestamp_millis,
+};
+use crate::user_texts::{PlanLine, WhyUnused, qualified};
+use crate::words::{Found, VisibleIndex};
 
 /// The keys or entries between two bounds.
 type Range = (Bound<Key>, Bound<Key>);
+/// One of [`Source::words_asked`].
+type Asks<'a> = (Option<usize>, &'a str, &'a Expr, WordSearch);
 pub(crate) type Place = (Key, Lease);
 
 /// Where the rows of one table are reached.
@@ -39,7 +49,7 @@ pub(super) enum Reach {
 
 /// How the rows of one table are reached for one statement.
 #[derive(Clone)]
-pub(super) struct Path {
+pub(crate) struct Path {
     pub(super) reach: Reach,
     /// True when the rows arrive in the order asked for, so that they need no sort.
     pub(super) in_order: bool,
@@ -56,11 +66,39 @@ pub(super) struct Path {
     /// The parts of the filter each row is still asked, in order: those the ranges of the path
     /// do not prove; `None` for every part, as a row reached any other way is asked.
     pub(super) checks: Option<Vec<usize>>,
+    /// The rows that a word index found for a part of the filter: no other is read, and those of
+    /// them that are pending are asked every part.
+    pub(super) words: Option<Rc<Found>>,
     /// The whole order asked, columns the filter fixes included, when the path gives it.
     pub(super) asked: Vec<(usize, SortDirection)>,
 }
 
 impl Path {
+    /// The keys it names, when it reaches only named keys.
+    pub(super) fn keys(self) -> Option<Vec<Key>> {
+        match self.reach {
+            Reach::Keys(keys) => Some(keys),
+            _ => None,
+        }
+    }
+
+    /// The rows with these keys, in key order, each of which is asked the whole filter.
+    pub(super) fn by_keys(&self, keys: Vec<Key>) -> Path {
+        // Rows in key order keep an order that a walk of the table gives, and no other.
+        let ascending = matches!(self.reach, Reach::Rows(_)) && !self.back;
+        Path {
+            reach: Reach::Keys(keys),
+            in_order: self.in_order && (ascending || self.asked.is_empty()),
+            back: false,
+            tied: self.tied,
+            pinned: self.pinned,
+            order: self.order.clone(),
+            checks: None,
+            words: None,
+            asked: Vec::new(),
+        }
+    }
+
     /// True when a row's values give this path the whole key, or more than `own` columns.
     pub(super) fn serves(&self, own: usize) -> bool {
         matches!(self.reach, Reach::Keys(_)) || self.pinned > own
@@ -306,13 +344,13 @@ pub(super) type Held = (Key, Vec<Value>, Vec<Cell>, u64);
 pub(super) struct Source<'a> {
     table: &'a Table,
     /// The table's columns under the name the statement gives the table.
-    scope: Scope<'a>,
+    pub(super) scope: Scope<'a>,
     filter: Option<&'a Expr>,
     /// The filter, read once and shared by every path tried and every row asked.
     reading: OnceCell<Reading<'a>>,
     /// What the filter is worked out with beside a row; the caller's, so that it holds
     /// whatever the statement worked out before any row.
-    ctx: &'a EvalContext<'a>,
+    pub(super) ctx: &'a EvalContext<'a>,
     read: &'a dyn Read,
     cover: RefCell<PeakLease>,
     defaults: u64,
@@ -321,9 +359,12 @@ pub(super) struct Source<'a> {
     /// The reader's filter, which remembers the grants it has looked up; `None` when it reads
     /// no column of a row, and so hides none.
     visible: Option<RefCell<Visible<'a>>>,
+    /// The state column, and the states whose rows this statement leaves out: those its table keeps
+    /// out of searches (`EXCLUDE VECTOR`), when it searches the table and does not name them.
+    excluded_states: Option<(usize, Vec<String>)>,
     /// Whether a row was left out because the reader may not see it.
     pub(super) hid: std::cell::Cell<bool>,
-    /// The columns the reader's filter reads: taken from every row that is read.
+    /// The columns the reader's filter reads, and the state: taken from every row that is read.
     seen: Vec<bool>,
     /// The other columns the statement's filter reads: taken from every row the reader may see.
     filtered: Vec<bool>,
@@ -332,16 +373,23 @@ pub(super) struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    /// The source of a table for a statement with this filter, read through `visible`.
+    /// The source of a table for a statement with this filter, read through `visible`, without the
+    /// rows in `excluded_states`.
     pub(super) fn new(
         filter: Option<&'a Expr>,
         ctx: &'a EvalContext<'a>,
         read: &'a dyn Read,
         visible: Visible<'a>,
+        excluded_states: Option<(usize, Vec<String>)>,
     ) -> Source<'a> {
+        let mut source = Source::granting(filter, ctx, read, visible);
+        if let Some((state, _)) = excluded_states {
+            source.seen[state] = true;
+        }
         Source {
             purpose: Purpose::Asked,
-            ..Source::granting(filter, ctx, read, visible)
+            excluded_states,
+            ..source
         }
     }
 
@@ -380,6 +428,7 @@ impl<'a> Source<'a> {
             gateway,
             purpose: Purpose::Rule,
             visible: None,
+            excluded_states: None,
             hid: std::cell::Cell::new(false),
             seen: vec![false; width],
             filtered: vec![false; width],
@@ -406,6 +455,25 @@ impl<'a> Source<'a> {
             .map(|(filtered, seen)| *filtered && !*seen)
             .collect();
         self
+    }
+
+    /// Hands `then` the word index as this reader may use it, for as long as `then` runs. `None`
+    /// for a reader whose rows a label or a grant decides on: the index knows neither.
+    pub(super) fn with_word_index<T>(
+        &self,
+        index: WordIndex,
+        held: &mut Lease,
+        then: impl FnOnce(&VisibleIndex, &mut Lease) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if !self.contexts_alone() {
+            return Ok(None);
+        }
+        let any_context = self.table.rules.context_column.is_none();
+        let sees = |context| any_context || sees_context(self.gateway.identity(), context);
+        let passed = |bytes| self.gateway.breaker().passed(0, bytes);
+        let mut held = held.split(0);
+        let index = VisibleIndex::open(self.read, index, &sees, &passed, &mut held)?;
+        then(&index, &mut held).map(Some)
     }
 
     /// Picks the path that reads the fewest rows for the filter, and says whether its rows
@@ -639,17 +707,21 @@ impl<'a> Source<'a> {
                 !columns.any(|at| at.is_some_and(|at| assigned.contains(&at)))
             })
             .map(|(at, index)| (at, index, index.name.starts_with("__unique_")))
-            .map(|(at, index, unique)| Ordered {
-                index: Some(at),
-                unique,
-                columns: match index.json_path.is_empty() {
-                    // Each entry of an index that is not unique ends with its row's key.
-                    true => (index.columns.iter())
-                        .filter_map(|(name, direction)| Some((column_named(name)?, *direction)))
-                        .chain(by_key.iter().copied().filter(|_| !unique))
-                        .collect(),
-                    false => vec![(columns.len() + at, SortDirection::Asc)],
-                },
+            .filter_map(|(at, index, unique)| {
+                Some(Ordered {
+                    index: Some(at),
+                    unique,
+                    columns: match index.index_type {
+                        // Each entry of an index that is not unique ends with its row's key.
+                        IndexType::Values => (index.columns.iter())
+                            .filter_map(|(name, direction)| Some((column_named(name)?, *direction)))
+                            .chain(by_key.iter().copied().filter(|_| !unique))
+                            .collect(),
+                        IndexType::JsonPath(_) => vec![(columns.len() + at, SortDirection::Asc)],
+                        // It holds no value to compare or to order by.
+                        IndexType::Words(_) => return None,
+                    },
+                })
             });
 
         // Until something better is found: the whole table, in no order that was asked for.
@@ -663,6 +735,7 @@ impl<'a> Source<'a> {
                 pinned: 0,
                 order: Vec::new(),
                 checks: None,
+                words: None,
                 asked: Vec::new(),
             },
         );
@@ -800,6 +873,7 @@ impl<'a> Source<'a> {
                 },
                 order,
                 checks: Some(checks.map(|(at, _)| at).collect()),
+                words: None,
                 asked: whole.clone().filter(|_| in_order).unwrap_or_default(),
             };
             // The first path to at most one row decides; then the table's whole key by a list is
@@ -871,14 +945,99 @@ impl<'a> Source<'a> {
         if !considered.is_empty() {
             lines.push(format!("  indexes_considered: [{}]", considered.join(", ")));
         }
+        let why = WhyUnused::NarrowedReader;
+        for (_, column, _, search) in self.words_asked(&path)? {
+            let column = qualified(&self.table.name, column);
+            lines.push(match search {
+                WordSearch::Indexed(index) if self.contexts_alone() => {
+                    let ids = &self.table.index_ids;
+                    let at = ids.iter().position(|id| *id == index.index);
+                    let index = self.index_name(at).to_owned();
+                    PlanLine::ByWords { index }.to_string()
+                }
+                WordSearch::Indexed(_) => PlanLine::NotByWords { why }.to_string(),
+                _ => PlanLine::NoWordIndex { column }.to_string(),
+            });
+        }
         said.borrow_mut().extend(lines);
         Ok(())
     }
 
-    pub(super) fn screen_owned(&self, context_leads: bool) -> bool {
-        self.seen.iter().enumerate().all(|(at, reads)| {
-            !reads || (context_leads && Some(at) == self.table.rules.context_column)
+    /// Each part of the filter that a word index may serve, `column @@ 'x'` or `column @@ $name`:
+    /// its place among the parts but for a phrase, which an index does not settle, its column, its
+    /// words and how the column is searched. None when `path` names rows by keys.
+    fn words_asked(&self, path: &Path) -> Result<Vec<Asks<'_>>> {
+        if matches!(path.reach, Reach::Keys(_)) {
+            return Ok(Vec::new());
+        }
+        let asked = |(at, part): (usize, &Part<'a>)| match part.expr {
+            Expr::Contains {
+                text,
+                words,
+                side_by_side,
+            } => match (&**text, &**words) {
+                (Expr::Column(column), Expr::Literal(_) | Expr::Parameter(_)) => {
+                    let at = (!side_by_side).then_some(at);
+                    Some((at, &*column.column, &**words, self.scope.word_search(text)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let parts = self.facts()?.parts.iter().enumerate();
+        Ok(parts.filter_map(asked).collect())
+    }
+
+    /// The same rows, but for those that a word index knows not to have the words of a part of the
+    /// filter; the rows it knows to have them are not asked that part. They are read by their keys
+    /// when they are not too many and `path` reaches more.
+    pub(super) fn by_words(&self, mut path: Path) -> Result<Path> {
+        let (asks, mut fewest) = (self.words_asked(&path)?, None::<(Found, Option<usize>)>);
+        if asks.is_empty() || self.entries(&path, FEWEST_ROWS_BY_WORDS)? < FEWEST_ROWS_BY_WORDS {
+            return Ok(path);
+        }
+        for (part, _, words, search) in asks {
+            let words = constant(words, self.ctx.params);
+            let (Some(Value::Text(words)), WordSearch::Indexed(index)) = (words, search) else {
+                continue;
+            };
+            if let Some(found) = self.found(words, index)?
+                && found.len() < fewest.as_ref().map_or(u64::MAX, |(least, _)| least.len())
+            {
+                fewest = Some((found, part));
+            }
+        }
+        let Some((mut found, known)) = fewest else {
+            return Ok(path);
+        };
+        let many = found.len();
+        if many <= MOST_KEYS_BY_WORDS as u64 && self.entries(&path, many + 1)? > many {
+            path = path.by_keys(found.keys(self.read, &|bytes| self.ctx.passed(bytes))?);
+        }
+        let every = 0..self.facts()?.parts.len();
+        let checks = path.checks.get_or_insert_with(|| every.collect());
+        checks.retain(|at| Some(*at) != known);
+        path.words = Some(Rc::new(found));
+        Ok(path)
+    }
+
+    /// The rows that have all of `words`. `None` when a label or a grant decides on this reader's.
+    fn found(&self, words: &str, index: WordIndex) -> Result<Option<Found>> {
+        let (kept, language, passed) = (self.ctx.kept, index.language, |n| self.ctx.passed(n));
+        self.with_word_index(index, &mut kept.lease(), |index, held| {
+            let ask = |asked: &KeptQuestion| index.rows_with_all(&asked.question, held);
+            kept.with_question(words, language, None, &passed, ask)?
         })
+    }
+
+    pub(super) fn screen_owned(&self, context_leads: bool) -> bool {
+        self.visible.is_none() || context_leads && self.contexts_alone()
+    }
+
+    /// Whether no label and no grant decides on this reader's rows.
+    pub(super) fn contexts_alone(&self) -> bool {
+        let visible = self.visible.as_ref();
+        visible.is_none_or(|visible| visible.borrow().contexts_alone())
     }
 
     /// How many rows the path reaches, for a choice between paths.
@@ -889,6 +1048,14 @@ impl<'a> Source<'a> {
     /// How many rows the path reaches, for an answer: each is a row the caller asked for, and
     /// past his limit of work the count is refused.
     pub(super) fn counted(&self, path: &Path) -> Result<u64> {
+        if let Some(found) = &path.words {
+            self.gateway.examined(found.in_blocks)?;
+            let mut counted = found.in_blocks;
+            for key in &found.pending {
+                counted += u64::from(self.row(key, &mut self.ctx.kept.lease())?.is_some());
+            }
+            return Ok(counted);
+        }
         // One more than may still be read, so that it is refused past the limit and no further.
         let most = self.gateway.remaining().saturating_add(1);
         self.reached(path, most, |n| self.gateway.examined(n))
@@ -961,6 +1128,10 @@ impl<'a> Source<'a> {
         let after = previous.as_ref().map(|(key, _)| key);
         let table = self.table.id;
         let mut cover = self.cover.borrow_mut();
+        let (words, passed) = (path.words.as_ref(), |n| self.ctx.passed(n));
+        let holds = |key: &Key| words.map_or(Ok(true), |it| it.holds(self.read, key, &passed));
+        let pending = |key: &Key| words.is_some_and(|found| found.pending.contains(key));
+        let checks = |key: &Key| path.checks.as_deref().filter(|_| !pending(key));
         match &path.reach {
             Reach::Keys(keys) => {
                 let keys = keys
@@ -970,8 +1141,7 @@ impl<'a> Source<'a> {
                     let Some(row) = self.read.row(table, key, &mut cover)? else {
                         continue;
                     };
-                    if let Some((values, cells, bytes)) =
-                        self.pass(row, path.checks.as_deref(), lease)?
+                    if let Some((values, cells, bytes)) = self.pass(row, checks(key), lease)?
                         && !each((key.clone(), values, cells, bytes), lease)?
                     {
                         if let Some(place) = place {
@@ -991,8 +1161,9 @@ impl<'a> Source<'a> {
                     for item in self.read.rows(table, from, to, path.back, &mut cover)? {
                         let (key, row) = item?;
                         after = Some(key.clone());
-                        if let Some((values, cells, bytes)) =
-                            self.pass(row, path.checks.as_deref(), lease)?
+                        if holds(&key)?
+                            && let Some((values, cells, bytes)) =
+                                self.pass(row, checks(&key), lease)?
                             && !each((key, values, cells, bytes), lease)?
                         {
                             if let Some(place) = place {
@@ -1051,11 +1222,14 @@ impl<'a> Source<'a> {
                             {
                                 break 'walk false;
                             }
+                            if !holds(&key)? {
+                                continue;
+                            }
                             let Some(row) = self.read.row(table, &key, &mut cover)? else {
                                 return Err(self.read.damaged(Damage::IndexRow));
                             };
                             let Some((values, cells, bytes)) =
-                                self.pass(row, path.checks.as_deref(), lease)?
+                                self.pass(row, checks(&key), lease)?
                             else {
                                 continue;
                             };
@@ -1109,9 +1283,9 @@ impl<'a> Source<'a> {
     /// from it, both in column order, and the bytes of `lease` the values hold. A row
     /// that does not pass holds none. A column the statement does not read is left as NULL.
     ///
-    /// The reader's filter is asked first, and nothing else of a row it hides is looked at. The
-    /// statement's filter is asked part by part, those of `checks` or else every one, as AND
-    /// asks them: the first FALSE ends it.
+    /// The reader's filter is asked first, and nothing else of a row it hides is looked at. Then
+    /// the state decides. The statement's filter is asked last, part by part, those of `checks` or
+    /// else every one, as AND asks them: the first FALSE ends it.
     fn pass(
         &self,
         row: Row,
@@ -1128,8 +1302,10 @@ impl<'a> Source<'a> {
         }
         let mut values = vec![Value::Null; cells.len()];
         let mut passes = true;
-        if let Some(visible) = &self.visible {
+        if self.visible.is_some() || self.excluded_states.is_some() {
             self.take(&mut cells, &mut values, &self.seen, lease)?;
+        }
+        if let Some(visible) = &self.visible {
             passes = (visible.borrow_mut()).sees(self.read, |column| values.get(column))?;
             if !passes {
                 self.hid.set(true);
@@ -1140,6 +1316,13 @@ impl<'a> Source<'a> {
             if callers {
                 self.gateway.examined(1)?;
             }
+            // As a row that WHERE turns away: no rule hides it from this reader.
+            let left_out = self.excluded_states.as_ref().is_some_and(
+                |(at, states)| matches!(&values[*at], Value::Text(state) if states.contains(state)),
+            );
+            passes = !left_out;
+        }
+        if passes {
             self.take(&mut cells, &mut values, &self.filtered, lease)?;
             let parts = self.facts()?.parts.iter().enumerate();
             for (_, part) in parts.filter(|(at, _)| checks.is_none_or(|checks| checks.contains(at)))

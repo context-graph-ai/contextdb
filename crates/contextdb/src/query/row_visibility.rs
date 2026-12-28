@@ -11,7 +11,7 @@ use super::{Breaker, Measurements, Work, check_read_limit};
 use crate::memory::{Lease, PeakLease};
 use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
-use crate::store::Read;
+use crate::store::{self, Key, Read};
 use crate::types::excerpt;
 use crate::types::{
     ColumnType, ContextId, Error, Principal, Result, ScopeLabel, Subject, Uuid, Value,
@@ -286,6 +286,12 @@ impl<'a> Visible<'a> {
         })
     }
 
+    /// Whether no label and no grant decides on this reader's rows.
+    pub(super) fn contexts_alone(&self) -> bool {
+        let labels = &self.table.rules.scope_labels;
+        self.acl.is_none() && (labels.is_none() || self.gateway.identity.scope_labels.is_none())
+    }
+
     /// Marks the columns of a row that the filter reads.
     pub(crate) fn reads(&self, read: &mut [bool]) {
         let (rules, reader) = (&self.table.rules, self.gateway.identity);
@@ -302,6 +308,35 @@ impl<'a> Visible<'a> {
     pub(crate) fn may_write(&mut self, row: &[Value], read: &dyn Read) -> Result<()> {
         self.refusal(|column| row.get(column), read, true)?
             .map_or(Ok(()), Err)
+    }
+
+    /// Whether the reader may see the row with this key. It is not handed on.
+    pub(crate) fn sees_key(&mut self, read: &dyn Read, key: &Key) -> Result<bool> {
+        let (table, mut cover) = (self.table, self.cover.peak_lease());
+        let Some(row) = read.row(table.id, key, &mut cover)? else {
+            return Ok(false);
+        };
+        self.gateway.beside(row.bytes)?;
+        let kept = Cell::new(None);
+        let value = |at| match row.cells.get(at) {
+            Some(store::Cell::Here(value)) => Some(value),
+            Some(store::Cell::Beside(beside)) => {
+                kept.set(Some((at, beside)));
+                None
+            }
+            None => table.missing.get(at),
+        };
+        let seen = self.sees(read, value)?;
+        // Only a label can be kept beside the row. Load it if the filter asked for it.
+        let Some((at, beside)) = kept.get() else {
+            return Ok(seen);
+        };
+        let mut loaded = cover.lease();
+        let label = read.load(beside, &mut loaded)?;
+        self.sees(read, |column| match column == at {
+            true => Some(&label),
+            false => value(column),
+        })
     }
 
     /// Whether the reader may see a row whose values are in column order.
@@ -432,10 +467,17 @@ pub(crate) fn check_write_grant_table(
     }
 }
 
+/// Whether the reader may see a row of this Context. A row with no Context is in no reader's
+/// Contexts.
+pub(super) fn sees_context(reader: &Reader, context: Option<ContextId>) -> bool {
+    let own = reader.contexts.as_ref();
+    own.is_none_or(|own| context.is_some_and(|context| own.contains(&context)))
+}
+
 /// The refusal of the Context rule or the label rule of `table`, in that order, when one keeps
-/// `reader` from a row whose values `value` gives by column. A row with no Context is in no
-/// reader's Contexts. A row is under a label the table lists, for the reading or the writing
-/// that is asked, and the reader holds; a table with one list for both hides no row.
+/// `reader` from a row whose values `value` gives by column. A row is under a label the table lists,
+/// for the reading or the writing that is asked, and the reader holds; a table with one list for
+/// both hides no row.
 fn outside<'v>(
     table: &Table,
     reader: &Reader,
@@ -443,8 +485,12 @@ fn outside<'v>(
     value: impl Fn(usize) -> Option<&'v Value>,
 ) -> Option<Error> {
     let table_name = || table.name.clone();
-    if let (Some(contexts), Some(column)) = (&reader.contexts, table.rules.context_column)
-        && !matches!(value(column), Some(Value::Uuid(id)) if contexts.contains(&ContextId(*id)))
+    let context = |column| match value(column) {
+        Some(Value::Uuid(id)) => Some(ContextId(*id)),
+        _ => None,
+    };
+    if let Some(column) = table.rules.context_column
+        && !sees_context(reader, context(column))
     {
         return Some(Error::ContextScopeViolation {
             table: table_name(),
@@ -496,7 +542,7 @@ impl Grants<'_> {
             acl: None,
         };
         let kept = super::Kept::new(self.lease.peak_lease());
-        let ctx = EvalContext::new(&self.params, 0, &kept);
+        let ctx = EvalContext::new(&self.params, 0, &kept, gateway.breaker());
         let source = Source::granting(Some(&self.filter), &ctx, read, seen)
             .reading(self.filtered.clone(), &self.filtered);
         let path = source.choose(&[], &[])?;

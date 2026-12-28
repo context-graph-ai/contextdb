@@ -5,7 +5,7 @@ use super::store_format::{RELEASE, StoreFormat};
 use super::*;
 use crate::user_texts::{
     AvailabilityReason, Diagnostic, DiskHelp, EventsForRoom, HeldByRead, KeyHelp, MemoryHelp,
-    NotASearch, OpenOption, SqlStatement, Takes, full_disk, qualified,
+    NotAClue, NotASearch, NotAWordIndex, OpenOption, SqlStatement, Takes, full_disk, qualified,
 };
 use std::fmt::Display;
 

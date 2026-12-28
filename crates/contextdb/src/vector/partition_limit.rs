@@ -241,10 +241,7 @@ pub(super) fn tuples(
                 !matches!(cell, Cell::Here(Value::Null))
             })
     {
-        was = tuple(&|at, held| match &*table.cell(row, at) {
-            Cell::Here(value) => Ok(value.clone()),
-            Cell::Beside(beside) => read.load(beside, held),
-        })?;
+        was = tuple(&|at, held| table.value(row, at, read, held))?;
     }
     let mut is = None;
     if let Some((values, left)) = after

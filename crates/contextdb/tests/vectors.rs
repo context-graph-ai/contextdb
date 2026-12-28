@@ -906,3 +906,219 @@ fn a_row_excluded_from_search_stays_out_after_a_reopen_and_for_a_reader_and_stay
     assert_eq!(support::rows(&reader, search), only, "for a reader");
     assert_eq!(support::rows(&db, "SELECT id FROM claims").len(), 4);
 }
+
+/// A table's rows in a state with EXCLUDE VECTOR are left out of a statement that searches a column
+/// of it, unless its WHERE or ON names the state with `=` or IN. Below each statement: its rows.
+#[test]
+fn a_search_leaves_out_the_rows_in_an_excluded_state_that_it_does_not_name() {
+    let db = support::open(&support::folder("excluded-states"));
+    db.run_all(&[
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, topic TEXT NOT NULL, status TEXT NOT NULL, body TEXT, \
+         v VECTOR(2), UNIQUE (topic, id)) STATE MACHINE (status: active -> [replaced, withdrawn]) \
+         PROPAGATE ON STATE replaced EXCLUDE VECTOR PROPAGATE ON STATE withdrawn EXCLUDE VECTOR \
+         MAINTAIN COUNT (topic)",
+        "INSERT INTO d VALUES (1, 'login', 'active', 'login by mail', [1, 0]), \
+         (2, 'login', 'active', 'login by key', [0, 1]), (3, 'login', 'active', 'login by code', [1, 0]), \
+         (4, 'other', 'active', 'log out', [1, 0]), (5, 'other', 'active', 'login by hand', [1, 0])",
+        "UPDATE d SET status = 'replaced' WHERE id = 3",
+        "UPDATE d SET status = 'withdrawn' WHERE id = 5",
+        "CREATE TABLE cases (id INTEGER PRIMARY KEY, d INTEGER, status TEXT, body TEXT)",
+        "INSERT INTO cases VALUES (11, 1, 'new', 'door'), (12, 3, 'replaced', 'door'), (13, 5, 'new', 'wall')",
+        "CREATE TABLE shown (name TEXT PRIMARY KEY)",
+        "INSERT INTO shown VALUES ('active'), ('replaced')",
+    ]);
+    // For a few rows a word index is not asked.
+    for id in 100..300 {
+        let row = format!("({id}, 'far', 'active', 'log out', [-1, 0])");
+        support::run(&db, &format!("INSERT INTO d VALUES {row}"));
+    }
+    let asked = "\
+SELECT id FROM d WHERE body @@ 'login'
+1, 2
+SELECT id FROM d WHERE topic = 'login'
+1, 2, 3
+SELECT COUNT(*) FROM d WHERE v <=> $q < 0.3
+2
+SELECT id FROM d WHERE body @@ 'login' AND status IN ('active', 'replaced')
+1, 2, 3
+SELECT id FROM d WHERE body @@ 'login' AND ($state = status OR id > 0)
+1, 2, 3
+SELECT id FROM d WHERE body @@ 'login' AND status IN (SELECT name FROM shown)
+1, 2, 3
+SELECT id FROM d WHERE body @@ 'login' AND COALESCE('active', status) IN (SELECT name FROM shown)
+1, 2
+SELECT id FROM d WHERE body @@ 'login' AND 'login' IN (topic, status)
+1, 2
+SELECT id FROM d WHERE body @@ 'login' AND status <> 'active'
+
+SELECT id FROM d WHERE status = $state ORDER BY v <=> $q LIMIT 5
+3
+SELECT id FROM d WHERE status = $state ORDER BY v <=> $q USE VECTOR INDEXED LIMIT 5
+NotAVectorSearch
+SELECT topic, COUNT(*) FROM d GROUP BY topic HAVING topic @@ 'login'
+login 2
+SELECT c.id, d.id FROM cases c LEFT JOIN d ON d.id = c.d AND d.body @@ 'login'
+11 1, 12 Null, 13 Null
+SELECT c.id, d.id FROM cases c LEFT JOIN d ON d.id = c.d AND d.body @@ 'login' AND d.status = $state
+11 Null, 12 3, 13 Null
+SELECT c.id FROM cases c JOIN d ON d.id = c.d WHERE d.body @@ 'login' AND c.status = 'replaced'
+
+WITH q AS (SELECT body FROM d) SELECT COUNT(*) FROM q WHERE body @@ 'login'
+2
+WITH q AS (SELECT id, COALESCE(body, '') AS told FROM d), r AS (SELECT id, told AS words FROM q) SELECT id FROM r WHERE words @@ 'login'
+1, 2
+WITH q AS (SELECT id, body FROM d WHERE status = 'replaced') SELECT id FROM q WHERE body @@ 'login'
+3
+SELECT id FROM (SELECT id, body, status FROM d) q WHERE body @@ 'login' AND status = 'replaced'
+3
+WITH q AS (SELECT id, body, ROW_NUMBER() OVER (PARTITION BY topic ORDER BY id DESC) AS nth FROM d) SELECT id FROM q WHERE nth = 1 AND body @@ 'login'
+2
+WITH q AS (SELECT c.id, c.body, d.id AS d FROM cases c JOIN d ON d.id = c.d) SELECT id, d FROM q WHERE body @@ 'door'
+11 1, 12 3
+WITH q AS (SELECT id, body FROM d) SELECT a.id, b.id FROM q a JOIN q b ON a.id < b.id WHERE a.body @@ 'login' AND b.body @@ 'login'
+1 2
+WITH q AS (SELECT id, body FROM d) SELECT id FROM q WHERE body @@ 'login' AND id NOT IN (SELECT id FROM q WHERE id > 1)
+read twice
+WITH q AS (SELECT id, body, status FROM d) SELECT a.id FROM q a JOIN q b ON a.id = b.id WHERE a.body @@ 'login' AND b.body @@ 'login' AND b.status = 'replaced'
+read twice
+WITH p AS (SELECT id, body FROM d), q AS (SELECT id, body FROM p) SELECT id FROM q WHERE body @@ 'login' AND id NOT IN (SELECT id FROM q WHERE id > 1)
+read twice
+WITH q AS (SELECT id, body FROM d), r AS (SELECT id FROM q) SELECT id FROM q WHERE body @@ 'login' AND id NOT IN (SELECT id FROM r WHERE id > 1)
+read twice
+WITH q AS (SELECT id, body FROM d), r AS (SELECT id FROM d) SELECT id FROM q WHERE body @@ 'login' AND id NOT IN (SELECT id FROM r WHERE id > 1)
+1";
+    let given = params! { "state" => "replaced", "q" => vec![1.0_f32, 0.0] };
+    let cell = |value: &Value| match value {
+        Value::Int64(number) => number.to_string(),
+        Value::Text(text) => text.clone(),
+        value => format!("{value:?}"),
+    };
+    let row = |row: &Vec<Value>| row.iter().map(cell).collect::<Vec<_>>().join(" ");
+    let twice = "q is read more than once, and not every reading leaves out the same states of d ";
+    for index in ["", "CREATE INDEX d_words ON d USING words (body)"] {
+        if !index.is_empty() {
+            support::run(&db, index);
+        }
+        for pair in asked.lines().collect::<Vec<_>>().chunks(2) {
+            let told = match db.execute(pair[0], &given) {
+                Ok(found) => {
+                    let mut rows: Vec<_> = found.rows().iter().map(row).collect();
+                    rows.sort();
+                    rows.join(", ")
+                }
+                Err(error) if error.to_string().starts_with(twice) => "read twice".to_owned(),
+                Err(error) => error.name().to_owned(),
+            };
+            assert_eq!(told, pair[1], "{} {index}", pair[0]);
+        }
+    }
+    let deleted = support::run(&db, "DELETE FROM d WHERE body @@ 'login'");
+    assert_eq!(deleted.rows_affected(), 4, "a write leaves no row out");
+}
+
+/// Whoever pages through an answer sees each row once, also where rows are equal in every sort key
+/// and an index that finds them for WHERE holds them in another order than their keys.
+#[test]
+fn pages_of_an_order_with_equal_rows_put_together_are_the_whole() {
+    let db = support::open(&support::folder("pages-equal-rows"));
+    support::run(
+        &db,
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, kind INTEGER, rank INTEGER, at INTEGER, body TEXT, v VECTOR(2))",
+    );
+    support::run(&db, "CREATE INDEX by_kind ON p (kind, rank)");
+    // Groups of seven rows equally near; the index has the keys backwards. Fewer rows have the word
+    // late than the index or the table has, so `@@` reads them by the word index.
+    let row = |id| {
+        let (rank, group) = (100 - id, id / 7);
+        let late = if id < 57 { "late" } else { "" };
+        format!("({id}, 1, {rank}, 7, 'a refund {late}', [1.0, {group}.0])")
+    };
+    let all = Vec::from_iter((0..60).map(row)).join(", ");
+    support::run(&db, &format!("INSERT INTO p VALUES {all}"));
+    support::run(&db, "CREATE INDEX by_words ON p USING words (body)");
+    let near = "v <=> [1.0, 0.0]";
+    let clues = format!("best_match({near}, body <@> 'refund')");
+    // A key that can fail makes a search by clues read every row.
+    let orders = [
+        near.to_owned(),
+        format!("{near}, at"),
+        format!("{near}, at USE VECTOR EXACT"),
+        "at".into(),
+        format!("at, {near}"),
+        "body <@> 'refund', at".into(),
+        "body <@> 'refund', 70 / at".into(),
+        format!("{clues}, at"),
+        format!("{clues}, 70 / at"),
+    ];
+    let mut wrong = Vec::new();
+    let filters = [
+        "",
+        "WHERE kind = 1",
+        "WHERE kind = 1 AND rank > 45",
+        "WHERE body @@ 'late'",
+        "WHERE kind = 1 AND body @@ 'late'",
+    ];
+    for filter in filters {
+        for order in &orders {
+            let sql = format!("SELECT id FROM p {filter} ORDER BY {order} LIMIT");
+            let whole = support::ids(&db, &format!("{sql} 60"));
+            assert!(whole.len() >= 55, "{sql} found {whole:?}");
+            // Without a LIMIT it is no search, which EXACT asks for.
+            if !order.contains("EXACT") {
+                let rest = format!("SELECT id FROM p {filter} ORDER BY {order} OFFSET 5");
+                let found = support::ids(&db, &rest);
+                if found != whole[5..] {
+                    wrong.push(format!("{rest}: {found:?}, whole {whole:?}"));
+                }
+            }
+            for size in [5, 7, 20, 53] {
+                let page = |from| support::ids(&db, &format!("{sql} {size} OFFSET {from}"));
+                let paged = Vec::from_iter((0..60).step_by(size).flat_map(page));
+                if paged != whole {
+                    wrong.push(format!("{sql} {size}: {paged:?}, whole {whole:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A result is charged for the rows it holds, and not for the stored keys that only told equal
+/// rows apart while they were sorted.
+#[test]
+fn a_result_is_not_charged_for_the_keys_its_rows_were_sorted_by() {
+    let db = support::open(&support::folder("result-without-sort-keys"));
+    support::run(
+        &db,
+        "CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER, body TEXT, v VECTOR(2))",
+    );
+    support::run(&db, "CREATE INDEX t_words ON t USING words (body)");
+    for n in 0..5 {
+        let id = n.to_string().repeat(2_000);
+        let row = format!("INSERT INTO t VALUES ('{id}', 1, 'refund', [1.0, {n}.0])");
+        support::run(&db, &row);
+    }
+    // The five ids take 10,000 bytes; a second copy of them does not fit.
+    let limits = contextdb::ReadLimits {
+        result_bytes: Some(14_000),
+        ..Default::default()
+    };
+    let session = db.read_session(limits).unwrap();
+    let near = "v <=> [1.0, 0.0]";
+    let mut wrong = Vec::new();
+    for order in [
+        near.to_owned(),
+        format!("{near}, a"),
+        "body <@> 'refund', a".into(),
+        format!("best_match({near}, body <@> 'refund')"),
+        format!("best_match({near}, body <@> 'refund'), a"),
+    ] {
+        let sql = format!("SELECT * FROM t ORDER BY {order} LIMIT 5");
+        let found = session.execute(&sql, &params! {});
+        let rows = found.map(|found| found.rows().len());
+        if !matches!(rows, Ok(5)) {
+            wrong.push(format!("{sql}: {rows:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

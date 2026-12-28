@@ -454,7 +454,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             match kind {
                 Rows => rows.insert_discard(key.as_slice(), value.as_slice())?,
                 Counts => counts.insert_discard(key.as_slice(), value.as_slice())?,
-                Events | DroppedRanges => {
+                Events | DroppedRanges | Words => {
                     vectors.insert_discard(key.as_slice(), value.as_slice())?
                 }
                 Versions => versions.insert_discard(key.as_slice(), value.as_slice())?,

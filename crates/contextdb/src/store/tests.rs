@@ -16,7 +16,8 @@ use redb::{ReadableDatabase, ReadableTable};
 
 use super::{
     Cell, ChangeSet, Compact, CountId, Dropped, EntryShape, EventRoute, IndexId, KEY_LIMIT, Key,
-    Read, Retention, Saved, SinkPosition, Store, TableId, VectorId, VectorRecord, keys, record,
+    Read, Retention, Saved, SinkPosition, Store, TableId, VectorId, VectorRecord, WordRecord, keys,
+    record,
 };
 use crate::DatabaseOpenOptions;
 use crate::memory::{PeakLease, Quota};
@@ -28,13 +29,14 @@ use crate::types::{Ceiling, ColumnType, Error, Result, SortDirection, TxId, Uuid
 
 #[path = "tests/rows_and_keys/tests.rs"]
 mod rows_and_keys;
+pub(super) use rows_and_keys::opened;
 use rows_and_keys::{
-    BESIDE, COUNTS, INDEX, NUMBERS, ROWS, SLICE, TEXT_ROOM, WHOLE, assert_damage, commit_staged,
-    digest, entries, entry_bytes, kept, key, on_the_newest_moment, records, scattered,
-    second_descending, store_one_row, store_reduced_vector, store_row, store_two_entries, tamper,
-    text, the_row, try_commit, write_record,
+    BESIDE, COUNTS, INDEX, NUMBERS, ROWS, SLICE, TEXT_ROOM, WHOLE, assert_damage, digest, entries,
+    entry_bytes, kept, on_the_newest_moment, records, scattered, second_descending, store_one_row,
+    store_reduced_vector, store_row, store_two_entries, tamper, text, the_row, try_commit,
+    write_record,
 };
-pub(super) use rows_and_keys::{fresh_folder, opened};
+pub(crate) use rows_and_keys::{commit_staged, fresh_folder, key};
 
 #[path = "tests/damage_and_recovery/tests.rs"]
 mod damage_and_recovery;
@@ -43,6 +45,11 @@ use damage_and_recovery::{Fault, LEN, Sound, Unclosable, damage, met, plant, rea
 #[path = "tests/events/tests.rs"]
 mod event_checks;
 use event_checks::{EmptyView, empty_view, kept_event, scratch};
+
+thread_local! {
+    /// Records of word indexes that walks on this thread have met.
+    pub(crate) static WORD_RECORDS_MET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[test]
 fn keys_compare_as_their_values_do_with_null_last() {
@@ -654,6 +661,32 @@ fn the_records_of_an_ivf_keep_their_keys_apart() {
     // number's.
     let code = |under, block| keys::vector(Binary(column, under, block));
     assert!(code(6, 0) < code(6, 1) && code(6, 1) < code(7, 0));
+}
+
+/// A walk over the words of a word index meets the stored ones of one block and the staged ones of
+/// the next, each once, and ends with the block.
+#[test]
+fn a_walk_over_words_meets_stored_and_staged_blocks() {
+    let blocks = [0, 1].map(|block| ["a", "b"].map(|w| WordRecord::Word(IndexId(3), block, w)));
+    let stage = |changes: &mut ChangeSet, records: &[WordRecord<'_>]| {
+        let mut records = records.iter();
+        records.try_for_each(|record| changes.stage_word(*record, Some(vec![7])))
+    };
+    let folder = fresh_folder("word-records");
+    try_commit(&folder, |changes| stage(changes, &blocks[0])).expect("commit the first block");
+    let (store, quota) = opened(&folder);
+    let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
+    stage(&mut changes, &blocks[1]).expect("stage the second block");
+    for block in blocks {
+        let mut met = 0;
+        let mut meet = |record: WordRecord<'_>, _: &[u8]| {
+            assert_eq!(record, block[met], "in the order of the keys");
+            met += 1;
+            Ok(true)
+        };
+        changes.words(block[0], &mut meet).expect("walk");
+        assert_eq!(met, block.len(), "every word of the block is met");
+    }
 }
 
 /// A saved event wider than the memory left, an erased-event count past its largest value, a

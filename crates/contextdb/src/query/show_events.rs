@@ -227,6 +227,7 @@ fn columns(held: &mut Lease) -> Result<Vec<ColumnDef>> {
         primary_key: false,
         unique: false,
         default: None,
+        word_search: Default::default(),
     };
     Ok(EVENT_FIELDS
         .iter()

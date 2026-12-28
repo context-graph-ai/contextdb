@@ -223,3 +223,109 @@ fn partitioning_never_changes_the_contexts_a_caller_may_read() {
         }
     }
 }
+
+/// `<@>` counts a word by how rare it is among the texts of the table, so its numbers could tell
+/// of a text that the reader may not see.
+#[test]
+fn how_well_a_text_fits_never_moves_with_a_row_the_reader_may_not_see() {
+    let db = support::open(&support::folder("visibility-word-fit"));
+    support::run(&db, GRANTS);
+    grant(&db, 1, "agent", "reader", context(1));
+    let by_context = in_contexts(&db, &[1]);
+    // In both Contexts, so that only the missing grant hides a row of the second.
+    let by_both =
+        db.scoped_with_constraints(Some(context_set(&[1, 2])), None, Some(agent("reader")));
+    let ids = [1, 2].map(|n| context(n).to_string());
+    let labels = ["a", "b"].map(str::to_owned);
+    for (table, rule, reader, [seen, hidden]) in [
+        ("in_context", "UUID CONTEXT_ID", &by_context, &ids),
+        (
+            "labelled",
+            "TEXT SCOPE_LABEL_READ ('a', 'b') WRITE ('a', 'b')",
+            &with_labels(&db, &["a"]),
+            &labels,
+        ),
+        (
+            "granted",
+            "UUID ACL REFERENCES acl_grants(acl_id)",
+            &named(&db, agent("reader")),
+            &ids,
+        ),
+        (
+            "both",
+            "UUID CONTEXT_ID ACL REFERENCES acl_grants(acl_id)",
+            &by_both,
+            &ids,
+        ),
+        // Without a rule nothing is hidden, and a reader with Contexts counts every row.
+        ("free", "TEXT", &by_context, &labels),
+    ] {
+        db.run_all(&[
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, body TEXT, at {rule})"),
+            &format!("CREATE INDEX {table}_words ON {table} USING words (body)"),
+        ]);
+        let save = |id: i64, body: &str, at: &str| {
+            support::run(
+                &db,
+                &format!("INSERT INTO {table} VALUES ({id}, '{body}', '{at}')"),
+            );
+        };
+        let fits = |on: &dyn Run| {
+            support::rows(
+                &on,
+                &format!("SELECT id, body <@> 'printer' FROM {table} ORDER BY id"),
+            )
+        };
+        save(1, "printer jams", seen);
+        save(2, "invoice paid", seen);
+        let before = fits(reader);
+        assert!(
+            matches!(before[0][1], Value::Float64(fit) if fit < 0.0) && before[1][1] == Value::Null,
+            "{table}: only the first note holds the word: {before:?}"
+        );
+        save(3, "printer jams", hidden);
+        if table == "free" {
+            assert_eq!(fits(reader), fits(&db), "{table}: every row is counted");
+            continue;
+        }
+        assert_eq!(
+            fits(reader),
+            before,
+            "{table}: a note this reader may not see is no row and moves no number"
+        );
+        save(4, "printer jams", seen);
+        assert!(
+            fits(reader)[0] != before[0],
+            "{table}: with one more note that it may see, the word is less rare"
+        );
+    }
+}
+
+#[test]
+fn the_explanation_of_an_order_of_clues_tells_nothing_of_a_row_the_reader_may_not_see() {
+    let db = support::open(&support::folder("explain-best-match-hidden"));
+    let ids = [1, 2].map(|n| context(n).to_string());
+    let labels = ["a", "b"].map(str::to_owned);
+    let label = "TEXT SCOPE_LABEL_READ ('a', 'b') WRITE ('a', 'b')";
+    let likely = "rows: only those that can still come onto the page";
+    let every = "rows: every row that passes WHERE (this reader is narrowed)";
+    for (rule, reader, [seen, hidden], line) in [
+        ("UUID CONTEXT_ID", in_contexts(&db, &[1]), ids, likely),
+        (label, with_labels(&db, &["a"]), labels, every),
+    ] {
+        let table = format!("CREATE TABLE notes (body TEXT, v VECTOR(2), at {rule})");
+        let save = |at| format!("INSERT INTO notes VALUES ('refund', [1.0, 0.0], '{at}')");
+        let index = "CREATE INDEX words ON notes USING words (body)";
+        db.run_all(&[&table, index, &save(seen)]);
+        let sql = "SELECT body FROM notes ORDER BY best_match(body <@> 'refund', v <=> [1.0, 0.0]) LIMIT 5";
+        let told = || reader.explain(sql).unwrap().to_string();
+        let before = told();
+        assert!(
+            before.contains(line),
+            "{rule}: is to say `{line}`:\n{before}"
+        );
+        support::run(&db, &save(hidden));
+        assert_eq!(told(), before, "{rule}: a hidden row changes no line");
+        support::run(&db, "DROP TABLE notes");
+    }
+}

@@ -176,7 +176,7 @@ fn statement(pair: Pair) -> Result<Statement> {
         | Rule::drop_event_type_stmt => ddl::named_declaration(pair),
         Rule::stored_procedure => Err(Error::StoredProcNotSupported),
         Rule::create_table_stmt => ddl::create_table(pair).map(Statement::CreateTable),
-        Rule::create_index_stmt => Ok(Statement::CreateIndex(ddl::create_index(pair))),
+        Rule::create_index_stmt => ddl::create_index(pair).map(Statement::CreateIndex),
         Rule::alter_table_stmt => alter::alter_table(pair).map(Statement::AlterTable),
         Rule::drop_table_stmt => Ok(Statement::DropTable(DropTable {
             if_exists: has(&pair, Rule::if_exists),

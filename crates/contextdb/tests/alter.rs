@@ -1613,3 +1613,72 @@ fn two_columns_added_in_one_transaction_share_no_id() {
         "the two columns give the five rows ten ids: {shown:?}"
     );
 }
+
+#[test]
+fn a_word_index_follows_its_column_and_goes_with_its_index_its_column_or_its_table() {
+    let folder = support::folder("altered-word-index");
+    let mut db = support::open(&folder);
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT)";
+    support::run(&db, table);
+    support::run(&db, "INSERT INTO notes VALUES (1, 'printer', 'paper jam')");
+    let body = "CREATE INDEX body_words ON notes USING words (body) WITH (language = 'english')";
+    let renamed = "CREATE INDEX body_words ON notes USING words (text) WITH (language = 'english')";
+    let title = "CREATE INDEX title_words ON notes USING words (title)";
+    // Each statement, the indexes the table declares after it, and why.
+    let steps: &[(&str, &[&str], &str)] = &[
+        (
+            body,
+            &[body],
+            "a word index is declared over rows that are there",
+        ),
+        (title, &[body, title], "each TEXT column may have its own"),
+        (
+            "ALTER TABLE notes RENAME COLUMN body TO text",
+            &[renamed, title],
+            "the index follows its column and keeps its language",
+        ),
+        (
+            "DROP INDEX title_words ON notes",
+            &[renamed],
+            "only the index named is dropped",
+        ),
+        (
+            "ALTER TABLE notes DROP COLUMN text CASCADE",
+            &[],
+            "a dropped column takes its word index along",
+        ),
+        (
+            title,
+            &[title],
+            "a column whose word index was dropped may have another",
+        ),
+        (
+            "DROP TABLE notes",
+            &[],
+            "a dropped table takes its indexes along",
+        ),
+        (table, &[], "a new table of the old name has no index"),
+    ];
+    for (sql, indexes, why) in steps {
+        if sql.contains("DROP COLUMN") {
+            let kept = support::refusal(&db, "ALTER TABLE notes DROP COLUMN text");
+            assert!(
+                matches!(&kept, Error::ColumnInIndex { index, .. } if index == "body_words"),
+                "without CASCADE a column keeps its word index, as with any index: {kept:?}"
+            );
+        }
+        support::run(&db, sql);
+        for when in ["at once", "after a restart"] {
+            let text = match support::names(&db).is_empty() {
+                true => String::new(),
+                false => printed(&db, "notes"),
+            };
+            let found: Vec<&str> = (text.lines())
+                .filter(|line| line.starts_with("CREATE INDEX"))
+                .map(|line| line.trim_end_matches(';'))
+                .collect();
+            assert_eq!(found, *indexes, "{sql}, {when}: {why}");
+            db = support::reopen(db, &folder);
+        }
+    }
+}

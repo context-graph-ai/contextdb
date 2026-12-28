@@ -55,8 +55,8 @@ use crate::store::{
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
-    ColumnType, Damage, Error, History, IndexDecl, Kind, Result, ScheduleKind, SortDirection,
-    TableMeta, Value, VectorIndexRef,
+    ColumnType, Damage, Error, History, IndexDecl, IndexType, Kind, Result, ScheduleKind,
+    SortDirection, TableMeta, Value, VectorIndexRef, WordIndex, WordSearch,
 };
 use crate::types::{excerpt, listed};
 
@@ -206,6 +206,20 @@ impl Table {
         }
     }
 
+    /// The value a stored row holds in a column, loaded when it is kept beside the row.
+    pub(crate) fn value(
+        &self,
+        row: &Row,
+        column: usize,
+        read: &dyn Read,
+        loaded: &mut Lease,
+    ) -> Result<Value> {
+        match self.cell(row, column).into_owned() {
+            Cell::Here(value) => Ok(value),
+            Cell::Beside(beside) => read.load(&beside, loaded),
+        }
+    }
+
     /// How the entries of the index at this place in `meta.indexes` are made.
     pub(crate) fn entry_shape(&self, index: usize) -> &EntryShape {
         &self.shapes[index].0
@@ -237,33 +251,38 @@ impl Table {
     }
 
     /// The entry, in the index at this place in `meta.indexes`, of a row holding `values` in its
-    /// columns. One over a JSON path has none for a row with no [`field_key`] at the path.
+    /// columns. One over a JSON path has none for a row with no [`field_key`] at the path. A word
+    /// index has none for a NULL. For a text its entry holds no value: it says that the words of
+    /// this row are still to be put into the index.
     pub(crate) fn entry(&self, index: usize, values: &[Value]) -> Result<Option<Entry>> {
-        let path = &self.meta.indexes[index].json_path;
-        let field = match (path.is_empty(), values) {
-            (true, _) => return self.shapes[index].0.entry(values).map(Some),
-            (false, [Value::Json(json)]) => path.iter().try_fold(json, |json, key| json.get(key)),
-            (false, _) => None,
-        };
-        let key = field.and_then(field_key);
-        key.map(|key| self.shapes[index].0.entry(&[key]))
-            .transpose()
+        let shape = &self.shapes[index].0;
+        match (&self.meta.indexes[index].index_type, values) {
+            (IndexType::Values, _) => shape.entry(values).map(Some),
+            (IndexType::JsonPath(path), [Value::Json(json)]) => {
+                let field = path.iter().try_fold(json, |json, key| json.get(key));
+                let key = field.and_then(field_key);
+                key.map(|key| shape.entry(&[key])).transpose()
+            }
+            (IndexType::Words(_), [Value::Text(_), ..]) => shape.entry(&[]).map(Some),
+            (IndexType::JsonPath(_) | IndexType::Words(_), _) => Ok(None),
+        }
     }
 
-    /// The table with the shape of each of its indexes, made once here: every table of a
-    /// catalog has been through this.
+    /// The table with the shape of each of its indexes and how each of its columns can be
+    /// searched by words, made once here: every table of a catalog has been through this.
     fn shaped(mut self) -> Table {
         let shape = |index: &IndexDecl| {
             let columns = index.columns.iter();
             let directions: Vec<_> = columns.clone().map(|(_, direction)| *direction).collect();
             let of = |name: &String| self.meta.columns.iter().find(|c| c.name == *name);
-            let types: Vec<ColumnType> = match index.json_path.is_empty() {
-                true => columns
+            let types: Vec<ColumnType> = match index.index_type {
+                IndexType::Values => columns
                     .clone()
                     .filter_map(|(name, _)| Some(of(name)?.column_type))
                     .collect(),
                 // An index over a JSON path is one TEXT column to its entries.
-                false => vec![ColumnType::Text],
+                IndexType::JsonPath(_) => vec![ColumnType::Text],
+                IndexType::Words(_) => Vec::new(),
             };
             let resolved = columns
                 .map(|(name, way)| (self.column(name).expect("a checked index column"), *way))
@@ -275,6 +294,16 @@ impl Table {
             shapes.push((EntryShape::new(&[ColumnType::Integer], &[]), Vec::new()));
         }
         self.shapes = shapes.into();
+        let indexes = self.meta.indexes.iter().zip(&self.index_ids);
+        for ((declared, &index), (_, columns)) in indexes.zip(&*self.shapes) {
+            if let (&IndexType::Words(language), [(at, _)]) = (&declared.index_type, &columns[..]) {
+                self.meta.columns[*at].word_search = WordSearch::Indexed(WordIndex {
+                    table: self.id,
+                    index,
+                    language,
+                });
+            }
+        }
         self
     }
 

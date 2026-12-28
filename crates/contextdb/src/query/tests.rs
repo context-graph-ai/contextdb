@@ -57,7 +57,8 @@ fn a_json_literal_is_read_once_for_one_statement() {
         ("x".to_owned(), Value::Text("1".to_owned())),
         ("y".to_owned(), Value::Text("1".to_owned())),
     ]);
-    let ctx = EvalContext::new(&params, 0, &kept);
+    let work = crate::query::Work::engine(crate::query::Stop::Never);
+    let ctx = EvalContext::new(&params, 0, &kept, &work.breaker);
     let (statement, _parsing, _) = crate::sql::parse(
         "SELECT id FROM t WHERE d -> 'k' = $x AND e -> 'k' = $x \
              AND d -> 'k' = '1' AND e -> 'k' = $y",

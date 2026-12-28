@@ -89,7 +89,7 @@ fn schema_change<'a>(plan: &'a Plan, statement: &'a str, replaced: bool) -> Opti
     use SchemaOp::{Alter, Create, Drop};
     let (op, object, name) = match plan {
         Plan::CreateTable(t) => (Create, Table, t.name.as_str()),
-        Plan::CreateIndex(i) => (Create, Index, i.name.as_str()),
+        Plan::CreateIndex(i) => (Create, Index, i.index.name.as_str()),
         Plan::AlterTable(t) => (Alter, Table, t.table.as_str()),
         Plan::DropTable(t) => (Drop, Table, t.name.as_str()),
         Plan::DropIndex(i) => (Drop, Index, i.name.as_str()),

@@ -23,7 +23,8 @@ fn children(committed: bool) -> Vec<(i64, i64, String)> {
 }
 
 /// A closed store with two parents and six children. A child references its parent, the table
-/// keeps a count of the children of each parent, and `body` is indexed.
+/// keeps a count of the children of each parent, and `body` is indexed, by its words too. The six
+/// stand in a block of the word index; 249 notes are pending in another.
 fn store_with_children(name: &str) -> PathBuf {
     let folder = support::folder(name);
     let db = support::open(&folder);
@@ -41,6 +42,17 @@ fn store_with_children(name: &str) -> PathBuf {
         insert_child(&tx, child).expect("insert a child");
     }
     tx.commit().expect("commit");
+    db.run_all(&[
+        "CREATE INDEX children_words ON children USING words (body)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+    ]);
+    let tx = db.transaction().expect("begin");
+    for id in 1..250 {
+        let note = format!("INSERT INTO notes VALUES ({id}, 'a refund of {id}')");
+        support::run(&tx, &note);
+    }
+    tx.commit().expect("commit the notes");
     support::close(db);
     folder
 }
@@ -57,9 +69,11 @@ fn insert_child(
 
 /// Asserts that the store holds exactly these children and that everything kept beside the rows
 /// says the same as the rows: the parent of every child is there, the kept count of each parent
-/// is the number of its children and reads no row, and every child is found by its body through
-/// the index, alone and in the order of the bodies.
+/// is the number of its children and reads no row, every child is found by its body through
+/// the index, alone and in the order of the bodies, and the word indexes hold what the rows say.
 fn assert_children_are(db: &Database, wanted: &[(i64, i64, String)], when: &str) {
+    db.verify()
+        .unwrap_or_else(|error| panic!("{when}: the store is damaged: {error}"));
     let rows: Vec<Vec<Value>> = wanted
         .iter()
         .map(|(id, parent, body)| {
@@ -129,6 +143,8 @@ fn a_kill_inside_a_commit_keeps_references_counts_and_long_entries_with_their_ro
         &children(true),
         "after the whole commit",
     );
+    let in_blocks = !support::word_records(&folder).is_empty();
+    assert!(in_blocks, "the 250 notes stand in a block");
 
     let store = store_with_children("kill-children-source");
     for_each_stop(
@@ -151,6 +167,12 @@ fn a_kill_inside_a_commit_keeps_references_counts_and_long_entries_with_their_ro
                 ),
             };
             assert_children_are(&db, &children(committed), &when);
+            let notes = support::int(&db, "SELECT COUNT(*) FROM notes");
+            assert_eq!(
+                notes,
+                if committed { 250 } else { 249 },
+                "{when}: the notes"
+            );
             let parents = support::int(&db, "SELECT COUNT(*) FROM parents");
             assert_eq!(
                 parents,
@@ -172,9 +194,10 @@ fn a_kill_inside_a_commit_keeps_references_counts_and_long_entries_with_their_ro
 }
 
 /// In one transaction adds a parent and twelve children, removes two children, gives one another
-/// body and one another parent. Announces `committing <n>` with the storage calls made so far
-/// when the commit is about to begin, `committed` when it has returned, and `calls <total>` once
-/// the store is closed.
+/// body and one another parent: half the block of the word index over the children departs, so it
+/// is given back. The 250th pending note fills a block of the other. Announces `committing <n>`
+/// with the storage calls made so far when the commit is about to begin, `committed` when it has
+/// returned, and `calls <total>` once the store is closed.
 fn one_commit_of_children(role: support::Role) {
     let (db, calls) = open_stopping(&role);
     let tx = db.transaction().expect("begin");
@@ -189,6 +212,7 @@ fn one_commit_of_children(role: support::Role) {
     )
     .expect("change a body");
     support::run(&tx, "UPDATE children SET parent_id = 3 WHERE id = 4");
+    support::run(&tx, "INSERT INTO notes VALUES (250, 'one more refund')");
     support::say(format!("committing {}", calls.load(Ordering::SeqCst)));
     tx.commit().expect("commit");
     support::say("committed");

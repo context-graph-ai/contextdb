@@ -180,7 +180,7 @@ fn compared(left: Box<Expr>, suffix: Pair<'_>) -> Result<Expr> {
         .filter(|part| part.as_rule() == Rule::distance_expr);
     let mut operand = || distance_expr(operands.next().expect("an operand")).map(Box::new);
     Ok(match rule {
-        Rule::match_suffix => return Err(Error::FullTextSearchNotSupported),
+        Rule::match_suffix => return Err(Error::MatchNotSupported),
         Rule::like_suffix => Expr::Like {
             expr: left,
             pattern: operand()?,
@@ -207,28 +207,57 @@ fn compared(left: Box<Expr>, suffix: Pair<'_>) -> Result<Expr> {
     })
 }
 
-/// `sum {<=> | -> | ->> sum}`, read left to right: a distance, or a field of a JSON value. A
-/// chain of operators builds a tree one deeper per operator, so its depth is checked as it
-/// grows.
+/// `sum {<=> | <-> | <@> | @@ | -> | ->> sum}`, read left to right. A chain of operators builds a
+/// tree one deeper per operator, so its depth is checked as it grows.
 fn distance_expr(pair: Pair<'_>) -> Result<Expr> {
     let mut parts = pair.into_inner();
     let mut built = additive_expr(parts.next().expect("an operand"))?;
     while let Some(op) = parts.next() {
         let right = additive_expr(parts.next().expect("an operand"))?;
-        built = distance_or_field(op.as_str(), Box::new(built), Box::new(right))?;
+        built = other_operator(op.as_str(), Box::new(built), Box::new(right))?;
     }
     Ok(built)
 }
 
-fn distance_or_field(op: &str, left: Box<Expr>, right: Box<Expr>) -> Result<Expr> {
+fn other_operator(op: &str, left: Box<Expr>, right: Box<Expr>) -> Result<Expr> {
     within_limit(match op {
         "<=>" => Expr::Distance { left, right },
+        "<->" => Expr::FunctionCall {
+            name: "__abs_diff".to_owned(),
+            args: vec![*left, *right],
+        },
+        "<@>" => Expr::Fit {
+            text: left,
+            words: right,
+        },
+        "@@" => {
+            let (words, side_by_side) = asked_words(*right);
+            Expr::Contains {
+                text: left,
+                words: Box::new(words),
+                side_by_side,
+            }
+        }
         arrow => Expr::Field {
             json: left,
             key: right,
             as_text: arrow == "->>",
         },
     })
+}
+
+/// The words behind `@@`, and whether they stand side by side. `'x'` asks what
+/// `plainto_tsquery('x')` does. Behind any other operator these two are functions no version has.
+fn asked_words(mut expr: Expr) -> (Expr, bool) {
+    if let Expr::FunctionCall { name, args } = &mut expr
+        && args.len() == 1
+    {
+        let side_by_side = name.eq_ignore_ascii_case("phraseto_tsquery");
+        if side_by_side || name.eq_ignore_ascii_case("plainto_tsquery") {
+            return (args.remove(0), side_by_side);
+        }
+    }
+    (expr, false)
 }
 
 /// A SELECT that stands inside an expression.
@@ -413,6 +442,9 @@ fn function_call(pair: Pair<'_>) -> Result<Expr> {
             Rule::over => return row_number(&name, &args, arg),
             _ => expr(arg)?,
         });
+    }
+    if name.eq_ignore_ascii_case("best_match") {
+        return Ok(Expr::BestMatch(args));
     }
     if !name.eq_ignore_ascii_case("raise") {
         return Ok(Expr::FunctionCall { name, args });

@@ -19,10 +19,6 @@ SELECT id FROM q ORDER BY v <=> [1.0, 0.0, 0.0] USE VECTOR INDEXED (candidates =
 ----
 error: NotSupported
 
-SELECT id FROM q ORDER BY v <-> [1.0, 0.0, 0.0] LIMIT 1;
-----
-error: NotSupported | <-> is not supported in this version of the library
-
 # Erasure, removal by age, and the store's own settings.
 SET MEMORY_LIMIT 64M -- note
 ;
@@ -105,10 +101,6 @@ error: NotSupported | SHOW DELIVERY is not supported in this version of the libr
 CREATE PROCEDURE tidy() AS 'DELETE FROM notes';
 ----
 error: StoredProcNotSupported
-
-SELECT id FROM notes WHERE body MATCH 'word';
-----
-error: FullTextSearchNotSupported
 
 WITH RECURSIVE up AS (SELECT id FROM notes) SELECT id FROM up;
 ----

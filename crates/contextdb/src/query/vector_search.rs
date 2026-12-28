@@ -12,8 +12,9 @@ use super::expression::{
 };
 use super::filter::{self, Columns, Fact, MOST_CASES};
 use super::rank::Rank;
-use super::row_visibility::{Reader, Visible};
+use super::row_visibility::{Reader, Visible, sees_context};
 use super::select::{self, Each, Given, Source};
+use super::sort::put_key;
 use super::table;
 use crate::memory::Lease;
 use crate::policy::search::{Cheaper, SortedBy, read_rows};
@@ -94,13 +95,46 @@ pub(super) struct Target<'a> {
 /// policy of that column: all settled before any row, whatever the LIMIT.
 pub(super) fn target<'a>(
     select: &SelectPlan,
-    (table, qualifier): (&'a Table, &'a str),
+    on: (&'a Table, &'a str),
     scope: &mut Names<'_>,
     given: &Given<'_>,
 ) -> Result<Option<Target<'a>>> {
     let Ok((_, column, near)) = find_asked_vector(select) else {
         return Ok(None);
     };
+    let (table, filter) = (on.0, select.filter.as_ref());
+    let mut target = column_and_vector(on, (column, near), filter, scope, given)?;
+    let (at, index) = (target.at, table.vector_ref(target.vector));
+    let mut declared = table.rules.rank_policies.iter();
+    let rank = select.use_rank.as_ref().map(|sort_key| {
+        let at =
+            declared.position(|ranked| ranked.column == at && ranked.policy.sort_key == *sort_key);
+        at.ok_or_else(|| Error::RankPolicyNotFound {
+            index,
+            sort_key: excerpt(sort_key),
+        })
+    });
+    // A reader the table its rank joins or this one refuses is refused, whatever follows.
+    let rank = rank.transpose()?;
+    let joined = rank.map(|at| &table.rules.rank_policies[at].policy.table);
+    let joined = joined.and_then(|name| given.gateway.policy().table(name));
+    for table in joined.into_iter().chain([table]) {
+        let mut held = given.quota.lease(0, "query")?;
+        Visible::new(table, given.gateway, &mut held)?;
+    }
+    target.rank = rank;
+    Ok(find_vector_search(select).is_ok().then_some(target))
+}
+
+/// The VECTOR column of its table that a distance reads and the vector it is measured from: of the
+/// length of the column and of finite numbers, also when the table holds no row.
+pub(super) fn column_and_vector<'a>(
+    (table, qualifier): (&'a Table, &'a str),
+    (column, near): (&ColumnRef, &Expr),
+    filter: Option<&Expr>,
+    scope: &mut Names<'_>,
+    given: &Given<'_>,
+) -> Result<Target<'a>> {
     let (at, _) = scope.one(column, given.ctx.outer)?;
     let Some(vector) = table.vector(&column.column) else {
         let (table, column) = (table.name.clone(), column.column.clone());
@@ -113,8 +147,8 @@ pub(super) fn target<'a>(
     let explained = given.ctx.said.is_some();
     if explained {
         let keys = Scope::new(table, qualifier, vector, given);
-        keys.keys(select.filter.as_ref())?;
-        scope.open = keys.unbound.take();
+        keys.keys(filter)?;
+        scope.open.extend(keys.unbound.take());
     }
     let near = match near {
         Expr::Parameter(name) if explained && !given.params.contains_key(name) => {
@@ -134,44 +168,28 @@ pub(super) fn target<'a>(
     if let Some(position) = near.iter().flatten().position(|n| !n.is_finite()) {
         return Err(Error::InvalidVectorValue { index, position });
     }
-    let mut declared = table.rules.rank_policies.iter();
-    let rank = select.use_rank.as_ref().map(|sort_key| {
-        let at =
-            declared.position(|ranked| ranked.column == at && ranked.policy.sort_key == *sort_key);
-        at.ok_or_else(|| Error::RankPolicyNotFound {
-            index,
-            sort_key: excerpt(sort_key),
-        })
-    });
-    // A reader the table its rank joins or this one refuses is refused, whatever follows.
-    let rank = rank.transpose()?;
-    let joined = rank.map(|at| &table.rules.rank_policies[at].policy.table);
-    let joined = joined.and_then(|name| given.gateway.policy().table(name));
-    for table in joined.into_iter().chain([table]) {
-        let mut held = given.quota.lease(0, "query")?;
-        Visible::new(table, given.gateway, &mut held)?;
-    }
-    Ok(find_vector_search(select).is_ok().then_some(Target {
+    Ok(Target {
         vector,
         at,
         near,
-        rank,
-    }))
+        rank: None,
+    })
 }
 
 /// A similarity search as the source of a statement's rows: the `most` rows of the table nearest
 /// the vector `near`, nearest first and rows at one distance in key order, or under `USE RANK`
 /// the `most` the column's rank policy puts first among the rows the search compares. A row in
-/// a state its table leaves out of every search (`EXCLUDE VECTOR`) is in no answer.
+/// a state its table leaves out of searches (`EXCLUDE VECTOR`) is in an answer only when the
+/// statement names the state.
 ///
-/// Each selected partition is read as [`decide`] says: directly through its countable path, or
-/// in the vector part's one walk over the partitions the filter selects, which asks, row by
-/// row, for the distance. A row it asks about is read for the filter, its vector, its state and what its rank
-/// reads; a row of the answer once more, for what the statement reads, its distance last unless
-/// it reads `*`. With further sort keys one row more is asked for: when it is at the distance of
-/// the last, and the search was exact, every row the search may answer with is handed on, for the
-/// sort above to choose among the rows at one distance. A [`bound`] on the distance turns a row
-/// past it away and ends the vector part's search early.
+/// Each selected partition is read as [`decide`] says: directly through its countable path, or in
+/// the vector part's one walk over the partitions the filter selects, which asks, row by row, for
+/// the distance. A row it asks about is read for the filter, its vector, its state and what its
+/// rank reads; a row of the answer once more, for what the statement reads, its distance last
+/// unless it reads `*`, or its stored key when there are further sort keys. With those one row
+/// more is asked for: when it is at the distance of the last, and the search was exact, every row
+/// no farther is handed on, for the sort above to choose among the rows at one distance. A
+/// [`bound`] on the distance turns a row past it away and ends the vector part's search early.
 pub(super) struct Search<'a> {
     pub(super) table: &'a Table,
     /// The name the statement gives the table.
@@ -183,10 +201,33 @@ pub(super) struct Search<'a> {
     pub(super) wanted: Vec<bool>,
     pub(super) most: usize,
     pub(super) given: &'a Given<'a>,
+    /// The states it leaves out, of those whose vectors are in no partition.
+    pub(super) excluded_states: Option<(usize, Vec<String>)>,
 }
 
-impl Source for Search<'_> {
-    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+impl Search<'_> {
+    /// How it is answered: as the statement says, else as its column does.
+    pub(super) fn mode(&self) -> VectorSearchMode {
+        let declared = || self.target.vector.effective_search_mode();
+        self.select.use_vector.unwrap_or_else(declared)
+    }
+
+    /// Whether it may find a row whose vector is in no partition, by its state.
+    pub(super) fn names_a_state(&self) -> bool {
+        let left_out = self.excluded_states.as_ref();
+        left_out.map_or(0, |(_, states)| states.len())
+            < self.table.rules.exclude_vector_states.len()
+    }
+
+    /// Finds the `most` rows nearest the vector or best by rank, best first, and hands on the key
+    /// of each with its distance or rank. With `further` sort keys, also every row that ties with
+    /// the last of them, and in no order.
+    pub(super) fn row_keys(
+        &self,
+        (most, further): (usize, bool),
+        lease: &mut Lease,
+        each: &mut dyn FnMut(&Key, &Value, &mut Lease) -> Result<bool>,
+    ) -> Result<()> {
         let (table, vector, select, given) =
             (self.table, self.target.vector, self.select, self.given);
         let (ctx, at) = (&given.ctx, self.target.at);
@@ -202,16 +243,11 @@ impl Source for Search<'_> {
             .quota
             .lease(size_of_val(near.as_slice()) as u64, "query")?;
         let (mut seeing, mut looking, mut kept) = (reserve()?, reserve()?, reserve()?);
-        // A row is read for the filter, its vector, its state and what its rank reads.
-        let (columns, states) = (&table.meta.columns, &table.rules.exclude_vector_states);
-        let machine = &table.meta.state_machine;
-        let state = machine.as_ref().map(|machine| &machine.column);
-        let state = columns.iter().position(|c| Some(&c.name) == state);
-        let its = (0..columns.len()).map(|c| c == at || Some(c) == state);
-        let mut its: Vec<bool> = its.collect();
-        let excluded = |row: &[Value]| matches!(state.map(|at| &row[at]), Some(Value::Text(s)) if states.contains(s));
-        let measured = |row: &[Value]| match (&row[at], excluded(row)) {
-            (Value::Vector(stored), false) => Some(vector::distance(stored, near)),
+        // A row is read for the filter, its vector and what its rank reads.
+        let columns = table.meta.columns.len();
+        let mut its: Vec<bool> = (0..columns).map(|c| c == at).collect();
+        let measured = |row: &[Value]| match &row[at] {
+            Value::Vector(stored) => Some(vector::distance(stored, near)),
             _ => None,
         };
         let (rank, score) = (self.target.rank, [made(None, "vector_score").0]);
@@ -223,32 +259,18 @@ impl Source for Search<'_> {
             _ => sort_order(a, b),
         };
         let visible = Visible::new(table, given.gateway, &mut seeing)?;
-        let asked = table::Source::new(filter, ctx, given.read, visible);
+        let left_out = self.excluded_states.clone();
+        let asked = table::Source::new(filter, ctx, given.read, visible, left_out);
         let asked = asked.named(self.qualifier);
         let asked = asked.reading(self.filtered.clone(), &its);
-        let path = &asked.choose(&[], &[])?;
-        // A row of the answer passed both filters when it was asked about: now only what is read.
-        let mut shown = reserve()?;
-        let shown = Visible::new(table, given.gateway, &mut shown)?;
-        let shown = table::Source::new(None, ctx, given.read, shown);
-        let shown = shown.reading(vec![false; columns.len()], &self.wanted);
-        let mut answer = |key: &Key, by: &Value, lease: &mut Lease| {
-            let Some((mut row, bytes)) = shown.row(key, lease)? else {
-                return Ok(true);
-            };
-            row.extend(select::list(select).map(|_| by.clone()));
-            each(row, bytes, lease)
-        };
+        let path = &asked.by_words(asked.choose(&[], &[])?)?;
 
-        let further = select.order_by.len() > 1;
-        let want = self.most.saturating_add(usize::from(further));
+        let want = most.saturating_add(usize::from(further));
         let mut best = Vec::new();
 
         let scope = Scope::new(table, self.qualifier, vector, given);
         let owned = asked.screen_owned(scope.context_leads());
-        let mode = select
-            .use_vector
-            .unwrap_or_else(|| vector.effective_search_mode());
+        let mode = self.mode();
         check_reader_sees_partitions(mode, owned, table.vector_ref(vector))?;
         let count = |amount| given.gateway.compared(amount);
         let (Some(keys), on_rows) = scope.keys(filter)? else {
@@ -267,10 +289,13 @@ impl Source for Search<'_> {
             k: want,
             ranked: rank.is_some(),
             bound: bound.map(|(most, _)| 1.0 - most),
-            filtered: on_rows || !states.is_empty(),
+            filtered: on_rows || !table.rules.exclude_vector_states.is_empty(),
         };
-        // A reader that does not own its partitions has the rows it may see read directly.
-        let walks = owned && !reads_named_keys(path, mode, sorted_by(rank.is_some()));
+        // A reader that does not own its partitions has the rows it may see read directly, and so
+        // has a statement that names a state whose vectors are in none.
+        let walks = owned
+            && !self.names_a_state()
+            && !reads_named_keys(path, 0, mode, sorted_by(rank.is_some()));
         let mut searching = given.quota.lease(0, "query")?;
         let mut planned = Vec::new();
         if walks {
@@ -282,6 +307,9 @@ impl Source for Search<'_> {
         if let Some(refused) = refusal(mode, &planned, &decided, table.vector_ref(vector)) {
             return Err(refused);
         }
+        let every = decided.iter().map(|decided| decided.crossing);
+        let every = every.fold(0, u64::saturating_add);
+        let walks = walks && !reads_named_keys(path, every, mode, how.2);
         // Rows tied at the LIMIT's cutoff are held only while a partition is walked through its
         // index: a walk of every row reads them again, streamed, when the lookahead pair ties.
         // Set once the partitions read directly are known, and unset when the walk turns direct.
@@ -312,7 +340,7 @@ impl Source for Search<'_> {
                 let mut direct = decided.iter().map(|decided| decided.direct);
                 planned.retain(|_| !direct.next().unwrap_or(false));
                 let indexed = planned.iter().any(|planned| planned.route != Route::Exact);
-                ties.set((further && indexed).then_some(self.most));
+                ties.set((further && indexed).then_some(most));
                 if ties.get().is_none() {
                     let_go(&mut best, want, &mut kept)?;
                 }
@@ -396,24 +424,29 @@ impl Source for Search<'_> {
             })?;
         }
         // When no index walk held the ties, stream the rows again for the remaining sort keys.
-        let tied = matches!(best.get(..want), Some([.., (last, ..), (after, ..)]) if order(last, after).is_eq());
-        if further && ties.get().is_none() && tied {
+        if let Some([.., (last, _), (after, _)]) = best.get(..want)
+            && further
+            && ties.get().is_none()
+            && order(last, after).is_eq()
+        {
             asked.walk(path, &mut kept, |key, row, bytes, kept| {
                 kept.shrink(bytes);
                 let Some(distance) = measured(&row) else {
                     return Ok(true);
                 };
                 count(1)?;
-                answer(&key, &Value::Float64(distance), lease)
+                let by = Value::Float64(distance);
+                // A row farther than the last can stand on no page.
+                Ok(order(&by, last).is_gt() || each(&key, &by, lease)?)
             })?;
             return Ok(());
         }
         // The lookahead pair, or a pair after it, is answered only when it ties the LIMIT's
         // cutoff: one farther is past the LIMIT whatever the later ORDER BY keys say.
-        let cut = self.most.checked_sub(1).and_then(|last| best.get(last));
+        let cut = most.checked_sub(1).and_then(|at| best.get(at));
         let within = |(by, _): &&(Value, Key)| cut.is_none_or(|(cut, _)| order(cut, by).is_ge());
         for (by, key) in best.iter().take_while(within) {
-            if !answer(key, by, lease)? {
+            if !each(key, by, lease)? {
                 break;
             }
         }
@@ -421,9 +454,40 @@ impl Source for Search<'_> {
     }
 }
 
-/// Whether the rows are read by the keys that the filter names: however many, it costs less.
-fn reads_named_keys(path: &table::Path, mode: VectorSearchMode, by: SortedBy) -> bool {
-    matches!(path.reach, table::Reach::Keys(_)) && read_rows(mode, by, Cheaper::ReadingRows)
+impl Source for Search<'_> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        let (table, select, given) = (self.table, self.select, self.given);
+        // A row of the answer passed both filters when it was asked about: now only what is read.
+        let mut shown = given.quota.lease(0, "query")?;
+        let shown = Visible::new(table, given.gateway, &mut shown)?;
+        let shown = table::Source::new(None, &given.ctx, given.read, shown, None);
+        let shown = shown.reading(vec![false; self.wanted.len()], &self.wanted);
+        let further = select.order_by.len() > 1;
+        self.row_keys((self.most, further), lease, &mut |key, by, lease| {
+            let Some((mut row, mut bytes)) = shown.row(key, lease)? else {
+                return Ok(true);
+            };
+            if further {
+                bytes += put_key(&mut row, key.as_bytes(), lease)?;
+            } else {
+                row.extend(select::list(select).is_some().then(|| by.clone()));
+            }
+            each(row, bytes, lease)
+        })
+    }
+}
+
+/// Whether the rows are read by the keys that the filter names: however many, it costs less. Those
+/// that a word index found only up to `crossing`.
+fn reads_named_keys(
+    path: &table::Path,
+    crossing: u64,
+    mode: VectorSearchMode,
+    by: SortedBy,
+) -> bool {
+    let few = |keys: &Vec<Key>| path.words.is_none() || keys.len() as u64 <= crossing;
+    matches!(&path.reach, table::Reach::Keys(keys) if few(keys))
+        && read_rows(mode, by, Cheaper::ReadingRows)
 }
 
 /// What a search orders its rows by, `ranked` under `USE RANK`.
@@ -467,7 +531,7 @@ pub(super) fn decide(
         op: BinOp::And,
         right: Box::new(right),
     };
-    let named = reads_named_keys(whole, mode, by);
+    let named = reads_named_keys(whole, 0, mode, by);
     let decided = |p: &Planned| {
         let (k, groups) = (k as u64, u64::from(p.groups));
         let compared = match p.route {
@@ -729,7 +793,7 @@ impl<'a> Scope<'a> {
         // none in every case leaves nothing to search, however the table is partitioned.
         let context = self.table.rules.context_column;
         if let (Some(own), Some(context)) = (&self.reader.contexts, context) {
-            let mine = |v: &Value| matches!(v, Value::Uuid(id) if own.contains(&ContextId(*id)));
+            let mine = |v: &Value| matches!(v, Value::Uuid(id) if sees_context(self.reader, Some(ContextId(*id))));
             let none = |case: &Vec<_>| match case.iter().find(|(at, _)| *at == context) {
                 Some((_, Fact::Among { values, .. })) => !values.iter().any(mine),
                 _ => own.is_empty(),

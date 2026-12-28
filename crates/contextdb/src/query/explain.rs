@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use super::expression::EvalContext;
 use super::select::{self, Given};
+use super::shortlist::Shortlist;
 use super::show::{key_columns, key_object, mode_name};
 use super::vector_search::{self, Scope, Search};
 use super::{Gateway, Visible};
@@ -15,8 +16,8 @@ use crate::policy::search::{Size, resolved};
 use crate::schema::{Function, RowRead, render};
 use crate::sql::{Expr, Plan};
 use crate::store::{Key, Read};
-use crate::types::{ColumnType, Error, Result, Value, excerpt};
-use crate::user_texts::PlanLine;
+use crate::types::{ColumnType, Error, Result, Value, VectorSearchMode, excerpt};
+use crate::user_texts::{PlanLine, WhyUnused};
 use crate::vector::{self, Nearest, Route};
 
 /// What a statement would do, as text of one `name: value` to a line, made ready as running
@@ -59,7 +60,13 @@ pub(crate) fn check_function(
     let name = &function.declared.name;
     let built_in = crate::sql::AGGREGATES
         .iter()
-        .chain(&["raise", "row_number"])
+        .chain(&[
+            "raise",
+            "row_number",
+            "best_match",
+            "plainto_tsquery",
+            "phraseto_tsquery",
+        ])
         .any(|a| a.eq_ignore_ascii_case(name));
     if built_in || super::expression::scalar(name).is_some() {
         return Err(Error::FunctionBuiltIn {
@@ -146,7 +153,7 @@ fn check_and_explain(
     let held = RefCell::new(quota.lease(3 * (parsing.unwrap_or(0) + bytes), "explanation")?);
     let said = RefCell::new(Vec::new());
     let kept = super::Kept::new(quota.peak_lease("expression evaluation")?);
-    let mut ctx = EvalContext::new(params, now, &kept);
+    let mut ctx = EvalContext::new(params, now, &kept, gateway.breaker());
     (ctx.said, ctx.explained, ctx.held) = (Some(&said), parsing.map(|_| plan), Some(&held));
     let given = Given {
         params,
@@ -192,12 +199,42 @@ fn path(given: &Given, name: &str, filter: Option<&Expr>, set: &[(String, Expr)]
     let set = table.targets(set.iter().map(|(name, _)| name))?;
     let mut filter_lease = given.quota.lease(0, "query")?;
     let visible = Visible::new(table, given.gateway, &mut filter_lease)?;
-    let source = table::Source::new(filter, &given.ctx, given.read, visible);
+    let source = table::Source::new(filter, &given.ctx, given.read, visible, None);
     source.say(&[], &[], &set)
 }
 
-/// The explanation of a similarity search, as it is planned.
-pub(super) fn searched(search: &Search) -> Result<String> {
+/// Says of an order by clues which rows are read for it and what they can miss.
+pub(super) fn say_clues(
+    written: usize,
+    shortlist: Option<&Shortlist>,
+    every: Option<WhyUnused>,
+    ctx: &EvalContext,
+) -> Result<()> {
+    let Some(said) = ctx.said else { return Ok(()) };
+    let mut lines = said.take();
+    lines.extend((written > 0).then(|| PlanLine::BestMatch { clues: written }.to_string()));
+    let rows = every.map_or(PlanLine::LikelyRows, |why| PlanLine::EveryRow { why });
+    lines.push(rows.to_string());
+    let mut passing = Vec::new();
+    for search in shortlist.iter().flat_map(|list| &list.searches).flatten() {
+        let (told, may_miss) = searched(search)?;
+        lines.push(told);
+        if may_miss {
+            passing.push(search.table.vector_ref(search.target.vector).to_string());
+        }
+    }
+    let columns = passing.join(" or ");
+    lines.push(match columns.is_empty() {
+        true => PlanLine::MissesNothing.to_string(),
+        false => PlanLine::MayMiss { columns }.to_string(),
+    });
+    said.replace(lines);
+    Ok(())
+}
+
+/// The explanation of a similarity search, as it is planned, and whether it can miss a row: whether
+/// a partition of it goes by the index.
+pub(super) fn searched(search: &Search) -> Result<(String, bool)> {
     let (table, vector, select, given) = (
         search.table,
         search.target.vector,
@@ -206,12 +243,13 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     );
     let further = usize::from(select.order_by.len() > 1);
     let k = search.most.saturating_add(further);
-    let (mode, reader) = (&select.use_vector, given.gateway.identity());
+    let (mode, reader) = (search.mode(), given.gateway.identity());
     let (bound, filter) = vector_search::bound(select, &given.ctx);
-    let mode = mode.unwrap_or_else(|| vector.effective_search_mode());
     let scope = Scope::new(table, search.qualifier, vector, given);
     // A narrowed handle is told nothing the state of the index decides: no partition is planned.
     let narrowed = !reader.is_admin();
+    // It is told by the mode it asks for. Rows in a state the index leaves out are all compared.
+    let mut may_miss = narrowed && !search.names_a_state() && mode != VectorSearchMode::Exact;
     let mut lines = vec![
         format!("search: {}", table.vector_ref(vector)),
         format!("requested_mode: {}", mode_name(mode)),
@@ -234,7 +272,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     // The list is let go with the text made from it; a reader with no partition plans none.
     let mut lease = given.quota.lease(0, "query")?;
     let planned = match &keys {
-        Some(scope) if !narrowed => {
+        Some(scope) if !narrowed && !search.names_a_state() => {
             let nearest = Nearest {
                 count: None,
                 table: table.id,
@@ -280,7 +318,8 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     }
     let mut filter_lease = given.quota.lease(0, "query")?;
     let visible = Visible::new(table, given.gateway, &mut filter_lease)?;
-    let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
+    let left_out = search.excluded_states.clone();
+    let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible, left_out);
     let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
     let how = (
@@ -298,6 +337,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             Route::Indexed if partition.groups > 1 && !decided.direct => "indexed",
             _ => "exact",
         };
+        may_miss |= route == "indexed";
         let ivf = |number: u32| match partition.groups {
             0 => "none".to_owned(),
             _ => number.to_string(),
@@ -374,5 +414,5 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             None => lines.push("refusal: none".into()),
         }
     }
-    Ok(lines.join("\n"))
+    Ok((lines.join("\n"), may_miss))
 }

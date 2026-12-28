@@ -204,3 +204,17 @@ error: InvalidUuid | invalid input syntax for type uuid: "Ann"
 SELECT n.id, c.no FROM cases c LEFT JOIN case_notes n ON c.id = n.txt::uuid;
 ----
 error: InvalidUuid | invalid input syntax for type uuid: "Ann"
+
+# A row that has no partner is refused as well when a part of ON cannot be worked out for it: a column
+# of a WITH holds vectors of two lengths, or a number in one row and a text in another.
+CREATE TABLE one (id INTEGER PRIMARY KEY, n INTEGER, s TEXT);
+INSERT INTO one VALUES (1, NULL, 'hello');
+WITH w AS (SELECT 1 AS id, [1.0, 0.0] AS v UNION ALL SELECT 2 AS id, [1.0, 0.0, 0.0] AS v)
+SELECT w.id FROM w JOIN one ON w.v <=> [1.0, 0.0] < 1.0 AND w.id = one.id;
+----
+error: VectorLengthsDiffer
+
+WITH w AS (SELECT 2 AS id, COALESCE(n, s) AS x FROM one)
+SELECT w.id FROM w JOIN one ON (w.x <-> 1) < 5 AND w.id = one.id;
+----
+error: ArithmeticNeedsNumbers

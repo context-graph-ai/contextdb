@@ -9,9 +9,7 @@ use crate::sql::Plan;
 use crate::sql::ast::{DeclaredRoute, IfDeclared, NamedDeclaration};
 use crate::store::{ChangeSet, VectorId};
 use crate::types::excerpt;
-use crate::types::{
-    Error, EventSource, EventTypeDecl, IndexDecl, Kind, Result, TableMeta, truncate,
-};
+use crate::types::{Error, EventSource, EventTypeDecl, IndexDecl, Kind, Result, truncate};
 
 impl Table {
     /// Whether this table and `other` declare the same: columns, key, rules, options and
@@ -29,9 +27,12 @@ impl Table {
                 ..v
             })
         }
-        let meta = |t: &Table| TableMeta {
-            indexes: Vec::new(),
-            ..t.meta.clone()
+        let meta = |t: &Table| {
+            let mut meta = t.meta.clone();
+            meta.indexes = Vec::new();
+            let columns = meta.columns.iter_mut();
+            columns.for_each(|c| c.word_search = Default::default());
+            meta
         };
         meta(self) == meta(other)
             && self.rules.event_excluded_columns == other.rules.event_excluded_columns
@@ -192,7 +193,7 @@ pub(crate) fn declared_object(plan: &Plan) -> Result<DeclaredObject<'_>> {
         Plan::CreateTable(create) => DeclaredObject::Table(&create.name),
         Plan::CreateIndex(create) => DeclaredObject::Index {
             table: &create.table,
-            name: &create.name,
+            name: &create.index.name,
         },
         Plan::DeclareNamed(declared, _) => {
             let (kind, name) = declared.identity();
@@ -246,7 +247,7 @@ pub(crate) enum Standing {
 /// A table is the same when the table its CREATE TABLE makes says what the stored table says:
 /// columns, key, rules, options and VECTOR clauses. The numbers the engine gave, the sizes and
 /// the indexes that CREATE INDEX made are not compared. An index is the same when its table
-/// holds an equal `IndexDecl`: name, columns with their directions, and JSON path. Anything
+/// holds an equal `IndexDecl`: name, columns with their directions, and type. Anything
 /// else is the same when the two declarations are equal.
 ///
 /// A table or an index that differs is refused with `DefinitionDiffers`, quoting the first line
@@ -266,20 +267,16 @@ pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<
         Plan::CreateIndex(create) => {
             check::check_index_name(create)?;
             let stored = catalog.require_table(&create.table)?;
-            let index = IndexDecl {
-                name: create.name.clone(),
-                columns: create.columns.clone(),
-                json_path: create.json_path.clone(),
-            };
+            let index = &create.index;
             let indexes = &stored.meta.indexes;
             let Some(at) = indexes.iter().position(|i| i.name == index.name) else {
                 return Ok(Standing::New);
             };
-            if indexes[at] == index {
+            if indexes[at] == *index {
                 return Ok(Standing::Same);
             }
             let mut file = stored.clone();
-            file.meta.indexes[at] = index;
+            file.meta.indexes[at] = index.clone();
             (stored, file)
         }
         Plan::DeclareNamed(declared, _) => {
@@ -312,7 +309,7 @@ pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<
         .find(|(ours, theirs)| ours != theirs)
         .unwrap_or_default();
     let name = match plan {
-        Plan::CreateIndex(create) => &create.name,
+        Plan::CreateIndex(create) => &create.index.name,
         _ => &stored.name,
     };
     Err(Error::DefinitionDiffers {

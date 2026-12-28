@@ -898,6 +898,29 @@ fn a_purge_route_is_told_of_an_earlier_row_whose_key_is_free() {
     }
 }
 
+/// A word index knows only the row that a key has now. A PURGE also erases the earlier ones.
+#[test]
+fn a_purge_by_words_takes_the_earlier_row_of_a_key_in_use_again() {
+    let db = open(&folder("purge-words-key-again"));
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE INDEX by_words ON t USING words (name)",
+        "INSERT INTO t VALUES (16, 'Cy Hill'), (17, 'Ann Lee')",
+        "DELETE FROM t WHERE id = 17",
+        "INSERT INTO t VALUES (17, 'Bob Lee')",
+    ]);
+    // For a few rows the index is not asked.
+    for id in 100..300 {
+        run(&db, &format!("INSERT INTO t VALUES ({id}, 'Di Moss')"));
+    }
+    assert_eq!(kept_names(&db, "t", 17), [support::text("Ann Lee")]);
+    let purged = run(&db, "PURGE FROM t WHERE name @@ 'ann'");
+    assert_eq!(purged.rows_affected(), 1, "the one row that had the word");
+    assert_eq!(kept_names(&db, "t", 17), [], "the earlier row is erased");
+    let found = ids(&db, "SELECT id FROM t WHERE name @@ 'lee'");
+    assert_eq!(found, [17], "the row that has the key now keeps its words");
+}
+
 /// One row from its INSERT to its DELETE. A key used again starts another.
 struct Life {
     table: usize,

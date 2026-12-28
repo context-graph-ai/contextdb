@@ -20,7 +20,7 @@ use super::partition_limit::tuples;
 use super::ungrouped_blocks;
 use super::write::{abandon_build, next_departed_key};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, Table, VectorColumn};
+use crate::schema::{Table, VectorColumn};
 use crate::store::{ChangeSet, KEY_LIMIT, Key, Read, TableId, VectorId, VectorRecord};
 use crate::types::{Damage, Error, Result};
 
@@ -48,55 +48,46 @@ pub(crate) fn for_each_departed_key(
 /// Erasure repairs vector-derived records before the commit, including in Caller mode: each
 /// erased row's slots are found through its `SlotPlaces` record and blanked, and only what they
 /// touched is worked out again.
-pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -> Result<()> {
-    let changed = changes
-        .changed_tables()
-        .filter_map(|changed| catalog.by_id(changed.id));
-    let tables: Vec<_> = changed.filter(|t| !t.vectors.is_empty()).collect();
-    for table in tables {
-        if erased_from(changes, table.id, &Key::from_bytes(&[]), quota)?.is_none() {
-            continue;
-        }
-        for column in &table.vectors {
-            let (id, dim) = (column.id, table.dimension(column).get());
-            let mut after = None;
-            loop {
-                let mut held = quota.lease(0, "purge vectors")?;
-                let mut partitions = Vec::new();
-                partition::for_each(&*changes, column, after.as_ref(), &mut |tuple, p| {
-                    held.reserve_at_most(&mut partitions, 128)?;
-                    held.grow(tuple.as_bytes().len() as u64)?;
-                    partitions.push((tuple.clone(), p));
-                    Ok(partitions.len() < 128)
-                })?;
-                if partitions.is_empty() {
-                    break;
-                }
-                after = partitions.last().map(|(key, _)| key.clone());
-                for (tuple, mut p) in partitions {
-                    let mut room = quota.lease(0, "purge partition")?;
-                    let (mut keys, mut more) = (Vec::new(), true);
-                    while more {
-                        let (at, into) = ((id, p.number), (&mut keys, &mut room));
-                        more = take_departed_keys(changes, at, table.id, quota, into)?;
-                        if keys.is_empty() {
-                            break;
-                        }
-                        // A build whose IVF is in force has only records of departed rows to remove:
-                        // that begins again. Either way no step worked out before is staged.
-                        if p.building
-                            .is_some_and(|(n, _)| p.ivf.is_some_and(|g| g.number == n))
-                        {
-                            build::discard_damaged_build(changes, id, &mut p)?;
-                        } else if p.building.is_some() {
-                            abandon_build(changes, id, &mut p, dim, &mut room)?;
-                            changes.put_vector(VectorRecord::Partition(id, &tuple), p.encode())?;
-                        }
-                        blank_slots(changes, (table, column), (&tuple, &p), &keys, &mut room)?;
-                        let bytes = keys.iter().map(|key| key.as_bytes().len() as u64).sum();
-                        room.shrink(bytes);
-                        keys.clear();
+pub(crate) fn erase(changes: &mut ChangeSet, table: &Table, quota: &Quota) -> Result<()> {
+    for column in &table.vectors {
+        let (id, dim) = (column.id, table.dimension(column).get());
+        let mut after = None;
+        loop {
+            let mut held = quota.lease(0, "purge vectors")?;
+            let mut partitions = Vec::new();
+            partition::for_each(&*changes, column, after.as_ref(), &mut |tuple, p| {
+                held.reserve_at_most(&mut partitions, 128)?;
+                held.grow(tuple.as_bytes().len() as u64)?;
+                partitions.push((tuple.clone(), p));
+                Ok(partitions.len() < 128)
+            })?;
+            if partitions.is_empty() {
+                break;
+            }
+            after = partitions.last().map(|(key, _)| key.clone());
+            for (tuple, mut p) in partitions {
+                let mut room = quota.lease(0, "purge partition")?;
+                let (mut keys, mut more) = (Vec::new(), true);
+                while more {
+                    let (at, into) = ((id, p.number), (&mut keys, &mut room));
+                    more = take_departed_keys(changes, at, table.id, quota, into)?;
+                    if keys.is_empty() {
+                        break;
                     }
+                    // A build whose IVF is in force has only records of departed rows to remove:
+                    // that begins again. Either way no step worked out before is staged.
+                    if p.building
+                        .is_some_and(|(n, _)| p.ivf.is_some_and(|g| g.number == n))
+                    {
+                        build::discard_damaged_build(changes, id, &mut p)?;
+                    } else if p.building.is_some() {
+                        abandon_build(changes, id, &mut p, dim, &mut room)?;
+                        changes.put_vector(VectorRecord::Partition(id, &tuple), p.encode())?;
+                    }
+                    blank_slots(changes, (table, column), (&tuple, &p), &keys, &mut room)?;
+                    let bytes = keys.iter().map(|key| key.as_bytes().len() as u64).sum();
+                    room.shrink(bytes);
+                    keys.clear();
                 }
             }
         }
@@ -118,7 +109,7 @@ fn take_departed_keys(
     let _keys = quota.lease(3 * KEY_LIMIT as u64, "departed keys")?;
     let mut cursor = Key::from_bytes(&[]);
     while let Some(key) = next_departed_key(&*changes, (id, partition), &cursor)? {
-        let Some(chosen) = erased_from(changes, table, &key, quota)? else {
+        let Some(chosen) = changes.erased_from(table, &key, quota)? else {
             break;
         };
         if chosen == key {
@@ -133,22 +124,6 @@ fn take_departed_keys(
         cursor = chosen;
     }
     Ok(false)
-}
-
-/// The first key from `from` whose vectors this erase takes: one it took, or one whose row
-/// was deleted earlier and whose vectors left behind it selected.
-fn erased_from(
-    changes: &ChangeSet,
-    table: TableId,
-    from: &Key,
-    quota: &Quota,
-) -> Result<Option<Key>> {
-    let taken = changes.noted_from(b'N', table, from, quota)?;
-    let left = changes.noted_from(b'V', table, from, quota)?;
-    Ok(match (taken, left) {
-        (Some((a, _)), Some((b, _))) => Some(a.min(b)),
-        (a, b) => a.or(b).map(|(key, _)| key),
-    })
 }
 
 /// Blanks the slots of `keys`, erased rows of partition `p`, in the blocks their `SlotPlaces`

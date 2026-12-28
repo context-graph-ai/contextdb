@@ -151,7 +151,7 @@ half | n  (read 4, compared 0)
 # A window function is not a condition on groups.
 SELECT day FROM days GROUP BY day HAVING ROW_NUMBER() OVER (ORDER BY day) = 1;
 ----
-error: AggregateMisplaced
+error: FunctionMisplaced
 
 # A column named twice groups once.
 CREATE TABLE pair (id INTEGER PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b, id)) MAINTAIN COUNT (a, b);

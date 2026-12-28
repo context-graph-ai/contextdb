@@ -1188,3 +1188,41 @@ fn a_setting_beside_an_index_built_in_parts_is_saved_with_its_event() {
     let body = Value::Json(serde_json::json!({"from": limit, "to": 1u64 << 30}));
     assert_eq!(events[0]["body"], body);
 }
+
+#[test]
+fn a_word_index_in_a_definition_file_is_declared_once_and_a_changed_one_is_refused() {
+    let path = folder("definition-word-index");
+    let body = "CREATE INDEX body_words ON notes USING words (body) WITH (language = 'english');";
+    let file = format!(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT);\n{body}\n\
+         CREATE INDEX title_words ON notes USING words (title);\n"
+    );
+    let db = defined(&path, &[("notes.sql", &file)]).expect("a file may declare word indexes");
+    let watermark = db.committed_watermark().unwrap();
+    close(db);
+    let db = defined(&path, &[("notes.sql", &file)]).expect("the file declares what is there");
+    assert_eq!(
+        db.committed_watermark().unwrap(),
+        watermark,
+        "the same file a second time is no change"
+    );
+    close(db);
+    // An index of the same name and column that finds other rows is another index.
+    for other in [
+        "CREATE INDEX body_words ON notes USING words (body) WITH (language = 'german');",
+        "CREATE INDEX body_words ON notes USING words (body);",
+        "CREATE INDEX body_words ON notes (body);",
+    ] {
+        let error = defined(&path, &[("notes.sql", &file.replace(body, other))])
+            .err()
+            .unwrap_or_else(|| panic!("a user is told that {other} is not what the store has"));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "notes.sql, line 2: 'body_words' differs from the store: the store has \
+                 \"{body}\", the file has \"{other}\""
+            ),
+            "a user reads both declarations, each with its kind and language"
+        );
+    }
+}

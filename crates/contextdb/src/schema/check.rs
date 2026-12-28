@@ -7,9 +7,10 @@ use crate::sql::ast::{self, Expr};
 use crate::sql::plan::{CreateIndexPlan, CreateTablePlan};
 use crate::store::{IndexId, TableId};
 use crate::types::{
-    ColumnDef, ColumnDefault, ColumnType, Error, IndexDecl, Result, SortDirection, TableMeta, Uuid,
-    Value, excerpt,
+    ColumnDef, ColumnDefault, ColumnType, Error, IndexDecl, IndexType, Result, SortDirection,
+    TableMeta, Uuid, Value, excerpt,
 };
+use crate::user_texts::NotAWordIndex;
 
 pub(super) fn allocate_id(next: &mut u32) -> Result<u32> {
     let following = next.checked_add(1).ok_or(Error::SchemaNumbersUsedUp)?;
@@ -126,7 +127,7 @@ pub(super) fn engine_index(
     let index = IndexDecl {
         name,
         columns: columns.collect(),
-        json_path: Vec::new(),
+        index_type: IndexType::Values,
     };
     check_columns(table, meta, &index, rule)?;
     meta.indexes.push(index);
@@ -137,11 +138,11 @@ pub(super) fn engine_index(
 pub(super) fn check_index_name(create: &CreateIndexPlan) -> Result<()> {
     let reserved = RESERVED_PREFIXES
         .into_iter()
-        .find(|prefix| create.name.starts_with(*prefix));
+        .find(|prefix| create.index.name.starts_with(*prefix));
     if let Some(prefix) = reserved {
         return Err(Error::ReservedIndexName {
             table: excerpt(&create.table),
-            name: excerpt(&create.name),
+            name: excerpt(&create.index.name),
             prefix: prefix.to_owned(),
         });
     }
@@ -152,12 +153,8 @@ pub(super) fn check_index_name(create: &CreateIndexPlan) -> Result<()> {
 pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<Table> {
     check_index_name(create)?;
     let mut table = catalog.require_table(&create.table)?.clone();
-    let index = IndexDecl {
-        name: create.name.clone(),
-        columns: create.columns.clone(),
-        json_path: create.json_path.clone(),
-    };
-    check_columns(&table.name, &table.meta, &index, false)?;
+    let index = &create.index;
+    check_columns(&table.name, &table.meta, index, false)?;
     if table
         .meta
         .indexes
@@ -172,14 +169,15 @@ pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<
     let mut next = catalog.numbers[1];
     let id = IndexId(allocate_id(&mut next)?);
     table.index_ids.insert(table.meta.indexes.len(), id);
-    table.meta.indexes.push(index);
+    table.meta.indexes.push(index.clone());
     // A table that keeps a count for every beginning of every index keeps the new index's.
     table.rules.counts = rules::counts(&table.name, &table.meta, &table.rules.counts, catalog)?;
     Ok(table)
 }
 
-/// Refuses an index over a column the table does not have or whose type it cannot be over.
-/// `rule` says the index is the one behind a key or a UNIQUE rule.
+/// Refuses an index over a column the table does not have or whose type it cannot be over, or a
+/// second word index over one column. `rule` says the index is the one behind a key or a UNIQUE
+/// rule.
 fn check_columns(table: &str, meta: &TableMeta, index: &IndexDecl, rule: bool) -> Result<()> {
     if index.columns.len() > 32 {
         return Err(Error::IndexTooWide {
@@ -195,13 +193,15 @@ fn check_columns(table: &str, meta: &TableMeta, index: &IndexDecl, rule: bool) -
             column: excerpt(name),
         })?;
         // JSON and VECTOR have no order to keep an index by; a path into a JSON column has,
-        // and only a JSON column has a path. A REAL has an order, and is still no identity for
-        // a key or a UNIQUE rule: it has two zeros and a NaN.
-        let refused = match column.column_type {
-            ColumnType::Json => index.json_path.is_empty(),
-            ColumnType::Vector(_) => true,
-            ColumnType::Real => rule,
-            _ => !index.json_path.is_empty(),
+        // and a column of any other type, REAL too, has no path. A REAL has an order, and is
+        // still no identity for a key or a UNIQUE rule: it has two zeros and a NaN. Only a TEXT
+        // has words.
+        let refused = match (&index.index_type, column.column_type) {
+            (IndexType::JsonPath(_), of) => of != ColumnType::Json,
+            (IndexType::Words(_), of) => of != ColumnType::Text,
+            (IndexType::Values, ColumnType::Json | ColumnType::Vector(_)) => true,
+            (IndexType::Values, ColumnType::Real) => rule,
+            (IndexType::Values, _) => false,
         };
         if refused {
             return Err(Error::ColumnNotIndexable {
@@ -210,6 +210,24 @@ fn check_columns(table: &str, meta: &TableMeta, index: &IndexDecl, rule: bool) -
                 column_type: column.column_type,
             });
         }
+    }
+    if let IndexType::Words(_) = index.index_type {
+        let same = |other: &&IndexDecl| {
+            matches!(other.index_type, IndexType::Words(_))
+                && other.columns == index.columns
+                && other.name != index.name
+        };
+        let because = match (&index.columns[..], meta.indexes.iter().find(same)) {
+            ([_], None) => return Ok(()),
+            ([(column, _)], Some(other)) => NotAWordIndex::HasWordIndex {
+                column: excerpt(column),
+                index: excerpt(&other.name),
+            },
+            (columns, _) => NotAWordIndex::NotOneColumn {
+                columns: columns.len(),
+            },
+        };
+        return Err(Error::WordIndexColumnInvalid { because });
     }
     Ok(())
 }
@@ -230,6 +248,7 @@ fn column(table: &str, declared: &ast::ColumnDef) -> Result<ColumnDef> {
         primary_key: declared.primary_key,
         unique: declared.unique,
         default,
+        word_search: Default::default(),
     };
     // A default that a row could not hold in the column is refused here, not at the first row.
     let sample = column.default.as_ref().map(|default| match default {

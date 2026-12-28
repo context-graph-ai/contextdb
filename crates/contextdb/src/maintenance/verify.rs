@@ -12,6 +12,10 @@
 //! - A sink's pending delivery comes before the sink's next event and names a saved event that
 //!   routes to that sink by that route.
 //! - A vector record agrees with its column (`vector::verify_record`).
+//! - A row with a text is pending in its word index or has a number there, one of the two. A
+//!   number leads back to its row, and every record of the index belongs to a block that is there.
+//!   A block says what its rows say (`words::verify_block`), and the numbers that rows had and that
+//!   a PURGE has not erased are those that the `Departed` records name.
 //! - The saved events' indexes rise inside a commit and every retained commit ends with its
 //!   summary. Retention can leave gaps between saved events. A purged event's tombstone keeps
 //!   its place. The large body of a saved event loads from its slices.
@@ -25,15 +29,19 @@ use std::collections::BTreeMap;
 use std::ops::Bound::Included;
 
 use crate::memory::{Lease, PeakLease, Quota};
+use crate::policy::search::WORD_BLOCK_ROWS;
 use crate::schema::{Catalog, Count, Table, VectorColumn};
 use crate::store::{
     Cell, CountId, Entry, EventScratch, IndexId, Key, PendingState, Read, Record, Row,
-    SinkPosition, SinkRecord, StoredEvent, TableId, VectorId, VectorRecord, View, event_bill,
-    read_record, set_ivf_being_read,
+    SinkPosition, SinkRecord, StoredEvent, TableId, VectorId, VectorRecord, View, WordRecord,
+    event_bill, kept, read_record, set_ivf_being_read,
 };
 use crate::types::event::{EventId, EventType};
-use crate::types::{ContentSize, Damage, Kind, Result, Value, VerifyReport, excerpt, listed};
+use crate::types::{
+    ContentSize, Damage, IndexType, Kind, Result, Value, VerifyReport, excerpt, listed,
+};
 use crate::vector::{Owners, verify_record};
+use crate::words;
 
 /// Checks every record of `view` against `catalog` and against each other, and answers the
 /// bytes each table takes.
@@ -203,6 +211,7 @@ impl<'a> Walk<'a> {
             Record::Vector(id, block, record, value) => {
                 self.vector(id, block, record, value, bytes)
             }
+            Record::Word(id, record) => self.word(id, record, bytes, &mut loaded),
         }
     }
 
@@ -274,6 +283,13 @@ impl<'a> Walk<'a> {
         if expected.is_none_or(|entry| entry.key.as_bytes() != entry_bytes || entry.cut != cut) {
             return Err(damage());
         }
+        // A row that is pending in a word index stands in none of its blocks.
+        let words = table.meta.indexes.get(index);
+        if words.is_some_and(|index| matches!(index.index_type, IndexType::Words(_)))
+            && words::number_of(view, id, &key)?.is_some()
+        {
+            return Err(damage());
+        }
         check.met += 1;
         for count in table
             .rules
@@ -290,6 +306,54 @@ impl<'a> Walk<'a> {
             self.count_entry(table, count, group)?;
         }
         self.report.tables[at].indexes += bytes;
+        Ok(())
+    }
+
+    /// A record of a word index. A row's number counts as an entry met.
+    fn word(
+        &mut self,
+        id: IndexId,
+        record: WordRecord<'_>,
+        bytes: u64,
+        loaded: &mut Lease,
+    ) -> Result<()> {
+        let view = self.view;
+        let check = self.indexes.get_mut(&id).ok_or_else(|| undeclared(view))?;
+        let table = self.tables[check.table];
+        let index = words::indexes(table).find(|(_, known)| known.index == id);
+        let index = index.ok_or_else(|| undeclared(view))?;
+        let damage = || view.damaged(damaged_index(table, check.place));
+        let block = match record {
+            WordRecord::Block(_, block) => {
+                words::verify_block(view, table, index, block, loaded, &damage)?;
+                block
+            }
+            WordRecord::NumberOf(_, key) => {
+                let number = words::number_of(view, id, key)?.expect("the record just met");
+                let own = |held: &[u8]| held == key.as_bytes();
+                if kept(view, &WordRecord::KeyOf(id, number).key(), own)? != Some(true) {
+                    return Err(damage());
+                }
+                check.met += 1;
+                number / WORD_BLOCK_ROWS
+            }
+            WordRecord::KeyOf(_, number) => number / WORD_BLOCK_ROWS,
+            // `verify_block` asks that each departed place has this record; here no other has it.
+            WordRecord::Departed(_, key, number) => {
+                let own = |held: &[u8]| held == key.as_bytes();
+                if kept(view, &WordRecord::KeyOf(id, number).key(), own)? != Some(true)
+                    || words::number_of(view, id, key)? == Some(number)
+                {
+                    return Err(damage());
+                }
+                number / WORD_BLOCK_ROWS
+            }
+            WordRecord::Word(_, block, _) => block,
+        };
+        if kept(view, &WordRecord::Block(id, block).key(), |_| ())?.is_none() {
+            return Err(damage());
+        }
+        self.report.tables[check.table].indexes += bytes;
         Ok(())
     }
 
@@ -577,13 +641,15 @@ fn entry(
     if index == table.meta.indexes.len() {
         return Ok((Vec::new(), table.retention_entry(row)));
     }
-    let columns = &table.meta.indexes[index].columns;
-    let values = columns.iter().map(|(name, _)| {
-        let cell = table.cell(row, table.column(name)?);
-        match cell.into_owned() {
-            Cell::Here(value) => Ok(value),
-            Cell::Beside(beside) => view.load(&beside, held),
+    let declared = &table.meta.indexes[index];
+    let words = matches!(declared.index_type, IndexType::Words(_));
+    let values = declared.columns.iter().map(|(name, _)| {
+        let at = table.column(name)?;
+        // Of a word index the entry says only that there is a text.
+        if words && matches!(&*table.cell(row, at), Cell::Beside(_)) {
+            return Ok(Value::Text(String::new()));
         }
+        table.value(row, at, view, held)
     });
     let values = values.collect::<Result<Vec<_>>>()?;
     let entry = table.entry(index, &values)?;

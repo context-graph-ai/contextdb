@@ -173,7 +173,7 @@ fn check_references(
             let at: Vec<usize> = at.map(|name| table.column(name)).collect::<Result<_>>()?;
             let old = at
                 .iter()
-                .map(|&at| held(table, was, at, changes.first(), &mut loaded));
+                .map(|&at| table.value(was, at, changes.first(), &mut loaded));
             let old: Vec<Value> = old.collect::<Result<_>>()?;
             let whole = !old.contains(&Value::Null);
             if whole
@@ -304,21 +304,6 @@ fn lost(guard: &RowGuard, before: &View, now: &View, quota: &Quota) -> Result<bo
     Ok(false)
 }
 
-/// The value a stored row holds in a column: its cell's, loaded when it is kept beside the
-/// row, or what the table says a row written before the column was added reads as.
-fn held(
-    table: &Table,
-    row: &Row,
-    column: usize,
-    read: &dyn Read,
-    loaded: &mut Lease,
-) -> Result<Value> {
-    match table.cell(row, column).into_owned() {
-        Cell::Here(value) => Ok(value),
-        Cell::Beside(beside) => read.load(&beside, loaded),
-    }
-}
-
 /// True when `read` shows a row of `table` that holds `values` in the columns `named`: the
 /// columns of its key or of one of its UNIQUE rules, in the rule's order.
 pub(crate) fn parent(
@@ -372,12 +357,13 @@ fn holds(
     let (filter, bound) = equal(table, columns, values);
     let asked = query::Asked {
         keys: None,
+        path: None,
         table,
         filter: Some(&filter),
         assigned: &[],
         needed: &vec![false; table.meta.columns.len()],
         gateway: given.gateway,
-        ctx: query::EvalContext::new(&bound, given.now, given.kept),
+        ctx: given.context(&bound),
     };
     Ok(asked.raw().rows(None, read, given.quota)?.is_some())
 }

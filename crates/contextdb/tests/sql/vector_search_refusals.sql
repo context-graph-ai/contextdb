@@ -40,11 +40,11 @@ error: FunctionNotSupported
 
 UPDATE docs SET closeness = v <=> [1.0, 0.0, 0.0];
 ----
-error: DistanceInWriteNotSupported
+error: NotSupportedInWrite
 
 DELETE FROM docs WHERE v <=> [1.0, 0.0, 0.0] < 0.5;
 ----
-error: DistanceInWriteNotSupported
+error: NotSupportedInWrite
 
 # A search adds no score column. On a table without one the name is a column that is not there;
 # on a table with one it is that column's own values.

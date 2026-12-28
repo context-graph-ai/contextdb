@@ -596,3 +596,112 @@ fn a_cursor_over_a_report_gives_the_rows_of_the_report() {
         assert_eq!(paged(sql).1, whole, "a cursor gives what execute gives");
     }
 }
+
+#[test]
+fn the_pages_of_a_word_search_have_the_numbers_of_one_answer_and_count_the_words_once() {
+    const NOTES: i64 = 20;
+    const LENGTH: usize = 40 << 10;
+    let folder = support::folder("cursor-word-fit");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, topic TEXT, body TEXT)",
+    );
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    let save = |id: i64, word: &str| {
+        let body = format!("{word} {}", support::letters(id, LENGTH));
+        let values = params! { "id" => id, "topic" => word, "body" => body };
+        db.execute("INSERT INTO notes VALUES ($id, $topic, $body)", &values)
+            .unwrap();
+    };
+    (1..=NOTES).for_each(|id| save(id, if id <= 3 { "printer" } else { "invoice" }));
+
+    let (storage, bytes) = support::counting_bytes_read();
+    let mut options = support::reader_options(None);
+    options.limits.cursor_page_rows = 1;
+    // Without a cache every page of the store that a statement needs is read, and counted.
+    options.limits.cache_share = Some(0);
+    options.storage = Some(storage);
+    let session = contextdb::ReadSession::open_with_options(&folder, options).unwrap();
+    // Three pages of one row: the rows, the bytes read for each page, and the memory in use after.
+    let paged = |asked: &str, between: &dyn Fn()| {
+        let sql = format!("SELECT id, body, {asked} AS told FROM notes");
+        let mut cursor = session.open_cursor(&sql, &params! {}).unwrap();
+        let mut pages = Vec::new();
+        for _ in 0..3 {
+            bytes.store(0, SeqCst);
+            let row = cursor.fetch(None).unwrap().rows()[0].clone();
+            let read = bytes.load(SeqCst);
+            pages.push((row, read, support::memory_used(&session)));
+            between();
+        }
+        pages
+    };
+    // The first time, the statement record takes its line for each form.
+    paged("id", &|| ());
+    let plain = paged("id", &|| ());
+    let texts = LENGTH as u64 * NOTES as u64;
+    let next = std::cell::Cell::new(NOTES);
+    for asked in ["body <@> 'printer'", "body @@ 'printer'", "body @@ topic"] {
+        let sql = format!("SELECT id, body, {asked} FROM notes WHERE id <= 3 ORDER BY id");
+        let whole = support::rows(&session, &sql);
+        // A note saved while the cursor is open makes the word less rare for a later statement.
+        let pages = paged(asked, &|| {
+            next.set(next.get() + 1);
+            save(next.get(), "printer");
+        });
+        let rows: Vec<_> = pages.iter().map(|(row, ..)| row.clone()).collect();
+        assert_eq!(
+            rows, whole,
+            "{asked}: three pages are one answer, whatever is saved between them"
+        );
+        for (page, (_, read, _)) in pages.iter().enumerate().skip(1) {
+            assert!(
+                *read < plain[page].1 + texts / 2,
+                "{asked}: page {} reads its own note and not all of them again: {read} bytes, \
+                 and {} without the words",
+                page + 1,
+                plain[page].1
+            );
+        }
+        assert_eq!(
+            pages[2].2, pages[0].2,
+            "{asked}: the memory in use does not grow from page to page"
+        );
+    }
+}
+
+#[test]
+fn a_cursor_pays_once_for_the_words_it_asks_for() {
+    let folder = support::folder("cursor-long-question");
+    let db = support::open(&folder);
+    for sql in [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+        "INSERT INTO notes VALUES (1, 'refund'), (2, 'other'), (3, 'refund')",
+    ] {
+        support::run(&db, sql);
+    }
+    // Every second byte of a question may be a word, so one of a megabyte is charged 64 megabytes:
+    // the limit has room for it once and not twice.
+    let mut options = support::reader_options(Some(96 << 20));
+    options.limits.cursor_page_rows = 1;
+    options.limits.cache_share = Some(0);
+    let session = contextdb::ReadSession::open_with_options(&folder, options).unwrap();
+    let values = params! { "words" => format!("refund{}", " ".repeat(1 << 20)) };
+    for asked in ["body @@ $words", "body <@> $words"] {
+        let sql = format!("SELECT id, {asked} FROM notes");
+        let whole = session.execute(&sql, &values).unwrap();
+        let mut cursor = session.open_cursor(&sql, &values).unwrap();
+        for row in whole.rows() {
+            let page = cursor.fetch(None).unwrap_or_else(|error| {
+                panic!("{asked}: what execute answers within the limit a cursor does too: {error}")
+            });
+            assert_eq!(
+                page.rows(),
+                std::slice::from_ref(row),
+                "{asked}: the rows execute gives"
+            );
+        }
+    }
+}

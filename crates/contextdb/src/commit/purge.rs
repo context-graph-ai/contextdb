@@ -2,14 +2,23 @@
 
 use super::*;
 use crate::sql::ast::NamedDeclaration::Sink;
+use crate::store::Key;
 
 impl OpenStore {
-    /// Erases the vectors of the rows of the `PURGE`, and marks it as unfinished. It erased its
-    /// events as it selected keys.
+    /// Erases the vectors and words of the rows of the `PURGE`, and marks it as unfinished. It
+    /// erased its events as it selected keys.
     pub(super) fn stage_end_of_purge(&self, staged: &mut Staged) -> Result<()> {
-        let changes = &mut staged.changes;
+        let (changes, quota) = (&mut staged.changes, &staged.quota);
         changes.purging = true;
-        vector::erase(changes, &staged.catalog, &staged.quota)?;
+        let changed = changes.changed_tables();
+        let changed = changed.filter_map(|changed| staged.catalog.by_id(changed.id));
+        for table in changed.collect::<Vec<_>>() {
+            let first = Key::from_bytes(&[]);
+            if changes.erased_from(table.id, &first, quota)?.is_some() {
+                vector::erase(changes, table, quota)?;
+                words::erase(changes, table, quota)?;
+            }
+        }
         changes.set_purge_unfinished(true)
     }
 

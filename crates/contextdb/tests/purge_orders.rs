@@ -6,7 +6,7 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
-use contextdb::{Error, params};
+use contextdb::{Database, Error, Uuid, params};
 use support::*;
 
 fn has(bytes: &[u8], needle: &[u8]) -> bool {
@@ -16,7 +16,7 @@ fn has(bytes: &[u8], needle: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 mod index_builds {
     use super::*;
-    use contextdb::{ChangeSet, CommitSource, Database, DatabaseOpenOptions};
+    use contextdb::{ChangeSet, CommitSource, DatabaseOpenOptions};
     use std::collections::BTreeSet;
     use std::sync::Barrier;
     use support::records::{DIM, assert_derived, grouped, id_of, key_of, slots, under};
@@ -248,6 +248,128 @@ fn a_purge_empties_the_working_rows_of_another_program_alive_or_killed() {
             child.expect("cut off");
         }
     }
+}
+
+/// The notes are in capitals, so their words in small letters are bytes of the word index alone.
+/// Purged are a note in a block and one whose text was changed since; a third was deleted before
+/// and its key is in use again, in a table that keeps no deleted rows. The first is the only note
+/// of its Context.
+#[test]
+fn a_purge_leaves_no_word_of_an_erased_note_and_every_word_of_the_others() {
+    let folder = folder("purge-words");
+    let db = open(&folder);
+    run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, ctx UUID CONTEXT_ID) \
+         HISTORY CURRENT ONLY SYNC OFF",
+    );
+    let (own, others) = (b"context-of-heron", b"context-of-other");
+    let save = |id: i64, word: &str| {
+        let ctx = Uuid::from_bytes(if id == 1 { *own } else { *others });
+        run(
+            &db,
+            &format!("INSERT INTO notes VALUES ({id}, 'REFUND {word}', '{ctx}')"),
+        );
+    };
+    for (id, word) in (1..).zip(["HERONQX", "PLOVERQX", "BITTERNQX", "DUNLINQX", "GODWITQX"]) {
+        save(id, word);
+    }
+    run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    run(&db, "UPDATE notes SET body = 'CURLEWQX' WHERE id = 2");
+    run(&db, "DELETE FROM notes WHERE id = 3");
+    save(3, "KESTRELQX");
+    (1000..1248).for_each(|id| save(id, "OTHER")); // 250 pending: a block takes them
+    let erased: [&[u8]; 5] = [b"heronqx", b"ploverqx", b"bitternqx", b"curlewqx", own];
+    let kept: [&[u8]; 4] = [b"kestrelqx", b"dunlinqx", b"godwitqx", others];
+    let found = |db: &Database, name: &str, words: &[&[u8]]| -> Vec<bool> {
+        db.verify().expect("a sound store");
+        let copy = folder.join(name);
+        db.export_snapshot(&copy).unwrap();
+        let file = std::fs::read(copy.join("data")).unwrap();
+        words.iter().map(|word| has(&file, word)).collect()
+    };
+    assert_eq!(found(&db, "a", &erased), [true; 5], "in the copy before");
+    assert_eq!(found(&db, "b", &kept), [true; 4], "in the copy before");
+    run(&db, "PURGE FROM notes WHERE id IN (1, 2)");
+    assert_eq!(
+        found(&db, "c", &erased),
+        [false; 5],
+        "a word of an erased note stays, or its Context"
+    );
+    assert_eq!(
+        found(&db, "d", &kept),
+        [true; 4],
+        "a word of a note that stays is lost, or its Context"
+    );
+    close(db);
+    let records = word_records(&folder);
+    let left = records
+        .iter()
+        .any(|(key, value)| erased.iter().any(|word| has(key, word) || has(value, word)));
+    assert!(
+        !left,
+        "the store itself has no record of an erased word or Context"
+    );
+}
+
+/// A note whose text is replaced twice and which is then deleted leaves its words in three blocks,
+/// under three numbers of its key.
+#[test]
+fn a_purge_takes_the_words_of_a_note_out_of_every_block_it_stood_in() {
+    let folder = folder("purge-words-of-each-text");
+    let db = open(&folder);
+    run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC OFF",
+    );
+    run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    let texts = ["heronqx", "ploverqx", "bitternqx"];
+    for (at, text) in texts.into_iter().enumerate() {
+        match at {
+            0 => run(&db, &format!("INSERT INTO notes VALUES (1, '{text}')")),
+            _ => run(
+                &db,
+                &format!("UPDATE notes SET body = '{text}' WHERE id = 1"),
+            ),
+        };
+        // A block has 4,096 notes, and these fill the one that the text of note 1 goes into.
+        let others = (1..4_096).map(|id| format!("({}, 'other')", 10_000 * (at + 1) + id));
+        let others = others.collect::<Vec<_>>().join(",");
+        run(&db, &format!("INSERT INTO notes VALUES {others}"));
+    }
+    run(&db, "DELETE FROM notes WHERE id = 1");
+    // In a word record the block's number stands before the word.
+    let found = |name: &str| {
+        db.verify().expect("a sound store");
+        let copy = folder.join(name);
+        db.export_snapshot(&copy).unwrap();
+        let file = std::fs::read(copy.join("data")).unwrap();
+        let records = word_records(&copy);
+        texts.map(|text| {
+            let mut keys = records.keys().filter(|key| key.ends_with(text.as_bytes()));
+            let block = keys.next().map(|key| key[9]);
+            assert_eq!(keys.next(), None, "one block has the word {text}");
+            assert_eq!(block.is_some(), has(&file, text.as_bytes()), "{text}");
+            block
+        })
+    };
+    assert_eq!(
+        found("before"),
+        [Some(0), Some(1), Some(2)],
+        "each its block"
+    );
+    run(&db, "PURGE FROM notes WHERE id = 1");
+    assert_eq!(
+        found("after"),
+        [None; 3],
+        "no word of the note in any block"
+    );
+    close(db);
+    let records = word_records(&folder);
+    let left = records
+        .keys()
+        .any(|key| texts.iter().any(|text| has(key, text.as_bytes())));
+    assert!(!left, "the store itself has no record of the note's words");
 }
 
 /// `PURGE` clears the text of failures "both there and in memory". The report of a job the engine

@@ -250,12 +250,13 @@ impl OpenStore {
         let work = query::Work::unlimited(reader, self.stop(generation));
         let asked = query::Asked {
             keys: None,
+            path: None,
             table: found,
             filter: Some(&filter),
             assigned: &[],
             needed: &needed,
             gateway: work.gateway(&staged.catalog),
-            ctx: query::EvalContext::new(&params, 0, &kept),
+            ctx: query::EvalContext::new(&params, 0, &kept, &work.breaker),
         };
         let id = found.id;
         let rows = query::batch_for_write(&asked, None, &staged.changes, &self.quota)?;

@@ -11,8 +11,8 @@ use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::sql::plan::{ProjectColumn, SelectPlan};
 use crate::types::ColumnType::{self, Integer, Real};
-use crate::types::Value;
 use crate::types::{Error, Result};
+use crate::types::{Value, WordSearch};
 
 /// The proven type of each column across the arms bound so far, and its lease.
 pub(super) type Agreement = (Option<Vec<Option<ColumnType>>>, Lease);
@@ -70,7 +70,9 @@ pub(super) fn after<R>(
             if null(&arm.select.columns, at) {
             } else if !typed[at] {
                 (column.column_type, typed[at]) = (next.column_type, true);
+                column.word_search = next.word_search;
             } else {
+                column.word_search = both(column.word_search, next.word_search);
                 column.column_type =
                     meet(column.column_type, next.column_type).ok_or(Error::UnionColumnsDiffer)?;
             }
@@ -122,6 +124,16 @@ pub(super) fn meet(left: ColumnType, right: ColumnType) -> Option<ColumnType> {
     let real = matches!((left, right), (Integer, Real) | (Real, Integer));
     let same = std::mem::discriminant(&left) == std::mem::discriminant(&right);
     (same || real).then_some(if real { Real } else { left })
+}
+
+/// How a column of a UNION can be searched by words, out of how two of its SELECTs' can. `<@>`
+/// needs one index over both, `@@` only one language.
+fn both(one: WordSearch, other: WordSearch) -> WordSearch {
+    match (one.language(), other.language()) {
+        _ if one == other => one,
+        (Some(language), same) if same == Some(language) => WordSearch::WithoutIndex(language),
+        _ => WordSearch::LanguagesDiffer,
+    }
 }
 
 impl<S: Source + ?Sized> Source for &S {

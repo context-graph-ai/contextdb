@@ -16,7 +16,7 @@ use super::disk::SINK_POS;
 use super::{ChangeSet, Key, Read as _, View, staged_bytes};
 use crate::memory::Lease;
 use crate::types::event::EventId;
-use crate::types::{Damage, Result, TxId};
+use crate::types::{Damage, Result, TxId, beginning};
 
 const POSITION: u8 = b'P';
 const POSITION_PREFIX: [u8; 2] = [SINK_POS, POSITION];
@@ -134,13 +134,10 @@ impl SinkPosition {
             }
             DoneBy::Skip(reason) => {
                 self.skipped = self.skipped.saturating_add(1);
-                let mut end = reason.len().min(64);
-                while !reason.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let reason = beginning(&reason, 64);
                 self.clear_reason();
-                self.reason[..end].copy_from_slice(&reason.as_bytes()[..end]);
-                self.length = end as u8;
+                self.reason[..reason.len()].copy_from_slice(reason.as_bytes());
+                self.length = reason.len() as u8;
             }
             DoneBy::Overflow | DoneBy::RowGone | DoneBy::SkipEvent => self.missed()?,
             DoneBy::NotVisible => {}

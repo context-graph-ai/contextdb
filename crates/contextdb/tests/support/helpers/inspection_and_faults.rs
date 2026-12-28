@@ -228,6 +228,13 @@ pub fn insert_events(db: &Database) -> Vec<EventId> {
 pub fn vector_records(folder: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
     raw::vector_records(folder)
 }
+
+/// The records of the word indexes of a closed store, whose keys begin with 15.
+pub fn word_records(folder: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut records = vector_records(folder);
+    records.retain(|key, _| key[0] == 15);
+    records
+}
 /// A store whose data file cancels the handle at the first sync after the flag is set: a
 /// maintenance batch is one commit, so the cycle ends after it.
 pub fn cancelling(

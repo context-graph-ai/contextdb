@@ -2,11 +2,11 @@
 
 use super::expression::{EvalContext, reads};
 use super::row_visibility::{Gateway, Purpose, Visible};
-use super::table::{Place, Reach, Source};
+use super::table::{Path, Place, Reach, Source};
 use crate::memory::{Lease, Quota};
 use crate::schema::Table;
-use crate::sql::Expr;
-use crate::store::{Cell, Key, Read};
+use crate::sql::{Expr, holds};
+use crate::store::{Cell, ChangeSet, Key, Read};
 use crate::types::{Result, Value};
 
 /// What an UPDATE or DELETE asks of its table, the same for every batch.
@@ -14,6 +14,8 @@ pub(crate) struct Asked<'a> {
     pub table: &'a Table,
     pub filter: Option<&'a Expr>,
     pub keys: Option<&'a [Key]>,
+    /// The path of every batch, when a word index found the rows.
+    pub path: Option<&'a Path>,
     /// The columns the statement assigns. No index over one of them is walked, so a row the
     /// statement has changed is never met again.
     pub assigned: &'a [usize],
@@ -130,16 +132,24 @@ fn walk(
         }
         Purpose::Asked => {
             let visible = Visible::new(table, asked.gateway, &mut seeing)?;
-            Source::new(filter, &asked.ctx, read, visible)
+            Source::new(filter, &asked.ctx, read, visible, None)
         }
     };
     let source = source.reading(filtered, asked.needed);
-    let mut path = source.choose(&[], asked.assigned)?;
-    if let Some(keys) = asked.keys {
-        lease.grow(keys.iter().map(|k| k.as_bytes().len() as u64 + 24).sum())?;
-        path.reach = Reach::Keys(keys.to_vec());
-        path.checks = None;
-    }
+    let chosen;
+    let path = match asked.path {
+        Some(path) => path,
+        None => {
+            let mut path = source.choose(&[], asked.assigned)?;
+            if let Some(keys) = asked.keys {
+                lease.grow(keys.iter().map(|k| k.as_bytes().len() as u64 + 24).sum())?;
+                path.reach = Reach::Keys(keys.to_vec());
+                path.checks = None;
+            }
+            chosen = path;
+            &chosen
+        }
+    };
     let mut keep = |(key, values, left, bytes): (Key, Vec<Value>, Vec<Cell>, u64),
                     lease: &mut Lease| {
         // Source keeps every decoded cell charged, including unasked cells.
@@ -153,7 +163,7 @@ fn walk(
         each((key, cells.collect(), bytes + extra), lease)
     };
     source
-        .cells(&path, (place, &|| usize::MAX), lease, &mut keep)
+        .cells(path, (place, &|| usize::MAX), lease, &mut keep)
         .map(drop)
 }
 
@@ -165,10 +175,28 @@ pub(crate) fn named_keys(
     lease: &mut Lease,
 ) -> Result<Option<Vec<Key>>> {
     let visible = Visible::new(asked.table, asked.gateway, lease)?;
-    let source = Source::new(asked.filter, &asked.ctx, read, visible);
-    let path = source.choose(&[], &[])?;
-    Ok(match path.reach {
-        Reach::Keys(keys) => Some(keys),
-        _ => None,
-    })
+    let source = Source::new(asked.filter, &asked.ctx, read, visible, None);
+    Ok(source.choose(&[], &[])?.keys())
+}
+
+/// The path for all batches of a statement that changes rows, when a word index finds the rows for
+/// its filter. In `parts` it reads the rows from before the statement, and else those that a batch
+/// before may have changed, which are asked the whole filter.
+pub(crate) fn path_by_words(
+    asked: &Asked,
+    changes: &ChangeSet,
+    parts: bool,
+    lease: &mut Lease,
+) -> Result<Option<Path>> {
+    let searches = |expr: &Expr| matches!(expr, Expr::Contains { .. });
+    if !asked.filter.is_some_and(|filter| holds(filter, searches)) {
+        return Ok(None);
+    }
+    let read: &dyn Read = if parts { changes.first() } else { changes };
+    let mut seeing = lease.split(0);
+    let visible = Visible::new(asked.table, asked.gateway, &mut seeing)?;
+    let source = Source::new(asked.filter, &asked.ctx, read, visible, None);
+    let mut path = source.by_words(source.choose(&[], asked.assigned)?)?;
+    path.checks = path.checks.filter(|_| parts);
+    Ok(path.words.is_some().then_some(path))
 }

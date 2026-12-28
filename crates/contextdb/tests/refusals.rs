@@ -173,3 +173,290 @@ fn a_read_session_refuses_a_statement_that_writes() {
     support::close(db);
     assert_eq!(support::limit_bytes(&support::open(&folder)), limit);
 }
+
+#[test]
+fn a_word_index_that_cannot_be_is_refused_with_what_to_write_and_declares_nothing() {
+    let db = support::open(&support::folder("refused-word-index"));
+    for sql in [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT, at TIMESTAMP, \
+         doc JSON)",
+        "CREATE INDEX body_words ON notes USING words (body) WITH (language = 'english')",
+    ] {
+        support::run(&db, sql);
+    }
+    let declared = support::printed(&db, "notes");
+    let mut said = String::new();
+    for (index, name, says) in [
+        (
+            "refused ON notes USING words (title, body)",
+            "WordIndexColumnInvalid",
+            "a word index is over one column, not 2; write one index for each TEXT column",
+        ),
+        (
+            "refused ON notes USING words (body)",
+            "WordIndexColumnInvalid",
+            "body has a word index already, body_words; write one index for each TEXT column",
+        ),
+        // The statement a second time is refused for its name, as any index is.
+        (
+            "body_words ON notes USING words (body) WITH (language = 'english')",
+            "DuplicateIndex",
+            "duplicate index: notes.body_words",
+        ),
+        (
+            "refused ON notes USING words (at)",
+            "ColumnNotIndexable",
+            "column not indexable: notes.at has type TIMESTAMP",
+        ),
+        // Only names of columns stand in the brackets, and a language only behind USING words.
+        (
+            "refused ON notes USING words (title DESC)",
+            "UnexpectedWord",
+            "at or near 'DESC)'",
+        ),
+        (
+            "refused ON notes USING words ((doc -> 'k'))",
+            "UnexpectedWord",
+            "at or near '(doc'",
+        ),
+        (
+            "refused ON notes (title) WITH (language = 'english')",
+            "UnexpectedWord",
+            "at or near 'WITH'",
+        ),
+        (
+            "refused ON notes USING words (title) WITH (language = 'klingon')",
+            "InvalidValue",
+            "invalid value for language: 'klingon'; give ",
+        ),
+    ] {
+        let error = support::refusal(&db, &format!("CREATE INDEX {index}"));
+        let text = error.to_string();
+        assert_eq!(error.name(), name, "{index}: {text}");
+        assert!(text.contains(says), "{index} says `{says}`: {text}");
+        assert_eq!(
+            support::printed(&db, "notes"),
+            declared,
+            "{index} declares nothing"
+        );
+        said = text;
+    }
+    // What the last refusal tells a user to write is taken, in capitals too, and printed small.
+    for (written, language) in [
+        ("arabic", "arabic"),
+        ("English", "english"),
+        ("yiddish", "yiddish"),
+    ] {
+        assert!(said.contains(language), "it offers {language}: {said}");
+        let index =
+            |name| format!("INDEX offered ON notes USING words (title) WITH (language = '{name}')");
+        support::run(&db, &format!("CREATE {}", index(written)));
+        let text = support::printed(&db, "notes");
+        assert!(
+            text.contains(&index(language)),
+            "'{written}' is '{language}':\n{text}"
+        );
+        support::run(&db, "DROP INDEX offered ON notes");
+    }
+    // A word index holds no column's values, so nothing that needs an index by value takes it.
+    let policy = "ALTER TABLE notes ADD COLUMN w VECTOR(2) RANK_POLICY (JOIN results ON code, \
+                  FORMULA 'coalesce({score}, 1.0)', SORT_KEY by_score)";
+    support::run(
+        &db,
+        "CREATE TABLE results (id INTEGER PRIMARY KEY, code TEXT, score REAL)",
+    );
+    support::run(&db, "CREATE INDEX code_words ON results USING words (code)");
+    for (sql, name) in [
+        (
+            "ALTER TABLE notes SET MAINTAIN COUNT (body)",
+            "CountListNotIndexed",
+        ),
+        (policy, "RankPolicyNotIndexed"),
+    ] {
+        let error = support::refusal(&db, sql);
+        assert_eq!(error.name(), name, "{sql}: {error}");
+    }
+    // Nor does a policy that reads the index by value beside it keep a word index from its drop.
+    support::run(&db, "CREATE INDEX by_code ON results (code)");
+    support::run(&db, policy);
+    support::run(&db, "DROP INDEX code_words ON results");
+}
+
+/// Asserts the kind of a refusal and what it says, among it what to write: `Kind | words | words`.
+#[track_caller]
+fn refused_as(db: &contextdb::Database, sql: &str, says: &str) {
+    let error = support::refusal(db, sql);
+    let (text, mut says) = (error.to_string(), says.split(" | "));
+    assert_eq!(Some(error.name()), says.next(), "{sql}: {text}");
+    for words in says {
+        assert!(
+            text.contains(words),
+            "{sql}\ntells the user `{words}`: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_best_match_that_cannot_be_is_refused_with_what_to_write_on_an_empty_table_too() {
+    let db = support::open(&support::folder("refused-best-match"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, topic TEXT, fit REAL, v VECTOR(2), w VECTOR(2), ok BOOLEAN)",
+    );
+    // Under each kind, with what it says, the statements; `!` is a best_match that can be.
+    let refused = "\
+- BestMatchArgumentsInvalid | best_match(body <@> 'words', embedding <=> $vector)
+SELECT id FROM notes ORDER BY best_match(v <=> [1.0, 0.0], fit)
+SELECT id FROM notes ORDER BY best_match()
+SELECT id FROM notes ORDER BY best_match(ok)
+SELECT id FROM notes ORDER BY best_match(v <=> w)
+SELECT ! FROM notes ORDER BY best_match(w <=> [1.0, 0.0])
+- FunctionMisplaced | best_match | WITH
+SELECT id FROM notes WHERE ! < 1
+SELECT n.id FROM notes n JOIN (SELECT id AS i FROM notes) m ON ! < 1
+SELECT COUNT(*) FROM notes GROUP BY !
+SELECT topic FROM notes GROUP BY topic HAVING ! < 1
+SELECT v, ! FROM notes GROUP BY v
+SELECT ROW_NUMBER() OVER (ORDER BY id), ! FROM notes
+SELECT MIN(!) FROM notes
+SELECT id FROM notes ORDER BY 1 - !
+SELECT id FROM notes ORDER BY best_match(v <=> [1.0, 0.0], ! < 1)
+- FunctionMisplaced
+SELECT id FROM notes ORDER BY best_match(v <=> [1.0, 0.0], ROW_NUMBER() OVER (ORDER BY id) > 0)
+SELECT id FROM notes ORDER BY best_match(v <=> [1.0, 0.0], COUNT(*) > 0)
+- NotSupportedInWrite | best_match in an UPDATE, DELETE or PURGE is not supported in this version of the library
+UPDATE notes SET fit = !
+DELETE FROM notes WHERE ! < 1
+PURGE FROM notes WHERE ! < 1
+- NotAVectorSearch | AUTO | EXACT
+SELECT id FROM notes ORDER BY ! USE VECTOR INDEXED LIMIT 1
+- VectorIndexDimensionMismatch | notes.v | expected 2, got 3
+SELECT id FROM notes ORDER BY best_match(v <=> [1.0, 0.0, 0.0])";
+    let row = "INSERT INTO notes VALUES (1, 'a', 0.5, [1.0, 0.0], [0.0, 1.0], TRUE)";
+    for before in ["SELECT id FROM notes", row] {
+        support::run(&db, before);
+        let mut says = "";
+        for line in refused.lines() {
+            match line.strip_prefix("- ") {
+                Some(kind) => says = kind,
+                None => refused_as(
+                    &db,
+                    &line.replace('!', "best_match(v <=> [1.0, 0.0])"),
+                    says,
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_word_search_that_cannot_be_is_refused_with_what_to_write_on_an_empty_table_too() {
+    let db = support::open(&support::folder("refused-word-searches"));
+    for sql in [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT, fit REAL, v VECTOR(2), at TIMESTAMP)",
+        "CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english')",
+        "CREATE TABLE listy (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX listy_words ON listy USING words (body) WITH (language = 'polish')",
+        "CREATE TABLE mails (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX mails_words ON mails USING words (body) WITH (language = 'english')",
+    ] {
+        support::run(&db, sql);
+    }
+    // A statement; the kind it is refused as; what the refusal says, among it what to write.
+    let refused = "\
+SELECT body <@> title FROM notes
+FitWordsNotFixed | the words of <@> are one text for the whole statement | body <@> 'words' | body <@> $words
+SELECT id FROM notes ORDER BY title <@> 'refund'
+NoSingleWordIndex | <@> needs one word index on notes.title | CREATE INDEX notes_title_words ON notes USING words (title)
+SELECT body <@> 'refund' FROM (SELECT body FROM notes UNION ALL SELECT body FROM mails) every_text
+NoSingleWordIndex | <@> needs one word index | SELECT of the UNION
+SELECT body <@> 'refund' FROM (SELECT body FROM notes UNION ALL SELECT body FROM listy) every_text
+NoSingleWordIndex | <@> needs one word index | SELECT of the UNION
+SELECT body @@ 'refund' FROM (SELECT body FROM notes UNION ALL SELECT body FROM listy) every_text
+UnionLanguagesDiffer | the SELECTs of this UNION read body in different languages; write the condition in each SELECT
+SELECT body @@ 'refund' FROM (SELECT body FROM notes UNION ALL SELECT title FROM notes) every_text
+UnionLanguagesDiffer | the SELECTs of this UNION read body in different languages; write the condition in each SELECT
+SELECT id FROM notes WHERE body MATCH 'refund'
+MatchNotSupported | MATCH is not supported in this version of the library | body @@ 'words'
+SELECT id FROM notes WHERE to_tsvector(body) @@ 'refund'
+FunctionNotSupported | to_tsvector | body @@ 'words'
+SELECT id FROM notes WHERE body @@ to_tsquery('refund')
+FunctionNotSupported | to_tsquery | body @@ 'words'
+SELECT id FROM notes WHERE body @@ websearch_to_tsquery('refund')
+FunctionNotSupported | websearch_to_tsquery | body @@ 'words'
+SELECT id FROM notes WHERE body @@ phraseto_tsquery('english', 'order 4711')
+FunctionNotSupported | phraseto_tsquery | body @@ phraseto_tsquery('words') | the word index has the language
+SELECT id FROM notes WHERE body @@ websearch_to_tsquery('english', 'refund')
+FunctionNotSupported | websearch_to_tsquery | body @@ 'words' | body @@ phraseto_tsquery('words')
+SELECT plainto_tsquery('refund') FROM notes
+FunctionNotSupported | plainto_tsquery | body @@ 'words'
+UPDATE notes SET fit = body <@> 'refund'
+NotSupportedInWrite | <@> in an UPDATE, DELETE or PURGE is not supported in this version of the library
+DELETE FROM notes WHERE body <@> 'refund' < 0
+NotSupportedInWrite | <@> in an UPDATE, DELETE or PURGE is not supported in this version of the library
+PURGE FROM notes WHERE v <=> [1.0, 0.0] < 0.5
+NotSupportedInWrite | <=> in an UPDATE, DELETE or PURGE is not supported in this version of the library";
+    let refused: Vec<&str> = refused.lines().collect();
+    for rows in [0, 1] {
+        if rows == 1 {
+            let row =
+                "INSERT INTO notes VALUES (1, 'refund', 'the refund', 0.5, [1.0, 0.0], NOW())";
+            support::run(&db, row);
+        }
+        for pair in refused.chunks(2) {
+            refused_as(&db, pair[0], pair[1]);
+        }
+    }
+    let near = params! { "near" => vec![1.0, f32::INFINITY] };
+    for limit in ["", " LIMIT 1"] {
+        let sql = format!("SELECT id FROM notes ORDER BY body <@> 'nowhere', v <=> $near{limit}");
+        let answer = db.execute(&sql, &near);
+        assert!(
+            matches!(answer, Err(Error::VectorNotFinite)),
+            "{sql}\nis refused for its vector, also when no row has the word: {answer:?}"
+        );
+    }
+    // What `-` does not take `<->` does not take either. The help is one for all of them.
+    for asked in [
+        "v - [1.0, 0.0]",
+        "v <-> [1.0, 0.0]",
+        "at - '2026-01-01'",
+        "at <-> '2026-01-01'",
+        "body + 1",
+    ] {
+        let error = support::refusal(&db, &format!("SELECT {asked} FROM notes"));
+        assert_eq!(error.name(), "ArithmeticNeedsNumbers", "{asked}: {error}");
+        for says in ["<=>", "<->", "$name"] {
+            assert!(
+                error.to_string().contains(says),
+                "{asked}: vectors are compared with <=>, and times with <->, which takes a time \
+                 bound to a $name and no text: {error}"
+            );
+        }
+    }
+    assert_eq!(
+        support::rows(&db, "SELECT fit FROM notes"),
+        [[Value::Float64(0.5)]],
+        "a refused write leaves the row as it was"
+    );
+    support::run(
+        &db,
+        "CREATE TABLE \"My Notes\" (id INTEGER PRIMARY KEY, \"The Body\" TEXT)",
+    );
+    for sql in [
+        "SELECT \"The Body\" <@> 'refund' FROM \"My Notes\"",
+        "SELECT n.title <@> 'refund' FROM notes n",
+    ] {
+        let text = support::refusal(&db, sql).to_string();
+        let advice = text.find("CREATE INDEX").map(|from| &text[from..]);
+        let advice = advice.and_then(|advice| advice.split_inclusive(')').next());
+        support::run(&db, advice.expect("the index to create"));
+        support::run(&db, sql); // panics when the index advised is not the one it needs
+    }
+    let of_no_column = "SELECT coalesce(body, 'x') <@> 'refund' FROM notes";
+    let text = support::refusal(&db, of_no_column).to_string();
+    assert!(
+        !text.contains("CREATE INDEX"),
+        "no index is of an expression, so none is advised: {text}"
+    );
+}

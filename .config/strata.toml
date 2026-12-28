@@ -1,7 +1,7 @@
 # The module order of contextdb, checked by cargo-strata in the lint job. Each module may use only
 # the modules above it:
 # user_texts < byte_reader < types < policy < memory < system < settings < store < sql < schema < vector
-# < query < events < stage < commit < maintenance < reader < erase < database
+# < words < query < events < stage < commit < maintenance < reader < erase < database
 check_dev = true
 
 [[crate]]
@@ -9,52 +9,56 @@ name = "contextdb"
 # Its tests enable test-util through a dev-dependency on contextdb itself.
 allow = ["contextdb"]
 # No outside library is re-exported but the two the first program names: `Uuid` and `serde_json`.
-deny_reexport = ["redb", "serde", "serde_json", "uuid", "pest", "pest_derive", "lz4_flex", "libc"]
+deny_reexport = ["redb", "serde", "serde_json", "uuid", "pest", "pest_derive", "lz4_flex", "libc", "rust_stemmers", "unicode_segmentation", "unicode_normalization"]
 allow_reexport = ["Uuid", "serde_json"]
 
 [[crate.module]]
 path = "user_texts"
-deny = ["byte_reader", "types", "policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["byte_reader", "types", "policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "byte_reader"
-deny = ["user_texts", "types", "policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["user_texts", "types", "policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "types"
-deny = ["policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "policy"
-deny = ["byte_reader", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["byte_reader", "memory", "system", "settings", "store", "sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "memory"
-deny = ["system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["system", "settings", "store", "sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "system"
-deny = ["settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["settings", "store", "sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "settings"
-deny = ["store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["store", "sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "store"
-deny = ["sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["sql", "schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "sql"
-deny = ["schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["schema", "vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "schema"
-deny = ["vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["vector", "words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "vector"
-deny = ["query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["words", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+
+[[crate.module]]
+path = "words"
+deny = ["vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "query"
@@ -127,6 +131,13 @@ dirs = ["."]
 name = "lz4-only-in-store-records"
 patterns = ["lz4_flex"]
 allow = ["crates/contextdb/src/store/record.rs", "crates/contextdb/src/store/tests.rs"]
+crates = ["contextdb"]
+dirs = ["."]
+
+[[forbid]]
+name = "word-libraries-only-in-words-text"
+patterns = ["rust_stemmers", "unicode_segmentation", "unicode_normalization"]
+allow = ["crates/contextdb/src/words/text.rs"]
 crates = ["contextdb"]
 dirs = ["."]
 

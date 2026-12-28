@@ -168,6 +168,10 @@ mod examples {
     sample!(crate::user_texts::NotASearch, |_at, _field| {
         crate::user_texts::NotASearch::Join
     });
+    sample!(crate::NotAWordIndex, |_at, _field| {
+        crate::NotAWordIndex::NotOneColumn { columns: 2 }
+    });
+    sample!(crate::NotAClue, |_at, _field| crate::NotAClue::NoClue);
     sample!(crate::AvailabilityReason, |_at, _field| {
         crate::AvailabilityReason::Damaged
     });
@@ -247,7 +251,7 @@ mod examples {
                 IndexOptionsNotSupported { clause },
                 Sq4NotSupported,
                 RowVectorNotSupported,
-                FullTextSearchNotSupported,
+                MatchNotSupported,
                 StoredProcNotSupported,
                 FunctionArgumentsNotSupported,
                 FunctionNotSupported { name },
@@ -263,11 +267,12 @@ mod examples {
                 GraphBesideJoinNotSupported,
                 JsonOrderComparisonNotSupported,
                 RowValueOrderComparisonNotSupported,
-                DistanceInWriteNotSupported,
+                NotSupportedInWrite { written },
                 ExplainNotSupported,
                 StatementGivesNoRows,
                 PartitionNumbersUsedUp,
-                AggregateMisplaced { function },
+                WordRowNumbersUsedUp,
+                FunctionMisplaced { function },
                 RowValueMisplaced,
                 RowValueLengthsDiffer,
                 TextComparedWithJsonField { text, json },
@@ -285,6 +290,10 @@ mod examples {
                 DistanceNeedsVectors,
                 VectorLengthsDiffer,
                 VectorNotFinite,
+                NoSingleWordIndex { column, create },
+                UnionLanguagesDiffer { column },
+                FitWordsNotFixed,
+                BestMatchArgumentsInvalid { because },
                 RaiseNeedsText,
                 AmbiguousColumn { column },
                 AmbiguousOrderBy { column },
@@ -330,7 +339,7 @@ mod examples {
                 UseRankRequiresVectorOrder,
                 UseRankRequiresLimit,
                 RankPolicyNotFound { index, sort_key },
-                StatesExcludedFromSearch { table },
+                StatesExcludedFromSearch { table, name },
                 TableNotFound { name },
                 ColumnNotFound { table, column },
                 IndexNotFound { table, index },
@@ -387,6 +396,7 @@ mod examples {
                 MaxPartitionsWithoutKey { index },
                 ColumnNotIndexable { table, column, column_type },
                 DuplicateIndex { table, index },
+                WordIndexColumnInvalid { because },
                 ReservedIndexName { table, name, prefix },
                 IndexTooWide { table, index, columns },
                 RankPolicyTableNotFound { index, joined },
@@ -591,5 +601,30 @@ mod examples {
                 "{kind}: {fields}"
             );
         });
+    }
+}
+
+#[test]
+fn a_language_is_found_by_its_name_and_says_it_again() {
+    use super::{LANGUAGES, Language};
+    for (at, name) in LANGUAGES.into_iter().enumerate() {
+        let language = Language::named(name).unwrap_or_else(|| panic!("{name} is a language"));
+        assert_eq!(
+            Language::named(&name.to_uppercase()),
+            Some(language),
+            "capitals name the same language"
+        );
+        assert_eq!(
+            (language.name(), language.at()),
+            (name, at),
+            "a declaration is printed with the language it was given"
+        );
+    }
+    for unknown in ["klingon", "", "englis"] {
+        assert_eq!(
+            Language::named(unknown),
+            None,
+            "'{unknown}' is refused, never taken for another language"
+        );
     }
 }

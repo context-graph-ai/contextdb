@@ -198,7 +198,7 @@ fn reading_a_spilled_row_keeps_only_its_stored_charge() {
     assert_eq!(quota.used(), before);
 }
 
-pub(super) fn key(values: &[Value]) -> Key {
+pub(crate) fn key(values: &[Value]) -> Key {
     Key::from_values(values, &[]).expect("these values can be part of a key")
 }
 
@@ -243,7 +243,7 @@ pub(super) fn the_row() -> (TableId, Key) {
 }
 
 /// A folder of this name that holds nothing, for one test.
-pub(in crate::store) fn fresh_folder(name: &str) -> PathBuf {
+pub(crate) fn fresh_folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!("contextdb-{name}-{}", std::process::id()));
     if folder.exists() {
         std::fs::remove_dir_all(&folder).expect("clear the folder an earlier run left");
@@ -329,7 +329,7 @@ pub(super) fn try_commit(
 }
 
 /// Stages with `stage` on the store's newest moment and commits.
-pub(super) fn commit_staged(folder: &Path, stage: impl FnOnce(&mut ChangeSet)) {
+pub(crate) fn commit_staged(folder: &Path, stage: impl FnOnce(&mut ChangeSet)) {
     try_commit(folder, |changes| {
         stage(changes);
         Ok(())

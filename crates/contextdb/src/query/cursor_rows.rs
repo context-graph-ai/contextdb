@@ -1,5 +1,6 @@
 //! Paging owns a continuation through the same sources that answer an ordinary query.
 use super::expression::{EvalContext, Kept};
+use super::question::{KeptQuestion, question_bytes};
 use super::result::{columns_bytes, row_bytes};
 use super::select::Given;
 use super::spill::Rows;
@@ -32,6 +33,9 @@ pub(crate) struct CursorRows {
     held: Lease,
     /// Where a `SHOW EVENTS` stands between its pages.
     events: Option<show_events::Scan>,
+    /// The questions of its word searches, paid for by `held`, so that no later page cuts a question
+    /// or counts its words again.
+    questions: Vec<KeptQuestion>,
 }
 impl CursorRows {
     pub(crate) fn open(
@@ -89,6 +93,7 @@ impl CursorRows {
             pending: None,
             held,
             events,
+            questions: Vec::new(),
         })
     }
     pub(crate) fn has_more(&self) -> bool {
@@ -149,9 +154,11 @@ impl CursorRows {
             return Ok(QueryResult::answer(columns.clone(), page, held));
         }
         let kept = Kept::new(self.quota.peak_lease("cursor expression")?);
+        let charged = self.questions.len();
+        kept.questions.replace(std::mem::take(&mut self.questions));
         // The room in `spill/` the statement's holders and its answer share.
         let room = crate::store::StatementSpill::new(&self.view);
-        let mut ctx = EvalContext::new(&self.params, self.now, &kept);
+        let mut ctx = EvalContext::new(&self.params, self.now, &kept, gateway.breaker());
         ctx.disk = Some(&room);
         let given = Given {
             params: &self.params,
@@ -220,6 +227,13 @@ impl CursorRows {
             }
             _ => {}
         }
+        self.questions = kept.questions.take();
+        // What the page held for them is let go before the cursor pays.
+        drop(source);
+        drop(kept);
+        let new = self.questions[charged..].iter();
+        self.held
+            .grow(new.map(|new| question_bytes(&new.text)).sum())?;
         let moved = published + columns_bytes + (page.capacity() * size_of::<Vec<Value>>()) as u64;
         Ok(QueryResult::answer(columns, page, self.held.split(moved)))
     }

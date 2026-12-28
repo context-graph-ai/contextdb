@@ -137,10 +137,10 @@ macro_rules! user_texts {
     #[error("row_vector(...) beside <=> is not part of this library")]
     #[help("a scalar subquery supplies another row's vector")]
     RowVectorNotSupported,
-    /// `column MATCH pattern`, a full-text search.
-    #[error("full-text search with MATCH is not supported in this version of the library")]
-    #[help("write LIKE for a pattern")]
-    FullTextSearchNotSupported,
+    /// `column MATCH pattern`.
+    #[error("MATCH is not supported in this version of the library")]
+    #[help("write body @@ 'words'")]
+    MatchNotSupported,
     /// `CREATE PROCEDURE`.
     #[error("a stored procedure is not supported in this version of the library")]
     #[usage(SqlStatement::CreateFunction)]
@@ -150,6 +150,13 @@ macro_rules! user_texts {
     #[usage(SqlStatement::CreateFunction)]
     FunctionArgumentsNotSupported,
     #[error("the function {name} is not supported in this version of the library")]
+    #[help("{}", match name.to_lowercase().as_str() {
+        "phraseto_tsquery" => "write body @@ phraseto_tsquery('words'): the word index has the language",
+        "to_tsvector" | "to_tsquery" | "websearch_to_tsquery" | "plainto_tsquery" => {
+            "write body @@ 'words', or body @@ phraseto_tsquery('words') for words side by side"
+        }
+        _ => "",
+    })]
     FunctionNotSupported { name: String },
     #[error("EXISTS is not supported in this version of the library")]
     #[help("write the SELECT inside IN, or alone as one value, reading no row of the statement \
@@ -191,8 +198,11 @@ macro_rules! user_texts {
     JsonOrderComparisonNotSupported,
     #[error("< and > between row values is not supported in this version of the library")]
     RowValueOrderComparisonNotSupported,
-    #[error("<=> in an UPDATE or DELETE is not supported in this version of the library")]
-    DistanceInWriteNotSupported,
+    /// `written`, which is `<=>`, `<@>` or `best_match`, stands in a write.
+    #[error("{written} in an UPDATE, DELETE or PURGE is not supported in this version of the \
+             library")]
+    #[help("put it into a SELECT that gives the keys: WHERE id IN (SELECT id FROM ...)")]
+    NotSupportedInWrite { written: &'static str },
     #[error("EXPLAIN of this statement is not supported in this version of the library")]
     #[usage(SqlStatement::Explain)]
     ExplainNotSupported,
@@ -200,9 +210,17 @@ macro_rules! user_texts {
     StatementGivesNoRows,
     #[error("a VECTOR column has used up its 4,294,967,296 partition numbers")]
     PartitionNumbersUsedUp,
+    #[error("a word index has used up its 4,294,967,296 row numbers")]
+    #[help("drop the index and create it again: that numbers only the rows there are")]
+    WordRowNumbersUsedUp,
     // A statement that reads as SQL and cannot run as written.
     #[error("{function} stands only in a select list, in ORDER BY or, for an aggregate, in HAVING")]
-    AggregateMisplaced { function: &'static str },
+    #[help("{}", match function.as_ref() {
+        "best_match" => "write it alone, beside no GROUP BY, aggregate or ROW_NUMBER(), and put \
+                         that SELECT into a WITH to do more with it",
+        _ => "",
+    })]
+    FunctionMisplaced { function: &'static str },
     #[error("a row value, (a, b), stands only on either side of =, <> or IN")]
     RowValueMisplaced,
     #[error("a row value needs as many values as the one it is compared with")]
@@ -238,6 +256,8 @@ macro_rules! user_texts {
     #[error("the remainder % takes two whole numbers")]
     RemainderOfReal,
     #[error("arithmetic needs numbers on both sides")]
+    #[help("two vectors are compared with <=>, and two times with <->, where a time is a column, \
+            NOW() or a $name bound to a TIMESTAMP")]
     ArithmeticNeedsNumbers,
     #[error("cannot negate a value that is not a number")]
     NegateNeedsNumber,
@@ -248,6 +268,23 @@ macro_rules! user_texts {
     VectorLengthsDiffer,
     #[error("<=> needs finite vector components")]
     VectorNotFinite,
+    /// `<@>` over a text that is no column with a word index, or over a UNION whose SELECTs do not
+    /// read by one and the same index.
+    #[error("<@> needs one word index on {}", match column.as_ref() { "" => "a column", _ => &column })]
+    #[help("write {}", match create.as_ref() { "" => "<@> behind a column that has such an index", _ => &create })]
+    #[help("over a UNION write <@> in each SELECT of the UNION")]
+    NoSingleWordIndex { column: String, create: String },
+    /// `@@` over a UNION that has no one language to read the words in.
+    #[error("the SELECTs of this UNION read {column} in different languages; write the condition in \
+             each SELECT")]
+    UnionLanguagesDiffer { column: String },
+    /// `body <@> title`: a word is rare or not for a whole statement, never for a row.
+    #[error("the words of <@> are one text for the whole statement")]
+    #[help("write body <@> 'words' or body <@> $words")]
+    FitWordsNotFixed,
+    #[error("best_match {because}")]
+    #[help("write best_match(body <@> 'words', embedding <=> $vector)")]
+    BestMatchArgumentsInvalid { because: NotAClue },
     #[error("RAISE takes one text literal")]
     RaiseNeedsText,
     #[error("column reference \"{column}\" is ambiguous")]
@@ -375,8 +412,8 @@ macro_rules! user_texts {
     #[error("{index} cannot be searched INDEXED by this narrowed reader")]
     #[help("use EXACT or AUTO")]
     VectorIndexedNarrowed { index: VectorIndexRef },
-    /// `USE VECTOR AUTO` or `EXACT` was written in a SELECT that does not order by `<=>`.
-    #[error("USE VECTOR requires ORDER BY embedding <=> $param in the same query")]
+    /// `USE VECTOR AUTO` or `EXACT` was written in a SELECT that orders by no `<=>` and no `best_match`.
+    #[error("USE VECTOR needs ORDER BY column <=> vector, or best_match, in the same SELECT")]
     #[usage(SqlStatement::Select)]
     UseVectorRequiresVectorOrder,
     /// `clause`, which is `USE VECTOR INDEXED` or `USE RANK`, was written in a SELECT that is no
@@ -401,10 +438,10 @@ macro_rules! user_texts {
     /// `USE RANK` named a sort key the searched column declares no rank policy for.
     #[error("no rank policy named {sort_key} is declared on {index}")]
     RankPolicyNotFound { index: VectorIndexRef, sort_key: String },
-    #[error("{table} leaves rows in some states out of vector search (EXCLUDE VECTOR), and <=> \
-             stands there in no other place than ORDER BY with a LIMIT")]
-    #[help("write ORDER BY column <=> vector LIMIT n")]
-    StatesExcludedFromSearch { table: String },
+    #[error("{name} is read more than once, and not every reading leaves out the same states of \
+             {table} (EXCLUDE VECTOR)")]
+    #[help("write one name in the WITH for each reading")]
+    StatesExcludedFromSearch { table: String, name: String },
     // Names, and what a write breaks.
     /// The statement names a table that is not declared. Carries the bare table name. Returned
     /// by `execute`, `declaration`, `table_meta`, `explain` and `guard_row_conditions`.
@@ -617,6 +654,11 @@ macro_rules! user_texts {
     #[error("duplicate index: {table}.{index}")]
     #[help("drop it first, or choose another name")]
     DuplicateIndex { table: String, index: String },
+    /// `CREATE INDEX ... USING words` names more than one column, or a column that has a word
+    /// index already.
+    #[error("{because}")]
+    #[help("write one index for each TEXT column")]
+    WordIndexColumnInvalid { because: NotAWordIndex },
     /// `CREATE INDEX` gave a name that begins with `__pk_`, `__unique_`, `__fk_`,
     /// `__graph_` or `__retain_`, which the
     /// engine keeps for the indexes it makes itself. `prefix` is the one the name begins with.
@@ -2033,9 +2075,10 @@ ALTER TABLE table ALTER COLUMN vector_column SET MAX_PARTITIONS m
     DropTable = "DROP TABLE",
 
     #[usage("CREATE INDEX name ON table (column [ASC | DESC], ...)
-CREATE INDEX name ON table ((column -> 'key' [-> 'key' ...]))")]
-    #[does("Makes an index, so that rows are found and ordered by its columns without reading the whole table.")]
-    #[note("the second form is for one field of a JSON column")]
+CREATE INDEX name ON table ((column -> 'key' [-> 'key' ...]))
+CREATE INDEX name ON table USING WORDS (column) [WITH (LANGUAGE = 'english')]")]
+    #[does("Makes an index, so that rows are found by its columns, or by the words of a text, without reading the whole table.")]
+    #[note("the second form is for one field of a JSON column, the third for the words of a TEXT column")]
     CreateIndex = "CREATE INDEX",
 
     #[usage("DROP INDEX [IF EXISTS] name [ON table]")]
@@ -2049,6 +2092,9 @@ CREATE INDEX name ON table ((column -> 'key' [-> 'key' ...]))")]
   [ORDER BY expression [ASC | DESC], ...] [LIMIT n] [OFFSET m]
 SELECT column, ... | * FROM table [WHERE condition] ORDER BY column <=> [0.1, 0.2, ...]
   [USE VECTOR AUTO | EXACT | INDEXED] [USE RANK name] [LIMIT n] [OFFSET m]    -- USE RANK needs a LIMIT
+SELECT column, ... | * FROM table [WHERE column @@ 'words'] ORDER BY column <@> 'words' [LIMIT n]
+SELECT column, ... | * FROM table [WHERE condition] ORDER BY best_match(column <@> 'words',
+  column <=> [0.1, 0.2, ...], column <-> value, condition, ...) [LIMIT n]
 SELECT ... FROM GRAPH_TABLE (edge_table MATCH (a)-[:TYPE]->{1,n}(b) [WHERE condition]
   COLUMNS (a.id AS name, b.id AS name, depth AS name))
 WITH name AS (select), ... SELECT ...")]
@@ -2426,12 +2472,37 @@ pub enum NotASearch {
     GroupBy = "has GROUP BY";
     Distinct = "has DISTINCT";
     RowNumber = "has ROW_NUMBER()";
+    BestMatch = "has best_match, which goes with USE VECTOR AUTO or EXACT";
     /// The first sort key is not `column <=> vector` nearest first, or the vector reads a column.
     OrderBy = "does not begin its ORDER BY with column <=> vector, nearest first";
     Limit = "has no LIMIT";
     /// `FROM` names no table of the store: a graph pattern, a name a `WITH` gave, a `SELECT` in
     /// parentheses, or nothing.
     From = "names no table of the store in FROM";
+    /// The vectors of a row in such a state are in no index.
+    ExcludedState = "names a state that its table leaves out of searches (EXCLUDE VECTOR)";
+}
+}
+
+user_texts! {
+/// Why a SELECT cannot be ordered by its `best_match`.
+#[derive(Copy)]
+#[non_exhaustive]
+pub enum NotAClue {
+    NoClue = "takes <@>, <=>, <-> or a condition, and an argument is none of them";
+    /// It has no `<@>` and no `<=>`, or no argument.
+    FindsNoRow = "needs a <@> or a <=>: nothing else says which rows fit";
+    VectorFromRow = "compares a VECTOR column with a vector that reads no column";
+    Different = "stands twice in this SELECT, with different arguments";
+}
+}
+
+user_texts! {
+/// Why `CREATE INDEX ... USING words` makes no index of the columns it names.
+#[non_exhaustive]
+pub enum NotAWordIndex {
+    NotOneColumn { columns: usize } = "a word index is over one column, not {columns}";
+    HasWordIndex { column: String, index: String } = "{column} has a word index already, {index}";
 }
 }
 
@@ -2459,6 +2530,9 @@ pub(crate) enum WhyUnused {
     OtherOrder = "does not supply requested order";
     NarrowedReader = "this reader is narrowed";
     ColumnWithoutValue = "the filter does not give one value to each column";
+    Shape { because: NotASearch } = "{because}";
+    FirstKey = "does not begin its ORDER BY with best_match or <@>";
+    SortKeyCanFail = "a sort key or a condition can fail";
 }
 }
 
@@ -2473,6 +2547,17 @@ pub(crate) enum PlanLine {
     IndexMissing { index: String, table: String, columns: String } =
         "recovery: CREATE INDEX {index} ON {table} ({columns})";
     VertexNotPinned { table: String } = "  {table}: no pinned vertex";
+    ByWords { index: String } =
+        "  by_words: index {index}, in place of this path when that costs less";
+    NotByWords { why: WhyUnused } = "  by_words: none ({why})";
+    NoWordIndex { column: String } = "  by_words: none (no word index on {column})";
+    BestMatch { clues: usize } = "best_match: {clues} clues";
+    LikelyRows = "rows: only those that can still come onto the page";
+    EveryRow { why: WhyUnused } = "rows: every row that passes WHERE ({why})";
+    MayMiss { columns: String } =
+        "may_miss: a row that the vector index of {columns} passed over; USE VECTOR EXACT \
+         compares every vector";
+    MissesNothing = "may_miss: nothing";
     EveryPartition { parameter: String } =
         "partitions: every partition (${parameter} is not bound)";
 }

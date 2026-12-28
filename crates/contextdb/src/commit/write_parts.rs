@@ -1,5 +1,5 @@
 //! A long write goes into the data file in parts. Here a part ends, and the records that
-//! changed rows need are staged: expiry and vectors.
+//! changed rows need are staged: expiry, words and vectors.
 
 use super::*;
 
@@ -38,8 +38,8 @@ impl OpenStore {
         Ok(vectors)
     }
 
-    /// Runs the derived passes, retention and vector bookkeeping, over the rows staged. They run
-    /// at the end of each part and once more when the write commits.
+    /// Runs the derived passes, retention, word indexes and vector bookkeeping, over the rows
+    /// staged. They run at the end of each part and once more when the write commits.
     pub(crate) fn passes(
         &self,
         changes: &mut ChangeSet,
@@ -48,6 +48,8 @@ impl OpenStore {
         state: &mut Option<vector::StagedTotals>,
     ) -> Result<()> {
         stage::put_expiry_entries(changes, catalog, self.now_seconds(), quota)?;
+        // The vector pass may write the part away, and with it which rows changed.
+        words::stage_records(changes, catalog, quota)?;
         let live = ordered(&self.vector_totals);
         // A later part of the transaction counts on from the totals of its earlier parts.
         let (earlier, wake) = state.take().map_or((None, false), |v| {

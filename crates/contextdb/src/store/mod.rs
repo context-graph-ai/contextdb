@@ -49,7 +49,7 @@ mod jobs_file;
 pub(crate) use jobs_file::{JobRow, ReportedJobs};
 mod refused_maintenance;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cell::Cell as Counter;
 use std::cmp::Ordering;
@@ -112,7 +112,9 @@ pub(crate) use folder::{
     canonical, data_identity, data_len, link_writer_sock, remove_stale_socket, unlink_writer_sock,
     writer_id, writer_sock_directory,
 };
-pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
+pub(crate) use keys::{
+    Entry, EntryShape, KEY_LIMIT, Span, cells_end, digest, encoded_len, span, working,
+};
 pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
 pub(crate) use open_for_reading::ReadStore;
@@ -210,14 +212,7 @@ const CACHE_NEEDED: &str = "page cache";
 /// [`crate::Error::StoreCorrupted`].
 pub type WrapStorage = Arc<dyn Fn(File) -> io::Result<Box<dyn StorageBackend>> + Send + Sync>;
 
-/// A table's number inside one store. `schema` gives it when the table is declared, and a
-/// number is never given twice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct TableId(pub u32);
-
-/// An index's number inside one store, given by `schema` like a [`TableId`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct IndexId(pub u32);
+pub(crate) use crate::types::{IndexId, TableId};
 
 /// The number of a maintained count, given by `schema` like an index's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -272,6 +267,35 @@ pub(crate) enum VectorRecord<'a> {
     /// value is the number each slot's block is kept under, the block's and the slot's, four
     /// bytes each, low byte first, so an erasure reaches exactly the blocks that hold the key.
     SlotPlaces(VectorId, u32, &'a Key),
+}
+
+/// A record of a word index. `store` makes its key; the value is the word part's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WordRecord<'a> {
+    /// A block: the Context of each row in it, or that the row has departed. The last block is
+    /// first in key order.
+    Block(IndexId, u32),
+    /// A row's number to its key.
+    KeyOf(IndexId, u32),
+    /// A row's key to the number it has now.
+    NumberOf(IndexId, &'a Key),
+    /// A block and a word: the rows that hold it, 3 bytes each.
+    Word(IndexId, u32, &'a str),
+    /// A key and a number its row had, while the words of that number's row may still stand in its
+    /// block. In the order of the keys, so an erasure reaches exactly the blocks it has to.
+    Departed(IndexId, &'a Key, u32),
+}
+
+impl VectorRecord<'_> {
+    pub(crate) fn key(self) -> Key {
+        Key(keys::vector(self))
+    }
+}
+
+impl WordRecord<'_> {
+    pub(crate) fn key(self) -> Key {
+        Key(keys::word(self))
+    }
 }
 
 /// A number the store keeps for the vector part.
@@ -429,6 +453,9 @@ pub(crate) type StagedRows<'a> =
 /// A staged row's values, and the large cells it left where they are.
 pub(crate) type StagedValues<'a> = (&'a [Value], &'a [(usize, Beside)]);
 
+/// What a walk calls with each stored key and value, until it answers false.
+pub(crate) type EachRecord<'a> = dyn FnMut(&[u8], &[u8]) -> Result<bool> + 'a;
+
 /// The view to read rows from. `query` and `write` read a store only through this.
 ///
 /// A [`View`] answers from one committed moment. A [`ChangeSet`] answers from its own staged
@@ -527,6 +554,11 @@ pub(crate) trait Read {
     /// has written or removed and not yet committed. A [`View`] has none.
     fn staged(&self, table: TableId, each: &mut dyn FnMut(&Key) -> Result<bool>) -> Result<()>;
 
+    /// Calls `each` with the stored key and the value of the records whose key begins with the
+    /// first byte of `from`, in key order, from `from` on, until `each` answers false or there are
+    /// no more. [`Read::vectors`] and [`Read::words`] read the keys.
+    fn records(&self, from: &[u8], each: &mut EachRecord<'_>) -> Result<()>;
+
     /// Calls `each` with the vector part's records of the kind of `from`, in key order, from
     /// `from` itself or the first record after it, until `each` answers false or the kind has
     /// no more records. Records of other columns follow those of `from`'s column, so the
@@ -536,13 +568,40 @@ pub(crate) trait Read {
     /// costs one read of the file when it is not there. A partition's key tuple compares with
     /// `from` as a whole key, so the tuple of no values starts at a column's first partition.
     ///
-    /// Vector records are staged only inside the commit function and by maintenance, after the last
-    /// read of their change set. A [`ChangeSet`] therefore answers from its committed moment.
+    /// A write in progress lays its staged records over the committed ones.
     fn vectors(
         &self,
         from: VectorRecord<'_>,
         each: &mut dyn FnMut(VectorRecord<'_>, &[u8]) -> Result<bool>,
-    ) -> Result<()>;
+    ) -> Result<()> {
+        let mut key = Key(Vec::new());
+        self.records(&keys::vector(from), &mut |stored, value| {
+            let record = keys::vector_of(stored, &mut key);
+            each(record.ok_or_else(|| self.damaged(Damage::Record))?, value)
+        })
+    }
+
+    /// Calls `each` with the records of one kind of one word index, in key order, from `from` on,
+    /// until `each` answers false or there are no more. A walk over words stays in its block.
+    fn words(
+        &self,
+        from: WordRecord<'_>,
+        each: &mut dyn FnMut(WordRecord<'_>, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let start = keys::word(from);
+        // The run has one kind of one index, and of the words one block.
+        let run = 6 + 4 * usize::from(matches!(from, WordRecord::Word(..)));
+        let mut key = Key(Vec::new());
+        self.records(&start, &mut |stored, value| {
+            if !stored.starts_with(&start[..run]) {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            tests::WORD_RECORDS_MET.with(|met| met.set(met.get() + 1));
+            let record = keys::word_of(stored, &mut key);
+            each(record.ok_or_else(|| self.damaged(Damage::Record))?, value)
+        })
+    }
 
     /// One of the numbers kept for the vector part; zero when it was never put.
     fn vector_number(&self, number: VectorNumber) -> Result<u64>;
@@ -551,6 +610,21 @@ pub(crate) trait Read {
     /// support: `StoreCorrupted`, naming the store's folder, with this reason. A part that
     /// keeps records of its own tells the damage it finds in them with this.
     fn damaged(&self, reason: Damage) -> Error;
+}
+
+/// What `read` gives for the value of one record of the vector part or of a word index, `None` when
+/// the record is not there.
+pub(crate) fn kept<T>(
+    from: &dyn Read,
+    key: &Key,
+    mut read: impl FnMut(&[u8]) -> T,
+) -> Result<Option<T>> {
+    let mut found = None;
+    from.records(&key.0, &mut |first, value| {
+        found = (first == key.0).then(|| read(value));
+        Ok(false)
+    })?;
+    Ok(found)
 }
 
 /// One committed moment of a store.
