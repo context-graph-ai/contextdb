@@ -65,6 +65,46 @@ pub(crate) fn put_expiry_entries(
     Ok(())
 }
 
+/// Checks the keys, the unique values and the cycles of a transaction's rows again, over the
+/// commit that overtook it. It comes before the triggers: one that deletes the transaction's row
+/// or the other commit's would take the conflict away, and with it the other commit's row.
+///
+/// Costs one lookup per new row, one per row and unique column, and a walk per edge of a DAG type.
+pub(crate) fn check_rules_again(
+    changes: &ChangeSet,
+    gateway: Gateway<'_>,
+    quota: &Quota,
+) -> Result<()> {
+    let (params, catalog) = (HashMap::new(), gateway.policy());
+    let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
+    let given = Given::engine(&params, gateway, quota, &kept);
+    let mut of: Option<Rules> = None;
+    for (id, key, row, new_key) in changes.rows_changed() {
+        let Some((row, _)) = row else { continue };
+        if of.as_ref().is_none_or(|rules| rules.table.id != id) {
+            let table = catalog.by_id(id);
+            of = table.map(|table| Rules::of(table, &given)).transpose()?;
+        }
+        let Some(rules) = &of else { continue };
+        if new_key && changes.base().contains(id, key)? {
+            return Err(rules.violation(&rules.table.key, row));
+        }
+        rules.acyclic(changes, rules.edge(None, row)?)?;
+        // A large value the row left where it is reads as NULL here, which takes the row out
+        // of a unique rule over it: the statement that staged the row changed no entry of that
+        // rule, so the row holds what it held.
+        for index in &rules.indexes {
+            if index.rule(row)
+                && let Some(entry) = index.entry(row)?
+                && rules.taken(changes, index, &entry, row, key)?
+            {
+                return Err(rules.violation(&index.columns, row));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks everything a transaction staged against the moment its change set is laid over.
 ///
 /// The commit function calls this, under its lock, for every commit.
@@ -74,19 +114,15 @@ pub(crate) fn put_expiry_entries(
 /// its parent row, and a parent row that was removed, or lost the values it was named by, must
 /// be named by no row: `ParentRowMissing` and `RowStillReferenced`.
 ///
-/// For an overtaken one, also: a key or unique value that the other commit took is refused
-/// with `UniqueViolation`, and an edge that closes a cycle with the other commit's edges with
-/// `CycleDetected`. A row this transaction changed or deleted that is no longer as it found
-/// it, and a guarded row that is gone or no longer holds its guarded values, are counted and
-/// refused together with `ConditionalUpdateConflict`. A transaction that none overtook met
-/// each of these rules in its statements, over the moment it commits on.
+/// Keys, unique values and cycles are not checked here. Each statement checks the rows it stages
+/// against the state it runs on. That is this moment, as the commit lock is held, for a statement
+/// of a trigger and for a transaction that no other commit overtook. The rows of an overtaken one
+/// were checked again by [`check_rules_again`].
 ///
 /// `rows_changed` yields one staged row per key.
 ///
 /// Costs one lookup of the parent per staged row and reference, and one row read and one
-/// lookup in the child's index per changed or removed row and reference that names its table;
-/// for an overtaken transaction two more lookups per changed row and per guard, one per new
-/// row, one per staged row and unique column, and a walk per staged edge of a DAG type.
+/// lookup in the child's index per changed or removed row and reference that names its table.
 pub(crate) fn check_rows_against_others(
     changes: &ChangeSet,
     gateway: Gateway<'_>,
@@ -120,33 +156,13 @@ pub(crate) fn check_rows_against_others(
             return Ok(());
         };
         let named = !new_key && !children.is_empty();
-        let there = match changes.overtaken || named {
+        let was = match named {
             true => base.row(id, key, &mut cover)?,
             false => None,
         };
-        if let (true, true, Some((row, _)), Some(_)) = (changes.overtaken, new_key, row, &there) {
-            return Err(rules.violation(&rules.table.key, row));
-        }
-        let was = there.as_ref().filter(|_| named);
         // The large values a reference reads stay taken until the row is checked in full.
         let mut loaded = quota.lease(0, "query")?;
-        check_references(rules, children, changes, row, was, &mut loaded)?;
-        let (true, Some((row, _))) = (changes.overtaken, row) else {
-            return Ok(());
-        };
-        rules.acyclic(changes, rules.edge(None, row)?)?;
-        // A large value the row left where it is reads as NULL here, which takes the row out
-        // of a unique rule over it: the statement that staged the row changed no entry of that
-        // rule, so the row holds what it held.
-        for index in &rules.indexes {
-            if index.rule(row)
-                && let Some(entry) = index.entry(row)?
-                && rules.taken(changes, index, &entry, row, key)?
-            {
-                return Err(rules.violation(&index.columns, row));
-            }
-        }
-        Ok(())
+        check_references(rules, children, changes, row, was.as_ref(), &mut loaded)
     })
 }
 

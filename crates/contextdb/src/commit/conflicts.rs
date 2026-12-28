@@ -15,6 +15,8 @@ impl OpenStore {
     /// - Every row it changed must be as it was in that older state, and every row it guarded
     ///   must still hold the values it was guarded by. Otherwise the commit is refused as a
     ///   conflict.
+    /// - A key or a unique value that a commit since took, and a cycle its edges close, refuse
+    ///   the commit.
     pub(super) fn move_onto_last_committed_state(&self, staged: &mut Staged) -> Result<()> {
         // Work written in parts began under the commit lock, so it is on the last commit, and only
         // the view it has shows the rows it wrote.
@@ -40,7 +42,9 @@ impl OpenStore {
             changes.rewind(0);
         }
         staged.catalog = Self::declare_again(&mut staged.declared, tables, changes, quota)?;
-        stage::check_rows_unchanged_since(changes, &before, quota)
+        stage::check_rows_unchanged_since(changes, &before, quota)?;
+        let work = query::Work::engine(query::Stop::Never);
+        stage::check_rules_again(changes, work.gateway(&staged.catalog), quota)
     }
 }
 

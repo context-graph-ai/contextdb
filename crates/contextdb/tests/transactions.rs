@@ -175,6 +175,72 @@ fn of_two_transactions_inserting_one_key_exactly_one_commits() {
     );
 }
 
+/// Each trigger would take the conflict away before the last check of the commit could meet it.
+#[test]
+fn a_lost_key_unique_value_or_edge_is_refused_before_a_trigger_can_delete_the_first_row() {
+    let node = |n: u128| uuid::Uuid::from_u128(n);
+    let edge = |id, from, to| format!("({id}, 'edge {id}', '{}', '{}', 'E')", node(from), node(to));
+    let by_key = [edge(1, 1, 2), edge(1, 3, 4), "id = 1".into()];
+    let named = |id, from| edge(id, from, 9).replace(&format!("edge {id}"), "shared");
+    let by_unique_value = [named(1, 1), named(2, 2), "name = 'shared'".into()];
+    let by_cycle = [edge(1, 1, 2), edge(2, 2, 1), "id = 1".into()];
+    for [first, second, deleted] in [by_key, by_unique_value, by_cycle] {
+        let db = support::open(&support::folder("a-trigger-would-delete-the-first-row"));
+        let columns = "id INTEGER PRIMARY KEY, name TEXT UNIQUE, source_id UUID NOT NULL,
+             target_id UUID NOT NULL, edge_type TEXT NOT NULL";
+        support::run(&db, &format!("CREATE TABLE edges ({columns}) DAG('E')"));
+        support::run(&db, "CREATE TABLE log (id INTEGER PRIMARY KEY)");
+        let delete = format!("DELETE FROM edges WHERE {deleted}").replace('\'', "''");
+        support::run(&db, &format!("CREATE FUNCTION forget AS '{delete}'"));
+        let trigger =
+            "CREATE TRIGGER logged AFTER INSERT ON log FOR EACH ROW EXECUTE FUNCTION forget()";
+        support::run(&db, trigger);
+        let insert = |row| format!("INSERT INTO edges VALUES {row}");
+        let slower = [&insert(second), "INSERT INTO log VALUES (1)"];
+        let refused = race(&db, &insert(first), &slower);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::UniqueViolation { .. } | Error::CycleDetected { .. })
+            ),
+            "{deleted}: {refused:?}"
+        );
+        assert_eq!(support::int(&db, "SELECT id FROM edges"), 1);
+        assert_eq!(support::int(&db, "SELECT COUNT(*) FROM edges"), 1);
+    }
+}
+
+#[test]
+fn a_trigger_that_writes_a_key_or_unique_value_another_commit_took_refuses_the_commit() {
+    for (written, column) in [("(1, ''second'')", "id"), ("(2, ''first'')", "name")] {
+        let db = support::open(&support::folder("a-trigger-writes-what-was-taken"));
+        support::run(
+            &db,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+        );
+        support::run(&db, "CREATE TABLE log (id INTEGER PRIMARY KEY)");
+        let function = format!("CREATE FUNCTION note AS 'INSERT INTO t VALUES {written}'");
+        support::run(&db, &function);
+        let trigger =
+            "CREATE TRIGGER logged AFTER INSERT ON log FOR EACH ROW EXECUTE FUNCTION note()";
+        support::run(&db, trigger);
+        let first = "INSERT INTO t VALUES (1, 'first')";
+        match race(&db, first, &["INSERT INTO log VALUES (1)"]) {
+            Err(Error::TriggerFunctionFailed { error, .. }) => assert!(
+                matches!(&*error, Error::UniqueViolation { column: c, .. } if c == column),
+                "{error:?}"
+            ),
+            other => panic!("{column}: {other:?}"),
+        }
+        assert_eq!(
+            support::int(&db, "SELECT id FROM t WHERE name = 'first'"),
+            1
+        );
+        assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 1);
+        assert_eq!(support::int(&db, "SELECT COUNT(*) FROM log"), 0);
+    }
+}
+
 #[test]
 fn of_two_transactions_changing_one_row_the_first_commits_and_the_second_is_refused() {
     let folder = support::folder("two-transactions-one-row");
