@@ -433,6 +433,45 @@ fn a_transaction_refused_for_room_gives_one_batch_of_the_oldest_events_way_and_i
 }
 
 #[test]
+fn a_refused_transaction_that_needs_several_batches_of_events_has_its_room_when_run_again() {
+    // One batch looks at some 1,900 events. A note of 256 KiB takes the pages of three of these.
+    let folder = support::folder("several-batches");
+    let db = support::open(&folder);
+    support::declare_out(&db);
+    support::run(&db, "CREATE ROUTE to_out EVENT made TO out");
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    for from in (0..8_000).step_by(500) {
+        let ids: Vec<_> = (from..from + 500).map(|id| format!("({id})")).collect();
+        support::run(&db, &format!("INSERT INTO t VALUES {}", ids.join(",")));
+    }
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
+    let insert = |id: i64, bytes| {
+        let tx = db.transaction().unwrap();
+        let row = params! {"id" => id, "body" => support::letters(id, bytes)};
+        tx.execute("INSERT INTO notes VALUES ($id, $body)", &row)
+            .unwrap();
+        tx.commit()
+    };
+    let oldest = support::saved_range(&db).oldest;
+    let mut small = 1..1_000;
+    while support::still_saved(&db, oldest) {
+        // One that finds no room may be refused. Then the oldest events are gone.
+        let _ = insert(small.next().expect("the free pages run out"), 3_000);
+    }
+
+    let before = support::saved_events(&db).len();
+    support::assert_disk_refusal(insert(0, 256 << 10));
+    let after = support::saved_events(&db);
+    assert!(before - after.len() > 2 * 1_920, "more than two batches");
+    insert(0, 256 << 10).expect("the same transaction again takes the room");
+    let kept = support::saved_events(&db);
+    assert!(!after.is_empty() && kept.starts_with(&after), "no more go");
+}
+
+#[test]
 fn a_transaction_at_the_disk_limit_goes_in_though_a_vacuum_ran_while_it_was_open() {
     // The state a transaction is on holds the pages that VACUUM moved since, and those of the
     // events deleted for its room. With 221 rows the first leave it no room, with 228 the second.

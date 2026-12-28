@@ -1,3 +1,7 @@
-# No surviving mutant has yet been established to change nothing. Keep all candidates;
-# any future exclude_re entry must give the concrete reason it preserves behavior.
-exclude_re = []
+# A mistake that no test can notice because it changes nothing a program is told or finds stored.
+# Each entry says why. Keep every other candidate.
+exclude_re = [
+    # The row as it was is then also read for a new row, which has none, and for a table that no
+    # other references, where nothing looks at it. Only the time of a commit grows.
+    "replace && with \\|\\| in check_rows_against_others$",
+]

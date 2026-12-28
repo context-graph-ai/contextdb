@@ -188,8 +188,9 @@ fn a_lost_key_unique_value_or_edge_is_refused_before_a_trigger_can_delete_the_fi
         let db = support::open(&support::folder("a-trigger-would-delete-the-first-row"));
         let columns = "id INTEGER PRIMARY KEY, name TEXT UNIQUE, source_id UUID NOT NULL,
              target_id UUID NOT NULL, edge_type TEXT NOT NULL";
-        support::run(&db, &format!("CREATE TABLE edges ({columns}) DAG('E')"));
+        // Made first, so that its row is checked first, by the rules of its own table.
         support::run(&db, "CREATE TABLE log (id INTEGER PRIMARY KEY)");
+        support::run(&db, &format!("CREATE TABLE edges ({columns}) DAG('E')"));
         let delete = format!("DELETE FROM edges WHERE {deleted}").replace('\'', "''");
         support::run(&db, &format!("CREATE FUNCTION forget AS '{delete}'"));
         let trigger =
