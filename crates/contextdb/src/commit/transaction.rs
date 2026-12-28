@@ -316,7 +316,8 @@ impl SavedUnderLock<'_> {
         } = self;
         let open = guard.open;
         // Let go when this returns, with the commit lock let go before.
-        let _disconnected_code: Vec<_> = staged.disconnected_code().collect();
+        let declared = staged.declared.iter_mut();
+        let _disconnected_code: Vec<_> = declared.filter_map(|d| d.detached.take()).collect();
         let purge = staged.changes.erasing;
         if purge {
             open.sink_calls.void_not_begun();

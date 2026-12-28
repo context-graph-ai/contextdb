@@ -144,14 +144,6 @@ impl<'a> Guard<'a> {
 }
 
 impl Staged {
-    /// Takes out the code of the sinks that this work disconnected, once it is saved.
-    pub(super) fn disconnected_code(
-        &mut self,
-    ) -> impl Iterator<Item = Arc<crate::events::ConnectedSink>> {
-        let declared = self.declared.iter_mut();
-        declared.filter_map(|declaration| declaration.detached.take())
-    }
-
     /// Nothing staged yet, over the last committed state.
     pub(crate) fn on_last_committed_state(open: &OpenStore) -> Result<Staged> {
         let CommittedState { view, catalog } = open.last_committed_state()?;
