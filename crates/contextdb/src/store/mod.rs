@@ -98,7 +98,8 @@ pub(crate) use changes::RowGuard;
 /// The transaction's row input for trigger dispatch.
 pub(crate) use changes::TriggerRow;
 use changes::*;
-pub(crate) use compaction::COMPACTION_ROOM;
+pub(crate) use changes::{RowOps, SavedBy, SavedCommit};
+pub(crate) use compaction::{COMPACTION_ROOM, RELEASE_PAGES};
 use disk::{CommittedTables, Tables};
 pub(crate) use disk::{DROPPED_RANGE, Record, SCHEDULE, set_ivf_being_read};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
@@ -818,9 +819,29 @@ impl Held {
 impl Viewing for Store {
     /// Writing views count their pins in memory until dropped.
     fn view_on(&self, standing: &Quota, _alone: bool) -> Result<View> {
+        self.view_from(standing, |data| Ok(data.begin_read()?))
+    }
+}
+
+impl Store {
+    /// A view of the newest commit, though it may still wait for the disk. Only who holds the
+    /// commit lock may see it.
+    pub(crate) fn view_with_unsaved_commits(&self, standing: &Quota) -> Result<View> {
+        self.view_from(
+            standing,
+            |data| Ok(data.begin_read_including_non_durable()?),
+        )
+    }
+
+    /// A view of the commit that `begin_read` begins on.
+    fn view_from(
+        &self,
+        standing: &Quota,
+        begin_read: fn(&redb::Database) -> Stored<redb::ReadTransaction>,
+    ) -> Result<View> {
         let held_read = (|| -> Stored<HeldRead> {
             let mut held = locked(&self.pins);
-            let read = self.data().begin_read()?;
+            let read = begin_read(self.data())?;
             let commit = read.commit_id();
             let pin = held
                 .get(&commit)
@@ -1027,33 +1048,40 @@ impl Store {
     /// counted against the change set's lease while it is used. The commit takes the number the
     /// change set's transaction took, or the next after the newest commit when that is higher.
     /// The caller holds the commit lock and has laid the change set over the newest moment; one
-    /// over an older moment is refused with `StoreIo` and writes nothing. Returns the commit's
-    /// number.
+    /// over an older moment is refused with `StoreIo` and writes nothing. Returns once the commit
+    /// is on the disk, and with it every commit that waited for one.
     pub(crate) fn commit(
         &self,
         mut changes: impl std::borrow::BorrowMut<ChangeSet>,
-    ) -> Result<TxId> {
-        // A failure the storage library meets once it may have written, it keeps itself, and
-        // `valid` reads it; a commit that unwinds is kept here.
-        struct Unfinished<'a>(&'a AtomicBool);
-        impl Drop for Unfinished<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, AtomicOrdering::Release);
-            }
-        }
-        self.refresh_data_size_limit()?;
-        let unfinished = Unfinished(&self.held.state.2.broken);
-        let written = write::write(self.data(), changes.borrow_mut(), &self.surplus, || {
-            self.cut_off_readers()
+    ) -> Result<SavedCommit> {
+        let (changes, commit) = (changes.borrow_mut(), |write: WriteTransaction| {
+            write.commit().map(|()| redb::SyncedBy::ThisCommit)
         });
-        std::mem::forget(unfinished);
+        let _itself = self.commit_by(changes, commit)?;
+        Ok(SavedCommit(changes.commit_number()))
+    }
+
+    /// The same, but it leaves the wait for the disk to the next commit where that one is sure to
+    /// have room.
+    pub(crate) fn commit_in_group(&self, changes: &mut ChangeSet) -> Result<SavedBy> {
+        let synced_by = self.commit_by(changes, WriteTransaction::commit_in_group)?;
+        Ok(match synced_by {
+            redb::SyncedBy::ThisCommit => SavedBy::ThisCommit(SavedCommit(changes.commit_number())),
+            redb::SyncedBy::NextCommit => SavedBy::NextCommit,
+        })
+    }
+
+    fn commit_by(&self, changes: &mut ChangeSet, commit: write::Commit) -> Result<redb::SyncedBy> {
+        self.refresh_data_size_limit()?;
+        let written = self.mark_broken_on_panic(|| {
+            let cut_off_readers = || self.cut_off_readers();
+            write::write(self.data(), changes, &self.surplus, cut_off_readers, commit)
+        });
         match written {
-            Ok(commit) => Ok(TxId(commit)),
+            Ok(synced_by) => Ok(synced_by),
             Err(error) => {
                 let error = failure::failed(&self.held.folder, "commit", error);
-                let mut error = changes
-                    .borrow_mut()
-                    .record_write_shortfall(self.data(), error);
+                let mut error = changes.record_write_shortfall(self.data(), error);
                 if let Error::DiskLimitExceeded {
                     current_bytes,
                     limit_bytes,
@@ -1072,6 +1100,41 @@ impl Store {
                 Err(error)
             }
         }
+    }
+
+    /// Runs a commit. If it unwinds, the store takes no more writes. A failure the storage library
+    /// meets once it may have written, it keeps itself. `valid` reads both.
+    fn mark_broken_on_panic<T>(&self, commit: impl FnOnce() -> T) -> T {
+        struct Unfinished<'a>(&'a AtomicBool);
+        impl Drop for Unfinished<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::Release);
+            }
+        }
+        let unfinished = Unfinished(&self.held.state.2.broken);
+        let done = commit();
+        std::mem::forget(unfinished);
+        done
+    }
+
+    /// Whether commits wait for the next one to put them on the disk. Asked under the commit lock,
+    /// or by who gives it up, before the next one can take it.
+    pub(crate) fn has_unsaved_commits(&self) -> Result<bool> {
+        let waits = self.data().has_pending_non_durable_commit();
+        waits.map_err(|e| failure::failed(&self.held.folder, "commit", e))
+    }
+
+    /// Puts the commits that wait on the disk, by a commit of nothing, and returns the newest.
+    /// Refused for room, it changes nothing and the store goes on.
+    pub(crate) fn save_unsaved_commits(&self) -> Result<SavedCommit> {
+        self.commit_to_reclaim_freed_pages()
+    }
+
+    /// What a write is told whose commit could not be put on the disk.
+    pub(crate) fn unfinished_commit_error(&self) -> Error {
+        let path = self.held.folder.to_path_buf();
+        let not_finished = Error::CommitNotFinished { path };
+        self.valid().err().unwrap_or(not_finished)
     }
 
     /// Ends the reads, of any program, that hold what `held` says of the disk a write is short of,

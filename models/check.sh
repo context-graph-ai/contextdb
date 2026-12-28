@@ -3,15 +3,18 @@
 #
 #   ./models/check.sh                   every folder
 #   ./models/check.sh memory_limit      one folder
+#   ./models/check.sh --keep group_commit   checks nothing, and makes the kept steps of a folder again
 #
 # It needs Node, Java 17 or newer and, once, `npm ci --prefix models/tools`. The first run downloads the
 # checker to QUINT_HOME (~/.quint). Two checks run at once, each with two processors and 2 GB;
 # CHECKS_AT_ONCE changes that. The logs stay when a check fails.
 #
-# The checks.sh of a folder lists its checks with two words:
+# The checks.sh of a folder lists its checks with three words:
 #   holds  <file> <module> <kind> <promise>
 #   breaks <file> <module> <kind> <promise> <text> <broken text>
-# <kind> is invariant or temporal. The text stands in exactly one place of the file.
+#   kept   <file> <module> <steps> <number of steps>
+# <kind> is invariant or temporal. The text stands in exactly one place of the file. The kept steps are
+# those of one run of the model, with the same choices on every machine, and a Rust test takes them too.
 set -eo pipefail
 cd "$(dirname "$0")"
 quint="$PWD/tools/node_modules/.bin/quint"
@@ -20,6 +23,8 @@ at_once=${CHECKS_AT_ONCE:-2}
 work=$(mktemp -d)
 echo '{"workers":2,"maxHeap":"-Xmx2g","stackSize":"-Xss4m"}' > "$work/tlc.json"
 number=0
+keeps_only=
+if test "$1" = --keep; then keeps_only=1; shift; fi
 port=$((20000 + RANDOM % 10000)) # its own, so that two copies of the repository can be checked at once
 
 # One check: Quint has to end as wanted and also say why, so a crash is never a violation.
@@ -51,12 +56,14 @@ queue() {
 }
 
 holds() {
+  test -z "$keeps_only" || return 0
   queue
   cp "$folder"/*.qnt "$work/$number/"
   check "$number" holds "$folder/$1 $2: $4" "$@" &
 }
 
 breaks() {
+  test -z "$keeps_only" || return 0
   local file=$1 module=$2 promise=$4 text=$5 broken=$6 whole
   queue
   whole=$(< "$folder/$file")
@@ -66,8 +73,35 @@ breaks() {
     touch "$work/failed"
     return
   fi
+  cp "$folder"/*.qnt "$work/$number/"
   printf '%s\n' "${whole%%"$text"*}$broken$rest" > "$work/$number/$file"
   check "$number" breaks "$folder/$file $module: $promise, with ‹$text› changed to ‹$broken›" "$file" "$module" "$3" "$promise" &
+}
+
+# Makes the steps again, one line for each, and compares them with the kept ones.
+steps() {
+  local place=$1 file=$2 module=$3 kept=$4 number=$5 verdict=ok
+  (cd "$place" && "$quint" run "$file" --main "$module" --backend typescript --seed 1 --max-samples 1 \
+    --max-steps "$number" --verbosity 0 --out-itf run.json && node -e '
+      const plain = (name, value) => name === "#meta" ? undefined : value?.["#bigint"] ? Number(value["#bigint"]) : value
+      console.log("# Made from " + process.argv[1] + " by ./models/check.sh --keep " + process.argv[2])
+      for (const state of JSON.parse(fs.readFileSync("run.json"), plain).states) console.log(JSON.stringify(state))
+    ' "$file" "$folder" > steps) > "$place/log" 2>&1 || { verdict=WRONG; cat "$place/log"; }
+  if test "$verdict$keeps_only" = ok1; then cp "$place/steps" "$folder/$kept"; fi
+  cmp -s "$place/steps" "$folder/$kept" || verdict=WRONG
+  printf '%-5s        %s\n' "$verdict" "$folder/$file $module: the steps in $kept"
+  test "$verdict" = WRONG || return 0
+  touch "$work/failed"
+  diff "$folder/$kept" "$place/steps" | head -n 5 || true
+  printf 'help: %s describes what the code does, and now it says something else. Read why it was changed. Was the\n' "$file"
+  printf 'code to change with it? Then change the code first. The kept steps are made again last, with\n'
+  printf './models/check.sh --keep %s, and the Rust test that takes them has to pass.\n' "$folder"
+}
+
+kept() {
+  queue
+  cp "$folder"/*.qnt "$work/$number/"
+  steps "$work/$number" "$@" &
 }
 
 folders=("$@")

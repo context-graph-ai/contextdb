@@ -122,6 +122,8 @@ pub mod definitions;
 pub mod event_retention;
 pub mod explain;
 pub mod graph;
+#[cfg(target_os = "linux")]
+pub mod group_commit;
 pub mod history;
 pub mod kept_counts;
 pub mod large_values;

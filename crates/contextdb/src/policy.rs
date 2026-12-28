@@ -90,8 +90,8 @@ pub(crate) const fn if_stopped(kind: Kind) -> IfStopped {
 pub(crate) const READS_GIVE: [HeldByRead; 2] = [HeldByRead::TemporaryFiles, HeldByRead::OldRows];
 
 /// How often a statement that found no room runs again by itself: once for each thing that can
-/// give way, the reads' two and the oldest saved events.
-pub(crate) const RUNS_AGAIN: usize = READS_GIVE.len() + 1;
+/// give way, the commits that wait for the disk, the reads' two and the oldest saved events.
+pub(crate) const RUNS_AGAIN: usize = READS_GIVE.len() + 2;
 
 /// What a background job may take while it runs.
 pub(crate) mod background {

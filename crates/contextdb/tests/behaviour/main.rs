@@ -24,6 +24,8 @@ mod events {
 }
 mod explain;
 mod graph;
+#[cfg(target_os = "linux")]
+mod group_commit;
 mod history;
 mod kept_counts;
 mod large_value_updates;

@@ -686,6 +686,22 @@ fn a_write_that_needs_more_than_one_batch_of_old_pages_goes_in_at_once() {
 }
 
 #[test]
+fn a_refused_transaction_that_needs_more_than_one_batch_of_old_pages_goes_in_the_next_time() {
+    let (db, session) = many_old_rows_held("batches-for-a-transaction");
+    drop(session);
+    let save = || {
+        let tx = db.transaction().unwrap();
+        for id in 3..14_000 {
+            insert_letters(&tx, id, 3000).unwrap();
+        }
+        tx.commit()
+    };
+    support::assert_disk_refusal(save());
+    save().expect("all the pages of the deleted rows are there");
+    support::close(db);
+}
+
+#[test]
 fn a_transaction_that_old_events_were_deleted_for_is_refused_says_so_and_goes_in_the_next_time() {
     let folder = support::folder("transaction-after-events");
     let db = support::open(&folder);

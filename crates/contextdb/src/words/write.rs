@@ -154,11 +154,7 @@ pub(crate) fn stage_records(
         }
         let mut held = quota.lease(2 * BLOCK_BYTES, "word index")?;
         mark_departed(changes, index, &mut held)?;
-        let waiting = changes
-            .index(id, Unbounded, Unbounded, false)?
-            .take(WORD_PENDING_ROWS as usize)
-            .try_fold(0, |count, entry| entry.map(|_| count + 1))?;
-        if waiting < WORD_PENDING_ROWS {
+        if pending_rows(&*changes, id)? < WORD_PENDING_ROWS {
             continue;
         }
         loop {
@@ -174,6 +170,18 @@ pub(crate) fn stage_records(
         }
     }
     Ok(())
+}
+
+/// The rows that wait for a block, counted up to as many as make one.
+fn pending_rows(read: &dyn Read, index: IndexId) -> Result<u64> {
+    let mut waiting = read.index(index, Unbounded, Unbounded, false)?;
+    let mut counted = waiting.by_ref().take(WORD_PENDING_ROWS as usize);
+    counted.try_fold(0, |count, entry| entry.map(|_| count + 1))
+}
+
+/// Whether a save that adds `rows` rows to the word index builds a block of it.
+pub(crate) fn will_build_block(read: &dyn Read, index: IndexId, rows: u64) -> Result<bool> {
+    Ok(pending_rows(read, index)? + rows >= WORD_PENDING_ROWS)
 }
 
 /// Marks the number that each changed or deleted row had as departed. A block of which half has

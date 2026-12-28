@@ -1,4 +1,4 @@
-"""Do the two measured writes of benches/instruction_count/statement_cost.rs really commit each row by itself and
+"""Do the measured writes of benches/instruction_count/statement_cost.rs really commit each row by itself and
 deliver each event? Run with python3 scripts/test_statement_cost_writes.py."""
 
 import json
@@ -36,18 +36,27 @@ class MeasuredWrites(unittest.TestCase):
         )
         return json.loads(answer)["result"]["rows"]
 
-    def measure(self, workload):
+    def measure(self, workload, adds=1):
         for n in (0, 200):
             subprocess.run(
                 [self.program, workload, self.store, str(n)],
                 check=True,
             )
             self.assertEqual(self.rows(workload, "SELECT COUNT(*) FROM notes;"),
-                             [{"count": 10000 + n}])
+                             [{"count": 10000 + adds * n}])
 
     def test_insert_one_commits_each_note_separately(self):
         self.measure("insert_one")
         commits = self.rows("insert_one", "SHOW EVENTS WHERE type = 'commit' LIMIT 200;")
+        self.assertEqual([event["body"] for event in commits],
+                         [{"tables": ["notes"], "rows": 1}] * 200)
+
+    def test_update_by_key_commits_each_changed_note_separately(self):
+        self.measure("update_by_key", adds=0)
+        changed = self.rows("update_by_key",
+                            "SELECT COUNT(*) FROM notes WHERE body LIKE 'a changed note%';")
+        self.assertEqual(changed, [{"count": 200}])
+        commits = self.rows("update_by_key", "SHOW EVENTS WHERE type = 'commit' LIMIT 200;")
         self.assertEqual([event["body"] for event in commits],
                          [{"tables": ["notes"], "rows": 1}] * 200)
 

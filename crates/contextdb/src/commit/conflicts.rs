@@ -2,8 +2,8 @@
 
 use super::*;
 
-impl OpenStore {
-    /// Lays a transaction over the last committed state, and lets go of the state it was laid over
+impl Guard<'_> {
+    /// Lays a transaction over the newest commit, and lets go of the state it was laid over
     /// before, which keeps its pages from being used again. Where another commit overtook the
     /// transaction, that is when that older state is of an earlier commit:
     ///
@@ -17,8 +17,8 @@ impl OpenStore {
     ///   conflict.
     /// - A key or a unique value that a commit since took, and a cycle its edges close, refuse
     ///   the commit.
-    pub(super) fn move_onto_last_committed_state(&self, staged: &mut Staged) -> Result<()> {
-        // Work written in parts began under the commit lock, so it is on the last commit, and only
+    pub(super) fn move_onto_newest_commit(&self, staged: &mut Staged) -> Result<()> {
+        // Work written in parts began under the commit lock, so it is on the newest commit, and only
         // the view it has shows the rows it wrote.
         if staged.changes.streaming() {
             return Ok(());
@@ -26,7 +26,7 @@ impl OpenStore {
         let CommittedState {
             view,
             catalog: tables,
-        } = self.last_committed_state()?;
+        } = self.state_with_unsaved_commits()?;
         staged.check_row_schema(&view)?;
         let (changes, quota) = (&mut staged.changes, &staged.quota);
         let before = changes.rebase(view);
@@ -41,7 +41,7 @@ impl OpenStore {
             // leaves the row guards.
             changes.rewind(0);
         }
-        staged.catalog = Self::declare_again(&mut staged.declared, tables, changes, quota)?;
+        staged.catalog = OpenStore::declare_again(&mut staged.declared, tables, changes, quota)?;
         stage::check_rows_unchanged_since(changes, &before, quota)?;
         let work = query::Work::engine(query::Stop::Never);
         stage::check_rules_again(changes, work.gateway(&staged.catalog), quota)

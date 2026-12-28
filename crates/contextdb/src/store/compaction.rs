@@ -1,7 +1,10 @@
 //! The calls into the storage library that pack `data`: one step at a time, each a commit of its own.
 
-use super::{Store, Stored, failure, locked};
+use super::{SavedCommit, Store, Stored, failure, locked};
 use crate::types::Result;
+
+/// The most pages that one commit gives back, 16 MiB.
+pub(crate) const RELEASE_PAGES: u64 = redb::RELEASE_PAGES as u64;
 
 /// One compaction step's page allowance: each page read and each page written takes one, and
 /// the first block the step moves is moved whatever its size.
@@ -83,26 +86,10 @@ impl Store {
 
     /// With no disk limit, a commit of nothing under the commit lock, so a later transaction
     /// takes the pages the last commit freed; the commit number stays.
-    pub(crate) fn commit_to_reclaim_freed_pages(&self) -> Result<()> {
+    pub(crate) fn commit_to_reclaim_freed_pages(&self) -> Result<SavedCommit> {
         self.refresh_data_size_limit()?;
-        let release = super::write::release_freed(self.data());
+        let release = self.mark_broken_on_panic(|| super::write::release_freed(self.data()));
         release.map_err(|e| failure::failed(&self.held.folder, "release", e))
-    }
-
-    /// Gives back the freed pages that nobody reads any more, 16 MiB in a commit, until the next
-    /// write finds `pages` or a commit gave nothing back. Under a disk limit that write gives
-    /// back the last 16 MiB itself.
-    pub(crate) fn reclaim_freed_pages(&self, pages: u64) {
-        let mut last = None;
-        // Where a commit finds no room itself, the write that asked is refused.
-        while let Ok((free, waiting)) = self.reclaimable_pages()
-            && waiting > 0
-            && Some(free) > last
-            && free + redb::RELEASE_PAGES as u64 <= pages
-            && self.commit_to_reclaim_freed_pages().is_ok()
-        {
-            last = Some(free);
-        }
     }
 
     /// Free pages, and the freed pages that wait for release and no reader holds, counted until

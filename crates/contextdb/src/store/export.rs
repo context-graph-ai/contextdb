@@ -189,7 +189,7 @@ impl View {
         let mut stage = |kind, k: &[u8], v: &[u8]| -> Result<()> {
             if changes.reserved.bytes() >= super::PART_BYTES {
                 let batch = std::mem::replace(&mut changes, ChangeSet::new(dest.view()?, quota)?);
-                dest.commit(batch)?;
+                let _nobody_waits = dest.commit(batch)?;
                 changes.rebase(dest.view()?);
             }
             let bytes = (k.len() + v.len()) as u64;
@@ -251,7 +251,7 @@ impl View {
         }
         stage(Numbers, &COMMIT.to_le_bytes(), &m.commit.0.to_le_bytes())?;
         changes.put_store_id(id)?;
-        dest.commit(changes)?;
+        let _nobody_waits = dest.commit(changes)?;
         Ok(records + 2)
     }
 }

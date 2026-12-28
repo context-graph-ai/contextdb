@@ -11,10 +11,11 @@ use super::export::Walked::*;
 use super::failure::Stored;
 use super::keys::{self, stored};
 use super::{
-    Beside, ChangeSet, Locked, NOTE, Row, TableId, drop, locked, maintained_count, record,
+    Beside, ChangeSet, Locked, NOTE, Row, SavedCommit, TableId, drop, locked, maintained_count,
+    record,
 };
 use crate::memory::PeakLease;
-use crate::types::{Damage, Error, Result};
+use crate::types::{Damage, Error, Result, TxId};
 
 const NEXT_TABLE: u64 = 6 << 32;
 
@@ -154,14 +155,19 @@ impl ChangeSet {
     }
 }
 
-/// Writes a change set as one transaction of the storage library and waits for the disk.
-/// Returns the number of the commit it made.
+/// How the storage library commits a transaction: `WriteTransaction::commit` or `commit_in_group`.
+pub(super) type Commit =
+    fn(redb::WriteTransaction) -> std::result::Result<redb::SyncedBy, redb::CommitError>;
+
+/// Writes a change set as one transaction of the storage library, which `commit` ends. Returns
+/// which commit puts it on the disk; its number is `ChangeSet::commit_number`.
 pub(super) fn write(
     data: &redb::Database,
     changes: &mut ChangeSet,
     surplus: &std::sync::Mutex<Option<u64>>,
     cut_off_readers: impl FnOnce() -> Result<(Locked, u64)>,
-) -> Stored<u64> {
+    commit: Commit,
+) -> Stored<redb::SyncedBy> {
     // The storage library has a commit option, `set_quick_repair`, that lets reopening after a
     // kill skip its repair. It is not used: with it every commit rewrites the library's whole
     // free-page table, about 133 KB for each GiB of file. So an open after a kill reads every
@@ -203,9 +209,9 @@ pub(super) fn write(
     }
     // Before it is saved: a reader ended for nothing reads again, a copy of an erased row stays.
     let purge = changes.purging.then(cut_off_readers).transpose()?;
-    write.commit()?;
+    let synced_by = commit(write)?;
     changes.purged = purge.map(|(_, last)| last);
-    Ok(changes.commit_number().0)
+    Ok(synced_by)
 }
 
 /// Removes the versions a `PURGE` noted, those of earlier rows of keys in use, each with the large
@@ -258,13 +264,15 @@ pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::
 
 /// A commit that rewrites the commit number with its own value: the storage library takes the
 /// pages the last commit freed, and the number a user sees stays.
-pub(super) fn release_freed(data: &redb::Database) -> Stored<()> {
+pub(super) fn release_freed(data: &redb::Database) -> Stored<SavedCommit> {
     let mut write = data.begin_write()?;
     write.release_freed()?;
     let mut numbers = write.open_table(NUMBERS)?;
-    numbers.insert_discard(COMMIT, number(&numbers, COMMIT)?)?;
+    let newest = number(&numbers, COMMIT)?;
+    numbers.insert_discard(COMMIT, newest)?;
     drop(numbers);
-    Ok(write.commit()?)
+    write.commit()?;
+    Ok(SavedCommit(TxId(newest)))
 }
 
 pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> Stored<()> {

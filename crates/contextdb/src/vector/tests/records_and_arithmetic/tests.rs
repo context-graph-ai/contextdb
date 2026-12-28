@@ -93,7 +93,7 @@ pub(super) fn a_store(test: &str) -> (PathBuf, Store, Quota) {
 pub(super) fn put(store: &Store, quota: &Quota, record: VectorRecord<'_>, value: Vec<u8>) -> View {
     let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
     changes.put_vector(record, value).expect("stage");
-    store.commit(changes).expect("commit");
+    let _ = store.commit(changes).expect("commit");
     store.view().expect("the newest commit")
 }
 

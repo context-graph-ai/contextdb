@@ -104,10 +104,11 @@ fn compact(
     let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
     // After each commit the newest view is read again, so it holds no page the commit let go.
     let drop_view = || ordered(&open.last_committed_state).view = None;
+    // Taking the lock for a job saved the commits that waited, so nobody waits for this one.
     let reclaim = || {
         open.store
             .commit_to_reclaim_freed_pages()
-            .map(|()| drop_view())
+            .map(|_| drop_view())
     };
     let mark = open.store.compaction_mark()?;
     let (at, k, terminal) = open.store.refused_retry();

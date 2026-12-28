@@ -102,7 +102,7 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
     let load_with = |record: Vec<u8>| {
         let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
         changes.put_schema("z_rules", record).expect("stage");
-        store.commit(changes).expect("commit the record");
+        let _ = store.commit(changes).expect("commit the record");
         Catalog::load(&store.view().expect("the newest commit"), &quota)
     };
     let splice =
@@ -291,7 +291,7 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
         changes
             .put_vector_number(VectorNumber::Partitions(id), u64::MAX)
             .unwrap();
-        store.commit(changes).expect("commit the records");
+        let _ = store.commit(changes).expect("commit the records");
     }
     let db = open(&folder);
     let tx = db.transaction().unwrap();

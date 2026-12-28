@@ -23,7 +23,7 @@ pub(crate) use search::{Found, VisibleIndex};
 pub(crate) use text::{Question, contains, fit, most_word_bytes, question, strengths};
 pub(crate) use write::{
     add_to_batch, erase, for_each_departed_key, indexes, number_of, stage_records,
-    text_and_context, verify_block, write_blocks,
+    text_and_context, verify_block, will_build_block, write_blocks,
 };
 
 #[cfg(test)]

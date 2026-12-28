@@ -21,21 +21,18 @@ impl OpenStore {
         changes.put_part(true)
     }
 
-    /// Gives the commit its number and runs the vector passes over its rows. Returns the
-    /// passes' totals.
-    pub(super) fn stage_records_for_changed_rows(
-        &self,
-        staged: &mut Staged,
-    ) -> Result<vector::StagedTotals> {
+    /// Gives the commit its number and runs the vector passes over its rows, whose totals `staged`
+    /// keeps for the commit. Says whether an index build became due.
+    pub(super) fn stage_records_for_changed_rows(&self, staged: &mut Staged) -> Result<bool> {
         let (changes, catalog, quota) = (&mut staged.changes, &staged.catalog, &staged.quota);
         changes.set_number(staged.number);
         self.passes(changes, catalog, quota, &mut staged.passes)?;
-        let mut vectors = staged.passes.take().expect("the passes just run");
+        let vectors = staged.passes.as_mut().expect("the passes just run");
         if staged.kind == Staging::Schema {
             let stored = Arc::clone(&ordered(&self.last_committed_state).catalog);
             vectors.include_new_columns(changes, &stored, catalog)?;
         }
-        Ok(vectors)
+        Ok(vectors.wake)
     }
 
     /// Runs the derived passes, retention, word indexes and vector bookkeeping, over the rows

@@ -872,6 +872,8 @@ SELECT id FROM d WHERE body @@ 'login' AND ($state = status OR id > 0)
 1, 2, 3
 SELECT id FROM d WHERE body @@ 'login' AND status IN (SELECT name FROM shown)
 1, 2, 3
+SELECT id FROM d WHERE body @@ 'login' AND (status IN ('active') OR id > 0)
+1, 2
 SELECT id FROM d WHERE body @@ 'login' AND COALESCE('active', status) IN (SELECT name FROM shown)
 1, 2
 SELECT id FROM d WHERE body @@ 'login' AND 'login' IN (topic, status)
@@ -896,6 +898,8 @@ WITH q AS (SELECT id, COALESCE(body, '') AS told FROM d), r AS (SELECT id, told 
 1, 2
 WITH q AS (SELECT id, body FROM d WHERE status = 'replaced') SELECT id FROM q WHERE body @@ 'login'
 3
+SELECT id FROM (SELECT id, body, status FROM d) q WHERE body @@ 'login' AND status IN (SELECT name FROM shown)
+1, 2, 3
 SELECT id FROM (SELECT id, body, status FROM d) q WHERE body @@ 'login' AND status = 'replaced'
 3
 WITH q AS (SELECT id, body, ROW_NUMBER() OVER (PARTITION BY topic ORDER BY id DESC) AS nth FROM d) SELECT id FROM q WHERE nth = 1 AND body @@ 'login'

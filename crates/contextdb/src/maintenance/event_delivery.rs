@@ -238,7 +238,8 @@ impl ProgramSink {
             let Some(delivery) = first else {
                 // Overflow or retention took the delivery. Its code still had to finish.
                 drop(snapshot);
-                let _guard = open.acquire_commit_lock_for_job(step.priority)?;
+                let guard = open.acquire_commit_lock_for_delivery(step.priority)?;
+                guard.wait_for_disk()?;
                 if calls.is_out(name, call) {
                     calls.make_void(name);
                 }
@@ -311,7 +312,8 @@ impl ProgramSink {
         let kind = next.as_ref().map_or(Bookkeeping, |next| {
             crate::commit::CommitKind::Admission(name, next.generation)
         });
-        let mut stage = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
+        let guard = open.acquire_commit_lock_for_delivery(step.priority)?;
+        let mut stage = guard.begin()?;
         let work = stage.work();
         let changes = work.changes;
         if reply.as_ref().is_some_and(|r| !calls.is_out(name, r.call))
@@ -319,9 +321,13 @@ impl ProgramSink {
                 .as_ref()
                 .is_some_and(|next| !open.deliveries.connected_as(name, next.generation))
         {
+            drop(next);
+            stage.wait_for_disk()?;
             return Ok(step.go_on(Saved::Overtaken, 0));
         }
         let Some(mut position) = current(open, changes, &seen, name, position)? else {
+            drop(next);
+            stage.wait_for_disk()?;
             return Ok(step.go_on(Saved::Overtaken, 0));
         };
         if let Some(next) = &mut next
@@ -515,6 +521,7 @@ impl ProgramSink {
             step.counts.finished += finished;
             return Ok(saved(step, name, delivered, state, false));
         }
+        stage.wait_for_disk()?;
         Ok(state)
     }
 }

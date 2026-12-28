@@ -16,6 +16,8 @@ mod events {
     mod triggers_and_delivery;
 }
 mod graph;
+#[cfg(target_os = "linux")]
+mod group_commit;
 mod history;
 mod large_values;
 mod long_keys;

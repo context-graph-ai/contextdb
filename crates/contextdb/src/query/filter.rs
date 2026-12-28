@@ -114,6 +114,26 @@ pub(super) fn read<'f>(
     })
 }
 
+/// Whether the filter gives one value for each column of the primary key: the statement then reads
+/// one row by it. A filter with a SELECT may read any number.
+pub(crate) fn names_one_row(
+    filter: Option<&Expr>,
+    table: &Table,
+    ctx: &EvalContext,
+) -> Result<bool> {
+    let Some(filter) = filter.filter(|expr| !contains_raise(expr) && !holds_select(expr)) else {
+        return Ok(false);
+    };
+    let columns = Columns {
+        scope: &super::scope(table),
+        table: None,
+    };
+    let cases = said(filter, &columns, ctx, &mut Vec::new(), &mut None)?;
+    let one = |fact: &Fact| matches!(fact, Fact::Among { values, .. } if values.len() == 1);
+    let given = |key: &usize| cases[0].iter().any(|(at, fact)| at == key && one(fact));
+    Ok(cases.len() == 1 && !table.key.is_empty() && table.key.iter().all(given))
+}
+
 fn charge(cases: &[Case], ctx: &EvalContext) -> Result<()> {
     let held = cases.iter().flatten().map(|(_, fact)| match fact {
         Fact::Among { values, .. } => values.iter().map(|value| 32 + heap_bytes(value)).sum(),

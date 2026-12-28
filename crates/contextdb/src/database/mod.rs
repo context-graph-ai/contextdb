@@ -946,6 +946,10 @@ impl Database {
         self.subscribe_with_capacity(1024)
     }
     /// A full channel drops its notification and never blocks a commit. Zero means one slot.
+    ///
+    /// Up to 64 commits can reach the disk in one wait, and their notifications then come at once.
+    /// A channel with fewer free slots gets the first of them, and the later ones are dropped. So
+    /// after a wake-up, read again all you follow, not only what the notifications name.
     pub fn subscribe_with_capacity(&self, capacity: usize) -> Result<Receiver<CommitEvent>> {
         query::admin(&self.inner.reader, Some("subscribe_with_capacity"))?;
         self.subscription(capacity.max(1), Sent::Full)
@@ -979,6 +983,9 @@ impl Database {
 
 impl Database<Scoped> {
     /// A best-effort wake-up carrying only the commit number, with one slot.
+    ///
+    /// Of up to 64 commits that reach the disk in one wait, it holds the number of the first, and
+    /// the later ones are dropped. When it comes, all of them can be read.
     pub fn subscribe_commit_ids(&self) -> Result<Receiver<TxId>> {
         self.subscription(1, Sent::Scoped)
     }

@@ -96,6 +96,29 @@ fn a_streamed_row_refusal_counts_the_tail_after_the_failed_chunk() {
     txn.abort().unwrap();
 }
 
+/// The columns a write drops are looked at to its end.
+#[test]
+fn a_part_that_is_written_gives_back_the_memory_of_its_rows_alone() {
+    use crate::store::Dropped;
+    let (table, key) = the_row();
+    for dropped in [None, Some(Dropped::Cell(table, 1))] {
+        let (store, quota) = opened(&fresh_folder("memory-of-a-part"));
+        let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+        store.through(&mut changes);
+        if let Some(dropped) = dropped {
+            changes.stage_drop(dropped).unwrap();
+        }
+        let kept = changes.bytes_staged();
+        let cells = vec![Cell::Here(Value::Int64(1)), Cell::Here(Value::Null)];
+        changes
+            .put_row(table, key.clone(), cells, vec![], true, true)
+            .unwrap();
+        assert!(changes.bytes_staged() > kept);
+        changes.put_part(true).unwrap();
+        assert_eq!(changes.bytes_staged(), kept);
+    }
+}
+
 #[test]
 fn reading_a_standalone_value_keeps_only_its_heap() {
     let quota = Quota::new(Ceiling::Unlimited).unwrap();
@@ -325,7 +348,7 @@ pub(super) fn try_commit(
     let (store, quota) = opened(folder);
     let mut changes = ChangeSet::new(store.view()?, &quota)?;
     stage(&mut changes)?;
-    store.commit(changes)
+    store.commit(changes).map(|saved| saved.number())
 }
 
 /// Stages with `stage` on the store's newest moment and commits.

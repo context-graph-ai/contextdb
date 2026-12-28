@@ -42,7 +42,7 @@ fn save_disk_limit_and_answer(
     let most = query::row_overhead(fields.len()) + fields.len() as u64 * MAX_U64_DECIMAL_DIGITS;
     // Asked for before the save: a saved limit must not end in a refusal for its answer's memory.
     let mut held = quota.lease(most + names, "materialize_answer")?;
-    let usage = stage_and_save(open, DiskLimit, value, OpenStore::commit_measuring_disk)?;
+    let usage = stage_and_save(open, DiskLimit, value, save::commit_measuring_disk)?;
     open.maintenance_signal.wake();
     let usage = usage.expect("a staged setting is always written, and measured");
     let row = query::disk_row(disk_ceiling(value).bytes(), usage);
@@ -55,7 +55,7 @@ fn save_disk_limit_and_answer(
 /// Saves a setting. `SET DISK_LIMIT` does not come here: its answer needs the disk measured.
 pub(crate) fn save(open: &OpenStore, setting: Setting, value: Declared) -> Result<()> {
     // The commit every statement has: in it the new limits come into force.
-    stage_and_save(open, setting, value, OpenStore::commit_to_store)?;
+    stage_and_save(open, setting, value, save::commit_to_store)?;
     open.maintenance_signal.wake();
     Ok(())
 }
@@ -71,11 +71,17 @@ fn stage_and_save(
     value: Declared,
     to_store: ToStore,
 ) -> Result<Option<DiskMeasurement>> {
-    let (guard, (memory_limit, raised_disk_limit)) =
-        open.acquire_commit_lock_after_check(&mut || {
-            let checked = check_setting(open, setting, value)?;
-            Ok((checked.1.is_some(), checked))
-        })?;
+    let (guard, (memory_limit, raised_disk_limit)) = open.acquire_commit_lock_with_room(
+        (None, None),
+        &|_, _| Ok(SaveWith::ThoseBefore),
+        &|_, limits| {
+            *limits = check_setting(open, setting, value)?;
+            Ok(match limits {
+                (_, Some(_raised_disk_limit)) => Room::NotNeeded,
+                _ => Room::Needed,
+            })
+        },
+    )?;
     let saved = guard.run_until_it_fits(|guard| {
         let mut begun = guard.begin()?;
         let staged = &mut begun.staged;

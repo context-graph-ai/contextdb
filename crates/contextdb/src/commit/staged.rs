@@ -28,6 +28,8 @@ pub(crate) struct Staged {
     pub(crate) memory_limit: Option<Ceiling>,
     /// The higher disk limit a `SET DISK_LIMIT` raises to, in force for its own commit.
     pub(crate) raised_disk_limit: Option<Ceiling>,
+    /// What its commit has to tell, made ready before it.
+    pub(super) announcement: Option<observers::Announcement>,
 }
 
 /// What a transaction's statements have staged so far: nothing yet, declarations (even ones
@@ -103,12 +105,18 @@ impl StagedUnderLock<'_> {
     pub(crate) fn work(&mut self) -> Work<'_> {
         self.staged.work()
     }
+
+    /// [`Guard::wait_for_disk`], for work that has nothing to save.
+    pub(crate) fn wait_for_disk(self) -> Result<()> {
+        drop(self.staged);
+        self.guard.wait_for_disk()
+    }
 }
 
 impl<'a> Guard<'a> {
-    /// Work begun under the commit lock, numbered at its commit.
+    /// Work begun under the commit lock over the newest commit, numbered at its commit.
     pub(crate) fn begin(self) -> Result<StagedUnderLock<'a>> {
-        let staged = Staged::on_last_committed_state(self.open)?;
+        let staged = Staged::over(self.state_with_unsaved_commits()?, &self.open.quota)?;
         Ok(StagedUnderLock {
             staged,
             guard: self,
@@ -146,8 +154,11 @@ impl<'a> Guard<'a> {
 impl Staged {
     /// Nothing staged yet, over the last committed state.
     pub(crate) fn on_last_committed_state(open: &OpenStore) -> Result<Staged> {
-        let CommittedState { view, catalog } = open.last_committed_state()?;
-        let quota = open.quota.for_statement();
+        Staged::over(open.last_committed_state()?, &open.quota)
+    }
+
+    fn over(CommittedState { view, catalog }: CommittedState, quota: &Quota) -> Result<Staged> {
+        let quota = quota.for_statement();
         Ok(Staged {
             kind: Staging::Empty,
             passes: None,
@@ -163,6 +174,7 @@ impl Staged {
             reader: query::Reader::admin(),
             memory_limit: None,
             raised_disk_limit: None,
+            announcement: None,
         })
     }
 

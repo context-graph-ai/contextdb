@@ -6,8 +6,10 @@
 //! One write commits at a time: the one that holds the commit lock. A transaction stages its work
 //! before it takes the lock, a statement in its own transaction takes the lock first.
 
+use super::observers::Announcement;
 use super::save::StoreCommit;
 use super::staged::roll_back;
+use super::statement::Params;
 use super::*;
 use crate::policy::RUNS_AGAIN;
 use crate::store::DiskMeasurement;
@@ -38,12 +40,10 @@ impl OpenTransaction {
     /// `COMMIT`: takes the commit lock, then checks and saves the work, or rolls it back.
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
         let OpenTransaction {
-            mut staged,
-            _counted,
-            ..
+            staged, _counted, ..
         } = self;
-        let guard = open.acquire_commit_lock_for_staged(&mut staged)?;
-        StagedUnderLock { staged, guard }.commit(CommitKind::User)
+        let work = open.acquire_commit_lock_for_staged(staged)?;
+        work.commit(CommitKind::User)
     }
 }
 
@@ -67,6 +67,7 @@ impl Guard<'_> {
 pub(super) fn run_in_own_transaction(
     open: &OpenStore,
     plan: &Plan,
+    params: &Params,
     (reader, generation): (&query::Reader, u64),
     mut stage: impl FnMut(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
     after_purge: impl FnOnce() -> Result<()>,
@@ -77,13 +78,19 @@ pub(super) fn run_in_own_transaction(
     if let Some(statement) = plan.runs_alone() {
         open.deliveries.check_not_in_sink_call(statement)?;
     }
-    let guard =
-        open.acquire_commit_lock_with_room(&mut || open.check_may_run_on_its_own(plan, &work))?;
+    let (guard, ()) = open.acquire_commit_lock_with_room(
+        (),
+        &|guard, ()| SaveWith::of_statement(guard, plan, params, &work.breaker),
+        &|_, ()| {
+            open.check_may_run_on_its_own(plan, &work)
+                .map(|()| Room::Needed)
+        },
+    )?;
     let (quota, (result, saved)) = guard.run_until_it_fits(|guard| {
         let mut staged = begin_statement(guard, plan, reader)?;
         let staging_result = stage(&mut staged);
         let quota = staged.quota.clone();
-        let to_store = OpenStore::commit_to_store;
+        let to_store = save::commit_to_store;
         let saved = staged.save_or_roll_back(staging_result, CommitKind::User, to_store)?;
         Ok((quota, saved))
     })?;
@@ -149,7 +156,7 @@ impl<'a> StagedUnderLock<'a> {
         staging_result: Result<T>,
         kind: CommitKind<'_>,
     ) -> Result<T> {
-        let saved = self.save_or_roll_back(staging_result, kind, OpenStore::commit_to_store);
+        let saved = self.save_or_roll_back(staging_result, kind, save::commit_to_store);
         let (value, saved) = saved.map_err(|refused| refused.error)?;
         saved.finish_commit()?;
         Ok(value)
@@ -161,14 +168,11 @@ impl<'a> StagedUnderLock<'a> {
         kind: CommitKind<'_>,
         publish: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
-        let saved = self.save_or_roll_back(Ok(()), kind, OpenStore::commit_to_store);
+        let saved = self.save_or_roll_back(Ok(()), kind, save::commit_to_store);
         let ((), saved) = saved.map_err(|refused| refused.error)?;
-        if saved.written.is_none() {
-            return Ok(None);
-        }
-        let answer = publish();
+        let answer = saved.written.is_some().then(publish);
         saved.finish_commit()?;
-        Ok(Some(answer))
+        Ok(answer)
     }
 
     /// Saves the work. If anything refuses it, all of it is rolled back. Only then is room made
@@ -181,7 +185,7 @@ impl<'a> StagedUnderLock<'a> {
     ) -> std::result::Result<(T, SavedUnderLock<'a>), Refused<'a>> {
         let (guard, open, staged) = (&self.guard, self.guard.open, &mut self.staged);
         let saved = staging_result.and_then(|value| {
-            settle_rows(open, staged)?;
+            settle_rows(guard, staged)?;
             let written = save(guard, staged, kind, to_store);
             open.count_rows_read(staged);
             Ok((value, written?))
@@ -206,16 +210,21 @@ impl<'a> StagedUnderLock<'a> {
         let missing_pages =
             roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
         let made_room = guard.make_room_after_refusal(&mut error, missing_pages)?;
-        Err(Refused {
-            error,
-            again: (made_room && !code_ran).then(|| Box::new(guard)),
+        Err(if made_room && !code_ran {
+            Refused {
+                error,
+                again: Some(Box::new(guard)),
+            }
+        } else {
+            guard.refusal_once_saved(error).into()
         })
     }
 }
 
-/// Brings the rows up to the last committed state and runs the triggers.
-fn settle_rows(open: &OpenStore, staged: &mut Staged) -> Result<()> {
-    open.move_onto_last_committed_state(staged)?;
+/// Brings the rows up to the newest commit and runs the triggers.
+fn settle_rows(guard: &Guard<'_>, staged: &mut Staged) -> Result<()> {
+    let open = guard.open;
+    guard.move_onto_newest_commit(staged)?;
     // Ended twice, so that the triggers see every row, and the checks see what the triggers wrote.
     let end_part = |staged: &mut Staged| {
         let (changes, passes) = (&mut staged.changes, &mut staged.passes);
@@ -233,7 +242,7 @@ fn save(
     staged: &mut Staged,
     kind: CommitKind<'_>,
     to_store: ToStore,
-) -> Result<Option<Written>> {
+) -> Result<Option<StoreCommit>> {
     let (open, purge) = (guard.open, staged.changes.erasing);
     if let CommitKind::Run { schedule, next } = kind {
         // The catalog may have been replaced while the schedule's code ran.
@@ -262,7 +271,7 @@ fn save(
     if staged.kind == Staging::Schema {
         open.stage_retain_start(staged)?;
     }
-    let vectors = open.stage_records_for_changed_rows(staged)?;
+    let index_due = open.stage_records_for_changed_rows(staged)?;
     if purge {
         open.stage_end_of_purge(staged)?;
     }
@@ -275,32 +284,29 @@ fn save(
     if events.summary_saved {
         open.stage_deletion_of_old_events_past_retention(staged, &mut events.scan)?;
     }
-    let StoreCommit { commit, disk } = save::to_disk(guard, staged, to_store)?;
-    // It is on the disk. A call that is out for a sink that moved counts no more.
+    let wake = staged.jobs_to_wake(index_due, events.wakes_delivery);
+    let event = events.event;
+    staged.announcement = Some(Announcement { event, wake });
+    let before = open.last_committed_catalog();
+    let written = save::to_disk(guard, staged, to_store)?;
+    // It is committed. A call that is out for a sink that moved counts no more.
     for (sink, erased) in std::mem::take(&mut staged.changes.void_sinks) {
         match erased {
             Some(delivery) => open.sink_calls.void_erased(delivery),
             None => open.sink_calls.make_void(&sink),
         }
     }
-    let before = open.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
     if let Some(last) = staged.changes.purged {
         open.store.cut_off_views(last);
     }
     *locked(&open.old_event_scan) = events.scan;
     open.void_calls_of_changed_declarations(staged, &before);
-    events.event.commit = commit;
-    let wake = open.jobs_to_wake(staged, vectors.wake, events.wakes_delivery);
-    Ok(Some(Written {
-        event: events.event,
-        wake,
-        disk,
-    }))
+    Ok(Some(written))
 }
 
 impl SavedUnderLock<'_> {
-    /// Finishes a `PURGE`, wakes the jobs, lets go of the commit lock, and only then tells the
-    /// subscribers and deletes the old events that are left.
+    /// Finishes a `PURGE`, lets go of the commit lock, waits until the work and all it saw is on
+    /// the disk, and then deletes the old events that are left.
     pub(super) fn finish_commit(self) -> Result<Option<DiskMeasurement>> {
         // Whatever ends this early, the work is let go before the commit lock.
         let SavedUnderLock {
@@ -317,22 +323,17 @@ impl SavedUnderLock<'_> {
             open.sink_calls.void_not_begun();
             (open.maintenance_signal.purges).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let Some(Written { event, wake, disk }) = written else {
-            // First its memory: the next writer must find it given back.
-            drop(staged);
-            return Ok(None);
-        };
         let purged = match purge {
             true => open.finish_purge(&guard),
             false => Ok(()),
         };
-        if wake != 0 {
-            open.maintenance_signal.name(wake);
-        }
-        let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
+        let left = staged.changes.more_retention.unwrap_or(0);
+        // First its memory: the next writer must find it given back.
         drop(staged);
-        drop(guard);
-        open.announce_commit(event);
+        guard.wait_for_disk()?;
+        let Some(StoreCommit { commit, disk }) = written else {
+            return Ok(None);
+        };
         // The write is saved, so a failure here is not its own. The job deletes what is left.
         let _ = open.delete_for_write(commit, left);
         purged.map(|()| disk)
@@ -343,17 +344,7 @@ impl SavedUnderLock<'_> {
 pub(super) struct SavedUnderLock<'a> {
     staged: Staged,
     guard: Guard<'a>,
-    written: Option<Written>,
-}
-
-/// What a saved commit hands on.
-struct Written {
-    /// For the subscribers.
-    event: CommitEvent,
-    /// The jobs that have work now.
-    wake: u32,
-    /// The disk measured around it, when that was asked for.
-    disk: Option<DiskMeasurement>,
+    written: Option<StoreCommit>,
 }
 
 /// Whose work is being committed and which events it must save.
@@ -393,7 +384,7 @@ impl<'a> CommitKind<'a> {
 
 /// A refused write, all of it rolled back.
 pub(super) struct Refused<'a> {
-    error: Error,
+    pub(super) error: Error,
     /// The commit lock, still held, when something gave way for the write and it can run again.
     again: Option<Box<Guard<'a>>>,
 }

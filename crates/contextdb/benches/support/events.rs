@@ -21,6 +21,10 @@ pub fn notes(db: &Database, ids: std::ops::Range<i64>) -> Result<()> {
 /// Adds one note.
 pub const INSERT_NOTE: &str = "INSERT INTO notes VALUES ($id, $body)";
 
+/// Changes the text of the note with this id.
+pub const CHANGE_NOTE: &str =
+    "UPDATE notes SET body = 'a changed note, as long as it was before' WHERE id = $id";
+
 /// The values [`INSERT_NOTE`] is run with.
 pub fn note(id: i64) -> Values {
     params! { "id" => id, "body" => "a note of some forty bytes, always the same" }

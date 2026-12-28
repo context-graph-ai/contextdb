@@ -13,6 +13,13 @@ impl Transaction<'_> {
     }
 }
 
+impl Database {
+    /// The open store under the handle.
+    pub(crate) fn open_store(&self) -> std::sync::Arc<crate::commit::OpenStore> {
+        (*self.opened().unwrap()).clone()
+    }
+}
+
 fn shared<T: Send + Sync>() {}
 fn sent<T: Send>() {}
 
@@ -65,7 +72,7 @@ fn an_index_entry_with_no_row_is_refused_as_damage_by_a_lookup_through_it() {
         changes
             .put_index(table.index_ids[1], entry, absent)
             .expect("stage the entry");
-        store.commit(changes).expect("commit");
+        let _ = store.commit(changes).expect("commit");
     }
 
     let db = Database::open(&folder).expect("open the store again");

@@ -356,6 +356,7 @@ fn store_to_tidy(name: &str) -> PathBuf {
             .unwrap();
     }
     support::run(&db, "VACUUM");
+    db.finish_background_work().unwrap(); // the next write has the store to itself
     support::run(&db, "DELETE FROM t WHERE id = -1");
     db.set_disk_limit(support::data_file(&folder)).unwrap();
     support::close(db);

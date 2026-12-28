@@ -82,14 +82,14 @@ impl OpenStore {
         ordered(&self.last_committed_state).newest(&self.store, &self.quota)
     }
 
-    /// Makes a commit the newest, returning the previous catalog. A commit with a catalog of
-    /// its own also drops the totals of the columns it dropped.
+    /// Makes a commit the last committed one. A commit with a catalog of its own also drops the
+    /// totals of the columns it dropped. Called by `Guard::make_visible` alone.
     pub(super) fn set_last_committed_state(
         &self,
         commit: TxId,
         catalog: Arc<Catalog>,
         totals: vector::Totals,
-    ) -> Arc<Catalog> {
+    ) {
         let mut last = ordered(&self.numbered);
         *last = (*last).max(commit.0);
         drop(last);
@@ -100,7 +100,7 @@ impl OpenStore {
             catalog,
             view: None,
         };
-        std::mem::replace(&mut *ordered(&self.last_committed_state), next).catalog
+        *ordered(&self.last_committed_state) = next;
     }
 
     pub(super) fn next_transaction_number(&self, view: &View) -> Result<TxId> {
