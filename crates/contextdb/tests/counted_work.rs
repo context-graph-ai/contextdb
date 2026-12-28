@@ -1643,6 +1643,117 @@ fn a_word_beside_a_condition_that_names_a_few_rows_reads_nothing_of_the_word_ind
     }
 }
 
+#[test]
+fn a_join_that_reaches_many_rows_reads_only_those_with_the_word() {
+    let db = support::open(&support::folder("counted-join-words"));
+    db.run_all(&[
+        "CREATE TABLE tickets (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, ticket INTEGER, body TEXT)",
+        "CREATE INDEX notes_ticket ON notes (ticket)",
+    ]);
+    let tickets = Vec::from_iter((0..400).map(|id| format!("({id})"))).join(", ");
+    support::run(&db, &format!("INSERT INTO tickets VALUES {tickets}"));
+    // A ticket has five notes, and those of ticket 390 have the word.
+    insert_notes(&db, 0..=1_999, |n| {
+        let word = if n % 400 == 390 { "gate" } else { "refund" };
+        format!("({n}, {}, '{word}')", n % 400)
+    });
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    let mut wrong = Vec::new();
+    for (on, wanted) in [
+        ("n.ticket = t.id", &[390, 790, 1_190, 1_590, 1_990][..]),
+        ("n.id = t.id", &[390]),
+    ] {
+        let sql = format!(
+            "SELECT n.id FROM tickets t JOIN notes n ON {on} WHERE n.body @@ 'gate' ORDER BY n.id"
+        );
+        assert_eq!(support::ids(&db, &sql), wanted, "{sql}");
+        // The tickets, a hundred notes with the rest of the ticket the hundredth is of, and then
+        // only the notes with the word.
+        let most = 400 + 100 + 5 + 5;
+        let read = support::run(&db, &sql).rows_examined();
+        if read > most {
+            wrong.push(format!("{read} of at most {most} rows read: {sql}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "past a hundred notes, none that the word index knows to lack the word:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_join_that_reaches_a_few_rows_reads_nothing_of_the_word_index() {
+    let folder = support::folder("counted-few-joined-beside-a-word");
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE tickets (id INTEGER PRIMARY KEY)",
+        "INSERT INTO tickets VALUES (7), (8), (9)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, ticket INTEGER, body TEXT)",
+        "CREATE INDEX notes_ticket ON notes (ticket)",
+    ]);
+    insert_notes(&db, 1..=10_000, |n| {
+        let gate = if n % 1_000 == 7 { "gate" } else { "" };
+        format!("({n}, {}, 'refund {gate}')", n % 2_000)
+    });
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    support::close(db);
+    let [with, without] = ["@@ 'gate'", "LIKE '%gate%'"].map(|asked| {
+        let (db, bytes) = open_counting(&folder);
+        let before = bytes.load(Ordering::SeqCst);
+        let sql = format!(
+            "SELECT n.id FROM tickets t JOIN notes n ON n.ticket = t.id WHERE n.body {asked}"
+        );
+        let found = support::ids(&db, &sql);
+        assert_eq!(found, [7, 2_007, 4_007, 6_007, 8_007], "{sql}");
+        bytes.load(Ordering::SeqCst) - before
+    });
+    assert_eq!(
+        with, without,
+        "as many bytes read as without the word index"
+    );
+}
+
+/// The first two notes of `acme` with the word, by time. An index gives them in that order, which
+/// runs against their keys. Of its 1,000 notes the three with the word come last.
+fn first_two_of_a_partition(name: &str) -> QueryResult {
+    let db = support::open(&support::folder(name));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, customer TEXT, at INTEGER, body TEXT)",
+        "CREATE INDEX notes_customer ON notes (customer, at)",
+    ]);
+    insert_notes(&db, 1..=2_000, |n| {
+        let customer = ["other", "acme"][n as usize % 2];
+        let gate = [1, 201, 401].contains(&n) || n % 200 == 0;
+        let word = if gate { "gate" } else { "refund" };
+        format!("({n}, '{customer}', {}, '{word}')", 5_000 - n)
+    });
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    support::run(
+        &db,
+        "WITH n AS (SELECT id, customer, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY at) \
+         AS k FROM notes WHERE body @@ 'gate') \
+         SELECT id, k FROM n WHERE customer = 'acme' AND k <= 2",
+    )
+}
+
+#[test]
+fn the_first_rows_of_a_partition_with_a_word_are_found_without_reading_those_that_lack_it() {
+    let read = first_two_of_a_partition("counted-partition-words").rows_examined();
+    assert!(
+        read <= 100 + 3,
+        "past a hundred notes only those with the word are read, and not {read}"
+    );
+}
+
+#[test]
+fn the_first_rows_of_a_partition_with_a_word_come_in_the_order_of_the_partition() {
+    let found = first_two_of_a_partition("ordered-partition-words");
+    let wanted = [[401, 1], [201, 2]].map(|row| row.map(contextdb::Value::Int64));
+    assert_eq!(found.rows(), wanted, "the oldest first, not the lowest key");
+}
+
 /// Beside `ORDER BY v <=> $q LIMIT 5` few rows with the word are read by their keys. When they are
 /// many the nearest rows are asked for the word, and no more are read when twice as many have it.
 #[test]
@@ -1730,6 +1841,79 @@ the span, with the one picture of a visit at place 301||1 2 3|WITH found AS (SEL
         match case.split('|').nth(1).unwrap().parse() {
             Ok(most) => assert!(fewer.max(more) <= most, "read {fewer}, then {more}: {case}"),
             Err(_) => assert_eq!(fewer, more, "read in 3,000 rows and in 6,000: {case}"),
+        }
+    }
+}
+
+#[test]
+fn a_page_by_words_beside_a_condition_that_cannot_fail_does_not_read_every_row() {
+    let db = support::open(&support::folder("counted-page-beside-a-condition"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, author TEXT, body TEXT)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+    ]);
+    // The texts are of fifty lengths, and the shortest fit best.
+    insert_notes(&db, 1..=3_000, |id| {
+        let author = ["alice", "bob"][id as usize % 2];
+        format!(
+            "({id}, '{author}', 'refund{}')",
+            " x".repeat(id as usize % 50)
+        )
+    });
+    let mut wrong = Vec::new();
+    for condition in [
+        "author IN ('alice', 'bob')",
+        "id BETWEEN 1 AND 3000",
+        "body LIKE 'refund%'",
+    ] {
+        for order in ["body <@> 'refund'", "best_match(body <@> 'refund')"] {
+            let sql = format!("SELECT id FROM notes WHERE {condition} ORDER BY {order} LIMIT 5");
+            assert_eq!(support::ids(&db, &sql), [50, 100, 150, 200, 250], "{sql}");
+            let read = support::run(&db, &sql).rows_examined();
+            if read >= 3_000 {
+                wrong.push(format!("{read}: {sql}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "only what can still come onto the page is read of the 3,000 rows:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_page_by_words_beside_a_condition_that_can_fail_is_refused_for_a_row_that_fits_worst() {
+    let db = support::open(&support::folder("refused-page-beside-a-condition"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, author TEXT, told TEXT, body TEXT)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+    ]);
+    let author = support::context(1);
+    // Note 2,999 is among the longest, which fit worst. Its author is no UUID, and it told nothing.
+    insert_notes(&db, 1..=3_000, |id| {
+        let more = " x".repeat(id as usize % 50);
+        let (author, told) = match id {
+            2_999 => ("nobody".to_owned(), "NULL"),
+            _ => (author.to_string(), "'all'"),
+        };
+        format!("({id}, '{author}', {told}, 'refund{more}')")
+    });
+    let author = format!("'{author}'::uuid");
+    for (condition, refusal) in [
+        (format!("author::uuid IN ({author})"), "InvalidUuid"),
+        (
+            format!("author::uuid BETWEEN {author} AND {author}"),
+            "InvalidUuid",
+        ),
+        (
+            "COALESCE(told, RAISE('untold')) LIKE 'a%'".to_owned(),
+            "Raised",
+        ),
+    ] {
+        for order in ["body <@> 'refund'", "best_match(body <@> 'refund')"] {
+            let sql = format!("SELECT id FROM notes WHERE {condition} ORDER BY {order} LIMIT 5");
+            assert_eq!(support::refusal(&db, &sql).name(), refusal, "{sql}");
         }
     }
 }

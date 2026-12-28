@@ -233,7 +233,7 @@ pub(super) fn prepare_single<'a>(
     let (graph, mut scope) = match (select.from.as_slice(), &from, table) {
         (_, Some(from), _) => (None, from.scope.clone()),
         ([FromItem::Graph(pattern)], None, _) => {
-            let (graph, scope) = Graph::new(pattern, given, filter_lease, graph_columns)?;
+            let (graph, scope) = Graph::new(pattern, select, given, filter_lease, graph_columns)?;
             (Some(graph), scope)
         }
         (_, None, Some((table, qualifier))) => (None, Scope::of(qualifier, &table.meta.columns)),

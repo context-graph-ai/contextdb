@@ -327,8 +327,8 @@ REGENERATE STORE_ID
   `IS NULL`, `IS NOT NULL`, `+  -  *  /  %`, parentheses, `NOW()`, `UUIDV7()` (a new id at each call),
   `CAST(x AS UUID)`, `COALESCE(a, b, ...)`, `RAISE('message')`, `@@` and `<@>`
   ([Word search](#word-search)), `<=>` ([Vector search](#vector-search)) and `a <-> b`, how far apart
-  two numbers are, or two times in seconds, as a `REAL`; no other function is read. A time beside
-  `<->` is a column, `NOW()` or a bound `Value::Timestamp`, never quoted text. `RAISE` refuses the statement with
+  two numbers are, or two times in seconds, as a `REAL`; no other function is read. Beside a
+  time, `<->` reads quoted or bound text as a time, as `>` does. `RAISE` refuses the statement with
   `Raised`, whose display is the message, when it is evaluated: `COALESCE(x, RAISE('x is
   missing'))` raises only for a NULL `x`, and a WHERE stops at the first row that reaches it. `%` is the remainder of two whole numbers, with the sign of the
   dividend, as in Postgres. A comparison with NULL is not true, as in standard SQL.
@@ -382,7 +382,9 @@ REGENERATE STORE_ID
   follow an edge against the arrow or from either end. A walk is at most 10 steps
   (`BfsDepthExceeded`); a step with no upper bound is refused (`UnboundedTraversal`), and so is a
   label on a node and a pattern with no `COLUMNS`. A pattern stands alone in `FROM`; to join it
-  to a table, name it in a `WITH` first.
+  to a table, name it in a `WITH` first. A text or a vector of a node that `COLUMNS` gives is
+  searched with `@@`, `<@>` and `<=>` in the same `SELECT`, in the language of its table's word index;
+  the search leaves out a match whose searched node is in an `EXCLUDE VECTOR` state, unless it names the state.
 - `ORDER BY ... USE RANK name` orders a search by the formula of the `RANK_POLICY` of the column whose `SORT_KEY` is `name`,
   highest first, before the `LIMIT` and `OFFSET`. It needs a vector order and a `LIMIT`
   (`UseRankRequiresVectorOrder`, `UseRankRequiresLimit`) in a search of one table (`NotAVectorSearch`), and a rank the column does not
@@ -495,7 +497,8 @@ CREATE TABLE chunks (
 - **`PROPAGATE ON STATE s EXCLUDE VECTOR`** keeps the vector of a row in state `s` out of every
   vector index and every count of `SHOW VECTOR_*`. A `SELECT` that uses `<=>`, `@@`, `<@>` or
   `best_match` on the table leaves out the rows in that state, unless its `WHERE` or `ON` names the
-  state with `=` or `IN`; `@@` in a write reaches the rows in every state. The clause is refused on a table with no state machine, and
+  state with `=` or `IN`, alone or joined by `AND` and `OR`: inside `NOT (..)` or `(..) = FALSE` it
+  is not named; `@@` in a write reaches the rows in every state. The clause is refused on a table with no state machine, and
   naming a state the machine does not have.
 
 Run in the shell, the rules answer as they are broken (`chunks` row 12 names a document that is

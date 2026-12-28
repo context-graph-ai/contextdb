@@ -571,6 +571,63 @@ fn an_indexed_search_in_a_filter_reports_its_runtime_refusal() {
     );
 }
 
+/// A table of three rows with the word, of which row 2 is in the state that searches leave out.
+fn one_of_three_replaced(name: &str) -> Database {
+    let db = support::open(&support::folder(name));
+    db.run_all(&[
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, topic TEXT, status TEXT NOT NULL, v VECTOR(2)) \
+         STATE MACHINE (status: active -> [replaced]) \
+         PROPAGATE ON STATE replaced EXCLUDE VECTOR",
+        "CREATE INDEX d_topic ON d (topic)",
+        "ALTER TABLE d SET MAINTAIN COUNT (topic)",
+        "INSERT INTO d VALUES (1, 'login', 'active', [1, 0]), (2, 'login', 'replaced', [1, 0]), \
+         (3, 'login', 'active', [1, 0])",
+    ]);
+    db
+}
+
+#[test]
+fn explain_refuses_what_the_run_refuses_for_what_is_asked_around_a_select() {
+    let db = one_of_three_replaced("explain-refused-from-outside");
+    let mut wrong = Vec::new();
+    for (sql, refusal) in [
+        (
+            "WITH q AS (SELECT id, topic FROM d) SELECT id FROM q \
+             WHERE topic @@ 'login' AND id NOT IN (SELECT id FROM q WHERE id > 99)",
+            "StatesExcludedFromSearch",
+        ),
+        (
+            "SELECT id FROM (SELECT id, status FROM d ORDER BY v <=> [1, 0] \
+             USE VECTOR INDEXED LIMIT 5) near WHERE status = 'replaced'",
+            "NotAVectorSearch",
+        ),
+    ] {
+        assert_eq!(support::refusal(&db, sql).name(), refusal, "{sql}");
+        match db.explain(sql) {
+            Err(error) if error.name() == refusal => {}
+            told => wrong.push(format!("{sql}\nis refused as {refusal}: {told:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[test]
+fn explain_names_a_kept_count_for_a_search_around_a_with_only_when_the_run_uses_it() {
+    let db = one_of_three_replaced("explain-count-from-outside");
+    let used = "maintained count: used (topic)";
+    let sql = "WITH q AS (SELECT topic, COUNT(*) AS c FROM d GROUP BY topic) SELECT c FROM q";
+    assert_eq!(support::ids(&db, sql), [3]);
+    assert_says(&db, sql, &[used]);
+    let searched = format!("{sql} WHERE topic @@ 'login'");
+    assert_eq!(
+        support::ids(&db, &searched),
+        [2],
+        "the kept count knows of no state, so the rows are counted"
+    );
+    let text = explained(&db, &searched);
+    assert!(!text.contains(used), "{searched}\ncounts the rows:\n{text}");
+}
+
 #[test]
 fn each_search_names_its_table_and_column_before_its_mode() {
     let db = support::open(&support::folder("explain-search-names"));
@@ -882,4 +939,16 @@ may_miss: nothing";
             &[&format!("rows: every row that passes WHERE ({because})")],
         );
     }
+}
+
+#[test]
+fn an_order_by_how_well_a_text_fits_says_nothing_of_a_best_match_that_is_not_written() {
+    let db = support::open(&support::folder("explain-no-best-match"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+    ]);
+    let sql = "SELECT id FROM notes ORDER BY body <@> 'refund' LIMIT 5";
+    let told = db.explain(sql).unwrap();
+    assert!(!told.contains("best_match"), "{sql} writes none:\n{told}");
 }

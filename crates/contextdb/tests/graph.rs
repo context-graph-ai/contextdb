@@ -450,6 +450,238 @@ fn a_walk_passes_through_a_node_that_a_search_leaves_out_for_its_state() {
     }
 }
 
+/// From node 1 edges lead to notes 2 to 5. Note 4 is in the state that searches leave out.
+fn walked_notes(name: &str) -> Database {
+    let notes = "CREATE TABLE notes (id UUID PRIMARY KEY, status TEXT NOT NULL, body TEXT, \
+                 v VECTOR(2)) STATE MACHINE (status: active -> [replaced]) \
+                 PROPAGATE ON STATE replaced EXCLUDE VECTOR";
+    let words = "CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english')";
+    let db = store(name, &[EDGES, notes, words]);
+    for (n, status, body) in [
+        (
+            2,
+            "active",
+            "a printer that stands in the hall of the old house",
+        ),
+        (3, "active", "printers"),
+        (4, "replaced", "the policy"),
+        (5, "active", "the policy"),
+    ] {
+        let row = format!("('{}', '{status}', '{body}', [1, 0])", node(n));
+        support::run(&db, &format!("INSERT INTO notes VALUES {row}"));
+        edge(&db, n as i64, 1, n, 1);
+    }
+    db
+}
+
+/// The pattern of the walk from node 1.
+fn walk_from_1() -> String {
+    format!(
+        "GRAPH_TABLE(edges MATCH (a)-[:E]->{{1,3}}(b) WHERE a.id = '{}' \
+         COLUMNS (b.id AS id, b.body AS body, b.status AS status, b.v AS v))",
+        node(1)
+    )
+}
+
+/// The notes that the walk from node 1 gives, asked with `rest`: their numbers in the order given,
+/// or the refusal.
+fn walked(db: &Database, rest: &str) -> Result<Vec<u128>, String> {
+    let [notes] = numbers(db, &format!("SELECT id FROM {} {rest}", walk_from_1()))?;
+    Ok(notes)
+}
+
+/// The numbers of the nodes in each of the `N` columns that `sql` gives, or the refusal.
+fn numbers<const N: usize>(db: &Database, sql: &str) -> Result<[Vec<u128>; N], String> {
+    let found = db.execute(sql, &params! {});
+    let found = found.map_err(|error| format!("{}: {error}", error.name()))?;
+    let number = |value: &Value| match value {
+        Value::Uuid(id) => id.as_u128(),
+        other => panic!("{other:?} is no node"),
+    };
+    let column = |at: usize| found.rows().iter().map(|row| number(&row[at])).collect();
+    Ok(std::array::from_fn(column))
+}
+
+/// The starts and the ends of the walks from notes 4 and 5, asked with `rest`, which can name
+/// the text and the vector of the start. Both notes have the text 'the policy'.
+fn walks_from_4_and_5(db: &Database, rest: &str) -> Result<[Vec<u128>; 2], String> {
+    let sql = format!(
+        "SELECT start_id, end_id FROM GRAPH_TABLE(edges MATCH (a)-[:E]->{{1,2}}(b) \
+         WHERE a.id IN ('{}', '{}') \
+         COLUMNS (a.id AS start_id, a.body AS body, a.v AS v, b.id AS end_id)) {rest}",
+        node(4),
+        node(5)
+    );
+    numbers(db, &sql)
+}
+
+#[test]
+fn a_word_is_found_in_its_other_forms_in_the_text_that_a_graph_gives() {
+    let db = walked_notes("graph-word-language");
+    assert_eq!(
+        walked(&db, "WHERE body @@ 'printer' ORDER BY id"),
+        Ok(vec![2, 3]),
+        "in the English of the word index `printer` finds `printers`"
+    );
+}
+
+#[test]
+fn the_text_that_a_graph_gives_can_be_ordered_by_how_well_it_fits() {
+    let db = walked_notes("graph-word-fit");
+    assert_eq!(
+        walked(&db, "ORDER BY body <@> 'printer' LIMIT 5"),
+        Ok(vec![3, 2]),
+        "the shorter text fits better, and a text without the word is left out"
+    );
+}
+
+#[test]
+fn a_word_in_the_texts_of_two_languages_that_a_graph_gives_is_refused_as_in_a_union() {
+    let db = walked_notes("graph-word-two-languages");
+    let mails = "CREATE TABLE mails (id UUID PRIMARY KEY, body TEXT)";
+    support::run(&db, mails);
+    let words = "CREATE INDEX mails_words ON mails USING words (body) WITH (language = 'polish')";
+    support::run(&db, words);
+    let refused = walked(&db, "WHERE body @@ 'printer'").expect_err("two languages");
+    assert!(refused.starts_with("UnionLanguagesDiffer"), "{refused}");
+}
+
+#[test]
+fn a_search_in_what_a_graph_gives_leaves_out_a_state_it_does_not_name() {
+    let db = walked_notes("graph-search-state");
+    let mut wrong = Vec::new();
+    for (rest, wanted) in [
+        ("WHERE body @@ 'policy' ORDER BY id", vec![5]),
+        ("ORDER BY v <=> [1, 0], id", vec![2, 3, 5]),
+        ("WHERE body @@ 'policy' AND status = 'replaced'", vec![4]),
+    ] {
+        let found = walked(&db, rest);
+        if found != Ok(wanted.clone()) {
+            wrong.push(format!("{rest}: {wanted:?} and not {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "note 4 is replaced\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_table_without_a_word_index_is_searched_in_a_graph_in_the_language_of_the_one_that_has_it() {
+    let db = walked_notes("graph-word-second-table");
+    let mails = "CREATE TABLE mails (id UUID PRIMARY KEY, body TEXT)";
+    let mail = format!("INSERT INTO mails VALUES ('{}', 'two printers')", node(6));
+    db.run_all(&[mails, &mail]);
+    edge(&db, 6, 1, 6, 1);
+    // The fewer words a text has, the better it fits.
+    for (rest, wanted) in [
+        ("WHERE body @@ 'printer' ORDER BY id", vec![2, 3, 6]),
+        ("ORDER BY body <@> 'printer' LIMIT 5", vec![3, 6, 2]),
+    ] {
+        let found = walked(&db, rest);
+        assert_eq!(found, Ok(wanted), "{rest}: node 6 is a mail");
+    }
+}
+
+#[test]
+fn a_search_on_the_first_node_of_a_pattern_leaves_out_a_first_node_in_a_state_it_does_not_name() {
+    let db = walked_notes("graph-search-first-node");
+    edge(&db, 6, 4, 6, 1);
+    edge(&db, 7, 5, 7, 1);
+    let mut wrong = Vec::new();
+    for rest in ["WHERE body @@ 'policy'", "ORDER BY v <=> [1, 0], end_id"] {
+        let found = walks_from_4_and_5(&db, rest);
+        if found != Ok([vec![5], vec![7]]) {
+            wrong.push(format!("{rest}: {found:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "note 4 is replaced, so only the walk from 5 to 7 comes:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_node_whose_own_columns_are_not_searched_comes_in_every_state() {
+    let db = walked_notes("graph-search-beside-a-state");
+    edge(&db, 6, 5, 4, 1);
+    assert_eq!(
+        walks_from_4_and_5(&db, "WHERE body @@ 'policy'"),
+        Ok([vec![5], vec![4]]),
+        "the text of note 5 is searched, and nothing of note 4, which is replaced"
+    );
+}
+
+#[test]
+fn a_node_that_a_left_out_start_leads_to_still_comes_from_another_start() {
+    let db = walked_notes("graph-search-two-starts");
+    edge(&db, 6, 4, 6, 1);
+    edge(&db, 7, 5, 6, 1);
+    assert_eq!(
+        walks_from_4_and_5(&db, "WHERE body @@ 'policy'"),
+        Ok([vec![5], vec![6]]),
+        "a repeated step gives node 6 once, and the walk from the replaced note 4 is not that once"
+    );
+}
+
+#[test]
+fn a_node_comes_from_a_start_that_is_not_left_out_when_the_pattern_names_no_start() {
+    let db = walked_notes("graph-search-no-start");
+    edge(&db, 6, 4, 6, 1);
+    edge(&db, 7, 5, 6, 1);
+    let sql = "SELECT start_id, end_id FROM GRAPH_TABLE(edges MATCH (a)-[:E]->{1,2}(b) \
+               COLUMNS (a.id AS start_id, a.body AS body, b.id AS end_id)) \
+               WHERE body @@ 'policy'";
+    assert_eq!(
+        numbers(&db, sql),
+        Ok([vec![5], vec![6]]),
+        "note 4 comes before note 5 and is replaced: node 6 is given with note 5"
+    );
+}
+
+#[test]
+fn a_search_around_a_graph_in_a_with_finds_what_a_search_beside_it_finds() {
+    let db = walked_notes("graph-search-with");
+    let mut wrong = Vec::new();
+    for (rest, wanted) in [
+        ("WHERE body @@ 'printer' ORDER BY id", vec![2, 3]),
+        ("WHERE body @@ 'policy' ORDER BY id", vec![5]),
+        ("ORDER BY v <=> [1, 0], id", vec![2, 3, 5]),
+        ("WHERE body @@ 'policy' AND status = 'replaced'", vec![4]),
+    ] {
+        let walk = walk_from_1();
+        let sql = format!("WITH near AS (SELECT * FROM {walk}) SELECT id FROM near {rest}");
+        let found = numbers(&db, &sql);
+        if found != Ok([wanted.clone()]) {
+            wrong.push(format!("{rest}: {wanted:?} and not {found:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "English words, and note 4 is replaced:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_searched_walk_goes_on_through_a_node_that_it_leaves_out_for_its_state() {
+    let db = walked_notes("graph-search-through");
+    let row = format!("('{}', 'active', 'the policy', [1, 0])", node(6));
+    support::run(&db, &format!("INSERT INTO notes VALUES {row}"));
+    edge(&db, 6, 4, 6, 1);
+    assert_eq!(
+        walked(&db, "WHERE body @@ 'policy' ORDER BY id"),
+        Ok(vec![5, 6]),
+        "note 6 is reached only through note 4, which is replaced"
+    );
+}
+
+#[test]
+fn a_graph_that_is_not_searched_gives_the_nodes_in_every_state() {
+    let db = walked_notes("graph-unsearched-state");
+    let by_text = walked(&db, "WHERE body = 'the policy' ORDER BY id");
+    assert_eq!(by_text, Ok(vec![4, 5]), "a comparison is no search");
+    assert_eq!(walked(&db, "ORDER BY id"), Ok(vec![2, 3, 4, 5]));
+}
+
 #[test]
 fn a_pattern_pinned_to_a_hidden_node_matches_nothing() {
     // Hidden by its Context.

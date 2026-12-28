@@ -105,6 +105,17 @@ pub(super) fn infallible(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> bool 
 /// so a later equality key may safely skip pairs before `expr` runs.
 pub(super) fn infallible_predicate(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> bool {
     use crate::sql::ast::{BinOp, UnaryOp};
+    let compares = |left: &Expr, right: &Expr| {
+        infallible(left, scope, ctx)
+            && infallible(right, scope, ctx)
+            && !matches!(
+                (proven(left, scope, ctx), proven(right, scope, ctx)),
+                (Some(ColumnType::Text), Some(ColumnType::Json))
+                    | (Some(ColumnType::Json), Some(ColumnType::Text))
+                    | (None, _)
+                    | (_, None)
+            )
+    };
     match expr {
         Expr::IsNull { expr, .. } => infallible(expr, scope, ctx),
         Expr::UnaryOp {
@@ -115,18 +126,15 @@ pub(super) fn infallible_predicate(expr: &Expr, scope: &Scope, ctx: &EvalContext
             BinOp::And | BinOp::Or => {
                 infallible_predicate(left, scope, ctx) && infallible_predicate(right, scope, ctx)
             }
-            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
-                infallible(left, scope, ctx)
-                    && infallible(right, scope, ctx)
-                    && !matches!(
-                        (proven(left, scope, ctx), proven(right, scope, ctx)),
-                        (Some(ColumnType::Text), Some(ColumnType::Json))
-                            | (Some(ColumnType::Json), Some(ColumnType::Text))
-                            | (None, _)
-                            | (_, None)
-                    )
-            }
+            _ => compares(left, right),
         },
+        Expr::InList { expr, list, .. } => list.iter().all(|item| compares(expr, item)),
+        Expr::Between {
+            expr, low, high, ..
+        } => compares(expr, low) && compares(expr, high),
+        Expr::Like { expr, pattern, .. } => {
+            infallible(expr, scope, ctx) && infallible(pattern, scope, ctx)
+        }
         _ => infallible(expr, scope, ctx) && proven(expr, scope, ctx) == Some(ColumnType::Boolean),
     }
 }

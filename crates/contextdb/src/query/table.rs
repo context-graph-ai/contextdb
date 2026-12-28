@@ -33,6 +33,10 @@ use crate::words::{Found, VisibleIndex};
 type Range = (Bound<Key>, Bound<Key>);
 /// One of [`Source::words_asked`].
 type Asks<'a> = (Option<usize>, &'a str, &'a Expr, WordSearch);
+/// What [`Source::by_words_among`] keeps from one path to the next: what the word indexes are asked,
+/// how many rows the paths reached, and what [`Source::found_by_words`] then found for all of them.
+/// `None` before the first path.
+type Among<'a> = Option<(Vec<Asks<'a>>, u64, Option<(Rc<Found>, Option<usize>)>)>;
 pub(crate) type Place = (Key, Lease);
 
 /// Where the rows of one table are reached.
@@ -922,7 +926,8 @@ impl<'a> Source<'a> {
         let row: Vec<_> = joined.iter().map(|&column| (column, None)).collect();
         let reading = self.facts()?;
         let (mut path, mut tried, ..) = self.scored(reading, None, &row, order, assigned)?;
-        if !path.serves(self.choose(order, assigned)?.pinned) {
+        let own = self.choose(order, assigned)?;
+        if !path.serves(own.pinned) {
             (path, tried, ..) = self.scored(reading, None, &[], order, assigned)?;
         }
         let chosen = tried.first().filter(|tried| walked(tried));
@@ -946,18 +951,20 @@ impl<'a> Source<'a> {
             lines.push(format!("  indexes_considered: [{}]", considered.join(", ")));
         }
         let why = WhyUnused::NarrowedReader;
-        for (_, column, _, search) in self.words_asked(&path)? {
-            let column = qualified(&self.table.name, column);
-            lines.push(match search {
-                WordSearch::Indexed(index) if self.contexts_alone() => {
-                    let ids = &self.table.index_ids;
-                    let at = ids.iter().position(|id| *id == index.index);
-                    let index = self.index_name(at).to_owned();
-                    PlanLine::ByWords { index }.to_string()
-                }
-                WordSearch::Indexed(_) => PlanLine::NotByWords { why }.to_string(),
-                _ => PlanLine::NoWordIndex { column }.to_string(),
-            });
+        if !matches!(own.reach, Reach::Keys(_)) {
+            for (_, column, _, search) in self.words_asked()? {
+                let column = qualified(&self.table.name, column);
+                lines.push(match search {
+                    WordSearch::Indexed(index) if self.contexts_alone() => {
+                        let ids = &self.table.index_ids;
+                        let at = ids.iter().position(|id| *id == index.index);
+                        let index = self.index_name(at).to_owned();
+                        PlanLine::ByWords { index }.to_string()
+                    }
+                    WordSearch::Indexed(_) => PlanLine::NotByWords { why }.to_string(),
+                    _ => PlanLine::NoWordIndex { column }.to_string(),
+                });
+            }
         }
         said.borrow_mut().extend(lines);
         Ok(())
@@ -965,11 +972,8 @@ impl<'a> Source<'a> {
 
     /// Each part of the filter that a word index may serve, `column @@ 'x'` or `column @@ $name`:
     /// its place among the parts but for a phrase, which an index does not settle, its column, its
-    /// words and how the column is searched. None when `path` names rows by keys.
-    fn words_asked(&self, path: &Path) -> Result<Vec<Asks<'_>>> {
-        if matches!(path.reach, Reach::Keys(_)) {
-            return Ok(Vec::new());
-        }
+    /// words and how the column is searched.
+    fn words_asked(&self) -> Result<Vec<Asks<'a>>> {
         let asked = |(at, part): (usize, &Part<'a>)| match part.expr {
             Expr::Contains {
                 text,
@@ -990,13 +994,60 @@ impl<'a> Source<'a> {
 
     /// The same rows, but for those that a word index knows not to have the words of a part of the
     /// filter; the rows it knows to have them are not asked that part. They are read by their keys
-    /// when they are not too many and `path` reaches more.
+    /// when they are not too many and `path` reaches more. A path that names keys stays as it is.
     pub(super) fn by_words(&self, mut path: Path) -> Result<Path> {
-        let (asks, mut fewest) = (self.words_asked(&path)?, None::<(Found, Option<usize>)>);
-        if asks.is_empty() || self.entries(&path, FEWEST_ROWS_BY_WORDS)? < FEWEST_ROWS_BY_WORDS {
+        let asks = self.words_asked()?;
+        let named = matches!(path.reach, Reach::Keys(_)) || asks.is_empty();
+        if named || self.entries(&path, FEWEST_ROWS_BY_WORDS)? < FEWEST_ROWS_BY_WORDS {
             return Ok(path);
         }
-        for (part, _, words, search) in asks {
+        let Some((mut found, known)) = self.found_by_words(&asks)? else {
+            return Ok(path);
+        };
+        let many = found.len();
+        if many <= MOST_KEYS_BY_WORDS as u64 && self.entries(&path, many + 1)? > many {
+            path = path.by_keys(found.keys(self.read, &|bytes| self.ctx.passed(bytes))?);
+        }
+        self.settled(path, Rc::new(found), known)
+    }
+
+    /// [`Source::by_words`] for one of the many paths that a join or a window reads with this
+    /// filter: the word index is asked once, when they reach enough rows together, and then a path
+    /// that names keys keeps those it found.
+    pub(super) fn by_words_among(&self, mut path: Path, among: &mut Among<'a>) -> Result<Path> {
+        let (asks, reached, once) = match among {
+            Some(among) => among,
+            None => {
+                let mut asks = self.words_asked()?;
+                asks.retain(|(.., search)| matches!(search, WordSearch::Indexed(_)));
+                among.insert((asks, 0, None))
+            }
+        };
+        if !asks.is_empty() && *reached < FEWEST_ROWS_BY_WORDS {
+            *reached += self.entries(&path, FEWEST_ROWS_BY_WORDS - *reached)?;
+            if *reached >= FEWEST_ROWS_BY_WORDS {
+                let found = self.found_by_words(asks)?;
+                *once = found.map(|(found, known)| (Rc::new(found), known));
+            }
+        }
+        let Some((found, known)) = once else {
+            return Ok(path);
+        };
+        if let Reach::Keys(keys) = &mut path.reach {
+            for key in std::mem::take(keys) {
+                if found.holds(self.read, &key, &|bytes| self.ctx.passed(bytes))? {
+                    keys.push(key);
+                }
+            }
+        }
+        self.settled(path, found.clone(), *known)
+    }
+
+    /// What the word index that finds the fewest rows finds for one of `asks`, and the place of that
+    /// part unless its rows are still asked it. `None` when no index serves this reader.
+    fn found_by_words(&self, asks: &[Asks]) -> Result<Option<(Found, Option<usize>)>> {
+        let mut fewest = None::<(Found, Option<usize>)>;
+        for &(part, _, words, search) in asks {
             let words = constant(words, self.ctx.params);
             let (Some(Value::Text(words)), WordSearch::Indexed(index)) = (words, search) else {
                 continue;
@@ -1007,17 +1058,16 @@ impl<'a> Source<'a> {
                 fewest = Some((found, part));
             }
         }
-        let Some((mut found, known)) = fewest else {
-            return Ok(path);
-        };
-        let many = found.len();
-        if many <= MOST_KEYS_BY_WORDS as u64 && self.entries(&path, many + 1)? > many {
-            path = path.by_keys(found.keys(self.read, &|bytes| self.ctx.passed(bytes))?);
-        }
+        Ok(fewest)
+    }
+
+    /// `path` with no row read that is not in `found`, and with the part at `known` asked of none
+    /// but the pending ones. The keys that it names are all in `found`.
+    fn settled(&self, mut path: Path, found: Rc<Found>, known: Option<usize>) -> Result<Path> {
         let every = 0..self.facts()?.parts.len();
         let checks = path.checks.get_or_insert_with(|| every.collect());
         checks.retain(|at| Some(*at) != known);
-        path.words = Some(Rc::new(found));
+        path.words = Some(found);
         Ok(path)
     }
 

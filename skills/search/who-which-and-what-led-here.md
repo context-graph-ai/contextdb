@@ -68,3 +68,7 @@ SELECT n.body FROM behind w JOIN notes n ON n.id = w.note_id ORDER BY best_match
 
 A walk passes through a replaced note. Whether the second statement shows it follows the rule above, because it searches.
 <!-- enforced by: a_walk_passes_through_a_node_that_a_search_leaves_out_for_its_state -->
+
+With `b.body AS body` in `COLUMNS`, what the walk gives is searched directly, with `WHERE body @@ 'retries'` behind the
+`GRAPH_TABLE(..)`, by the same rule.
+<!-- enforced by: a_search_in_what_a_graph_gives_leaves_out_a_state_it_does_not_name -->

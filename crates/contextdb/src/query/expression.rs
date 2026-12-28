@@ -1049,7 +1049,8 @@ fn distance<'a>(
 }
 
 /// How far apart two numbers are, or two times in seconds. Whole numbers are subtracted before they
-/// become a REAL, which past 2^53 cannot tell one from the next.
+/// become a REAL, which past 2^53 cannot tell one from the next. A text beside a time is read as
+/// one, and one that is no time is as far as NULL, as [`compare`] has it.
 fn abs_diff<'a>(
     left: &'a Expr,
     right: &'a Expr,
@@ -1060,6 +1061,11 @@ fn abs_diff<'a>(
         (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
         (Value::Int64(left), Value::Int64(right)) => left.abs_diff(*right) as f64,
         (Value::Timestamp(left), Value::Timestamp(right)) => left.abs_diff(*right) as f64 / 1000.0,
+        (Value::Timestamp(time), Value::Text(text))
+        | (Value::Text(text), Value::Timestamp(time)) => match timestamp_millis(text) {
+            Some(other) => time.abs_diff(other) as f64 / 1000.0,
+            None => return Ok(Value::Null),
+        },
         _ => (real(&left)? - real(&right)?).abs(),
     }))
 }

@@ -164,32 +164,38 @@ fn check_and_explain(
         named: None,
         bound: None,
     };
-    let mut filter_lease = quota.lease(0, "query")?;
-    let mut graph_columns = Vec::new();
+    let own = held.borrow().bytes();
+    say_statement(plan, &given)?;
+    // How a WITH name is read is known once all is bound. A run binds, and then reads the name.
+    if !kept.readings.borrow().is_empty() {
+        said.take();
+        let grown = held.borrow().bytes() - own;
+        held.borrow_mut().shrink(grown);
+        say_statement(plan, &given)?;
+    }
+    Ok((said.take(), held.into_inner()))
+}
+
+/// Binds `plan` with no row read, and says what a run of it would do.
+fn say_statement(plan: &Plan, given: &Given) -> Result<()> {
+    let mut filter_lease = given.quota.lease(0, "query")?;
     match plan {
         Plan::Select(select) => {
-            drop(select::prepare(
-                select,
-                &given,
-                &mut graph_columns,
-                &mut filter_lease,
-            )?);
+            select::prepare(select, given, &mut Vec::new(), &mut filter_lease).map(drop)?;
         }
         Plan::Insert(insert) => {
-            let table = catalog.require_table(&insert.table)?;
+            let table = given.gateway.policy().require_table(&insert.table)?;
             table.insert(insert)?;
-            said.borrow_mut()
-                .push(format!("Insert(table={})", table.name));
+            given.ctx.say(|| format!("Insert(table={})", table.name));
         }
-        Plan::Delete(delete) => path(&given, &delete.table, delete.where_clause.as_ref(), &[])?,
+        Plan::Delete(delete) => path(given, &delete.table, delete.where_clause.as_ref(), &[])?,
         Plan::Update(update) => {
             let filter = update.where_clause.as_ref();
-            path(&given, &update.table, filter, &update.assignments)?;
+            path(given, &update.table, filter, &update.assignments)?;
         }
         _ => {}
     }
-    subquery::written(plan, &given, &mut filter_lease)?;
-    Ok((said.take(), held.into_inner()))
+    subquery::written(plan, given, &mut filter_lease).map(drop)
 }
 
 /// Says the path the rows of the table `name` that pass `filter` are read by, with no index

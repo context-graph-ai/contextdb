@@ -421,7 +421,6 @@ NotSupportedInWrite | <=> in an UPDATE, DELETE or PURGE is not supported in this
         "v - [1.0, 0.0]",
         "v <-> [1.0, 0.0]",
         "at - '2026-01-01'",
-        "at <-> '2026-01-01'",
         "body + 1",
     ] {
         let error = support::refusal(&db, &format!("SELECT {asked} FROM notes"));
@@ -430,7 +429,7 @@ NotSupportedInWrite | <=> in an UPDATE, DELETE or PURGE is not supported in this
             assert!(
                 error.to_string().contains(says),
                 "{asked}: vectors are compared with <=>, and times with <->, which takes a time \
-                 bound to a $name and no text: {error}"
+                 bound to a $name: {error}"
             );
         }
     }
@@ -458,5 +457,73 @@ NotSupportedInWrite | <=> in an UPDATE, DELETE or PURGE is not supported in this
     assert!(
         !text.contains("CREATE INDEX"),
         "no index is of an expression, so none is advised: {text}"
+    );
+}
+
+#[test]
+fn a_with_name_that_nothing_reads_is_refused_for_a_column_that_is_not_there() {
+    let db = support::open(&support::folder("refused-with-name-unread"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    for unread in ["SELECT topic FROM notes", "SELECT body FROM q"] {
+        let names = format!("q AS (SELECT id FROM notes), unread AS ({unread})");
+        let sql = format!("WITH {names} SELECT id FROM q");
+        refused_as(&db, &sql, "ColumnNotFound");
+    }
+}
+
+#[test]
+fn a_function_whose_statement_every_run_would_refuse_is_not_declared() {
+    let db = support::open(&support::folder("refused-function"));
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, status TEXT NOT NULL) \
+                 STATE MACHINE (status: active -> [replaced]) \
+                 PROPAGATE ON STATE replaced EXCLUDE VECTOR";
+    support::run(&db, table);
+    let asked = "WITH q AS (SELECT id, body FROM notes) SELECT id FROM q \
+                 WHERE body @@ ''login'' AND id NOT IN (SELECT id FROM q WHERE id > 99)";
+    refused_as(&db, &asked.replace("''", "'"), "StatesExcludedFromSearch");
+    let declared = db.execute(&format!("CREATE FUNCTION find AS '{asked}'"), &params! {});
+    assert_eq!(
+        declared.map(drop).map_err(|error| error.name()),
+        Err("StatesExcludedFromSearch"),
+        "the function is refused as its statement is"
+    );
+}
+
+#[test]
+fn a_text_that_is_no_time_is_refused_beside_a_time_before_a_row_is_read() {
+    let db = support::open(&support::folder("refused-nearness-to-no-time"));
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, at TIMESTAMP)";
+    support::run(&db, table);
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    // The table is empty: what reads a row first refuses nothing.
+    let soon = params! { "then" => "soon" };
+    let refused = |sql: &str| {
+        let answer = db.execute(sql, &soon).map(drop);
+        answer.map_err(|error| error.name())
+    };
+    let mut wrong = Vec::new();
+    for then in ["'soon'", "$then"] {
+        let behind = refused(&format!("SELECT id FROM notes WHERE at > {then}"));
+        assert_eq!(behind, Err("ColumnTypeMismatch"), "at > {then}");
+        for sql in [
+            format!("SELECT at <-> {then} FROM notes"),
+            format!("SELECT {then} <-> at FROM notes"),
+            format!("SELECT id FROM notes WHERE at <-> {then} < 60"),
+            format!("SELECT id FROM notes ORDER BY at <-> {then}"),
+            format!("SELECT id FROM notes ORDER BY best_match(body <@> 'a', at <-> {then})"),
+        ] {
+            let found = refused(&sql);
+            if found != behind {
+                wrong.push(format!("{found:?}: {sql}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "each is refused as behind `>`:\n{}",
+        wrong.join("\n")
     );
 }

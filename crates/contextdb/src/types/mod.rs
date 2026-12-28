@@ -1055,7 +1055,8 @@ pub(crate) enum WordSearch {
     WithoutIndex(Option<Language>),
     /// Both work.
     Indexed(WordIndex),
-    /// A `UNION` whose `SELECT`s read words in different languages: both are refused.
+    /// The `SELECT`s of a `UNION`, or the tables that a `GRAPH_TABLE` gives a column of, read words
+    /// in different languages: both are refused.
     LanguagesDiffer,
 }
 

@@ -596,10 +596,10 @@ impl View {
         }
         lease.grow(kept.bytes)?;
         let mut stored = Vec::with_capacity(kept.bytes as usize);
-        let slices = m.beside.range(places);
-        for slice in slices.map_err(|error| failed(&m.folder, "read", error))? {
-            let (_, slice) = slice.map_err(|error| failed(&m.folder, "read", error))?;
-            stored.extend_from_slice(slice.value());
+        let unread = |error| failed(&m.folder, "read", error);
+        let mut slices = m.beside.range(places).map_err(unread)?;
+        while let Some((_, slice)) = slices.next_lent().map_err(unread)? {
+            stored.extend_from_slice(slice);
         }
         if stored.len() as u64 != kept.bytes {
             return Err(m.damaged(Damage::LargeValueSlices));

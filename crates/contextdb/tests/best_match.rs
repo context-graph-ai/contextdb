@@ -168,6 +168,20 @@ fn a_row_has_the_same_number_in_whatever_order_the_rows_are_asked_for() {
     );
 }
 
+/// Which a nearness is not: the nearest row has all of its clue, however far it is.
+#[test]
+fn a_function_that_is_true_or_false_counts_as_a_condition() {
+    let db = notes("best-match-functions", "(2)");
+    insert(
+        &db,
+        [(1, "FALSE"), (2, "NULL")]
+            .map(|(id, ok)| format!("{id}, 'refund', 'a', NULL, NULL, 7, {ok}"))
+            .into_iter(),
+    );
+    let clues = "body <@> 'refund', COALESCE(ok, FALSE)";
+    lacks(&db, clues, "notes", [(1, 1.0), (2, 1.0)].into_iter());
+}
+
 fn notes(name: &str, w: &str) -> Database {
     let db = support::open(&support::folder(name));
     db.run_all(&[

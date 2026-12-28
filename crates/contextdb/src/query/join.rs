@@ -473,6 +473,7 @@ impl<'a> Source for Join<'a> {
         // Whether a cast refused a row of the right side: it is held under NULLs, for each left row.
         let refused = Cell::new(false);
         let nulls = vec![Value::Null; self.equal.len()];
+        let mut among = None;
         self.left.rows(lease, &mut |left, took, lease| {
             let (matched, mut more) = (Cell::new(false), true);
             let mut pair = |right: &[Value], on: Option<&Expr>, lease: &mut Lease| {
@@ -522,9 +523,12 @@ impl<'a> Source for Join<'a> {
                     // A value no path takes reads the right side through, holding none of it.
                     let path = table.given(&given, &[], &[])?;
                     match path.serves(own) {
-                        true => table.walk(&path, lease, |_, right, bytes, lease| {
-                            paired(right, bytes, lease)
-                        })?,
+                        true => {
+                            let path = table.by_words_among(path, &mut among)?;
+                            table.walk(&path, lease, |_, right, bytes, lease| {
+                                paired(right, bytes, lease)
+                            })?
+                        }
                         false => self.right.rows(lease, &mut paired)?,
                     }
                 } else {
@@ -776,11 +780,14 @@ fn copied(expr: &Expr) -> u64 {
 }
 
 /// The rows `firsts` asks for: of each partition, the first rows in the window's order, read
-/// through a key or index that gives that order. `None` when a partition has none that does.
+/// through a key or index that gives that order. `None` when a partition has none that does. A word
+/// index is asked only in a `run`.
 pub(super) fn first<'a, 'c: 'a>(
     firsts: &'a mut Firsts<'c>,
     given: &'a Given<'a>,
+    run: bool,
 ) -> Result<Option<From<'a>>> {
+    let mut among = None;
     let (table, qualifier, order) = (firsts.table, firsts.qualifier, firsts.order);
     let scope = Scope::of(qualifier, &table.meta.columns);
     let width = table.meta.columns.len();
@@ -793,9 +800,12 @@ pub(super) fn first<'a, 'c: 'a>(
         let excluded = firsts.excluded_states.clone();
         let table = table::Source::new(Some(filter), &given.ctx, given.read, visible, excluded);
         let table = table.named(qualifier).reading(filtered, &firsts.wanted);
-        let path = table.choose(order, &[])?;
+        let mut path = table.choose(order, &[])?;
         if !path.in_order {
             return Ok(None);
+        }
+        if run {
+            path = table.by_words_among(path, &mut among)?;
         }
         table.say(&[], order, &[])?;
         parts.push(Box::new(Cut {

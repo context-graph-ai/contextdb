@@ -126,9 +126,10 @@ pub(super) fn meet(left: ColumnType, right: ColumnType) -> Option<ColumnType> {
     (same || real).then_some(if real { Real } else { left })
 }
 
-/// How a column of a UNION can be searched by words, out of how two of its SELECTs' can. `<@>`
-/// needs one index over both, `@@` only one language.
-fn both(one: WordSearch, other: WordSearch) -> WordSearch {
+/// How a column of a UNION can be searched by words, out of how two of its SELECTs' can, or one
+/// that a graph gives, out of how two tables' can. `<@>` needs one index over both, `@@` only one
+/// language.
+pub(super) fn both(one: WordSearch, other: WordSearch) -> WordSearch {
     match (one.language(), other.language()) {
         _ if one == other => one,
         (Some(language), same) if same == Some(language) => WordSearch::WithoutIndex(language),

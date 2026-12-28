@@ -124,7 +124,7 @@ pub(super) struct Named<'a> {
 
 /// What a SELECT asks of a column.
 #[derive(Clone, PartialEq)]
-enum Asked {
+pub(super) enum Asked {
     /// That it is searched.
     Searched,
     /// That it is this value, by `=` or `IN`.
@@ -132,6 +132,9 @@ enum Asked {
     /// That it, as it stands, is one of values nobody knows yet, as those of a SELECT.
     AnyState,
 }
+
+/// What is asked of the columns of one item of a FROM, each by its place.
+pub(super) type AskedOf = Vec<(usize, Asked)>;
 
 /// One reading of the rows of a WITH name, or of a table.
 #[derive(PartialEq)]
@@ -141,7 +144,7 @@ pub(super) struct ItemReading {
     of: usize,
     by: usize,
     /// What `by` asks of the columns, each by its place.
-    asked: Vec<(usize, Asked)>,
+    asked: AskedOf,
     /// A column of what `by` gives, one that it comes from, and whether it is that one as it
     /// stands, which alone can name a state.
     comes: Vec<(usize, usize, bool)>,
@@ -189,7 +192,7 @@ impl ItemReading {
     }
 
     /// What is asked of the columns when `around` is asked of what `by` gives.
-    fn within(&self, around: &[(usize, Asked)]) -> Vec<(usize, Asked)> {
+    fn within(&self, around: &[(usize, Asked)]) -> AskedOf {
         let mut all = self.asked.clone();
         for &(at, from, plain) in &self.comes {
             let theirs = around
@@ -201,7 +204,8 @@ impl ItemReading {
     }
 }
 
-/// Adds what `expr` searches and, when it `decides` which rows count, compares.
+/// Adds what `expr` searches and, when it `decides` which rows count, compares. What stands inside
+/// anything but an AND or an OR decides nothing alone: a state inside NOT is ruled out.
 fn ask(
     expr: &Expr,
     decides: bool,
@@ -209,6 +213,7 @@ fn ask(
     ctx: &EvalContext,
     asked: &mut Vec<(usize, Asked)>,
 ) {
+    use BinOp::{And, Or};
     let all = |of: &Expr, what| columns_in(of, scope).map(move |at| (at, Asked::clone(&what)));
     match expr {
         Expr::Contains { text, .. } | Expr::Fit { text, .. } => {
@@ -244,6 +249,7 @@ fn ask(
         }
         _ => {}
     }
+    let decides = decides && matches!(expr, Expr::BinaryOp { op: And | Or, .. });
     inside(expr, |inner| ask(inner, decides, scope, ctx, asked));
 }
 
@@ -279,23 +285,33 @@ fn note_readings(select: &SelectPlan, given: &Given) -> Result<()> {
 }
 
 /// The state column of `table`, and the states whose rows `select`, which calls the table `name`,
-/// leaves out: when it searches a column of the table, those declared `EXCLUDE VECTOR` that it
-/// does not name. What is asked around `select` of a column that comes from the table counts too.
-/// Refused when the readings of a WITH name, whose rows are read once, do not all leave out the
-/// same.
+/// leaves out by what it and the statements around it ask of the table's columns.
 pub(super) fn excluded_states(
     table: &Table,
     name: &str,
     select: &SelectPlan,
     given: &Given,
 ) -> Result<Option<(usize, Vec<String>)>> {
-    let declared = &table.rules.exclude_vector_states;
-    let machine = table.meta.state_machine.as_ref();
-    let Some(machine) = machine.filter(|_| !declared.is_empty()) else {
-        return Ok(None);
-    };
-    let state = table.column(&machine.column)?;
-    let own = ItemReading::new(select, (name, &table.meta.columns), (0, ""), given)?;
+    let (twice, asked) = asked_of([table], (name, &table.meta.columns), select, given)?;
+    states_a_search_leaves_out(table, (&twice, asked.into_iter()))
+}
+
+/// What each reading of the rows of one item of a FROM asks of its columns, alike ones once, each
+/// column by its place: what `select`, which calls the item `name`, asks, and what is asked around
+/// `select` of a column that comes from them. Before it, the last WITH name on the way to them
+/// that is read more than once. Nothing when none of `tables`, which the rows come from, declares
+/// states that searches leave out.
+pub(super) fn asked_of<'t>(
+    tables: impl IntoIterator<Item = &'t Table>,
+    (name, columns): (&str, &[ColumnDef]),
+    select: &SelectPlan,
+    given: &Given,
+) -> Result<(String, Vec<AskedOf>)> {
+    let mut declared = tables.into_iter();
+    if declared.all(|table| table.rules.exclude_vector_states.is_empty()) {
+        return Ok(Default::default());
+    }
+    let own = ItemReading::new(select, (name, columns), (0, ""), given)?;
     let readings = given.ctx.kept.readings.borrow();
     // What is asked of the rows of each SELECT, alike ones once, and the last name on the way to
     // it that is read more than once. A name is read by what is bound, and noted, after it.
@@ -314,7 +330,23 @@ pub(super) fn excluded_states(
         }
     }
     let (twice, asked) = around.remove(&0).unwrap_or_default();
-    let left_out = asked.iter().map(|asked| {
+    Ok((twice.to_owned(), asked))
+}
+
+/// The state column of `table`, and the states whose rows are left out by what is `asked` of its
+/// columns, as [`asked_of`] tells it: when one is searched, those declared `EXCLUDE VECTOR` that are
+/// not named. Refused when the readings of a WITH name, whose rows are read once, do not all leave
+/// out the same.
+pub(super) fn states_a_search_leaves_out(
+    table: &Table,
+    (twice, asked): (&str, impl Iterator<Item = AskedOf>),
+) -> Result<Option<(usize, Vec<String>)>> {
+    let declared = &table.rules.exclude_vector_states;
+    let Some(machine) = &table.meta.state_machine else {
+        return Ok(None);
+    };
+    let state = table.column(&machine.column)?;
+    let left_out = asked.map(|asked: AskedOf| {
         let named = |one: &String| {
             asked.contains(&(state, Asked::AnyState))
                 || asked.contains(&(state, Asked::State(Value::Text(one.clone()))))
@@ -404,12 +436,18 @@ fn frame<R>(
     };
     let start = pass.lease.bytes();
     if let Some((name, plan)) = select.with.get(at) {
+        let noted = given.ctx.kept.readings.borrow().len();
         let mut columns = Whole {
             select: plan,
             given,
             depth,
         }
         .bound(None)?;
+        let times = times_read(select, at);
+        if times == 0 {
+            // How a name that nothing reads reads another asks nothing of it.
+            given.ctx.kept.readings.borrow_mut().truncate(noted);
+        }
         if plan.column_aliases.len() > columns.len() {
             return Err(Error::TooManyColumnAliases);
         }
@@ -425,7 +463,7 @@ fn frame<R>(
         };
         // A name the rest of the statement reads once is read in place; read more, its rows
         // are read once and kept.
-        if pass.run && reads(select, at + 1, name) > 1 {
+        if pass.run && times > 1 {
             let mut rows = Rows::new(pass.lease, given.ctx.disk, (&[], "with"));
             let done = frame(plan, 0, depth, given, pass, None, &mut |_, source, pass| {
                 source.rows(pass.lease, &mut |row, bytes, lease| {
@@ -469,7 +507,7 @@ fn frame<R>(
         None => None,
     };
     let first = match &mut firsts {
-        Some(firsts) => join::first(firsts, &given)?,
+        Some(firsts) => join::first(firsts, &given, pass.run)?,
         None => None,
     };
     let mut held = match first {
@@ -884,6 +922,18 @@ pub(super) fn gather<'s>(expr: &'s Expr, found: &mut Vec<(&'s Select, Purpose)>)
         _ => {}
     }
     inside(expr, |inner| gather(inner, found));
+}
+
+/// How often the rest of `select` reads its WITH name at `at`. What a name that nothing reads would
+/// read does not count.
+fn times_read(select: &SelectPlan, at: usize) -> usize {
+    let (mut read, mut times) = (Vec::<&_>::new(), 0);
+    for (name, plan) in select.with.iter().skip(at).rev() {
+        let inner = read.iter().map(|plan| reads(plan, 0, name)).sum::<usize>();
+        times = inner + reads(select, select.with.len(), name);
+        read.extend((times > 0).then_some(plan));
+    }
+    times
 }
 
 /// How many FROM items and joins name `name` in the WITH SELECTs of `select` from `from` on, in

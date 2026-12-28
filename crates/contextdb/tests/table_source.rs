@@ -424,6 +424,45 @@ fn a_word_index_changes_no_row_and_no_count_of_any_statement() {
     everyone("after the changes");
 }
 
+/// Of 300 tickets each third has a note about a refund, and each third has none. A word in WHERE
+/// asks for the notes, a word in ON only says which note stands beside its ticket.
+#[test]
+fn a_left_join_keeps_each_row_without_a_partner_that_has_the_word_only_where_on_asks_for_it() {
+    let db = support::open(&support::folder("table-source-left-join-words"));
+    db.run_all(&[
+        "CREATE TABLE tickets (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, ticket INTEGER, body TEXT)",
+        "CREATE INDEX notes_ticket ON notes (ticket)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+    ]);
+    let tickets = Vec::from_iter((0..300).map(|id| format!("({id})"))).join(", ");
+    support::run(&db, &format!("INSERT INTO tickets VALUES {tickets}"));
+    let note = |id: i64| match id % 3 {
+        0 => Some(format!("({id}, {id}, 'refund')")),
+        1 => Some(format!("({id}, {id}, 'gate')")),
+        _ => None,
+    };
+    let notes = Vec::from_iter((0..300).filter_map(note)).join(", ");
+    support::run(&db, &format!("INSERT INTO notes VALUES {notes}"));
+    let pair = |id: i64, note: bool| {
+        let note = if note { Value::Int64(id) } else { Value::Null };
+        vec![Value::Int64(id), note]
+    };
+    let refunds = Vec::from_iter((0..300).step_by(3).map(|id| pair(id, true)));
+    let every = Vec::from_iter((0..300).map(|id| pair(id, id % 3 == 0)));
+    let without = (0..300).filter(|id| id % 3 != 1);
+    let without = Vec::from_iter(without.map(|id| pair(id, id % 3 == 0)));
+    for (rest, wanted) in [
+        ("WHERE n.body @@ 'refund'", refunds),
+        ("AND n.body @@ 'refund'", every),
+        ("WHERE n.body @@ 'refund' OR n.id IS NULL", without),
+    ] {
+        let join = "SELECT t.id, n.id FROM tickets t LEFT JOIN notes n ON n.ticket = t.id";
+        let sql = format!("{join} {rest} ORDER BY t.id");
+        assert_eq!(support::rows(&db, &sql), wanted, "{sql}");
+    }
+}
+
 /// The first counts the rows with the word. The last four are asked page by page alone.
 const ASKED_OF_MANY: &str = "\
 SELECT COUNT(*) FROM t WHERE body @@ 'refund'

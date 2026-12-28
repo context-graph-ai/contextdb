@@ -1016,6 +1016,102 @@ WITH q AS (SELECT id, body FROM d), r AS (SELECT id FROM d) SELECT id FROM q WHE
     assert_eq!(deleted.rows_affected(), 4, "a write leaves no row out");
 }
 
+/// Three rows alike in words and vector; row 2 is in the state that searches leave out.
+fn one_of_three_replaced(name: &str) -> Database {
+    let db = support::open(&support::folder(name));
+    db.run_all(&[
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, status TEXT NOT NULL, body TEXT, \
+         v VECTOR(2) INDEXING_THRESHOLD 1) STATE MACHINE (status: active -> [replaced]) \
+         PROPAGATE ON STATE replaced EXCLUDE VECTOR",
+        "CREATE INDEX d_words ON d USING words (body)",
+        "INSERT INTO d VALUES (1, 'active', 'login', [1, 0]), (2, 'replaced', 'login', [1, 0]), \
+         (3, 'active', 'login', [1, 0])",
+    ]);
+    db
+}
+
+#[test]
+fn a_state_named_only_to_be_ruled_out_does_not_bring_its_rows_into_a_search() {
+    let db = one_of_three_replaced("excluded-state-ruled-out");
+    support::run(&db, "CREATE TABLE gone (name TEXT PRIMARY KEY)");
+    support::run(&db, "INSERT INTO gone VALUES ('withdrawn')");
+    let mut wrong = Vec::new();
+    for condition in [
+        "NOT (id = 99 AND status = 'replaced')",
+        "(id = 99 AND status = 'replaced') = FALSE",
+        "NOT (status IN (SELECT name FROM gone))",
+    ] {
+        for search in [
+            "AND body @@ 'login' ORDER BY id",
+            "ORDER BY body <@> 'login', id LIMIT 5",
+            "ORDER BY best_match(body <@> 'login'), id LIMIT 5",
+            "ORDER BY v <=> [1, 0], id LIMIT 5",
+        ] {
+            let sql = format!("SELECT id FROM d WHERE {condition} {search}");
+            let found = support::ids(&db, &sql);
+            if found != [1, 3] {
+                wrong.push(format!("{found:?}: {sql}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "none of these asks for the replaced row 2, so each gives 1 and 3:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn an_indexed_search_that_rules_out_a_state_is_refused_for_its_filter_and_not_for_the_state() {
+    let db = one_of_three_replaced("excluded-state-ruled-out-indexed");
+    support::index_all(&db);
+    let sql = "SELECT id FROM d WHERE NOT (status = 'replaced') \
+               ORDER BY v <=> [1, 0] USE VECTOR INDEXED LIMIT 5";
+    let refused = support::refusal(&db, sql);
+    assert_eq!(
+        refused.name(),
+        "VectorIndexedFilterUnserved",
+        "no index gives the rows of this filter, and it asks for no replaced row: {refused}"
+    );
+}
+
+#[test]
+fn a_with_name_that_nothing_reads_changes_no_answer() {
+    let db = one_of_three_replaced("with-name-unread");
+    let mut wrong = Vec::new();
+    for (names, asked, wanted) in [
+        (
+            "unread AS (SELECT id FROM q WHERE body @@ 'login')",
+            "",
+            &[1, 2, 3][..],
+        ),
+        (
+            "one AS (SELECT id FROM q WHERE body @@ 'login'), two AS (SELECT id FROM one)",
+            "",
+            &[1, 2, 3],
+        ),
+        (
+            "unread AS (SELECT id FROM q)",
+            "WHERE body @@ 'login'",
+            &[1, 3],
+        ),
+    ] {
+        let read = format!("SELECT id FROM q {asked} ORDER BY id");
+        let sql = format!("WITH q AS (SELECT id, body FROM d), {names} {read}");
+        let wanted: Vec<_> = wanted.iter().map(|id| vec![Value::Int64(*id)]).collect();
+        match db.execute(&sql, &params! {}) {
+            Ok(found) if found.rows() == wanted => {}
+            Ok(found) => wrong.push(format!("{:?}: {sql}", found.rows())),
+            Err(error) => wrong.push(format!("{error}: {sql}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "as if the names nobody reads were not written:\n{}",
+        wrong.join("\n")
+    );
+}
+
 /// Whoever pages through an answer sees each row once, also where rows are equal in every sort key
 /// and an index that finds them for WHERE holds them in another order than their keys.
 #[test]

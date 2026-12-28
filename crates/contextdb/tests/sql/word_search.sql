@@ -129,6 +129,13 @@ WHERE body @@ 'refund' ORDER BY id;
 11
 12
 
+# It stays with the greatest text of a group as well.
+SELECT topic, MAX(body) AS body FROM notes GROUP BY topic HAVING MAX(body) @@ 'refund' ORDER BY topic;
+----
+topic | *
+printer | Refunded twice, says ERR-0042
+refund | The refund was sent.
+
 # A rare word counts for more: "gate" is in one of these texts, "van" in two and "red" in three, each
 # text has two words, and a smaller number of `<@>` is a better fit. A text with none of the words,
 # a question without a word, and a NULL have no number.

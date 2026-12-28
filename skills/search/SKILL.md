@@ -42,9 +42,10 @@ vector of a new row is often not made yet. So:
 - "What did I tell you a minute ago?" goes by the time: `WHERE created_at <-> NOW() < 600 ORDER BY created_at DESC`.
 - "Every note that says so", asked by meaning, also needs a look at the rows `WHERE embedding IS NULL`.
 
-**A number, a code or a name that the answer must be about goes into `WHERE` with `@@`.** The order is for the rest of the question. Asked
-"Did we already refund order 4711?", an order alone can put a note on order 4717 first, because it is as near and has "already" and
-"refund" too. A name may be written in another way in the notes: when nothing comes, ask again without it.
+**A number, a code or a name that the answer must be about goes into `WHERE` with `@@`.** `$text` in the order stays the whole question,
+with the number in it: of a note without a vector, that can be the only word the question has. Asked "Did we already refund order 4711?",
+an order alone can put a note on order 4717 first, because it is as near and has "already" and "refund" too. A name may be written in
+another way in the notes: when nothing comes, ask again without it.
 
 ## 3. The usual statements
 

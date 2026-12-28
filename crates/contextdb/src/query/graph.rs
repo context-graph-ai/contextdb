@@ -19,13 +19,17 @@ use super::row_visibility::Visible;
 use super::rows_for_write::Asked;
 use super::select::{self, Each, Given};
 use super::spill::{Keyed, Rows as Frontier};
+use super::subquery::{self, asked_of, states_a_search_leaves_out};
 use super::table::{Source, equal};
+use super::union;
 use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
-use crate::sql::plan::{EdgeDirection, EdgeStep, GraphTable, NodePattern};
-use crate::types::{ColumnDef, ColumnType, Error, Result, Uuid, Value, excerpt, heap_bytes};
+use crate::sql::plan::{EdgeDirection, EdgeStep, GraphTable, NodePattern, SelectPlan};
+use crate::types::{
+    ColumnDef, ColumnType, Error, Result, TableId, Uuid, Value, WordSearch, excerpt, heap_bytes,
+};
 use crate::user_texts::PlanLine;
 
 /// The columns that hold the two ends of an edge: where it leaves, then where it arrives.
@@ -96,6 +100,9 @@ pub(super) struct Graph<'a> {
     closed: Vec<(&'a Table, usize)>,
     /// Each node property COLUMNS names, read as `hidden` reads: its node among `named`, tables.
     props: Vec<(usize, Vec<Carried<'a>>)>,
+    /// The nodes whose properties are searched, among `named`, each with a table that carries it:
+    /// the place of its state column there, and the states in which a match with it is left out.
+    left_out: BTreeMap<(usize, TableId), (Carried<'a>, Vec<String>)>,
     /// The columns of a match before COLUMNS: `REACHED`, then the id of each node the
     /// pattern names, which are the nodes at these places in a match.
     scope: Scope<'a>,
@@ -110,13 +117,14 @@ pub(super) struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    /// The pattern as one statement matches it, and the scope of the rows it gives. Refuses,
+    /// The pattern as `select` matches it, and the scope of the rows it gives. Refuses,
     /// before any row is read: a table that is not there or holds no edges, a step that cannot
     /// be followed, a reader the edge table cannot answer, a table that carries nodes with no
     /// key or index that begins with `id`, and a WHERE or a COLUMNS that reads anything but
     /// `id`, `depth` and the id of a node the pattern names.
     pub(super) fn new(
         pattern: &'a GraphTable,
+        select: &SelectPlan,
         given: &'a Given<'a>,
         output: &mut Lease,
         given_as: &'a mut Vec<ColumnDef>,
@@ -224,6 +232,7 @@ impl<'a> Graph<'a> {
                 .filter_map(|&(table, id)| Some((table, id, table.column(name).ok()?)))
                 .collect();
             let typed = |&(table, _, at): &Carried| table.meta.columns[at].column_type;
+            let mut word_search = WordSearch::default();
             let (at, column_type, nullable) = match (scope.find(wanted), node, carry.first()) {
                 (Ok((at, column_type)), ..) => (at, column_type, false),
                 (_, Some(node), Some(first)) => {
@@ -237,6 +246,10 @@ impl<'a> Graph<'a> {
                         });
                     }
                     let at = REACHED.len() + named.len() + props.len();
+                    let words = |&(table, _, at): &Carried| table.meta.columns[at].word_search;
+                    let indexed = carry.iter().map(words);
+                    let indexed = indexed.filter(|words| matches!(words, WordSearch::Indexed(_)));
+                    word_search = indexed.reduce(union::both).unwrap_or_default();
                     props.push((node, carry));
                     (at, column_type, true)
                 }
@@ -253,7 +266,7 @@ impl<'a> Graph<'a> {
                 primary_key: false,
                 unique: false,
                 default: None,
-                word_search: Default::default(),
+                word_search,
             });
             picks.push(at);
         }
@@ -290,7 +303,7 @@ impl<'a> Graph<'a> {
             said.borrow_mut()
                 .extend(starts.is_none().then_some(unpinned));
         }
-        let graph = Graph {
+        let mut graph = Graph {
             given,
             _held: held,
             edges,
@@ -302,6 +315,7 @@ impl<'a> Graph<'a> {
             nodes,
             closed,
             props,
+            left_out: BTreeMap::new(),
             scope,
             named: named.into_iter().map(|(at, _)| at).collect(),
             filter,
@@ -309,7 +323,33 @@ impl<'a> Graph<'a> {
             seen: RefCell::new(BTreeMap::new()),
             passed: Cell::new(0),
         };
+        graph.leave_states_out(select, given_as)?;
         Ok((graph, gives))
+    }
+
+    /// Fills `left_out`: the nodes whose properties `select` searches in the columns `gives`.
+    fn leave_states_out(&mut self, select: &SelectPlan, gives: &[ColumnDef]) -> Result<()> {
+        let carry = self.props.iter().flat_map(|(_, carry)| carry);
+        let tables = carry.map(|&(table, ..)| table);
+        let (twice, asked) = asked_of(tables, (PATTERN, gives), select, self.given)?;
+        for (node, carry) in &self.props {
+            for &(table, id, _) in carry {
+                // What is asked of the column of `table` that the graph gives of this node.
+                let own = |(given, asked): &(usize, subquery::Asked)| {
+                    let prop = self.picks[*given].checked_sub(REACHED.len() + self.named.len())?;
+                    let (_, carry) = Some(&self.props[prop]).filter(|(of, _)| of == node)?;
+                    let carried = carry.iter().find(|(of, ..)| of.id == table.id)?;
+                    Some((carried.2, asked.clone()))
+                };
+                let own = asked
+                    .iter()
+                    .map(|asked| asked.iter().filter_map(own).collect());
+                let states = states_a_search_leaves_out(table, (&twice, own))?;
+                let states = states.map(|(state, states)| ((table, id, state), states));
+                (self.left_out).extend(states.map(|states| ((*node, table.id), states)));
+            }
+        }
+        Ok(())
     }
 
     /// Matches the steps from the one at `at` on, from `starts` or from every node; `path`
@@ -420,10 +460,12 @@ impl<'a> Graph<'a> {
         lease: &mut Lease,
         each: &mut Reached<'_>,
     ) -> Result<bool> {
-        // A filter that reads the first node or a depth past one may refuse the nearest start.
+        // A filter that reads the first node or a depth past one may refuse the nearest start, and
+        // so may a search in the first node's columns.
         let mut read = vec![false; REACHED.len() + self.named.len()];
         (self.filter).inspect(|filter| mark(filter, &self.scope, &mut read));
-        let first = self.named.first() == Some(&0) && read[REACHED.len()];
+        let left_out = self.left_out.keys().any(|(node, _)| *node == 0);
+        let first = self.named.first() == Some(&0) && (read[REACHED.len()] || left_out);
         let disk = self.given.ctx.disk;
         if step.min > 1 || first || read[1] && step.max > 1 {
             let mut starts = Keyed::new(lease, disk, (&[], "graph"));
@@ -646,6 +688,14 @@ impl select::Source for Graph<'_> {
                 && *eval(filter, &self.scope, &row, &self.given.ctx)? != Value::Bool(true)
             {
                 return Ok(true);
+            }
+            for ((node, _), ((table, id, state), states)) in &self.left_out {
+                let carries = equal(table, &[*id], &[Value::Uuid(path[self.named[*node]])]);
+                let stays = |of: &Value| !matches!(of, Value::Text(of) if states.contains(of));
+                let row: &mut Rows<'_> = &mut |row, _| Ok(stays(&row[*state]));
+                if !self.read(table, Some(&carries), &[*state], lease, row)?.0 {
+                    return Ok(true);
+                }
             }
             self.passed.set(self.passed.get() + 1);
             let mut copied = 0;

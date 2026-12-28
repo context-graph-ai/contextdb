@@ -520,3 +520,53 @@ fn how_near_two_numbers_or_two_times_are_is_exact_past_the_whole_numbers_of_a_re
         "the newer note is the nearer one, the other 60 seconds away"
     );
 }
+
+#[test]
+fn how_near_a_time_is_to_a_time_written_as_text_is_told_in_seconds() {
+    let db = support::open(&support::folder("values-nearness-to-text"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, created_at TIMESTAMP)",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+        "INSERT INTO notes VALUES (1, 'printer', '2026-12-26T10:00:00Z'), \
+         (2, 'printer', '2026-12-25T10:00:00Z')",
+    ]);
+    let noon = params! { "noon" => "2026-12-25T12:00:00Z" };
+    // Note 2 is two hours from noon, note 1 is twenty-two.
+    let (two, one) = (Value::Int64(2), Value::Int64(1));
+    let both = [vec![two.clone()], vec![one.clone()]];
+    let seconds = [vec![two, 7_200.0.into()], vec![one, 79_200.0.into()]];
+    let mut wrong = Vec::new();
+    for (sql, wanted) in [
+        (
+            "SELECT id, created_at <-> $ FROM notes ORDER BY id DESC",
+            &seconds[..],
+        ),
+        (
+            "SELECT id, $ <-> created_at FROM notes ORDER BY id DESC",
+            &seconds,
+        ),
+        (
+            "SELECT id FROM notes WHERE created_at <-> $ < 7201",
+            &both[..1],
+        ),
+        ("SELECT id FROM notes ORDER BY created_at <-> $", &both),
+        (
+            "SELECT id FROM notes ORDER BY best_match(body <@> 'printer', created_at <-> $)",
+            &both,
+        ),
+    ] {
+        for text in ["'2026-12-25T12:00:00Z'", "$noon"] {
+            let sql = sql.replace('$', text);
+            match db.execute(&sql, &noon) {
+                Ok(found) if found.rows() == wanted => {}
+                Ok(found) => wrong.push(format!("{:?}: {sql}", found.rows())),
+                Err(error) => wrong.push(format!("{error}: {sql}")),
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the text is read as a time, as behind `>`:\n{}",
+        wrong.join("\n")
+    );
+}

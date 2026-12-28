@@ -7,7 +7,7 @@ use super::expression::{Bindings, Scalar, Scope, cast, refused, scalar, type_of,
 use crate::schema::{Table, render};
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef, UnaryOp};
-use crate::types::ColumnType::{Integer, Json, Real, Timestamp, Uuid, Vector};
+use crate::types::ColumnType::{Integer, Json, Real, Text, Timestamp, Uuid, Vector};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, WordSearch, excerpt};
 use crate::user_texts::qualified;
 
@@ -180,26 +180,31 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
         }
         Expr::FunctionCall { name, args } => {
             let scalar = scalar(name).ok_or_else(|| refused(name))?;
-            let args = args.iter().map(infer).collect::<Result<Vec<_>>>()?;
+            let kinds = args.iter().map(infer).collect::<Result<Vec<_>>>()?;
             match scalar {
                 Scalar::Now | Scalar::Uuidv7 if !args.is_empty() => return Err(refused(name)),
                 Scalar::Now => Some(ColumnType::Timestamp),
                 Scalar::Uuidv7 => Some(ColumnType::Uuid),
                 Scalar::AbsDiff => {
-                    let known: Vec<_> = args.into_iter().filter_map(Inferred::known).collect();
+                    let known: Vec<_> = kinds.into_iter().filter_map(Inferred::known).collect();
+                    let fixed = |side: &Expr| constant(side, params).is_some();
+                    // Quoted or bound text is read as a time beside one.
+                    let time = |text, time| read(text, Some(Timestamp), time).map(|_| Some(Real));
                     match known[..] {
                         [] | [Integer | Real | Timestamp] | [Timestamp, Timestamp] => Some(Real),
                         [Integer | Real, Integer | Real] => Some(Real),
+                        [Timestamp, Text] if fixed(&args[1]) => time(&args[1], &args[0])?,
+                        [Text, Timestamp] if fixed(&args[0]) => time(&args[0], &args[1])?,
                         _ => return Err(Error::ArithmeticNeedsNumbers),
                     }
                 }
-                _ if args.contains(&Deferred) => return Ok(Deferred),
-                Scalar::Arithmetic(_) if args.contains(&Bound(Some(Real))) => Some(Real),
+                _ if kinds.contains(&Deferred) => return Ok(Deferred),
+                Scalar::Arithmetic(_) if kinds.contains(&Bound(Some(Real))) => Some(Real),
                 Scalar::Arithmetic(_) => {
-                    let whole = args.iter().all(|arg| *arg == Bound(Some(Integer)));
+                    let whole = kinds.iter().all(|kind| *kind == Bound(Some(Integer)));
                     whole.then_some(Integer)
                 }
-                Scalar::Coalesce => args
+                Scalar::Coalesce => kinds
                     .into_iter()
                     .filter_map(Inferred::known)
                     .reduce(|kind, next| super::union::meet(kind, next).unwrap_or(kind)),

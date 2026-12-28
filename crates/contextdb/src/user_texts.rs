@@ -257,7 +257,8 @@ macro_rules! user_texts {
     RemainderOfReal,
     #[error("arithmetic needs numbers on both sides")]
     #[help("two vectors are compared with <=>, and two times with <->, where a time is a column, \
-            NOW() or a $name bound to a TIMESTAMP")]
+            NOW(), a $name bound to a TIMESTAMP or, beside one of these, a text such as \
+            '2026-01-31T09:00:00Z'")]
     ArithmeticNeedsNumbers,
     #[error("cannot negate a value that is not a number")]
     NegateNeedsNumber,
@@ -268,15 +269,17 @@ macro_rules! user_texts {
     VectorLengthsDiffer,
     #[error("<=> needs finite vector components")]
     VectorNotFinite,
-    /// `<@>` over a text that is no column with a word index, or over a UNION whose SELECTs do not
-    /// read by one and the same index.
+    /// `<@>` over a text that is no column with a word index, or over a UNION or a GRAPH_TABLE whose
+    /// SELECTs or tables do not read by one and the same index.
     #[error("<@> needs one word index on {}", match column.as_ref() { "" => "a column", _ => &column })]
     #[help("write {}", match create.as_ref() { "" => "<@> behind a column that has such an index", _ => &create })]
-    #[help("over a UNION write <@> in each SELECT of the UNION")]
+    #[help("over a UNION write <@> in each SELECT of the UNION, and over a GRAPH_TABLE join the ids \
+            it gives to one table and write <@> there")]
     NoSingleWordIndex { column: String, create: String },
-    /// `@@` over a UNION that has no one language to read the words in.
-    #[error("the SELECTs of this UNION read {column} in different languages; write the condition in \
-             each SELECT")]
+    /// `@@` over a UNION or a GRAPH_TABLE that has no one language to read the words in.
+    #[error("the tables of this GRAPH_TABLE or the SELECTs of this UNION read {column} in different \
+             languages; write the condition in each SELECT")]
+    #[help("over a GRAPH_TABLE join the ids it gives to one table and write the condition there")]
     UnionLanguagesDiffer { column: String },
     /// `body <@> title`: a word is rare or not for a whole statement, never for a row.
     #[error("the words of <@> are one text for the whole statement")]
