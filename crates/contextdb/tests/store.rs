@@ -645,6 +645,17 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
     }
 }
 
+#[test]
+fn a_store_is_made_in_a_folder_that_may_be_written_and_not_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    let above = support::folder("not-listed");
+    let mode = |bits| std::fs::set_permissions(&above, std::fs::Permissions::from_mode(bits));
+    mode(0o300).unwrap();
+    let made = Database::open(above.join("store"));
+    mode(0o700).unwrap();
+    run(&made.unwrap(), support::TABLE);
+}
+
 /// The code of a trigger and of a schedule gets the refusal of each statement it sends, and goes
 /// on: a read after three refused statements answers.
 #[test]

@@ -91,8 +91,7 @@ impl Store {
 /// Makes the folder and those above it that are missing, and flushes the name of each to the disk,
 /// so that a power cut does not take the store away.
 fn make_folder(folder: &Path) -> io::Result<()> {
-    let missing = |at: &&Path| !at.as_os_str().is_empty() && !at.is_dir();
-    let made: Vec<_> = folder.ancestors().take_while(missing).collect();
+    let made: Vec<_> = folder.ancestors().take_while(|at| !at.is_dir()).collect();
     fs::create_dir_all(folder)?;
     for at in made {
         match File::open(at.join("..")) {
