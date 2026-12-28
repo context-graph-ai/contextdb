@@ -1094,6 +1094,22 @@ fn a_purge_counts_the_old_rows_it_read_in_the_work_done() {
     assert_eq!(read, 2);
 }
 
+/// The old rows are of every Context, so their number would tell a narrowed caller of the others'.
+#[test]
+fn a_narrowed_purge_does_not_tell_its_caller_of_the_old_rows_it_read() {
+    let db = support::open(&support::folder("work-of-a-narrowed-purge"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, ctx UUID CONTEXT_ID)",
+    );
+    let row = params! { "ctx" => support::context(1) };
+    db.execute("INSERT INTO notes VALUES (1, $ctx)", &row)
+        .unwrap();
+    support::run(&db, "DELETE FROM notes");
+    let purged = support::run(&support::in_contexts(&db, &[1]), "PURGE FROM notes");
+    assert_eq!(purged.rows_examined(), 0);
+}
+
 /// A composite key, a unique column and an upsert read the rows they name. Row 507: a 5, b 7.
 #[test]
 fn a_composite_key_a_unique_column_and_an_upsert_read_only_the_rows_they_name() {
