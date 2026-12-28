@@ -1910,6 +1910,15 @@ fn a_page_by_words_beside_a_condition_that_can_fail_is_refused_for_a_row_that_fi
             "COALESCE(told, RAISE('untold')) LIKE 'a%'".to_owned(),
             "Raised",
         ),
+        // One bound can fail, and the other cannot. Every row that does not fail meets both.
+        (
+            "author BETWEEN '0' AND COALESCE(told, RAISE('untold'))".to_owned(),
+            "Raised",
+        ),
+        (
+            "body BETWEEN COALESCE(told, RAISE('untold')) AND 's'".to_owned(),
+            "Raised",
+        ),
     ] {
         for order in ["body <@> 'refund'", "best_match(body <@> 'refund')"] {
             let sql = format!("SELECT id FROM notes WHERE {condition} ORDER BY {order} LIMIT 5");

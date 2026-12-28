@@ -600,6 +600,33 @@ fn a_search_on_the_first_node_of_a_pattern_leaves_out_a_first_node_in_a_state_it
 }
 
 #[test]
+fn a_search_leaves_out_a_state_it_does_not_name_however_many_nodes_the_pattern_names() {
+    let db = walked_notes("graph-search-named-nodes");
+    edge(&db, 6, 4, 6, 1);
+    edge(&db, 7, 5, 7, 1);
+    let mut wrong = Vec::new();
+    for pattern in ["()-[:E]->(b)", "(a)-[:E]->(b)-[:E]->(c)"] {
+        for rest in ["WHERE body @@ 'policy'", "ORDER BY v <=> [1, 0]"] {
+            let sql = format!(
+                "SELECT id FROM GRAPH_TABLE(edges MATCH {pattern} WHERE b.id IN ('{}', '{}') \
+                 COLUMNS (b.id AS id, b.body AS body, b.v AS v)) {rest}",
+                node(4),
+                node(5)
+            );
+            let found = numbers(&db, &sql);
+            if found != Ok([vec![5]]) {
+                wrong.push(format!("{pattern} {rest}: {found:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "note 4 is replaced, so only note 5 comes:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
 fn a_node_whose_own_columns_are_not_searched_comes_in_every_state() {
     let db = walked_notes("graph-search-beside-a-state");
     edge(&db, 6, 5, 4, 1);

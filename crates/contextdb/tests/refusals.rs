@@ -493,6 +493,23 @@ fn a_function_whose_statement_every_run_would_refuse_is_not_declared() {
 }
 
 #[test]
+fn a_text_column_is_refused_beside_a_time_before_a_row_is_read() {
+    let db = support::open(&support::folder("refused-nearness-to-a-text-column"));
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, told TEXT, at TIMESTAMP)";
+    support::run(&db, table);
+    // The table is empty: what reads a row first refuses nothing.
+    for apart in ["at <-> told", "told <-> at"] {
+        let answer = db.execute(&format!("SELECT {apart} FROM notes"), &params! {});
+        let refused = answer.map(drop).map_err(|error| error.name());
+        assert_eq!(
+            refused,
+            Err("ArithmeticNeedsNumbers"),
+            "{apart}: only a quoted or a bound text is read as a time"
+        );
+    }
+}
+
+#[test]
 fn a_text_that_is_no_time_is_refused_beside_a_time_before_a_row_is_read() {
     let db = support::open(&support::folder("refused-nearness-to-no-time"));
     let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, at TIMESTAMP)";
