@@ -206,11 +206,7 @@ impl Store {
             }
             let held = Locked::shared(&gate)?;
             view.valid()?;
-            // One made by another program meanwhile is the same folder.
-            match system::create_dir_in(dir, "spill".as_ref(), 0o700) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                made => made?,
-            }
+            system::ensure_dir_in(dir, "spill".as_ref(), 0o700)?;
             let spill = at(dir, "spill", Folder)?;
             let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
             let name = format!("{}-{}-{n}", view.tables.physical, std::process::id());

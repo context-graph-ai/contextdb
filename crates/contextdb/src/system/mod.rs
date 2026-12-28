@@ -388,6 +388,19 @@ pub(crate) fn create_dir_in(
     Ok(())
 }
 
+/// Makes the folder `name` in the open `directory` when it is missing. One that another program
+/// makes meanwhile is the same folder.
+pub(crate) fn ensure_dir_in(
+    directory: &std::fs::File,
+    name: &std::ffi::OsStr,
+    mode: libc::mode_t,
+) -> std::io::Result<()> {
+    match create_dir_in(directory, name, mode) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
 /// How [`open_in`] opens a file: a folder, to read, to read and write, to read and write made
 /// when missing, the same made for its owner alone, to write made empty, or to read and write
 /// made new, refused when there.

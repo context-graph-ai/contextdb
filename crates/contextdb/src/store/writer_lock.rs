@@ -149,10 +149,7 @@ pub(super) fn take(
     };
     let mut held = Vec::new();
     let mut waiting = None;
-    match system::create_dir_in(&dir.0, "readers".as_ref(), 0o777) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        made => made?,
-    }
+    system::ensure_dir_in(&dir.0, "readers".as_ref(), 0o777)?;
     let path = || folder.to_path_buf();
     for file in [lock, dir.open("readers".as_ref(), Opening::Folder)?] {
         held.push(match Locked::exclusive_within(file, options, clock)? {
@@ -219,11 +216,8 @@ pub(super) fn take(
 /// Refused on the thread that is itself opening this store for writing.
 pub(super) fn admit_session(folder: &Path, dir: &File, mark: File) -> Stored<Option<Locked>> {
     let open = |how| system::open_in(dir, "lock".as_ref(), how, false);
-    let lock = match open(Opening::Read) {
-        // A folder that holds only `data`. The file is made, so that a writer that comes is seen.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => open(Opening::Kept)?,
-        found => found?,
-    };
+    // In a folder that holds only `data` the file is made, so that a writer that comes is seen.
+    let lock = open(Opening::Read).or_else(|_| open(Opening::Kept))?;
     let id = lock.metadata().map(|m| (m.dev(), m.ino()))?;
     let me = Some(std::thread::current().id());
     if matches!(locked(&CLAIMS).get(&id), Some(Local::Holding { admitting }) if *admitting == me) {

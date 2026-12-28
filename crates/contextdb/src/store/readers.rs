@@ -10,7 +10,7 @@
 //! and the file that says so.
 
 use std::fs::File;
-use std::io::ErrorKind::{AlreadyExists, PermissionDenied, ReadOnlyFilesystem};
+use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -30,19 +30,15 @@ use crate::user_texts::HeldByRead;
 
 /// Makes the folder `readers/` that the store open as `dir` lacks, and opens it.
 pub(super) fn make(folder: &Path, dir: &File) -> Stored<File> {
-    match system::create_dir_in(dir, "readers".as_ref(), 0o777) {
+    match system::ensure_dir_in(dir, "readers".as_ref(), 0o777) {
         Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {
             let path = folder.to_path_buf();
-            Err(Error::ReadersFolderMissing { path }.into())
+            return Err(Error::ReadersFolderMissing { path }.into());
         }
-        Err(e) if e.kind() != AlreadyExists => Err(e.into()),
-        _ => Ok(system::open_in(
-            dir,
-            "readers".as_ref(),
-            Opening::Folder,
-            false,
-        )?),
+        made => made?,
     }
+    let readers = system::open_in(dir, "readers".as_ref(), Opening::Folder, false);
+    Ok(readers?)
 }
 
 /// What a reading store keeps the commit of a view with: the `readers/` folder, open to be locked
