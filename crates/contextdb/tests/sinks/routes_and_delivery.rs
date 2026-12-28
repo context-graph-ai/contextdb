@@ -865,7 +865,8 @@ fn verify_finds_no_damage_in_a_delivery_that_waits_to_be_tried_again() {
         answer.failure(contextdb::SinkError::Transient("later".into()))
     });
     run(&db, "INSERT INTO t VALUES (1)");
-    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(report.deferred_deliveries, Some(1));
     db.verify().expect("a delivery that failed is no damage");
 }
 

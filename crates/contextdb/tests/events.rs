@@ -1551,6 +1551,8 @@ fn rows_changed_twice_by_a_write_in_parts_are_each_saved_as_one_update() {
     run(&db, "UPDATE p SET name = 'once'");
     let saved = ["row.delete", "row.insert", "row.update"].map(|kind| listed(&db, kind));
     assert_eq!(saved, [0, before, 20_000]);
+    let again = "SELECT COUNT(*) FROM p WHERE name = 'again'";
+    assert_eq!(int(&db, again), 20_000, "the trigger changed each row");
 }
 
 #[test]

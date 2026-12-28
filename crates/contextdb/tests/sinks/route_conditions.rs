@@ -315,7 +315,8 @@ fn a_route_tests_its_column_under_any_name_it_is_given() {
     }
 }
 
-/// A rename changes the column a route tests, and no text or JSON key that reads the same.
+/// A rename changes the column a route tests, and no text or JSON key that reads the same. No
+/// space stands before `=`: the column and the comparison then begin and end at one place.
 #[test]
 fn a_rename_leaves_the_fixed_values_of_a_condition_alone() {
     let db = open(&folder("route-condition-values"));
