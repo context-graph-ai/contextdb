@@ -698,9 +698,9 @@ fn the_code_of_a_trigger_and_of_a_schedule_gets_each_statements_own_answer() {
     support::close(db);
 }
 
-/// An open that dropped a damaged newest commit and then fails (here, for a definition it refuses) still
-/// tells the user: its error is `OpenedPastDamage`, naming the store and the cause. Without that
-/// the failed open would end the handle and the next open would stay silent.
+/// An open that dropped a damaged newest commit and then fails (here, for a definition it refuses)
+/// still tells the user: its error is `OpenedPastDamage`, naming the store and the cause. Without
+/// that the failed open would end the handle and the next open would stay silent.
 #[test]
 fn an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause() {
     let folder = support::folder("failed-open-past-damage");

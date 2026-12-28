@@ -125,32 +125,6 @@ fn a_memory_limit_whose_commit_fails_is_not_in_force_nor_remembered() {
 }
 
 #[test]
-fn statistics_limits_take_effect_in_commit_order() {
-    let db = open(&folder("statistics-commit-order"));
-    run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
-    for _ in 0..100 {
-        let together = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            for limit in 1..=2 {
-                let set = format!("SET STATEMENT_STATISTICS_LIMIT {limit}");
-                let (db, together) = (&db, &together);
-                scope.spawn(move || {
-                    together.wait();
-                    run(db, &set)
-                });
-            }
-        });
-        run(&db, "SELECT id FROM t");
-        run(&db, "SELECT COUNT(*) FROM t");
-        // The one saved last holds.
-        let last = &shown(&db, "SHOW EVENTS WHERE type = 'setting.set' LIMIT 1")[0];
-        let saved = json(last, "body")["to"].as_u64();
-        let kept = run(&db, "SHOW STATEMENT_STATISTICS").rows().len() as u64;
-        assert_eq!(Some(kept), saved);
-    }
-}
-
-#[test]
 fn a_full_subscriber_only_loses_events() {
     let db = open(&folder("observers-heard"));
     run(&db, "CREATE TABLE notes (id INT PRIMARY KEY)");

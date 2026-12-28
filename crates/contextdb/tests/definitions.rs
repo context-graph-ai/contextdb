@@ -392,6 +392,7 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
     let probe = folder("definitions-at-the-disk-limit-probe");
     for n in 1..=200 {
         let (before, _) = raw::saved_event_numbers(&path);
+        let ids_before = raw::saved_event_ids(&path);
         for text in refused {
             match defined(&path, &[("refused.sql", text)]) {
                 Err(error @ Error::DefinitionLineRefused { .. }) => {
@@ -405,6 +406,14 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
                 after, before,
                 "{text}: the refused open deleted no old event"
             );
+            // With a higher disk limit given, the store's own stays as it was.
+            let mut raised = DatabaseOpenOptions::default();
+            raised.disk_limit = Some(DiskLimit::Unlimited);
+            raised.definition("refused.sql", text);
+            let refused = open_with(&path, raised).err();
+            let of_the_line = matches!(refused, Some(Error::DefinitionLineRefused { .. }));
+            assert!(of_the_line, "{text}: refused, not {refused:?}");
+            assert_eq!(raw::saved_event_ids(&path), ids_before, "{text}");
         }
         std::fs::copy(path.join("data"), probe.join("data")).unwrap();
         let db = open(&probe);

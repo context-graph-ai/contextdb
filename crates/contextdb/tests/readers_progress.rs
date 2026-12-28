@@ -104,8 +104,9 @@ impl ReadProgressObserver for Purger {
     }
 }
 
-/// The statement reads the last page it needs from the file when the PURGE comes, so only its last
-/// check sees that its rows are gone.
+/// The PURGE comes as the statement reads its first page from the file. A statement looks for one
+/// every 1,024 rows or 64 KiB, and these 500 rows are less, so only its last check sees that they
+/// are gone.
 #[test]
 fn a_purge_while_a_statement_of_the_store_reads_its_rows_cuts_it_off() {
     let folder = support::folder("final-cutoff-of-the-store");
