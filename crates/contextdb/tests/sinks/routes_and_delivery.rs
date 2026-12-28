@@ -852,6 +852,23 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     close(db);
 }
 
+#[test]
+fn verify_finds_no_damage_in_a_delivery_that_waits_to_be_tried_again() {
+    let db = open(&folder("verify-retry"));
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE EVENT TYPE added WHEN INSERT ON t",
+        "CREATE SINK out",
+        "CREATE ROUTE r EVENT added TO out",
+    ]);
+    let _connection = db.connect_sink("out", None, |_, _, answer| {
+        answer.failure(contextdb::SinkError::Transient("later".into()))
+    });
+    run(&db, "INSERT INTO t VALUES (1)");
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
+    db.verify().expect("a delivery that failed is no damage");
+}
+
 /// A SQL function is handed only the saved values it reads. Under a limit that holds a large
 /// saved row once but not twice, a function that reads only the row's id runs. One that reads
 /// the large value is refused for memory, the refusal is returned, and the delivery stays owed
