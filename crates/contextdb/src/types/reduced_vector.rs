@@ -17,23 +17,13 @@ impl Reduced {
     /// `f32::MAX` that `scale * 127` overflows to infinity. In that second case decoding the
     /// codes would give infinity or NaN instead of the original numbers.
     ///
-    /// `scale` begins as the largest size among the numbers over 127 and is moved until
-    /// `(scale * 127.0) / 127.0` gives it back in 32-bit arithmetic; each code is its number
-    /// over the scale, rounded. `Reduced::of(&r.numbers())` is `r` to the bit. The
-    /// caller has reserved a byte for each number before it calls.
+    /// `scale` is the largest size among the numbers over 127; each code is its number over the
+    /// scale, rounded. `Reduced::of(&r.numbers())` is `r` to the bit: for every 32-bit number `x`,
+    /// `scale = x / 127.0` is given back by `(scale * 127.0) / 127.0`. The caller has reserved a
+    /// byte for each number before it calls.
     pub(crate) fn of(vector: &[f32]) -> Option<Reduced> {
         let largest = vector.iter().fold(0.0_f32, |most, x| most.max(x.abs()));
-        let mut scale = largest / 127.0;
-        // Four moves to the value the arithmetic gives back, then one step up, and again.
-        let mut moves = 0;
-        while (scale * 127.0) / 127.0 != scale {
-            scale = if moves < 4 {
-                (scale * 127.0) / 127.0
-            } else {
-                scale.next_up()
-            };
-            moves = (moves + 1) % 5;
-        }
+        let scale = largest / 127.0;
         if scale == 0.0 || !(scale * 127.0).is_finite() {
             return None;
         }
