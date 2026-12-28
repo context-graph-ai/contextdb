@@ -37,7 +37,8 @@ jobs:
           tool: cargo-nextest@0.9.138
       - run: cargo nextest run --workspace --locked --cargo-profile release --no-fail-fast --ignore-default-filter -E 'not default()'
 
-  mutations:
+  # Each part only tries its mistakes; `mutations` says what came of them.
+  mutate:
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
@@ -62,28 +63,39 @@ jobs:
           ls -d crates/contextdb/src crates/contextdb-cli/src
           git fetch origin "$BASE"
           git diff FETCH_HEAD HEAD -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/pushed.diff"
+          if test ! -s "$RUNNER_TEMP/pushed.diff"; then echo "No source lines changed; nothing to mutate."; exit; fi
           code=0
-          if test -s "$RUNNER_TEMP/pushed.diff"; then
-            cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
-          else
-            echo "No source lines changed; nothing to mutate."
-          fi
-          test "$code" -eq 0 || ls "$RUNNER_TEMP/mutants/mutants.out/missed.txt" "$RUNNER_TEMP/mutants/mutants.out/timeout.txt"
-          case "$code" in 0 | 2 | 3) touch "$RUNNER_TEMP/mutants/finished" ;; esac
-          # cargo mutants ends with 3 when time ran out for a mistake, also when no test noticed another.
-          test "$code" -eq 0 || test "$code" -eq 3
-          test ! -s "$RUNNER_TEMP/mutants/mutants.out/missed.txt"
-      - name: Name the mistakes that no test noticed or that ran out of time
-        if: always()
-        run: |
-          cd "$RUNNER_TEMP/mutants"
-          for outcome in missed timeout; do
-            if test -s "mutants.out/$outcome.txt"; then printf '\n%s:\n\n' "$outcome"; sed 's/^/- /' "mutants.out/$outcome.txt"; fi
-          done >> "$GITHUB_STEP_SUMMARY"
-          test -e finished || { printf '\nThis part was stopped before its end; what it had not tried yet is not listed.\n' >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
+          # 2: no test noticed a mistake. 3: time ran out for one. Anything else is no result.
+          case "$code" in 0 | 2 | 3) ;; *) exit "$code" ;; esac
       - name: Keep caught, missed and timed-out outcomes separately
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mutation-results-${{ matrix.shard }}
           path: ${{ runner.temp }}/mutants
+
+  mutations:
+    needs: mutate
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutation-results-*
+          path: parts
+      - name: Every part finished, and a test noticed each mistake
+        env:
+          PARTS: ${{ needs.mutate.result }}
+        run: |
+          mkdir -p parts
+          for outcome in missed timeout; do
+            find parts -name "$outcome.txt" -exec sed -E "s/\|/\\\\|/g; s/^([^ ]+): (.*)/| $outcome | \`\1\` | \`\2\` |/" {} +
+          done | sort > rows
+          {
+            if test -s rows; then printf '| Outcome | Place | Mistake |\n|---|---|---|\n'; cat rows; fi
+            test "$PARTS" = success || printf '\nA part did not finish; what it had not tried is not listed.\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$PARTS" = success
+          ! grep -q '^| missed' rows

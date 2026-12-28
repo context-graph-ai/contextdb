@@ -73,7 +73,8 @@ cargo nextest run --workspace --locked --cargo-profile release --ignore-default-
 On each pull request the `release` job runs them, except the million-row append and the
 million-sighting test. After each push to `dev` or `v2`, `.github/workflows/nightly-perf.yml` runs
 all of them on the three systems, and 16 mutation shards over the lines of that push; nobody waits
-for it. It fails when no test notices a mutation. Every night it runs the tests on `dev`.
+for it. Its job `mutations` lists the mutations that no test noticed, and fails when there is one.
+Every night the workflow runs the tests on `dev`.
 
 On each push to `dev`, `main` or `v2` and on each pull request, the `release` job also
 compares instructions per consumer statement, using each revision's own `measure` example. A
