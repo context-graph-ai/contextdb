@@ -172,7 +172,7 @@ fn compact(
             let readers = open.store.readers_hold()?;
             // With no disk limit, commit nothing once so the pages the last commit freed become
             // reusable, and run the pass on.
-            let reclaimable = unlimited && selected && !readers;
+            let reclaimable = unlimited && selected && freed > 0 && !readers;
             if reclaimable && !state.released.load(Relaxed) {
                 reclaim()?;
                 state.released.store(true, Relaxed);
