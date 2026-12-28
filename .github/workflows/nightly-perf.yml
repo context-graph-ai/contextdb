@@ -91,7 +91,7 @@ jobs:
         env:
           PARTS: ${{ needs.mutate.result }}
         run: |
-          for list in missed timeout; do find parts -name "$list.txt" -exec cat {} + | sort > "$list"; done
+          for list in missed timeout; do find parts -name "$list.txt" -exec cat {} + > "$list"; done
           finished=$(find parts -name pushed.diff | wc -l)
           {
             printf '%s of 16 parts gave their lists; all of them ended well: %s\n' "$finished" "$PARTS"
