@@ -424,10 +424,8 @@ impl Quota {
     /// Sets the limit at open, where nothing else runs. Refuses a limit below what is already
     /// spoken for.
     pub(crate) fn set_ceiling(&self, ceiling: Ceiling) -> Result<()> {
-        let (new, used) = (ceiling.bytes().unwrap_or(NO_CEILING), self.used());
-        if used > new {
-            return Err(refused("set_limit", used, new, new, self.counts.help));
-        }
+        let new = ceiling.bytes().unwrap_or(NO_CEILING);
+        self.check_used_fits(new)?;
         self.counts.limit.store(new, SeqCst);
         Ok(())
     }
@@ -446,9 +444,15 @@ impl Quota {
         let next = next.bytes().unwrap_or(NO_CEILING);
         self.counts.pending.store(next, SeqCst);
         let lowering = Lowering(self.clone());
+        self.check_used_fits(next)?;
+        Ok(lowering)
+    }
+
+    /// Refuses a limit below what is spoken for.
+    fn check_used_fits(&self, limit: u64) -> Result<()> {
         match self.used() {
-            used if used > next => Err(refused("set_limit", used, next, next, self.counts.help)),
-            _ => Ok(lowering),
+            used if used > limit => Err(refused("set_limit", used, limit, limit, self.counts.help)),
+            _ => Ok(()),
         }
     }
 
