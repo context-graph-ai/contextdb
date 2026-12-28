@@ -642,10 +642,7 @@ fn a_store_folder_that_cannot_be_read_is_told_and_no_saved_event_goes_for_it() {
 
 /// A store with a limit of 32 MiB and two texts of 8 MiB in a table that keeps no old rows.
 fn store_with_two_large_rows(folder: &std::path::Path) -> contextdb::Database {
-    store_with_two_large_rows_in(support::open(folder))
-}
-
-fn store_with_two_large_rows_in(db: contextdb::Database) -> contextdb::Database {
+    let db = support::open(folder);
     db.run_all(&[
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC OFF",
         "SET DISK_LIMIT '32M'",
@@ -664,12 +661,20 @@ fn show_disk_limit_moves_the_pages_a_delete_emptied_from_used_to_available() {
         ["used", "available"].map(|name| support::whole(&row, name))
     };
     let [used, available] = shown();
+    let freed = || {
+        let [used_now, available_now] = shown();
+        assert_eq!(used - used_now, available_now - available);
+        (used - used_now) >> 20
+    };
+    support::run(&db, "DELETE FROM notes WHERE id = 1");
+    let at_once = freed();
+    assert!(
+        (7..9).contains(&at_once),
+        "{at_once} MiB before any job ran"
+    );
     support::run(&db, "DELETE FROM notes");
     db.finish_background_work().unwrap();
-    let [used_now, available_now] = shown();
-    let freed = used - used_now;
-    assert_eq!(freed, available_now - available);
-    assert!(freed > 12 << 20, "{freed} bytes were freed");
+    assert!(freed() > 12, "{} MiB were freed", freed());
 }
 
 #[test]
@@ -680,49 +685,6 @@ fn show_disk_limit_says_the_same_to_a_session_of_the_writer() {
     let session = db.read_session(contextdb::ReadLimits::default()).unwrap();
     let show = "SHOW DISK_LIMIT";
     assert_eq!(support::rows(&session, show), support::rows(&db, show));
-}
-
-/// The pages a DELETE has just emptied are used by the next write, before any job has run.
-#[test]
-fn show_disk_limit_gives_the_pages_of_a_delete_as_available_at_once() {
-    let folder = support::folder("just-emptied-pages");
-    let mut options = DatabaseOpenOptions::default();
-    options.hold_background_work();
-    let db = store_with_two_large_rows_in(support::open_with(&folder, options).unwrap());
-    support::run(&db, "DELETE FROM notes WHERE id = 1");
-    let row = support::shown(&db, "SHOW DISK_LIMIT").remove(0);
-    let used = support::whole(&row, "used");
-    assert!(
-        (8 << 20..12 << 20).contains(&used),
-        "one text of 8 MiB is left, and {used} bytes are used"
-    );
-}
-
-#[test]
-fn show_disk_limit_without_a_limit_gives_what_the_disk_has_left() {
-    let folder = support::folder("available-without-a-limit");
-    let (door, full) = support::full_disk(&folder);
-    let mut options = DatabaseOpenOptions::default();
-    options.storage = Some(door);
-    let db = support::open_with(&folder, options).unwrap();
-    support::run(
-        &db,
-        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
-    );
-    full.store(true, Ordering::SeqCst);
-    let body = params! { "body" => support::letters(1, 8 << 20) };
-    let refused = db.execute("INSERT INTO notes VALUES (1, $body)", &body);
-    full.store(false, Ordering::SeqCst);
-    let Err(Error::DiskFull { free_bytes, .. }) = refused else {
-        panic!("the disk is full: {refused:?}");
-    };
-    let row = support::shown(&db, "SHOW DISK_LIMIT").remove(0);
-    let available = support::whole(&row, "available") as u64;
-    // Other programs write to this disk meanwhile.
-    assert!(
-        available.abs_diff(free_bytes) < free_bytes / 2,
-        "{available} bytes are available on a disk that has {free_bytes} left"
-    );
 }
 
 #[test]

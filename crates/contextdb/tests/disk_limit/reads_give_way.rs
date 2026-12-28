@@ -1031,6 +1031,10 @@ fn a_full_disk_with_no_disk_limit_refuses_the_write_with_what_the_disk_has_left(
         "{text}"
     );
     assert_eq!(support::saved_events(&db), before);
+    let row = support::shown(&db, "SHOW DISK_LIMIT").remove(0);
+    let available = support::whole(&row, "available") as u64;
+    // Other programs write to this disk meanwhile.
+    assert!(available.abs_diff(left) < left / 2, "{available} of {left}");
     support::close(db);
 }
 
