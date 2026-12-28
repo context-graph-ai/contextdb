@@ -22,7 +22,7 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::BinOp;
 use crate::sql::plan::{FromItem, SelectPlan, SortKey};
-use crate::sql::{Expr, balanced, holds};
+use crate::sql::{Expr, balanced, holds_select};
 use crate::types::heap_bytes;
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt};
 
@@ -731,8 +731,7 @@ pub(super) fn firsts<'c>(
         }
     }
     // Use the general window path beyond 64 copies or for a filter with a SELECT.
-    let selects = |e: &Expr| matches!(e, Expr::Subquery(_) | Expr::InSubquery { .. });
-    if asked.len() > 64 || inner.is_some_and(|inner| holds(inner, selects)) {
+    if asked.len() > 64 || inner.is_some_and(holds_select) {
         return Ok(None);
     }
     let named = partition.column.len() + partition.table.as_ref().map_or(0, String::len);

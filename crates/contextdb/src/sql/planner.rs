@@ -293,6 +293,12 @@ pub(crate) fn holds(expr: &Expr, is: fn(&Expr) -> bool) -> bool {
     is(expr) || any_inside(expr, |inner| holds(inner, is))
 }
 
+/// Whether a SELECT stands in `expr`.
+pub(crate) fn holds_select(expr: &Expr) -> bool {
+    let select = |expr: &Expr| matches!(expr, Expr::Subquery(_) | Expr::InSubquery { .. });
+    holds(expr, select)
+}
+
 #[inline]
 pub(crate) fn any_inside<'a>(expr: &'a Expr, mut is: impl FnMut(&'a Expr) -> bool) -> bool {
     try_inside(expr, |child| if is(child) { Err(()) } else { Ok(()) }).is_err()
