@@ -2098,7 +2098,7 @@ SELECT column, ... | * FROM table [WHERE condition] ORDER BY best_match(column <
 SELECT ... FROM GRAPH_TABLE (edge_table MATCH (a)-[:TYPE]->{1,n}(b) [WHERE condition]
   COLUMNS (a.id AS name, b.id AS name, depth AS name))
 WITH name AS (select), ... SELECT ...")]
-    #[does("Reads rows, finds the rows whose vectors are nearest, or follows the edges of a graph.")]
+    #[does("Reads rows, finds them by their words or by the nearest vectors, or follows the edges of a graph.")]
     #[note("a source is a table or a SELECT in parentheses, each with a short name behind it if you like")]
     Select = "SELECT",
 

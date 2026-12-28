@@ -3,8 +3,8 @@ use crate::shell::cursor_of_fetch;
 use crate::user_texts::{Notice, Refusal, ShellCommand};
 pub(crate) use contextdb::serde_json::{Map, Value as Json, json};
 use contextdb::{
-    ColumnDefault, Diagnostic, Error, HelpEntry, MemoryHelp, OpenOption, QueryResult, SqlStatement,
-    TableMeta, Value,
+    ColumnDefault, Diagnostic, Error, HelpEntry, IndexType, MemoryHelp, OpenOption, QueryResult,
+    SqlStatement, TableMeta, Value,
 };
 use std::borrow::Cow;
 use std::io::{self, BufWriter, Read, Result, Write, stderr, stdout};
@@ -90,9 +90,22 @@ impl Output {
             let (immutable, expires) = (m.immutable_columns.contains(&c.name), m.expires_column.as_ref() == Some(&c.name));
             json!({"name":c.name,"type":c.column_type.to_string(),"nullable":c.nullable,"primary_key":c.primary_key,"unique":c.unique,"default":default,"immutable":immutable,"expires":expires})
         });
-        let indexes = m.indexes.iter().map(
-            |i| json!({"name":i.name,"columns":i.columns.iter().map(|c| &c.0).collect::<Vec<_>>()}),
-        );
+        let indexes = m.indexes.iter().map(|i| {
+            let columns = i.columns.iter().map(|c| &c.0).collect::<Vec<_>>();
+            let mut index = json!({"name":i.name,"columns":columns});
+            match &i.index_type {
+                IndexType::JsonPath(path) => {
+                    (index["type"], index["path"]) = (json!("json_path"), json!(path))
+                }
+                IndexType::Words(language) => {
+                    index["type"] = json!("words");
+                    index["language"] = json!(language.map(|language| language.name()));
+                }
+                IndexType::Values => index["type"] = json!("values"),
+                _ => {}
+            }
+            index
+        });
         let edges = m.propagate_edges.iter().map(|e| json!({"edge_type":e.edge_type,"direction":e.direction,"on_state":e.rule.on_state,"set":e.rule.set,"max_depth":e.rule.max_depth,"abort_on_failure":e.rule.abort_on_failure}));
         let mut doc = json!({"table":table,"columns":columns.collect::<Vec<_>>(),"primary_key":m.columns.iter().filter(|c| c.primary_key).map(|c| &c.name).collect::<Vec<_>>(),"indexes":indexes.collect::<Vec<_>>(),"immutable":m.immutable,"dag_edge_types":m.dag,"propagate":{"edges":edges.collect::<Vec<_>>(),"exclude_vector_states":m.exclude_vector_states},"ddl":ddl});
         let named = |v: Option<String>| v.map(|v| json!(v));

@@ -1158,6 +1158,23 @@ CREATE TABLE notes (
     assert_eq!(columns[0]["primary_key"], true, "{schema}");
     assert_eq!(columns[1]["nullable"], false, "{schema}");
     assert_eq!(columns[4]["unique"], true, "{schema}");
+    // Each index says what it keeps, so that a program knows which searches the table answers.
+    let ddl = "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT, extra JSON);
+CREATE INDEX by_title ON posts (title);
+CREATE INDEX by_shop ON posts ((extra -> 'shop' -> 'city'));
+CREATE INDEX in_title ON posts USING words (title);
+CREATE INDEX in_body ON posts USING words (body) WITH (language = 'english');\n";
+    run_write(&dir, &store, ddl).ok();
+    let posts = documents(&run_json(&dir, &store, ".schema posts\n").stdout);
+    let indexes = json!([
+        {"name":"by_title","columns":["title"],"type":"values"},
+        {"name":"by_shop","columns":["extra"],"type":"json_path","path":["shop","city"]},
+        {"name":"in_title","columns":["title"],"type":"words","language":null},
+        {"name":"in_body","columns":["body"],"type":"words","language":"english"},
+    ]);
+    let told = posts[0]["schema"]["indexes"].as_array().unwrap();
+    let declared = |index: &&Json| index["name"].as_str().is_some_and(|name| ddl.contains(name));
+    assert_eq!(json!(told.iter().filter(declared).collect::<Vec<_>>()), indexes);
     // A table that follows its parent's PURGE prints it back.
     let ddl = "CREATE TABLE kids (id INTEGER PRIMARY KEY, n INTEGER REFERENCES notes(id) FOLLOWS PARENT PURGE);\n";
     run_write(&dir, &store, ddl);
