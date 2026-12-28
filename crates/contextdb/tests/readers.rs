@@ -1363,6 +1363,35 @@ fn a_session_that_opened_only_data_reads_what_a_later_writer_saves() {
     assert_eq!(ids(), [2, 3]);
 }
 
+/// The files a sort keeps on the disk are held to the store's limit, which no writer has counted.
+#[test]
+fn a_sort_that_needs_the_disk_in_a_folder_with_only_data_says_what_to_do() {
+    let store = support::folder("only-data-sort-store");
+    let db = support::open(&store);
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let tx = db.transaction().unwrap();
+    for id in 1..=96 {
+        let row = params! { "id" => id, "body" => support::letters(id, 256 << 10) };
+        tx.execute("INSERT INTO notes VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    support::close(db);
+    let copy = support::folder("only-data-sort");
+    std::fs::copy(store.join("data"), copy.join("data")).unwrap();
+    let session = support::open_reader(&copy, Some(16 << 20));
+    let refused = support::refusal(&session, "SELECT id, body FROM notes ORDER BY id + 1 DESC");
+    assert!(
+        refused
+            .to_string()
+            .contains("no open for writing has finished counting it"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_session_that_may_not_make_the_readers_folder_says_what_to_do() {
     let copy = folder_with_only_data("only-data-read-only");
