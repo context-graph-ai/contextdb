@@ -22,6 +22,8 @@ contextdb = { version = "2.0.0", path = "../contextdb" }
 rustyline = { version = "17", default-features = false }
 
 [dev-dependencies]
+# The tests hold and finish the background work, also when this package is tested alone.
+contextdb = { path = "../contextdb", features = ["test-util"] }
 serde_json = "1"
 
 [lints]
