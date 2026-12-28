@@ -62,18 +62,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mutants"
           ls -d crates/contextdb/src crates/contextdb-cli/src
           git fetch origin "$BASE"
-          git diff FETCH_HEAD HEAD -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/pushed.diff"
-          if test ! -s "$RUNNER_TEMP/pushed.diff"; then echo "No source lines changed; nothing to mutate."; exit; fi
+          git diff FETCH_HEAD HEAD -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/mutants/pushed.diff"
+          if test ! -s "$RUNNER_TEMP/mutants/pushed.diff"; then echo "No source lines changed; nothing to mutate."; exit; fi
           code=0
-          cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
+          cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/mutants/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
           # 2: no test noticed a mistake. 3: time ran out for one. Anything else is no result.
-          case "$code" in 0 | 2 | 3) ;; *) exit "$code" ;; esac
+          case "$code" in 0) ;; 2 | 3) cat "$RUNNER_TEMP/mutants/mutants.out/missed.txt" ;; *) exit "$code" ;; esac
       - name: Keep caught, missed and timed-out outcomes separately
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mutation-results-${{ matrix.shard }}
           path: ${{ runner.temp }}/mutants
+          if-no-files-found: error
 
   mutations:
     needs: mutate
@@ -89,13 +90,11 @@ jobs:
         env:
           PARTS: ${{ needs.mutate.result }}
         run: |
-          mkdir -p parts
-          for outcome in missed timeout; do
-            find parts -name "$outcome.txt" -exec sed -E "s/\|/\\\\|/g; s/^([^ ]+): (.*)/| $outcome | \`\1\` | \`\2\` |/" {} +
-          done | sort > rows
+          for list in missed timeout; do find parts -name "$list.txt" -exec cat {} + | sort > "$list"; done
+          finished=$(find parts -name pushed.diff | wc -l)
           {
-            if test -s rows; then printf '| Outcome | Place | Mistake |\n|---|---|---|\n'; cat rows; fi
-            test "$PARTS" = success || printf '\nA part did not finish; what it had not tried is not listed.\n'
+            printf '%s of 16 parts gave their lists; all of them ended well: %s\n' "$finished" "$PARTS"
+            printf '\nNo test noticed:\n\n'; sed 's/^/    /' missed
+            printf '\nTime ran out:\n\n'; sed 's/^/    /' timeout
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$PARTS" = success
-          ! grep -q '^| missed' rows
+          test "$PARTS" = success && test "$finished" -eq 16 && test ! -s missed
