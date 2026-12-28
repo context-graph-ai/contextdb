@@ -1,9 +1,9 @@
 // What a test does to a background job in the middle of its work.
 
 /// Calls `act` each time a background job reads the clock, on the job's thread, before the time
-/// is told, with whether the job saved something since its last reading. A job reads the clock
-/// under the commit lock just before it saves, and with no lock when its run ends. A panic of
-/// `act` is the clock's.
+/// is told, with whether the job asked for a sync since its last reading, even one that failed. A
+/// job reads the clock under the commit lock just before it saves, and with no lock when its run
+/// ends. A panic of `act` is the clock's.
 ///
 /// The clock and the storage door of `options` stay in use. With no clock given, time stands
 /// still before today, so that no event saved by the machine's clock is old. The test's own thread
@@ -43,7 +43,7 @@ struct JobClock<F> {
     test: std::thread::ThreadId,
     /// The first to ask beside the test: it looks at the clock before it starts a job.
     worker: std::sync::OnceLock<std::thread::ThreadId>,
-    /// The threads that saved something since they last asked.
+    /// The threads that asked for a sync since they last read the clock.
     saved: Arc<Mutex<HashSet<std::thread::ThreadId>>>,
     act: F,
 }
@@ -63,8 +63,9 @@ impl<F: Fn(bool) + Send + Sync + 'static> Clock for JobClock<F> {
     }
 }
 
-/// Holds the first background job that saves something once armed: the job waits at the barrier,
-/// where other writers can proceed, until the test has done its work and meets it there again.
+/// Holds the first background job that saves something once armed, at the next clock reading of
+/// that job, until the test has done its work and meets it at the barrier again. Other writers can
+/// proceed when the job has ended its run there, and not when it saves again.
 pub struct PausedJob {
     pub armed: AtomicBool,
     pub meet: std::sync::Barrier,

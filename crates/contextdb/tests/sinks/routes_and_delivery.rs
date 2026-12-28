@@ -996,6 +996,49 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
     close(db);
 }
 
+/// The code of a sink has answered for a plain row when choosing its next event fails: its reader
+/// names a principal and the grant table of that row's table is malformed. The answer is saved
+/// once the code is away, so code connected again is not called for the plain row.
+#[test]
+fn an_answer_is_saved_when_choosing_the_next_event_of_its_own_sink_fails() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    let folder = folder("answer-kept-on-its-own-failure");
+    let db = open(&folder);
+    db.run_all(&[
+        "CREATE TABLE bad_grants (id UUID PRIMARY KEY, issuer INTEGER, subject TEXT, acl_id UUID)",
+        "CREATE TABLE plain (id INT PRIMARY KEY)",
+        "CREATE TABLE secret (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES bad_grants(acl_id))",
+        "CREATE EVENT TYPE plain_made WHEN INSERT ON plain",
+        "CREATE EVENT TYPE secret_made WHEN INSERT ON secret",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE send_plain EVENT plain_made TO out",
+        "CREATE ROUTE send_secret EVENT secret_made TO out",
+        "INSERT INTO plain VALUES (1)",
+        "INSERT INTO secret VALUES (2, NULL)",
+    ]);
+    let called = Arc::new(AtomicU64::new(0));
+    let calls = called.clone();
+    let narrowed = db.connect_sink("out", Some(agent("reader")), move |_, _, answer| {
+        calls.fetch_add(1, SeqCst);
+        answer.success()
+    });
+    let narrowed = narrowed.expect("connect code that reads as an agent");
+    db.finish_background_work().unwrap();
+    assert!(
+        matches!(sink_state(&db,"out"), contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::GrantColumnType{..}))
+    );
+    assert_eq!(called.load(SeqCst), 1);
+    narrowed.disconnect();
+    db.finish_background_work().unwrap();
+    assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(1));
+    let whole = connect(&db, "out");
+    db.finish_background_work().unwrap();
+    assert_eq!(row_ids(&whole.events), [2], "row 1 was delivered already");
+    drop(whole);
+    close(db);
+}
+
 /// One sink's code answers, then choosing for the next sink fails: its reader names a principal
 /// and the table's grant table is malformed. The cycle returns that failure, and the first
 /// answer is saved all the same, so once the second sink is connected again the first sink's

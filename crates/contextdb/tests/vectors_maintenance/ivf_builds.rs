@@ -857,10 +857,11 @@ fn an_alter_made_while_waiting_vectors_are_written_holds_for_the_build_that_foll
     // 800 vectors are more than a block. The ALTER comes between the commits of two blocks.
     let db = support::open(&support::folder("altered-before-the-build"));
     due(&db, WIDE, 800);
-    while waiting(&db) == 800 {
+    let left = (0..20).find_map(|_| {
         support::cycle(&db);
-    }
-    assert!(waiting(&db) > 0, "a part of the vectors still waits");
+        Some(waiting(&db)).filter(|&left| left < 800)
+    });
+    assert_eq!(left, Some(800 - IN_A_BLOCK), "one block is written");
     let raise = "ALTER TABLE docs ALTER COLUMN v SET INDEXING_THRESHOLD 900";
     support::run(&db, raise);
     support::maintenance(&db);

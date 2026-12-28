@@ -1160,12 +1160,12 @@ mod at_the_cap {
         }
     }
 
+    /// A write past the cap deletes a batch of older events with itself and the rest after it let
+    /// the lock go, up to as many as it added. It never deletes its own events there, nor those
+    /// of a commit that another thread made in between.
     #[test]
-    fn a_commit_made_between_a_raise_and_its_deleting_keeps_its_events() {
-        // The deleting of old events after a raise deletes only events saved before the raise,
-        // never those of a commit another thread makes meanwhile, even one whose own event is
-        // past the cap: a commit's own events are never deleted to make its room.
-        let (folder, _) = backlog("cap-raise-and-another-commit", DiskLimit::Bytes(1 << 30));
+    fn a_write_that_deletes_old_events_after_its_commit_keeps_its_own_and_those_of_a_later_commit()
+    {
         let (tell, waits) = std::sync::mpsc::channel();
         let mut options = support::clock_options(Arc::new(Waiting(tell.into())));
         let meet = Arc::new(std::sync::Barrier::new(2));
@@ -1174,30 +1174,51 @@ mod at_the_cap {
             _ = (holds.wait(), holds.wait());
             Ok(())
         });
-        let db = opened(&folder, options);
-        support::run(&db, "CREATE TRIGGER hold ON h WHEN INSERT");
+        use support::Run;
+        let db = opened(&support::folder("cap-commit-before-the-deleting"), options);
+        db.run_all(&[
+            "CREATE TABLE h (id INTEGER PRIMARY KEY, n INTEGER)",
+            "CREATE INDEX hn ON h (n)",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE held (id INTEGER PRIMARY KEY)",
+            "CREATE EVENT TYPE made WHEN INSERT ON t",
+            "CREATE SINK out",
+            "CREATE ROUTE r EVENT made TO out",
+            "CREATE TRIGGER hold ON held WHEN INSERT",
+        ]);
+        let insert = |ids: std::ops::Range<i64>| {
+            let rows: Vec<_> = ids.map(|id| format!("({id})")).collect();
+            support::run(&db, &format!("INSERT INTO t VALUES {}", rows.join(", ")));
+        };
+        let made = || {
+            support::rows(
+                &db,
+                "SHOW EVENTS WHERE type = 'row.insert' AND subject = 't' LIMIT 1000",
+            )
+            .len()
+        };
+        insert(0..300);
+        // From here the log is past the cap. The oldest events go first, and this large one last.
+        drop_index_with_oversized_event(&db);
+        let letters = support::letters(-8, 66 << 20);
+        let create = format!("CREATE INDEX hn ON h (n) /* {letters} */");
         std::thread::scope(|scope| {
             let wait_of = |thread| while waits.recv().unwrap() != thread {};
-            scope.spawn(|| support::run(&db, "INSERT INTO h VALUES (9, 9)"));
+            scope.spawn(|| support::run(&db, "INSERT INTO held VALUES (1)"));
             meet.wait();
-            let raise = scope.spawn(|| db.set_disk_limit(DiskLimit::Bytes(2 << 30)));
-            wait_of(raise.thread().id());
+            let write = scope.spawn(|| insert(1000..1200));
+            wait_of(write.thread().id());
             // The lock is given in the order asked for: this one stands before the deleting, for
-            // which the raise asks once it is saved.
-            let other = scope.spawn(|| drop_index_with_oversized_event(&db));
+            // which the write asks once it is saved.
+            let other = scope.spawn(|| support::run(&db, &create));
             wait_of(other.thread().id());
             meet.wait();
-            let raised = raise.join().expect("the raise's thread");
-            raised.expect("the raise is saved");
         });
-        assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(2 << 30));
-        verify_and_close(db);
-        // The oldest events are deleted first, so without its large event little would be left.
-        let (_, bytes) = support::raw::saved_event_numbers(&folder);
-        assert!(bytes > CAP, "the commit keeps its event: {bytes} bytes");
-        let mut options = DatabaseOpenOptions::default();
-        options.without_code();
-        verify_and_close(opened(&folder, options));
+        assert_eq!(made(), 200, "all older events went, and none of the write");
+        let own = support::rows(&db, "SHOW EVENTS WHERE type = 'schema.create' LIMIT 1000");
+        assert_eq!(own.len(), 1, "the later commit keeps its event");
+        drop(own);
+        db.verify().unwrap();
     }
 }
 

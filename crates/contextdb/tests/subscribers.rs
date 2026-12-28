@@ -129,11 +129,15 @@ fn statistics_limits_take_effect_in_commit_order() {
     let db = open(&folder("statistics-commit-order"));
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
     for _ in 0..100 {
+        let together = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             for limit in 1..=2 {
                 let set = format!("SET STATEMENT_STATISTICS_LIMIT {limit}");
-                let db = &db;
-                scope.spawn(move || run(db, &set));
+                let (db, together) = (&db, &together);
+                scope.spawn(move || {
+                    together.wait();
+                    run(db, &set)
+                });
             }
         });
         run(&db, "SELECT id FROM t");

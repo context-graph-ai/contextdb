@@ -1543,12 +1543,12 @@ fn a_purge_before_the_callback_starts_keeps_the_erased_body_out_of_the_call() {
         let pass = scope.spawn(|| db.finish_background_work());
         pause.meet.wait();
         let examined = db.sink_metrics("out").unwrap().entries_examined;
-        assert_eq!(examined, Some(1), "the event of row 1 was chosen");
         run(&db, "PURGE FROM t WHERE id = 1");
         let before = seen.lock().unwrap().len();
         let left = row_events(&db);
         pause.meet.wait();
         pass.join().unwrap().unwrap();
+        assert_eq!(examined, Some(1), "the event of row 1 was chosen");
         assert_eq!(before, 0);
         assert_eq!(left.len(), 1);
     });
@@ -1580,11 +1580,11 @@ fn bodies_given_after<R>(
         let pass = scope.spawn(|| db.finish_background_work());
         pause.meet.wait();
         let examined = db.sink_metrics("out").unwrap().entries_examined;
-        assert_eq!(examined, Some(1), "the event of row 1 was chosen");
         let done = meanwhile(&db);
         let before = seen.lock().unwrap().len();
         pause.meet.wait();
         pass.join().unwrap().unwrap();
+        assert_eq!(examined, Some(1), "the event of row 1 was chosen");
         assert_eq!(before, 0, "the code is called only after all that");
         done
     });
