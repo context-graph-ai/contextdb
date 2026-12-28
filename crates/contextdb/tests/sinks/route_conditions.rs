@@ -206,6 +206,10 @@ fn a_condition_that_is_no_test_of_a_column_is_refused_when_declared() {
         ("n > (SELECT 1)", "n > (SELECT 1)"),
         ("n = $x", "n = $x"),
         ("camera = note", "camera = note"),
+        ("camera LIKE note", "camera LIKE note"),
+        ("n IN (5, id)", "n IN (5, id)"),
+        ("n BETWEEN id AND 6", "n BETWEEN id AND 6"),
+        ("n BETWEEN 5 AND id", "n BETWEEN 5 AND id"),
         ("confidence = NULL", "confidence = NULL"),
         ("null = 5", "null = 5"),
         ("true", "true"),
@@ -319,11 +323,11 @@ fn a_rename_leaves_the_fixed_values_of_a_condition_alone() {
         "CREATE TABLE seen (id INTEGER PRIMARY KEY, zone TEXT, details JSON)",
         "CREATE SINK out",
         "CREATE EVENT TYPE made WHEN INSERT ON seen",
-        "CREATE ROUTE r EVENT made TO out WHERE zone = 'zone' AND details->>'zone' = 'zone'",
+        "CREATE ROUTE r EVENT made TO out WHERE zone='zone' AND details->>'zone' = 'zone'",
         "ALTER TABLE seen RENAME COLUMN zone TO place",
     ]);
     let told = db.declared_events().unwrap().routes[0].condition.clone();
-    let kept = r#""place" = 'zone' AND details->>'zone' = 'zone'"#;
+    let kept = r#""place"='zone' AND details->>'zone' = 'zone'"#;
     assert_eq!(told.as_deref(), Some(kept));
     close(db);
 }
