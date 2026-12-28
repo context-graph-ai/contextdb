@@ -10,7 +10,7 @@ use super::subquery_values::List;
 use super::table::as_key;
 use crate::schema::{Table, field_key};
 use crate::sql::ast::BinOp;
-use crate::sql::{Expr, holds};
+use crate::sql::{Expr, holds, holds_select};
 use crate::types::{ColumnType, IndexType, Result, Value, heap_bytes};
 use crate::user_texts::WhyUnused;
 
@@ -390,10 +390,9 @@ fn typed(of: &Expr, columns: &Columns) -> Option<(usize, ColumnType)> {
 
 /// True for an expression that reads no column of a row; a SELECT only when the statement runs.
 fn is_value(expr: &Expr, ctx: &EvalContext) -> bool {
-    let selects = |expr: &Expr| matches!(expr, Expr::Subquery(_) | Expr::InSubquery { .. });
     !holds(expr, |expr| matches!(expr, Expr::Column(_)))
         && !contains_raise(expr)
-        && (ctx.said.is_none() || !holds(expr, selects))
+        && (ctx.said.is_none() || !holds_select(expr))
 }
 
 /// The comparison with its sides swapped, `5 < id` as `id > 5`; `None` for no comparison.

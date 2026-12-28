@@ -19,7 +19,8 @@ pub use parser::{read_identifier, read_session_answers};
 pub(crate) use plan::Effect;
 pub(crate) use planner::{
     AGGREGATES, any_inside, find_asked_vector, find_first_rows, find_vector_search,
-    graph_expressions, holds, inside, inside_mut, only_in_a_search, try_inside, try_inside_mut,
+    graph_expressions, holds, holds_select, inside, inside_mut, only_in_a_search, try_inside,
+    try_inside_mut,
 };
 
 use std::sync::Arc;

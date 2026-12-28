@@ -17,7 +17,8 @@ use crate::schema::{Catalog, Table};
 use crate::sql::ast::{BinOp, OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
 use crate::sql::{
-    Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, holds, inside,
+    Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, holds_select,
+    inside,
 };
 use crate::store::{Read, StatementSpill};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt, heap_bytes};
@@ -229,8 +230,7 @@ fn ask(
             let cases = said(expr, columns, ctx, &mut Vec::new(), &mut None);
             let cases = cases.unwrap_or_default();
             let unread = matches!(expr, Expr::InList { .. }) && cases.iter().any(Vec::is_empty);
-            let select = |of: &Expr| matches!(of, Expr::Subquery(_) | Expr::InSubquery { .. });
-            if unread || holds(expr, select) {
+            if unread || holds_select(expr) {
                 let mut operand = |of: &Expr| {
                     let columns = of.sides().iter();
                     let columns = columns.filter(|side| matches!(side, Expr::Column(_)));
