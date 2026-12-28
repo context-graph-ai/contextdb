@@ -369,6 +369,35 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
     }
 }
 
+/// It could not run whatever the code does, so it does not wait for the code to return.
+#[test]
+fn a_wrong_declaration_is_refused_for_what_is_wrong_while_a_triggers_code_runs() {
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.callback_wait = Some(Duration::ZERO);
+    let writer = Arc::new(std::sync::Mutex::new(std::sync::Weak::<Database>::new()));
+    let behind = writer.clone();
+    let (send, received) = std::sync::mpsc::channel();
+    options.trigger("derive", move |_, _| {
+        let writer = behind.lock().unwrap().upgrade().unwrap();
+        let declare = || support::refusal(&*writer, "ALTER TABLE notes ADD COLUMN id INT");
+        let refused = std::thread::scope(|s| s.spawn(declare).join().unwrap());
+        send.send(refused).unwrap();
+        Ok(())
+    });
+    let db = Arc::new(workev::open_with(&support::folder("wrong-behind-code"), options).unwrap());
+    *writer.lock().unwrap() = Arc::downgrade(&db);
+    support::run(&*db, "CREATE TABLE notes (id INT PRIMARY KEY)");
+    support::run(&*db, "CREATE TRIGGER derive ON notes WHEN INSERT");
+    support::run(&*db, "INSERT INTO notes VALUES (1)");
+    let refused = received
+        .try_recv()
+        .expect("the trigger tried a declaration");
+    assert!(
+        matches!(&refused, contextdb::Error::ColumnDeclaredTwice { .. }),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn a_write_waits_for_a_triggers_code_by_the_time_that_passed() {
     #[derive(Default)]
