@@ -151,10 +151,12 @@ macro_rules! user_texts {
     FunctionArgumentsNotSupported,
     #[error("the function {name} is not supported in this version of the library")]
     #[help("{}", match name.to_lowercase().as_str() {
-        "phraseto_tsquery" => "write body @@ phraseto_tsquery('words'): the word index has the language",
-        "to_tsvector" | "to_tsquery" | "websearch_to_tsquery" | "plainto_tsquery" => {
-            "write body @@ 'words', or body @@ phraseto_tsquery('words') for words side by side"
+        "to_tsvector" | "to_tsquery" | "websearch_to_tsquery" | "plainto_tsquery"
+        | "phraseto_tsquery" => {
+            "write body @@ 'words' for all the words, ORDER BY body <@> 'words' LIMIT 10 for the \
+             best with any of them, or body @@ phraseto_tsquery('words') for words side by side"
         }
+        "ts_rank" | "ts_rank_cd" => "write ORDER BY body <@> 'words' without DESC: less is better",
         _ => "",
     })]
     FunctionNotSupported { name: String },
@@ -281,8 +283,13 @@ macro_rules! user_texts {
              languages; write the condition in each SELECT")]
     #[help("over a GRAPH_TABLE join the ids it gives to one table and write the condition there")]
     UnionLanguagesDiffer { column: String },
+    /// `body @@ plainto_tsquery('english', 'words')`: the word index of the column has the language.
+    #[error("{function} takes only the words")]
+    #[help("write body @@ {function}('words'): the language is set once, by CREATE INDEX name ON \
+            table USING words (column) WITH (LANGUAGE = 'english')")]
+    TakesOnlyWords { function: &'static str },
     /// `body <@> title`: a word is rare or not for a whole statement, never for a row.
-    #[error("the words of <@> are one text for the whole statement")]
+    #[error("the words of <@> are a text in quotes or a $name, the same for the whole statement")]
     #[help("write body <@> 'words' or body <@> $words")]
     FitWordsNotFixed,
     #[error("best_match {because}")]

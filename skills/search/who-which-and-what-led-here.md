@@ -48,7 +48,6 @@ A note that no longer holds is in a state that the table keeps out of searches. 
 SELECT id, status, body FROM notes WHERE status IN ('active', 'replaced')
 ORDER BY best_match(body <@> $text, embedding <=> $question) LIMIT 5;
 ```
-<!-- enforced by: a_search_leaves_out_the_rows_in_an_excluded_state_that_it_does_not_name -->
 
 ## What led here
 
@@ -64,11 +63,8 @@ SELECT n.body, w.depth FROM behind w JOIN notes n ON n.id = w.note_id ORDER BY w
 WITH behind AS (SELECT note_id FROM GRAPH_TABLE(edges MATCH (a)-[:BASED_ON]->{1,3}(b) WHERE a.id = $note COLUMNS (b.id AS note_id)))
 SELECT n.body FROM behind w JOIN notes n ON n.id = w.note_id ORDER BY best_match(n.body <@> 'retries', n.embedding <=> $question) LIMIT 5;
 ```
-<!-- enforced by: graph_compose.sql -->
 
 A walk passes through a replaced note. Whether the second statement shows it follows the rule above, because it searches.
-<!-- enforced by: a_walk_passes_through_a_node_that_a_search_leaves_out_for_its_state -->
 
 With `b.body AS body` in `COLUMNS`, what the walk gives is searched directly, with `WHERE body @@ 'retries'` behind the
 `GRAPH_TABLE(..)`, by the same rule.
-<!-- enforced by: a_search_in_what_a_graph_gives_leaves_out_a_state_it_does_not_name -->

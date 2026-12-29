@@ -365,7 +365,9 @@ fn a_word_search_that_cannot_be_is_refused_with_what_to_write_on_an_empty_table_
     // A statement; the kind it is refused as; what the refusal says, among it what to write.
     let refused = "\
 SELECT body <@> title FROM notes
-FitWordsNotFixed | the words of <@> are one text for the whole statement | body <@> 'words' | body <@> $words
+FitWordsNotFixed | the words of <@> are a text in quotes or a $name, the same for the whole statement | body <@> 'words' | body <@> $words
+SELECT id FROM notes ORDER BY body <@> plainto_tsquery('refund')
+FitWordsNotFixed | the words of <@> are a text in quotes or a $name, the same for the whole statement | body <@> 'words' | body <@> $words
 SELECT id FROM notes ORDER BY title <@> 'refund'
 NoSingleWordIndex | <@> needs one word index on notes.title | CREATE INDEX notes_title_words ON notes USING words (title)
 SELECT body <@> 'refund' FROM (SELECT body FROM notes UNION ALL SELECT body FROM mails) every_text
@@ -382,14 +384,22 @@ SELECT id FROM notes WHERE to_tsvector(body) @@ 'refund'
 FunctionNotSupported | to_tsvector | body @@ 'words'
 SELECT id FROM notes WHERE body @@ to_tsquery('refund')
 FunctionNotSupported | to_tsquery | body @@ 'words'
-SELECT id FROM notes WHERE body @@ websearch_to_tsquery('refund')
-FunctionNotSupported | websearch_to_tsquery | body @@ 'words'
+SELECT id FROM notes WHERE body @@ websearch_to_tsquery('refund or printer')
+FunctionNotSupported | websearch_to_tsquery | write body @@ 'words' for all the words, ORDER BY body <@> 'words' LIMIT 10 for the best with any of them, or body @@ phraseto_tsquery('words') for words side by side
 SELECT id FROM notes WHERE body @@ phraseto_tsquery('english', 'order 4711')
-FunctionNotSupported | phraseto_tsquery | body @@ phraseto_tsquery('words') | the word index has the language
-SELECT id FROM notes WHERE body @@ websearch_to_tsquery('english', 'refund')
-FunctionNotSupported | websearch_to_tsquery | body @@ 'words' | body @@ phraseto_tsquery('words')
+TakesOnlyWords | phraseto_tsquery takes only the words | write body @@ phraseto_tsquery('words'): the language is set once, by CREATE INDEX name ON table USING words (column) WITH (LANGUAGE = 'english')
+SELECT id FROM notes WHERE body @@ PlainTo_TsQuery('english', 'refund')
+TakesOnlyWords | plainto_tsquery takes only the words | write body @@ plainto_tsquery('words'): the language is set once, by CREATE INDEX name ON table USING words (column) WITH (LANGUAGE = 'english')
+SELECT id FROM notes WHERE body @@ plainto_tsquery()
+TakesOnlyWords | plainto_tsquery takes only the words | write body @@ plainto_tsquery('words'): the language is set once, by CREATE INDEX name ON table USING words (column) WITH (LANGUAGE = 'english')
 SELECT plainto_tsquery('refund') FROM notes
 FunctionNotSupported | plainto_tsquery | body @@ 'words'
+SELECT phraseto_tsquery('english', 'refund') FROM notes
+FunctionNotSupported | phraseto_tsquery | body @@ 'words'
+SELECT id FROM notes ORDER BY ts_rank(body, 'refund') DESC
+FunctionNotSupported | ts_rank | write ORDER BY body <@> 'words' without DESC: less is better
+SELECT id FROM notes ORDER BY ts_rank_cd(body, 'refund') DESC
+FunctionNotSupported | ts_rank_cd | write ORDER BY body <@> 'words' without DESC: less is better
 UPDATE notes SET fit = body <@> 'refund'
 NotSupportedInWrite | <@> in an UPDATE, DELETE or PURGE is not supported in this version of the library
 DELETE FROM notes WHERE body <@> 'refund' < 0

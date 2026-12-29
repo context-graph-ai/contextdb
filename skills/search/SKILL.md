@@ -1,6 +1,6 @@
 ---
 name: search
-description: Use when you have to find something in a contextdb store, such as a code or a name, what was said or decided about something, whether it happened before, how often, who else, or a picture or a sound like this one. It says which question needs words, meaning, a picture or a fact, and gives the statement. Read it before you write SQL with @@, <@>, <=> or best_match, and when a search finds nothing, finds the wrong rows or is slow.
+description: Use when you have to find something in a contextdb store, such as a code or a name, what was said or decided about something, whether it happened before, how often, who else, what led to it along the links of a graph, or a picture or a sound like this one. It says which question needs words, meaning, a picture, a fact or a graph, and gives the statement. Read it before you write SQL with @@, <@>, <=> or best_match, and when a search finds nothing, finds the wrong rows or is slow.
 ---
 
 # Search in contextdb
@@ -20,6 +20,7 @@ CREATE TABLE notes (
   embedding VECTOR(384)
 ) STATE MACHINE (status: active -> [replaced]) PROPAGATE ON STATE replaced EXCLUDE VECTOR;
 CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english');
+CREATE INDEX notes_by_time ON notes (created_at);
 ```
 
 - **`USING words (body)`**: you can order by how well `body` fits some words, `<@>`. The condition `@@` works on every `TEXT` column.
@@ -33,6 +34,17 @@ CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english')
   `=`, `<`. Take it for "every", "how many", "ever", "first", "last", "must", "not", and for a time that is named.
 - **What should come first goes into `ORDER BY`**, with a `LIMIT`: `body <@> $text` (how well the words fit), `embedding <=> $question`
   (how near), `best_match(..)` (several of these at once). Take it for "the best few".
+
+By words, that is:
+
+| The question | Write |
+|---|---|
+| has all of the words | `WHERE body @@ 'refund printer'` |
+| the best few with any of the words, "this or that" too | `ORDER BY body <@> 'refund printer' LIMIT 10` |
+| every row with any of the words | the same with `LIMIT 1000`: when fewer come, these are all, else raise it |
+| has the words side by side | `WHERE body @@ phraseto_tsquery('paper jam')` |
+
+Write only the words you look for: "refund or printer" becomes `'refund printer'`, for inside the quotes "or" is one more word to find.
 
 A statement can have both. `WHERE` comes first: the best are chosen among the rows that pass it.
 
@@ -83,13 +95,15 @@ ORDER BY embedding <=> (SELECT embedding FROM notes WHERE id = '6f1c2b3a-0000-40
 ## 5. What is refused, and what to write
 
 - `best_match` in `WHERE`: write the must with `@@` or `<=>` there, and `best_match` in `ORDER BY`.
-- `to_tsvector`, `to_tsquery`, `websearch_to_tsquery`, `ILIKE`: write `body @@ 'words'`. `<->` between vectors: write `<=>`.
-- `phraseto_tsquery('english', 'words')`: write `phraseto_tsquery('words')`, as the word index has the language.
+- `to_tsvector`, `to_tsquery`, `websearch_to_tsquery`, `ILIKE`: write one of the forms of section 2. `<->` between vectors: write `<=>`.
+- `ts_rank(..) DESC`: write `ORDER BY body <@> 'words'` without `DESC`, for less is better.
+- `plainto_tsquery('english', 'words')`, `phraseto_tsquery('english', 'words')`: write only the words, as the word index has the language.
 - `'2026-12-01'`, `INTERVAL`, `date_trunc`: write a time in full, `'2026-12-01T00:00:00Z'`, or `created_at <-> NOW() < 604800` for seven days.
 
 ## 6. Which file to open
 
-- "Who else, which visits, how often, first and last, what led here, what did we use to think?" [who-which-and-what-led-here.md](who-which-and-what-led-here.md)
+- "Who else, which visits, how often, first and last, what did we use to think?" And search with a graph: "What led here? Which of the notes behind
+  this one speak of retries?" [who-which-and-what-led-here.md](who-which-and-what-led-here.md)
 - "I have a photo or a recording." [pictures-and-sound.md](pictures-and-sound.md)
 - "Nothing comes, or the wrong rows, or it is slow." Also for a phrase and for signs such as `--no-cache`. [wrong-or-slow.md](wrong-or-slow.md)
 - "I make the table, or save what is to be found." [make-a-table-searchable.md](make-a-table-searchable.md)

@@ -231,7 +231,7 @@ fn other_operator(op: &str, left: Box<Expr>, right: Box<Expr>) -> Result<Expr> {
             words: right,
         },
         "@@" => {
-            let (words, side_by_side) = asked_words(*right);
+            let (words, side_by_side) = asked_words(*right)?;
             Expr::Contains {
                 text: left,
                 words: Box::new(words),
@@ -248,16 +248,16 @@ fn other_operator(op: &str, left: Box<Expr>, right: Box<Expr>) -> Result<Expr> {
 
 /// The words behind `@@`, and whether they stand side by side. `'x'` asks what
 /// `plainto_tsquery('x')` does. Behind any other operator these two are functions no version has.
-fn asked_words(mut expr: Expr) -> (Expr, bool) {
-    if let Expr::FunctionCall { name, args } = &mut expr
-        && args.len() == 1
-    {
-        let side_by_side = name.eq_ignore_ascii_case("phraseto_tsquery");
-        if side_by_side || name.eq_ignore_ascii_case("plainto_tsquery") {
-            return (args.remove(0), side_by_side);
-        }
+fn asked_words(expr: Expr) -> Result<(Expr, bool)> {
+    let Expr::FunctionCall { name, mut args } = expr else {
+        return Ok((expr, false));
+    };
+    let known = ["plainto_tsquery", "phraseto_tsquery"];
+    match known.into_iter().find(|it| it.eq_ignore_ascii_case(&name)) {
+        Some(function) if args.len() == 1 => Ok((args.remove(0), function == "phraseto_tsquery")),
+        Some(function) => Err(Error::TakesOnlyWords { function }),
+        None => Ok((Expr::FunctionCall { name, args }, false)),
     }
-    (expr, false)
 }
 
 /// A SELECT that stands inside an expression.

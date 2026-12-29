@@ -292,6 +292,7 @@ mod examples {
                 VectorNotFinite,
                 NoSingleWordIndex { column, create },
                 UnionLanguagesDiffer { column },
+                TakesOnlyWords { function },
                 FitWordsNotFixed,
                 BestMatchArgumentsInvalid { because },
                 RaiseNeedsText,

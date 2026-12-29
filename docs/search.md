@@ -1,85 +1,227 @@
-# Finding things again
+# Search
 
-A memory is worth what can be found in it. contextdb finds a row in three ways, and one statement can use all of them at once.
+contextdb keeps your tables, your graph and your vectors in one database, and a single SQL query can search all of them. You can filter by
+any column, follow the connections between rows, and find text by its words or by its meaning or both.
 
-- **By its words.** "Where did we see error ERR-0042?" The text has this code or it has not. A word index finds it.
-- **By its meaning.** "Did somebody complain about the printer?" The note says that paper gets stuck in the copier, and has none of these
-  words. A model turns each text into a vector, a list of numbers, such that texts which mean the same lie near each other. The same works
-  for a picture or a sound.
-- **By a fact.** Who wrote it, when, whether it was approved. That is a column and an ordinary condition.
+Which kind of search you need depends on the question:
 
-## Why words and meaning, and not one of them
-
-Each fails where the other is strong. A search by words does not see that "money sent back" is a refund. A search by meaning takes
-ERR-0042 and ERR-0043 for nearly the same thing, and always gives the nearest rows, also when nothing in the store is an answer.
-
-| What you know | What to take |
+| Your question | What finds the answer |
 |---|---|
-| a number, a code, a name or a phrase that the answer must be about | words, as a condition; the meaning orders what is left |
-| what it was about, with no such word | words and meaning, as one order |
-| a picture or a sound that is like it | the vector of that picture or sound |
-| that it must be so: this month, this project, approved | a fact, as a condition |
-| that you would rather have it so: newer, approved | a fact, as one part of the order |
+| "Where did we see ERR-0042?" | [Word search](#word-search) |
+| "Did anybody complain about the printer?", in whatever words | [Vector similarity](#vector-similarity) |
+| "Why does the badge printer jam?" | [Words and vectors in one ranking](#words-and-vectors-in-one-ranking) |
+| "What did Sam write this month?" | [Relational filters](#relational-filters) |
+| "What led us to this decision?" | [Graph traversal](#graph-traversal) |
 
-Asked "Did we already refund order 4711?", a search by meaning may well show a note on order 4717 first. With the condition that the note
-has 4711 in it, the meaning chooses among the notes on that order, also one that says "money back".
+You can combine all of these in one query. If a table says who may see its rows, every search
+[finds only what the reader may see](#search-only-what-a-reader-may-see).
 
-## One order out of several clues
+## Why one search is often not enough
 
-A number for how well words fit and a distance between two vectors cannot be added: they are on different scales. `best_match` brings each
-clue to a scale from 0 to 1 and adds them up. Every clue counts the same. A number or a name in the
-question is one word among the others here, only a rarer one, which is why it belongs in the condition.
+Say a support agent asks "Did we already refund order 4711?" before it sends money. If it searches by meaning only, it gets three other
+orders. Here `<=>` sorts by nearness in meaning, and `$question` is the question as a vector:
 
-Take four notes, and vectors of two numbers so that they can be written down. The question is "printer jam", and its vector is `[1.0, 0.0]`.
+```text
+SELECT body FROM notes ORDER BY embedding <=> $question LIMIT 3;
 
-```sql
-CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, embedding VECTOR(2));
-CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english');
-INSERT INTO notes (id, body, embedding) VALUES
-  (1, 'The printer jams on every second page', [0.8, 0.6]),
-  (2, 'Paper gets stuck in the copier again', [1.0, 0.0]),
-  (3, 'We bought a printer for the front desk', [0.0, 1.0]),
-  (4, 'Lunch is at noon', [0.0, 1.0]);
-SELECT id, best_match(body <@> 'printer jam', embedding <=> [1.0, 0.0]) AS lacks FROM notes ORDER BY lacks;
--- id  lacks
--- 1  0.2000000071525574
--- 2  1.0
--- 3  1.6365650350778251
--- 4  2.0
+Order 4717 has already been refunded, the customer asked a second time.
+Order 4712 refunded on 10 December, parcel lost by the carrier.
+Refund for order 4706 refused, the 30 days were over.
 ```
 
-The number says what a row lacks, so the smallest comes first.
+If the query also asks for the number 4711, with `@@`, it gets the right one, even though that note says "money back" and not "refund":
 
-- Note 1 has the words that fit best, and is near: it lacks 0.2 of the full score for its vector.
-- Note 2 is the nearest, and has none of the words: it lacks all of one clue.
-- Note 3 has one word of the two, the commoner one, and is the farthest.
-- Note 4 has nothing.
+```text
+SELECT body FROM notes WHERE body @@ '4711' ORDER BY embedding <=> $question LIMIT 1;
 
-By words alone note 2 would be missing. By meaning alone it would stand before note 1. A row that lacks a clue is not thrown out, so a note
-whose vector is not made yet is still found by its words.
+Order 4711: sent Ms Haddad her money back on 9 December, 48 euros, she keeps the kettle.
+```
+
+## Create a table you can search
+
+This table of notes is used in the examples below. Yours can hold anything: messages, documents, tickets, decisions.
+
+```sql
+CREATE TABLE notes (
+  id UUID PRIMARY KEY,
+  author TEXT,
+  body TEXT,
+  approved BOOLEAN,
+  created_at TIMESTAMP,
+  embedding VECTOR(384)
+);
+```
+
+`body` is the text, and `embedding` is the same text as a vector: a list of numbers that stands for its meaning. You get it from an
+embedding model of your choice, and 384 is how many numbers that model gives. contextdb builds the index for the vectors itself as the
+table grows.
+
+For the words, you create the index:
+
+```sql
+CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english');
+```
+
+With the language set, a search for "refund" also finds "refunds" and "refunded". You set it here once and never in a query. Leave it out
+for names, which should be found exactly as they are written.
+<!-- enforced by: word_search.sql, a_word_index_that_cannot_be_is_refused_with_what_to_write_and_declares_nothing -->
+
+## Word search
+
+Use word search for a name, a number, an error code, or whatever somebody types into a search box.
+
+| You want | Write |
+|---|---|
+| rows with all of the words | `WHERE body @@ 'refund printer'` |
+| the best rows with any of the words | `ORDER BY body <@> 'refund printer' LIMIT 10` |
+| every row with any of the words | the same with `LIMIT 1000`; if 1,000 come back, raise it |
+| the newest rows with a word | `WHERE body @@ 'refund' ORDER BY created_at DESC LIMIT 10` |
+| how many rows have a word | `SELECT COUNT(*) FROM notes WHERE body @@ 'refund'` |
+| words next to each other | `WHERE body @@ phraseto_tsquery('paper jam')` |
+| to leave a word out | `WHERE NOT body @@ 'van' ORDER BY body <@> 'refund printer' LIMIT 10` |
+
+A code like ERR-4711 is found whole, and by 4711 too. `<@>` puts the rows with more of your words first, and counts a rare word for more
+than a common one. A row is found as soon as it is saved.
+<!-- enforced by: word_search.sql, an_order_by_clues_or_by_nearness_reads_the_rows_that_can_still_come_onto_the_page -->
+
+Write only the words you are looking for. "refund or printer" becomes `'refund printer'`, because inside the quotes "or" is just another
+word.
+
+## Vector similarity
+
+Use vector similarity to find the same thing said in other words, such as "paper gets stuck in the copier" for a printer jam, or to find
+similar pictures and sounds.
+
+```sql
+SELECT body FROM notes ORDER BY embedding <=> $question LIMIT 5;
+```
+
+Make the vector of the question with the same model as the column. A row that has no vector yet is not found this way, but word search and
+`best_match` still find it by its words.
+
+## Words and vectors in one ranking
+
+For an ordinary question, such as "Why does the badge printer jam?", use both. `best_match` turns several rankings into one. `$text` is
+the question as it was typed, and `$question` is its vector:
+
+```sql
+SELECT body FROM notes ORDER BY best_match(body <@> $text, embedding <=> $question) LIMIT 5;
+```
+
+A row that has the words and is near in meaning comes first. A row with only one of the two still comes, further down. You can also add
+what you prefer, here approved rows and newer ones:
+
+```sql
+SELECT body FROM notes
+ORDER BY best_match(body <@> $text, embedding <=> $question, approved, created_at <-> NOW()) LIMIT 5;
+```
 <!-- enforced by: best_match.sql, the_row_with_the_most_and_the_best_clues_comes_first -->
 
-## What it costs
+## Relational filters
 
-The vectors come from a model that you run or pay for; contextdb stores and compares them.
+Whatever must be true goes into `WHERE`, beside any search. You can also join tables, group rows and use `IN (SELECT ...)`.
+The [library README](../crates/contextdb/README.md#statements) lists all the SQL you can use.
 
-A word index is saved with the row, in one commit, so a search is current with the last commit, and in a transaction with its own writes.
-A new or changed text waits at first, and a search reads the text itself. The commit that finds 250 waiting puts their words into the index
-and takes longer for it. The words take room in the store's file `data`, and `PURGE` erases them with the row.
+```sql
+SELECT body FROM notes
+WHERE author = 'sam' AND created_at >= '2026-12-01T00:00:00Z' AND body @@ '4711'
+ORDER BY best_match(body <@> $text, embedding <=> $question) LIMIT 5;
+```
 
-Among a million notes the ten best by words came in 24 ms, and the ten best by words and meaning in 44 ms, on a desktop-class machine.
-[How fast contextdb is](performance/README.md) has these and the other figures, with the machine and what was measured.
+If you often filter or sort by a column, give it an index. This one also makes it fast to ask for the newest rows with a word:
 
-## Where it stops
+```sql
+CREATE INDEX notes_by_time ON notes (created_at);
+```
 
-- **It does not say that nothing fits.** An order gives the best rows there are. Look at the distance, or set a limit in a condition.
-- **How near is near is not the same for two models.** You find the number by trying questions whose answer you know.
-- **A misspelled word is not found by words.** Meaning often finds it all the same.
-- **Words within a given distance of each other** cannot be asked for, only words side by side.
-- **A search by meaning in a large store looks at the vectors that are likely to be near**, and can pass one over. It can be told to compare
-  all of them, which takes longer.
+## Graph traversal
 
-## Where to go on
+Use the graph for questions about what is connected: which findings a decision rests on, which parts a machine is made of, who works with
+whom. You save each connection as a row in a table of edges:
 
-The [search skill](../skills/search/SKILL.md) has the statement for each kind of question, for an agent or a person who writes SQL. The library
-guide has the exact rules: [word search](../crates/contextdb/README.md#word-search), [vector search](../crates/contextdb/README.md#vector-search).
+```sql
+CREATE TABLE edges (
+  id UUID PRIMARY KEY,
+  source_id UUID NOT NULL,
+  target_id UUID NOT NULL,
+  edge_type TEXT NOT NULL
+);
+INSERT INTO edges VALUES ($id, $decision, $finding, 'BASED_ON');
+```
+
+`GRAPH_TABLE` follows these edges, up to ten steps. Below, `BASED_ON` is the type you saved, `{1,3}` means one to three steps, and `depth`
+is how many it took.
+
+Search first, then traverse. This finds the decision and walks back to what it was based on:
+
+```sql
+-- "What led us to drop the retry wrapper?"
+WITH behind AS (
+  SELECT note_id, steps FROM GRAPH_TABLE(edges MATCH (a)-[:BASED_ON]->{1,3}(b)
+    WHERE a.id IN (SELECT id FROM notes ORDER BY best_match(body <@> $text, embedding <=> $question) LIMIT 1)
+    COLUMNS (b.id AS note_id, depth AS steps)))
+SELECT n.body, w.steps FROM behind w JOIN notes n ON n.id = w.note_id ORDER BY w.steps;
+```
+
+Traverse first, then search. This searches only among the rows that the graph reaches from one starting point:
+
+```sql
+WITH behind AS (
+  SELECT note_id FROM GRAPH_TABLE(edges MATCH (a)-[:BASED_ON]->{1,3}(b)
+    WHERE a.id = $note COLUMNS (b.id AS note_id)))
+SELECT n.body FROM behind w JOIN notes n ON n.id = w.note_id
+ORDER BY best_match(n.body <@> 'retries', n.embedding <=> $question) LIMIT 5;
+```
+<!-- enforced by: graph_compose.sql -->
+
+## Search only what a reader may see
+
+Say in the table which column decides who may see a row, then open the store for one person, project or customer. Every search on this
+page then finds only the rows they may see, without an extra condition in the query.
+The [library README](../crates/contextdb/README.md#who-may-see-and-write-a-row) shows how to set this up.
+<!-- enforced by: how_well_a_text_fits_never_moves_with_a_row_the_reader_may_not_see -->
+
+You can also keep outdated rows out of the results. Mark them as replaced, and a search leaves them out until you ask for them.
+The search skill shows [how to make such a table](../skills/search/make-a-table-searchable.md).
+<!-- enforced by: a_search_leaves_out_the_rows_in_an_excluded_state_that_it_does_not_name -->
+
+## Speed
+
+Typical times over a million notes, on one desktop computer:
+
+| Search | Time |
+|---|---|
+| the five nearest rows by vector | 3 ms |
+| the ten best rows by words | 24 ms |
+| the ten best rows by words and vectors together | 44 ms |
+
+You can find more figures, and how we measured them, on the [performance page](performance/README.md).
+
+## Compared with Postgres and SQLite
+
+| | contextdb | Postgres with pgvector | SQLite with FTS5 and sqlite-vec |
+|---|---|---|---|
+| runs inside your program | yes | no, it is a server | yes |
+| word search, best first | `ORDER BY body <@> 'words'` | `ts_rank` | `ORDER BY rank` |
+| vector similarity | `ORDER BY embedding <=> $question` | the same | `ORDER BY vec_distance_cosine(..)`, or a separate `vec0` table |
+| words and vectors in one ranking | `best_match` | you write the SQL that merges two searches | you write the SQL that merges two searches |
+| graph traversal over several steps | `GRAPH_TABLE` | you write a recursive query | you write a recursive query |
+
+If you know the text search of Postgres, you know most of this already: `@@`, `plainto_tsquery` and `phraseto_tsquery` mean the same here.
+Pass only the words, without `'english'`, because the index already has the language.
+
+## Good to know
+
+- **To find any of several words, use `<@>`.** `body @@ 'refund' OR body @@ 'printer'` gives the right rows too, but reads the whole table.
+  <!-- enforced by: a_statement_reads_the_rows_with_the_words_or_the_fewer_that_another_condition_names -->
+- **Words are matched whole.** For a part of a word, use `LIKE '%refun%'`, which reads the whole table.
+- **Vector similarity always gives the nearest rows, even when none is an answer.** To get only close ones, add a condition such as
+  `WHERE embedding <=> $question < 0.3`. The right number depends on your model, so try a few questions whose answer you know.
+- **From 100,000 vectors on, a search uses an index and can miss a near row.** To compare every vector, write
+  `ORDER BY embedding <=> $question USE VECTOR EXACT LIMIT 5`. It takes longer.
+
+## Read more
+
+- [The search skill](../skills/search/SKILL.md) has the statement for each kind of question. Give it to your agent.
+- The library README has the exact rules for [word search](../crates/contextdb/README.md#word-search) and
+  [vector search](../crates/contextdb/README.md#vector-search).

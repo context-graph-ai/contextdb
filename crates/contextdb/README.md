@@ -1474,17 +1474,19 @@ written.
 
 ## Word search
 
-[Finding things again](../../docs/search.md) says when to search by words, when by meaning and what a word index
-costs, and the [search skill](../../skills/search/SKILL.md) has the statement for each kind of question.
+[Search](../../docs/search.md) shows every kind of search and which question it answers, and the
+[search skill](../../skills/search/SKILL.md) has the statement for each kind of question.
 
 - **`body @@ 'words'`** is TRUE for a text that has all the words, whole, in any order and in upper
   or lower case; `plainto_tsquery('words')` behind `@@` is the same, and `phraseto_tsquery('words')`
-  asks for them side by side and in this order. A code, pieces joined by one of `-`, `_`, `.`, `'`,
-  `/` and `:` with a digit among them, is found whole and by each piece. NULL on either side gives
-  NULL. `@@` needs no index and stands wherever a condition does, in a write too.
+  asks for them side by side and in this order. Both take only the words (`TakesOnlyWords`): the word
+  index has the language. A code, pieces joined by one of `-`, `_`, `.`, `'`, `/` and `:` with a
+  digit among them, is found whole and by each piece. NULL on either side gives NULL. `@@` needs no
+  index and stands wherever a condition does, in a write too.
 - **`body <@> 'words'`** says how well a text fits the words: a `REAL` below 0, less is better, NULL
   for a text with none of them. A word that few texts have counts for more. It needs a word index on
-  the column (`NoSingleWordIndex`) and one text for the whole statement (`FitWordsNotFixed`).
+  the column (`NoSingleWordIndex`), and its words are a text in quotes or a `$name`
+  (`FitWordsNotFixed`).
 - **`best_match(clue, ...)`** makes one order out of `<@>`, `<=>`, conditions and `<->`. A condition
   and a `<->` lift only the rows among the 100 nearest of a vector clue or the 2,000 best of a word
   clue. It is a whole item of the select list or a whole sort key (`FunctionMisplaced`); out of a

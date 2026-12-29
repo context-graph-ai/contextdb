@@ -9,6 +9,7 @@ CREATE TABLE notes (
 ) STATE MACHINE (status: active -> [replaced]) PROPAGATE ON STATE replaced EXCLUDE VECTOR;
 CREATE INDEX notes_words ON notes USING words (body) WITH (language = 'english');
 CREATE INDEX notes_authors ON notes USING words (author);
+CREATE INDEX notes_by_time ON notes (created_at);
 ```
 
 ## Words
@@ -18,7 +19,6 @@ CREATE INDEX notes_authors ON notes USING words (author);
   the refusal of one that is unknown. Another language later means `DROP INDEX notes_words ON notes`, then `CREATE INDEX` again.
 - **Give no language for names.** With English, `@@ 'jone'` finds Jones. Names and codes that you will ask for get columns of their own.
 - A letter with an accent is a letter of its own: `muller` does not find Müller. Save the plain spelling too where people will type it.
-<!-- enforced by: word_search.sql, a_word_index_that_cannot_be_is_refused_with_what_to_write_and_declares_nothing -->
 
 ## Vectors
 
@@ -36,7 +36,6 @@ SELECT author, body FROM notes WHERE body @@ 'printer jam';
 -- sam  The badge printer jams again
 UPDATE notes SET embedding = $embedding WHERE id = $id;
 ```
-<!-- enforced by: word_search.sql, best_match.sql -->
 
 ## Pictures and sounds
 
@@ -46,8 +45,9 @@ it is found by words too, and by the words of somebody who has no photo to show.
 ## Facts and times
 
 Save as columns what a question will name: who, when, which project, which visit, whether it was approved. A condition on a column is exact,
-where the same thing said in the text is a guess. Rows that belong together, such as the pictures and the sounds of one visit, need a
-column that says so.
+where the same thing said in the text is a guess. Give a column that you will often ask or order by an ordinary index, as `notes_by_time`
+above: the word index knows words and no times. Rows that belong together, such as the pictures and the sounds of one visit, need a column
+that says so.
 
 ## Rows that no longer hold
 
@@ -59,4 +59,3 @@ Do not delete what was replaced. Move it to a state that the table keeps out of 
 `PARTITION_KEY (project_id)` keeps the vectors of each project apart. Take it when nearly every search names one project,
 `WHERE project_id = $project`: then only that part is read. It changes the work and not the answer. The key column is `NOT NULL`, and a
 column holds 256 different keys at most unless it says `MAX_PARTITIONS`.
-<!-- enforced by: vector_partitions.sql -->

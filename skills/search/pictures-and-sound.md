@@ -28,7 +28,6 @@ SELECT id, at FROM sightings WHERE id <> 7 ORDER BY face <=> (SELECT face FROM s
 ```
 
 A sighting without a sound stays in the order of the two vectors, and gets nothing for the sound.
-<!-- enforced by: best_match.sql -->
 
 ## Picture and sound in two tables
 
@@ -39,4 +38,3 @@ SELECT s.id, s.at FROM sightings s LEFT JOIN sounds m ON m.visit_id = s.visit_id
 WHERE s.at >= '2026-12-24T00:00:00Z' AND s.at < '2026-12-25T00:00:00Z'
 ORDER BY best_match(s.face <=> $photo, m.sound <=> $recording) LIMIT 5;
 ```
-<!-- enforced by: an_order_of_clues_says_how_many_they_are_and_why_every_row_is_read -->
