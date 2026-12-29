@@ -43,8 +43,6 @@ pub(crate) struct Scope<'a> {
     pub(super) checked: bool,
     /// The `$name`s an explained search binds nothing to, each of no known type.
     pub(super) open: Vec<String>,
-    /// Where a row holds its best_match, or for a sort what sorts it, once it is worked out.
-    pub(super) best_match: Option<usize>,
 }
 
 impl<'a> Scope<'a> {
@@ -218,6 +216,8 @@ impl Kept {
         let at = kept.iter().position(|one| one.is(text, language, index));
         let at = match at {
             Some(at) => at,
+            // That of a `<@>` is prepared before the first row, with how rare its words are.
+            None if index.is_some() => return Err(Error::FunctionMisplaced { function: "<@>" }),
             None => {
                 kept.push(KeptQuestion::cut(text, language, self, passed)?);
                 kept.len() - 1
@@ -625,8 +625,7 @@ fn worked<'a>(
         }
         Expr::BestMatch(_) => {
             let function = "best_match";
-            let held = scope.best_match.map(|at| Cow::Borrowed(&row[at]));
-            return held.ok_or(Error::FunctionMisplaced { function });
+            return Err(Error::FunctionMisplaced { function });
         }
     }))
 }
@@ -834,7 +833,6 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
             // A field is no larger than the JSON value it is taken from.
             _ => most_bytes(json, scope, row, ctx).saturating_mul(if *as_text { 18 } else { 1 }),
         },
-        Expr::BestMatch(_) => scope.best_match.map_or(0, |at| heap_bytes(&row[at])),
         // Everything else gives a number, a truth, a time or NULL.
         _ => 0,
     }
@@ -983,7 +981,13 @@ fn has_words<'a>(
     value: impl Fn(&'a Expr) -> Result<Cow<'a, Value>>,
     ctx: &EvalContext,
 ) -> Result<Value> {
-    let language = scope.word_search(text).language().flatten();
+    let Some(language) = scope.word_search(text).language() else {
+        let column = match text {
+            Expr::Column(of) => excerpt(&*of.column),
+            _ => String::new(),
+        };
+        return Err(Error::UnionLanguagesDiffer { column });
+    };
     let (Value::Text(text), Value::Text(asked)) = (&*value(text)?, &*value(words)?) else {
         return Ok(Value::Null);
     };

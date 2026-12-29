@@ -16,7 +16,9 @@ use super::result::{columns_bytes, row_bytes, row_overhead};
 use super::row_visibility::{Gateway, Visible};
 use super::shortlist::{Shortlist, why_every_row};
 use super::show::show;
-use super::sort::{Key, Sort, infallible, infallible_predicate, leaves_rows_out, made, proven};
+use super::sort::{
+    Key, Sort, SortInput, infallible, infallible_predicate, leaves_rows_out, made, proven,
+};
 use super::spill::Keyed;
 use super::table::{self, Path};
 use super::vector_search::{self, Search};
@@ -26,7 +28,7 @@ use crate::memory::{Lease, Quota};
 use crate::policy::search::VECTOR_CLUE_ROWS;
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, Plan, holds, only_in_a_search};
-use crate::store::{Read, StatementSpill};
+use crate::store::{self, Read, StatementSpill};
 use crate::types::{
     ColumnDef, ColumnType, Error, Result, Value, VectorSearchMode, WordSearch, excerpt, heap_bytes,
 };
@@ -390,7 +392,7 @@ pub(super) fn prepare_single<'a>(
     // Rows that fit the words alike or are equally near stand by their stored key, with a LIMIT
     // and without: the rows of an OFFSET alone go on where a page of a search ended.
     let fits = |key: &SortKey| holds(&key.expr, |expr| matches!(expr, Expr::Fit { .. }));
-    let keyed = written > 0 || leaves_rows_out(order) || order.iter().any(fits);
+    let by_key = written > 0 || leaves_rows_out(order) || order.iter().any(fits);
     let other = window.is_some().then_some(NotASearch::RowNumber);
     let other = other.or(table.is_none().then_some(NotASearch::From));
     let mut why_every = why_every_row(select, &clues, other, &scope, ctx);
@@ -406,8 +408,9 @@ pub(super) fn prepare_single<'a>(
         given,
         excluded_states: excluded_states.clone(),
     };
-    let (mut rows, in_order): (Box<dyn Source + 'a>, bool) = match (table, search, graph, from) {
-        (Some(_), ..) if counted.is_some() || kept.is_some() => (Box::new(One(Vec::new())), true),
+    let empty_row = || SortInput::InArrivalOrder(Box::new(One(Vec::new())));
+    let (mut rows, in_order): (SortInput<'a>, bool) = match (table, search, graph, from) {
+        (Some(_), ..) if counted.is_some() || kept.is_some() => (empty_row(), true),
         // The distance is the one sort key, or a rank orders the rows.
         (Some(table), Some(target), ..) => {
             let search = search_of(table, target, wanted, most);
@@ -425,7 +428,10 @@ pub(super) fn prepare_single<'a>(
                 inner.push(super::explain::searched(&search)?.0);
                 said.replace(inner);
             }
-            (Box::new(search), select.order_by.len() == 1)
+            (
+                SortInput::Search(Box::new(search)),
+                select.order_by.len() == 1,
+            )
         }
         (Some((table, qualifier)), None, ..) => {
             let targets = clues.iter_mut().map(|clue| clue.target.take());
@@ -440,31 +446,17 @@ pub(super) fn prepare_single<'a>(
                 path = rows.by_words(path)?;
             }
             rows.say(&[], reached, &[])?;
-            // A count of every row for a whole-store reader, on a path that asks nothing of a
-            // row, is the number of the path's keys or entries, read not at all under LIMIT 0.
-            let every = groups.as_ref().is_some_and(Groups::counts_every_row) && limit > 0 && run;
-            // For another reader too when a word index answers the whole filter: it knows whose the
-            // rows are.
-            let known = match path.words {
-                Some(_) => rows.facts()?.parts.len() == 1,
-                None => given.gateway.identity().is_admin(),
-            };
-            if every && every_state && known && path.checks.as_ref().is_some_and(Vec::is_empty) {
-                counted = Some(match ctx.said {
-                    Some(_) => 0,
-                    None => rows.counted(&path)?,
-                });
+            // Under LIMIT 0 nothing is counted.
+            if groups.as_ref().is_some_and(Groups::counts_every_row) && limit > 0 && run {
+                counted = rows.counted(&path)?;
             }
             let in_order = path.in_order;
             let narrowed = !rows.contexts_alone();
             why_every = why_every.or(narrowed.then_some(WhyUnused::NarrowedReader));
-            let rows = Rows {
-                table: rows,
-                path,
-                keyed: keyed && window.is_none(),
-            };
+            let rows = Rows { table: rows, path };
             match why_every {
-                Some(_) => (Box::new(rows), in_order),
+                Some(_) if by_key => (SortInput::Table(Box::new(rows)), in_order),
+                Some(_) => (SortInput::InArrivalOrder(Box::new(rows)), in_order),
                 None => {
                     shortlist = Some(Shortlist {
                         rows,
@@ -472,24 +464,27 @@ pub(super) fn prepare_single<'a>(
                         by_words_alone: written == 0 && order.len() == 1,
                         page: most,
                     });
-                    (Box::new(One(Vec::new())), false)
+                    (empty_row(), false)
                 }
             }
         }
         // With no table: the matches of a pattern or the rows of a join or of a WITH name, in
         // no order, or the one row of no FROM, each through the statement's filter.
-        (None, _, Some(graph), _) => (Box::new(graph), reached.is_empty()),
-        (None, _, None, Some(from)) => (from.rows, reached.is_empty()),
-        (None, _, None, None) => (Box::new(One(Vec::new())), true),
+        (None, _, Some(graph), _) => (
+            SortInput::InArrivalOrder(Box::new(graph)),
+            reached.is_empty(),
+        ),
+        (None, _, None, Some(from)) => (SortInput::InArrivalOrder(from.rows), reached.is_empty()),
+        (None, _, None, None) => (empty_row(), true),
     };
     // WHERE: a table and a search ask it of each row themselves, any other source here.
     if let (None, Some(filter)) = (table, filter) {
-        rows = Box::new(Filter {
-            input: rows,
+        rows = SortInput::InArrivalOrder(Box::new(Filter {
+            input: rows.into_source(),
             scope: scope.clone(),
             filter,
             ctx,
-        });
+        }));
     }
     if !clues.is_empty() {
         super::explain::say_clues(written, shortlist.as_ref(), why_every, ctx)?;
@@ -497,13 +492,13 @@ pub(super) fn prepare_single<'a>(
     let say_sort = || ctx.say(|| "Sort".into());
     // What is made of the rows: grouped, numbered by a window, or sorted if they do not arrive in
     // order. Each works out ORDER BY and the select list.
-    rows = match (groups, window) {
+    let mut rows: Box<dyn Source + 'a> = match (groups, window) {
         (Some(groups), _) => {
             if !select.order_by.is_empty() {
                 say_sort();
             }
             Box::new(Grouped {
-                input: rows,
+                input: rows.into_source(),
                 scope,
                 groups,
                 ctx,
@@ -522,7 +517,7 @@ pub(super) fn prepare_single<'a>(
                 say_sort();
             }
             Box::new(Numbered {
-                input: rows,
+                input: rows.into_source(),
                 scope,
                 window,
                 ctx,
@@ -533,32 +528,20 @@ pub(super) fn prepare_single<'a>(
         (None, None) => {
             let mut moved = moved(list, &scope);
             let scored = written > 0 || shortlist.is_some();
-            if !in_order || scored {
+            let mut rows = if in_order && !scored {
+                rows.into_source()
+            } else {
                 say_sort();
-                let made = made(list.unwrap_or_default(), width, &mut moved);
-                if scored {
-                    rows = Box::new(Scored {
-                        input: rows,
-                        shortlist,
-                        scope: scope.clone(),
-                        clues,
-                        order,
-                        ctx,
-                    });
-                }
-                // Behind what is made stands a best_match, and behind that what it is sorted by.
-                let mut sorted = scope.clone();
-                sorted.best_match = Some(width + made.len() + 1);
-                scope.best_match = Some(width + made.len());
-                rows = Box::new(Sort {
+                Box::new(Sort {
                     input: rows,
-                    scope: sorted,
+                    scored: scored.then(|| Box::new(Scored { shortlist, clues })),
+                    scope: scope.clone(),
                     order,
                     ctx,
                     most,
-                    made,
-                });
-            }
+                    made: made(list.unwrap_or_default(), width, &mut moved),
+                })
+            };
             // Without DISTINCT the list is worked out for the rows that leave, and for no other.
             if !distinct {
                 rows = cut(rows);
@@ -689,8 +672,6 @@ pub(super) fn hand_on<E>(
 pub(super) struct Rows<'a> {
     pub(super) table: table::Source<'a>,
     pub(super) path: Path,
-    /// Whether the stored key of a row goes behind its values, for a [`Sort`] above.
-    pub(super) keyed: bool,
 }
 
 impl Rows<'_> {
@@ -708,23 +689,24 @@ impl Rows<'_> {
         }
     }
 
-    /// The rows that the path `by` reaches, or its own.
-    pub(super) fn read(&self, by: Option<&Path>, lease: &mut Lease, each: &mut Each) -> Result<()> {
+    /// Hands on each row with its stored key.
+    pub(super) fn read(
+        &self,
+        lease: &mut Lease,
+        mut each: impl FnMut(&store::Key, Vec<Value>, u64, &mut Lease) -> Result<bool>,
+    ) -> Result<()> {
         let last = RefCell::default();
-        let each = |key: crate::store::Key, mut row: Vec<Value>, mut bytes, lease: &mut Lease| {
-            self.checked(&last, &row);
-            if self.keyed {
-                bytes += super::sort::put_key(&mut row, key.as_bytes(), lease)?;
-            }
-            each(row, bytes, lease)
-        };
-        (self.table).walk(by.unwrap_or(&self.path), lease, each)
+        self.table
+            .walk(&self.path, lease, |key, row, bytes, lease| {
+                self.checked(&last, &row);
+                each(&key, row, bytes, lease)
+            })
     }
 }
 
 impl Source for Rows<'_> {
     fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
-        self.read(None, lease, each)
+        self.read(lease, |_, row, bytes, lease| each(row, bytes, lease))
     }
     fn streaming(&self) -> bool {
         true
@@ -743,7 +725,7 @@ impl Source for Rows<'_> {
         if let Some((rows, from)) = &mut run {
             rows.take(*from, lease, &mut |row, bytes, lease| {
                 *from += 1;
-                let row = (crate::store::Key::from_bytes(&[]), std::mem::take(row));
+                let row = (store::Key::from_bytes(&[]), std::mem::take(row));
                 more = give((row.0, row.1, Vec::new(), bytes), lease)?;
                 Ok((true, more))
             })?;
@@ -838,7 +820,6 @@ impl List<'_, '_> {
         lease: &mut Lease,
     ) -> Result<Vec<Value>> {
         let Some(columns) = self.columns else {
-            row.truncate(self.scope.columns().count());
             return Ok(row);
         };
         let most = columns
@@ -874,7 +855,8 @@ pub(super) fn listed<'a>(
         let made = made(columns, scope.columns().count(), &mut moved);
         let scope = scope.clone();
         input = Box::new(Sort {
-            input,
+            input: SortInput::InArrivalOrder(input),
+            scored: None,
             scope,
             order,
             ctx,

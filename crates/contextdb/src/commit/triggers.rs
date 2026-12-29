@@ -243,8 +243,7 @@ impl OpenStore {
         let kept = query::Kept::new(self.quota.peak_lease("expression evaluation")?);
         let work = query::Work::unlimited(reader, self.stop(generation));
         let asked = query::Asked {
-            keys: None,
-            path: None,
+            find_by: query::FindBy::Filter,
             table: found,
             filter: Some(&filter),
             assigned: &[],

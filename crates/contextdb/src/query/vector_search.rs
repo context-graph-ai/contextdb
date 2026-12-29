@@ -14,7 +14,6 @@ use super::filter::{self, Columns, Fact, MOST_CASES};
 use super::rank::Rank;
 use super::row_visibility::{Reader, Visible, sees_context};
 use super::select::{self, Each, Given, Source};
-use super::sort::put_key;
 use super::table;
 use crate::memory::Lease;
 use crate::policy::search::{Cheaper, SortedBy, read_rows};
@@ -452,10 +451,13 @@ impl Search<'_> {
         }
         Ok(())
     }
-}
 
-impl Source for Search<'_> {
-    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+    /// Hands on each row found with its key and its distance or rank.
+    pub(super) fn rows_with_distance(
+        &self,
+        lease: &mut Lease,
+        mut each: impl FnMut(&Key, &Value, Vec<Value>, u64, &mut Lease) -> Result<bool>,
+    ) -> Result<()> {
         let (table, select, given) = (self.table, self.select, self.given);
         // A row of the answer passed both filters when it was asked about: now only what is read.
         let mut shown = given.quota.lease(0, "query")?;
@@ -464,14 +466,19 @@ impl Source for Search<'_> {
         let shown = shown.reading(vec![false; self.wanted.len()], &self.wanted);
         let further = select.order_by.len() > 1;
         self.row_keys((self.most, further), lease, &mut |key, by, lease| {
-            let Some((mut row, mut bytes)) = shown.row(key, lease)? else {
+            let Some((row, bytes)) = shown.row(key, lease)? else {
                 return Ok(true);
             };
-            if further {
-                bytes += put_key(&mut row, key.as_bytes(), lease)?;
-            } else {
-                row.extend(select::list(select).is_some().then(|| by.clone()));
-            }
+            each(key, by, row, bytes, lease)
+        })
+    }
+}
+
+impl Source for Search<'_> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        let listed = select::list(self.select).is_some();
+        self.rows_with_distance(lease, |_, by, mut row, bytes, lease| {
+            row.extend(listed.then(|| by.clone()));
             each(row, bytes, lease)
         })
     }
@@ -655,20 +662,20 @@ pub(super) fn refusal(
 /// A repeated row has the same value and key, so checking the insertion point suffices.
 /// Dropping a pair releases its key immediately. The list keeps its capacity until [`let_go`]
 /// replaces it with a smaller list once the extra ties are no longer needed.
-pub(super) fn keep(
-    best: &mut Vec<(Value, Key)>,
+pub(super) fn keep<T>(
+    best: &mut Vec<(T, Key)>,
     (most, ties): (usize, Option<usize>),
-    (value, key): (Value, &Key),
+    (value, key): (T, &Key),
     lease: &mut Lease,
-    order: impl Fn(&Value, &Value) -> std::cmp::Ordering,
+    order: impl Fn(&T, &T) -> std::cmp::Ordering,
 ) -> Result<()> {
     let bytes = |key: &Key| key.as_bytes().len() as u64;
     let before = |(held, by): &(_, Key)| order(held, &value).then(by.cmp(key)).is_lt();
-    let beyond = |best: &[(Value, Key)], value: &Value| {
+    let beyond = |best: &[(T, Key)], value: &T| {
         let cutoff = ties.and_then(|ties| best.get(ties.checked_sub(1)?));
         cutoff.is_none_or(|(held, _)| order(held, value).is_lt())
     };
-    let trim = |best: &mut Vec<(Value, Key)>, lease: &mut Lease| {
+    let trim = |best: &mut Vec<(T, Key)>, lease: &mut Lease| {
         while best.len() > most
             && beyond(best, &best[best.len() - 1].0)
             && let Some((_, out)) = best.pop()

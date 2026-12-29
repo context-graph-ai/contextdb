@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use super::aggregate::made;
 use super::expression::{EvalContext, Scope, eval, most_bytes, sort_order};
 use super::select::{Each, Source, listed};
-use super::sort::Sort;
+use super::sort::{Sort, SortInput};
 use crate::memory::Lease;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, try_inside_mut};
@@ -132,7 +132,8 @@ impl Source for Numbers<'_, '_> {
             ..
         } = self.0;
         let sorted = Sort {
-            input: Box::new(&**input),
+            input: SortInput::InArrivalOrder(Box::new(&**input)),
+            scored: None,
             scope: scope.clone(),
             order: &window.keys,
             ctx,

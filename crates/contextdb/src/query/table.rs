@@ -1096,19 +1096,33 @@ impl<'a> Source<'a> {
     }
 
     /// How many rows the path reaches, for an answer: each is a row the caller asked for, and
-    /// past his limit of work the count is refused.
-    pub(super) fn counted(&self, path: &Path) -> Result<u64> {
+    /// past his limit of work the count is refused. An `EXPLAIN` counts nothing and gets 0. `None`
+    /// where only a row itself tells whose it is, whether it passes the filter or its state.
+    pub(super) fn counted(&self, path: &Path) -> Result<Option<u64>> {
+        // A word index that answers the whole filter knows whose the rows are.
+        let known = match path.words {
+            Some(_) => self.facts()?.parts.len() == 1,
+            None => self.gateway.identity().is_admin(),
+        };
+        let asked = path.checks.as_ref().is_none_or(|parts| !parts.is_empty());
+        if !known || asked || self.excluded_states.is_some() {
+            return Ok(None);
+        }
+        if self.ctx.said.is_some() {
+            return Ok(Some(0));
+        }
         if let Some(found) = &path.words {
             self.gateway.examined(found.in_blocks)?;
             let mut counted = found.in_blocks;
             for key in &found.pending {
                 counted += u64::from(self.row(key, &mut self.ctx.kept.lease())?.is_some());
             }
-            return Ok(counted);
+            return Ok(Some(counted));
         }
         // One more than may still be read, so that it is refused past the limit and no further.
         let most = self.gateway.remaining().saturating_add(1);
-        self.reached(path, most, |n| self.gateway.examined(n))
+        let counted = self.reached(path, most, |n| self.gateway.examined(n));
+        counted.map(Some)
     }
 
     /// How many rows the path reaches, counted by keys or index entries alone and no further

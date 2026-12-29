@@ -369,8 +369,7 @@ fn holds(
     }
     let (filter, bound) = equal(table, columns, values);
     let asked = query::Asked {
-        keys: None,
-        path: None,
+        find_by: query::FindBy::Filter,
         table,
         filter: Some(&filter),
         assigned: &[],

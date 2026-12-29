@@ -1419,3 +1419,61 @@ fn an_order_of_clues_fits_a_reader_of_16_mb_however_many_rows_have_the_word() {
         );
     }
 }
+
+/// A search first reads the rows on its lists, and every row where that runs out of memory. Here
+/// the lists hold two times the keys of 2,900 rows, 1,600 bytes each, and leave 1.5 MB for the first
+/// row, which has four pages of 1 MB: the first try has loaded one of them when it is refused.
+#[test]
+fn a_search_that_starts_again_for_want_of_memory_gives_back_what_it_had_taken() {
+    const NOTES: usize = 2900;
+    const KEY: usize = 1600;
+    let folder = support::folder("memory-search-starts-again");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, n INTEGER, body TEXT, \
+         a TEXT NOT NULL, b TEXT NOT NULL, c TEXT NOT NULL, d TEXT NOT NULL)",
+    );
+    let tx = db.transaction().unwrap();
+    for n in 1..=NOTES {
+        let page = ".".repeat(if n == 1 { MIB } else { 0 });
+        let note = params! { "id" => format!("{n:0>KEY$}"), "n" => n as i64, "page" => page };
+        tx.execute(
+            "INSERT INTO notes VALUES ($id, $n, 'red', $page, $page, $page, $page)",
+            &note,
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    support::close(db);
+    let sql = format!(
+        "SELECT n FROM notes WHERE a <> 'x' AND b <> 'x' AND c <> 'x' AND d = '' \
+         ORDER BY best_match(body <@> 'red', body <@> 'red') LIMIT {NOTES}"
+    );
+    let lists = 2 * NOTES * KEY;
+    let short = support::opening::opening_charge(&folder, None) + lists + 3 * MIB / 2;
+    // What an answer holds, and how many rows were read for it.
+    let ask = |limit| {
+        let reader = support::open_reader(&folder, Some(limit));
+        let answer = reader.execute(&sql, &params! {}).unwrap_or_else(|refused| {
+            panic!("under {limit} bytes, enough to read every row: {refused:?}")
+        });
+        assert_eq!(answer.rows().len(), NOTES - 1, "every note but the first");
+        let (with, read) = (support::memory_used(&reader), answer.rows_examined());
+        drop(answer);
+        (with - support::memory_used(&reader), read)
+    };
+    let ((held, _), (held_again, read_again)) = (ask(short + 64 * MIB), ask(short));
+    assert_eq!(
+        read_again,
+        NOTES as u64 + 1,
+        "the case is set up so that the first try is refused at its first row, and then every row is \
+         read"
+    );
+    assert!(
+        held_again <= held,
+        "the same answer holds {held} bytes, and {held_again} where the search had to start again: \
+         what its first try had taken was not given back"
+    );
+}

@@ -809,11 +809,7 @@ pub(super) fn first<'a, 'c: 'a>(
         }
         table.say(&[], order, &[])?;
         parts.push(Box::new(Cut {
-            input: Box::new(Rows {
-                table,
-                path,
-                keyed: false,
-            }),
+            input: Box::new(Rows { table, path }),
             offset: 0,
             limit: *most,
         }));

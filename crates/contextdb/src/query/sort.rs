@@ -4,17 +4,20 @@
 use std::cmp::Ordering;
 
 use super::aggregate::Function;
+use super::best_match::Scored;
 use super::expression::{
     EvalContext, Scalar, Scope, eval, most_bytes, numbers, scalar, sort_order,
 };
 use super::expression_check::{self, constant};
 use super::row_overhead;
-use super::select::{Each, Source};
+use super::select::{Each, Rows, Source};
 use super::spill::Sorted;
+use super::vector_search::Search;
 use crate::memory::Lease;
 use crate::sql::ast::SortDirection;
 use crate::sql::plan::{ProjectColumn, SortKey};
 use crate::sql::{Expr, holds};
+use crate::store;
 use crate::types::{ColumnType, Result, Value, heap_bytes};
 
 /// The one type of every value an expression gives, when it is known: SQL's `=` over such values
@@ -170,13 +173,53 @@ pub(super) fn meet_on_disk(left: &Expr, right: &Expr, scope: &Scope, ctx: &EvalC
         && proven(left, scope, ctx).is_some_and(|of| proven(right, scope, ctx) == Some(of))
 }
 
-/// The rows of its input, whose columns are `scope`, in the order of the sort keys; rows the
-/// keys do not tell apart stand by the stored key behind their values, or without one stay in the
-/// order they arrived in. The keys are worked out with the caller's `ctx`. Holds each kept row and
-/// the values it sorts by, and never more than `most` rows and the one that has just arrived: with
-/// a LIMIT that is the rows LIMIT and OFFSET let leave, the best so far.
+/// Rows for a [`Sort`]. Those that its keys do not tell apart stand by their stored key.
+pub(super) enum SortInput<'s> {
+    Table(Box<Rows<'s>>),
+    Search(Box<Search<'s>>),
+    /// Any others, and there such rows stand in the order they arrive in.
+    InArrivalOrder(Box<dyn Source + 's>),
+}
+
+impl<'s> SortInput<'s> {
+    /// The rows for a stage that does not sort them.
+    pub(super) fn into_source(self) -> Box<dyn Source + 's> {
+        match self {
+            SortInput::InArrivalOrder(rows) => rows,
+            SortInput::Table(rows) => rows,
+            SortInput::Search(rows) => rows,
+        }
+    }
+
+    /// Hands on each row, with the key it stands by.
+    pub(super) fn rows(
+        &self,
+        lease: &mut Lease,
+        mut each: impl FnMut(Option<&store::Key>, Vec<Value>, u64, &mut Lease) -> Result<bool>,
+    ) -> Result<()> {
+        match self {
+            SortInput::InArrivalOrder(rows) => rows.rows(lease, &mut |row, bytes, lease| {
+                each(None, row, bytes, lease)
+            }),
+            SortInput::Table(rows) => rows.read(lease, |key, row, bytes, lease| {
+                each(Some(key), row, bytes, lease)
+            }),
+            SortInput::Search(rows) => rows
+                .rows_with_distance(lease, |key, _, row, bytes, lease| {
+                    each(Some(key), row, bytes, lease)
+                }),
+        }
+    }
+}
+
+/// The rows of its input, whose columns are `scope`, in the order of the sort keys, which are
+/// worked out with the caller's `ctx`. Holds each kept row and the values it sorts by, and never
+/// more than `most` rows and the one that has just arrived: with a LIMIT that is the rows LIMIT and
+/// OFFSET let leave, the best so far.
 pub(super) struct Sort<'s> {
-    pub(super) input: Box<dyn Source + 's>,
+    pub(super) input: SortInput<'s>,
+    /// What works out the best_match of each row, where the rows are found by clues.
+    pub(super) scored: Option<Box<Scored<'s>>>,
     pub(super) scope: Scope<'s>,
     pub(super) order: &'s [SortKey],
     pub(super) ctx: &'s EvalContext<'s>,
@@ -185,8 +228,8 @@ pub(super) struct Sort<'s> {
     pub(super) made: Vec<&'s Expr>,
 }
 
-/// The items of a select list that make an id. `moved` is told where a row that [`Sort`] has made
-/// them for holds each: from `width` on.
+/// The items of a select list that make an id or are the best_match. `moved` is told where a row
+/// that [`Sort`] has made them for holds each: from `width` on.
 pub(super) fn made<'s>(
     columns: &'s [ProjectColumn],
     width: usize,
@@ -194,7 +237,8 @@ pub(super) fn made<'s>(
 ) -> Vec<&'s Expr> {
     let id = |e: &Expr| matches!(e, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("uuidv7"));
     let items = columns.iter().zip(moved);
-    let made = items.filter(|(item, _)| holds(&item.expr, id)).enumerate();
+    let once = |e: &Expr| matches!(e, Expr::BestMatch(_)) || holds(e, id);
+    let made = items.filter(|(item, _)| once(&item.expr)).enumerate();
     made.map(|(at, (item, moved))| {
         *moved = Some(width + at);
         &item.expr
@@ -202,54 +246,58 @@ pub(super) fn made<'s>(
     .collect()
 }
 
-/// Puts a key behind the values of a row, as a text that sorts as its bytes do: one char for each.
-/// Answers the bytes it takes.
-pub(super) fn put_key(row: &mut Vec<Value>, key: &[u8], lease: &mut Lease) -> Result<u64> {
-    let key: String = key.iter().map(|byte| char::from(*byte)).collect();
-    let bytes = (size_of::<Value>() + key.capacity()) as u64;
-    lease.grow(bytes)?;
-    row.push(Value::Text(key));
-    Ok(bytes)
+/// A key as a text that sorts as its bytes do: one char for each.
+pub(super) fn key_text(key: &store::Key) -> Value {
+    let chars = || key.as_bytes().iter().map(|byte| char::from(*byte));
+    // No larger than it is when it comes back from disk.
+    let mut text = String::with_capacity(chars().map(char::len_utf8).sum());
+    text.extend(chars());
+    Value::Text(text)
 }
 
 impl Source for Sort<'_> {
     fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let (scope, ctx) = (&self.scope, self.ctx);
-        // The stored key or the place of arrival is the last key.
-        let order = self.order.iter();
-        let descending = order.map(|key| key.direction == SortDirection::Desc);
+        // A best_match sorts by two values. The stored key or the place of arrival is the last key.
+        let descending = self.order.iter().flat_map(|key| {
+            let values = 1 + usize::from(matches!(key.expr, Expr::BestMatch(_)));
+            std::iter::repeat_n(key.direction == SortDirection::Desc, values)
+        });
         let descending: Vec<bool> = descending.chain([false]).collect();
         let mut held = Sorted::new(lease, ctx.disk, (&descending, "sort"));
         let mut arrived = 0_i64;
         let width = scope.columns().count();
         let leaves_out = leaves_rows_out(self.order);
-        let done = self.input.rows(lease, &mut |mut row, mut bytes, lease| {
-            // A stored key takes what it was charged along, out of the row and to the sort keys.
-            let cell = size_of::<Value>() as u64;
-            let charged = row.get(width).map_or(0, |key| cell + heap_bytes(key));
-            bytes -= charged;
-            let last = match row.len() > width {
-                true => row.remove(width),
-                false => Value::Int64(arrived),
-            };
-            for (at, expr) in self.made.iter().enumerate() {
+        let mut take = |key: Option<&store::Key>,
+                        score: Option<[Value; 2]>,
+                        mut row: Vec<Value>,
+                        mut bytes,
+                        lease: &mut Lease| {
+            let last = key.map_or(Value::Int64(arrived), key_text);
+            row.reserve_exact(self.made.len());
+            for expr in &self.made {
                 let room = size_of::<Value>() as u64 + most_bytes(expr, scope, &row, ctx);
                 lease.grow(room)?;
                 bytes += room;
-                let value = eval(expr, scope, &row, ctx)?.into_owned();
-                row.insert(width + at, value);
+                row.push(match (expr, &score) {
+                    (Expr::BestMatch(_), Some([missing, _])) => missing.clone(),
+                    _ => eval(expr, scope, &row, ctx)?.into_owned(),
+                });
             }
             let order = self.order.iter();
             let most = order.map(|key| most_bytes(&key.expr, scope, &row, ctx));
-            let beside = row_overhead(descending.len()) + most.sum::<u64>();
+            let beside = row_overhead(descending.len()) + most.sum::<u64>() + heap_bytes(&last);
             lease.grow(beside)?;
-            let beside = beside + charged;
             let made = |key: &SortKey| self.made.iter().position(|made| **made == key.expr);
-            let keys = self.order.iter().map(|key| match made(key) {
-                Some(at) => Ok(row[width + at].clone()),
-                None => eval(&key.expr, scope, &row, ctx).map(std::borrow::Cow::into_owned),
-            });
-            let keys: Vec<Value> = keys.chain([Ok(last)]).collect::<Result<_>>()?;
+            let mut keys = Vec::with_capacity(descending.len());
+            for key in self.order {
+                match (&key.expr, &score, made(key)) {
+                    (Expr::BestMatch(_), Some(score), _) => keys.extend_from_slice(score),
+                    (_, _, Some(at)) => keys.push(row[width + at].clone()),
+                    (expr, _, None) => keys.push(eval(expr, scope, &row, ctx)?.into_owned()),
+                }
+            }
+            keys.push(last);
             if leaves_out && keys[0] == Value::Null {
                 lease.shrink(bytes + beside);
                 return Ok(true);
@@ -260,7 +308,18 @@ impl Source for Sort<'_> {
                 held.drop_last();
             }
             Ok(true)
-        });
+        };
+        let done = match &self.scored {
+            Some(scored) => scored.rows(self, lease, |key, score, row, bytes, lease| {
+                let values =
+                    score.map(|it| [it.missing_score, -it.best_vector_score].map(Value::Float64));
+                let values = values.unwrap_or([Value::Null, Value::Null]);
+                take(Some(key), Some(values), row, bytes, lease)
+            }),
+            None => (self.input).rows(lease, |key, row, bytes, lease| {
+                take(key, None, row, bytes, lease)
+            }),
+        };
         held.drain(done, lease, each)
     }
 }

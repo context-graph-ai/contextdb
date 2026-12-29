@@ -13,9 +13,7 @@ use crate::types::{Result, Value};
 pub(crate) struct Asked<'a> {
     pub table: &'a Table,
     pub filter: Option<&'a Expr>,
-    pub keys: Option<&'a [Key]>,
-    /// The path of every batch, when a word index found the rows.
-    pub path: Option<&'a Path>,
+    pub find_by: FindBy<'a>,
     /// The columns the statement assigns. No index over one of them is walked, so a row the
     /// statement has changed is never met again.
     pub assigned: &'a [usize],
@@ -25,6 +23,15 @@ pub(crate) struct Asked<'a> {
     pub gateway: Gateway<'a>,
     /// What the filter is worked out with: the statement's time and the values of its SELECTs.
     pub ctx: EvalContext<'a>,
+}
+
+/// How an UPDATE or DELETE finds its rows.
+#[derive(Clone, Copy)]
+pub(crate) enum FindBy<'a> {
+    Filter,
+    Keys(&'a [Key]),
+    /// The path of every batch: a word index found the rows.
+    Path(&'a Path),
 }
 
 /// The most rows one batch holds.
@@ -137,11 +144,11 @@ fn walk(
     };
     let source = source.reading(filtered, asked.needed);
     let chosen;
-    let path = match asked.path {
-        Some(path) => path,
-        None => {
+    let path = match asked.find_by {
+        FindBy::Path(path) => path,
+        by => {
             let mut path = source.choose(&[], asked.assigned)?;
-            if let Some(keys) = asked.keys {
+            if let FindBy::Keys(keys) = by {
                 lease.grow(keys.iter().map(|k| k.as_bytes().len() as u64 + 24).sum())?;
                 path.reach = Reach::Keys(keys.to_vec());
                 path.checks = None;

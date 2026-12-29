@@ -5,7 +5,7 @@
 use super::expression::{Scope, reads};
 use super::join::Parts;
 use super::select::{Cut, Distinct, Each, Given, Source, limits};
-use super::sort::Sort;
+use super::sort::{Sort, SortInput};
 use super::subquery::{Pass, Then, Whole};
 use crate::memory::Lease;
 use crate::sql::Expr;
@@ -103,7 +103,8 @@ pub(super) fn after<R>(
     if !select.order_by.is_empty() {
         given.ctx.say(|| "Sort".into());
         input = Box::new(Sort {
-            input,
+            input: SortInput::InArrivalOrder(input),
+            scored: None,
             scope,
             order: &select.order_by,
             ctx: &given.ctx,

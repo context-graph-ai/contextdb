@@ -16,7 +16,7 @@ use super::expression_check::bind;
 use super::filter::{Columns, Fact, read};
 use super::row_overhead;
 use super::row_visibility::Visible;
-use super::rows_for_write::Asked;
+use super::rows_for_write::{Asked, FindBy};
 use super::select::{self, Each, Given};
 use super::spill::{Keyed, Rows as Frontier};
 use super::subquery::{self, asked_of, states_a_search_leaves_out};
@@ -582,8 +582,7 @@ impl<'a> Graph<'a> {
             let asked = Asked {
                 table,
                 filter: Some(&filter),
-                keys: None,
-                path: None,
+                find_by: FindBy::Filter,
                 assigned: &[],
                 needed: &vec![false; table.meta.columns.len()],
                 gateway: given.gateway,

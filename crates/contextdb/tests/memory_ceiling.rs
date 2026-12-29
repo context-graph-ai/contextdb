@@ -1346,3 +1346,43 @@ fn a_statement_over_15_000_notes_keeps_no_word_records_of_the_parts_behind_it() 
         "the notes stand in blocks"
     );
 }
+
+/// An answer that shows the `best_match` it is ordered by is counted for the memory its rows take
+/// while they are sorted, in a table of many columns too. The columns were added after the rows
+/// were written: a value that a row was written with is counted twice while it is read, which would
+/// hide as much again that is not counted.
+#[test]
+fn rows_sorted_by_the_best_match_they_show_take_no_more_than_is_counted() {
+    // The statement itself and what reads the store: less than one more value for each row.
+    const ROOM: usize = 1000 * size_of::<Value>();
+    let folder = support::folder("best-match-shown-many-columns");
+    let db = support::open(&folder);
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)";
+    support::run(&db, table);
+    let rows: Vec<_> = (1..=1000).map(|id| format!("({id}, 'red')")).collect();
+    let insert = format!("INSERT INTO notes (id, body) VALUES {}", rows.join(", "));
+    support::run(&db, &insert);
+    for n in 1..=62 {
+        let column = format!("ALTER TABLE notes ADD COLUMN c{n} INTEGER");
+        support::run(&db, &column);
+    }
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    support::close(db);
+    // A reader: a writer has work of its own, which would be measured too.
+    let reader = support::open_reader(&folder, None);
+    for shown in ["*", "id, best_match(body <@> 'red')"] {
+        let sql = format!("SELECT {shown} FROM notes ORDER BY best_match(body <@> 'red')");
+        // What the first run of a statement sets up for good is there before the measure.
+        drop(reader.execute(&sql, &params! {}).unwrap());
+        let before = ALLOCATED.now.load(Ordering::Relaxed);
+        ALLOCATED.peak.store(before, Ordering::Relaxed);
+        let answer = reader.execute(&sql, &params! {}).unwrap();
+        let taken = ALLOCATED.peak.load(Ordering::Relaxed) - before;
+        let counted = usize::try_from(answer.peak_bytes().unwrap()).unwrap();
+        assert!(
+            taken <= counted + ROOM,
+            "`{sql}` took {taken} bytes at its highest and only {counted} were counted, so a memory \
+             limit does not hold it"
+        );
+    }
+}

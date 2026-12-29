@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 
 use crate::memory::{Lease, Quota};
-use crate::query::{self, Found, Gateway, Place, Visible, equal, most_bytes};
+use crate::query::{self, FindBy, Found, Gateway, Place, Visible, equal, most_bytes};
 use crate::schema::{Quantization, Table};
 use crate::sql::ast::OnConflict;
 use crate::sql::plan::InsertPlan;
@@ -197,27 +197,11 @@ pub(crate) fn fill_index(
         needed[at] = true;
     }
     let asked = rules.asked(None, &params, &[], &needed);
+    if let Some(over) = words::indexes(table).find(|(_, known)| known.index == id) {
+        return fill_word_index(&rules, &asked, over, changes);
+    }
     let mut cover = quota.peak_lease("index row")?;
-    // A word index takes its rows into blocks, many at a time.
-    let over_words = words::indexes(table).find(|(_, known)| known.index == id);
-    let (mut notes, mut held) = (Vec::new(), quota.lease(0, "word index")?);
-    let passed = |bytes| gateway.breaker().passed(0, bytes);
     rules.each(&asked, changes, |changes, key, cells| {
-        if let Some((column, index)) = over_words {
-            let row = Row {
-                cells,
-                ..Default::default()
-            };
-            let note = words::text_and_context(changes, table, column, &row, &mut held.split(0))?;
-            if let Some((text, context)) = note
-                && words::add_to_batch(&mut notes, (key, context, text), &mut held)?
-            {
-                words::write_blocks(changes, index, &notes, &passed, &mut held)?;
-                notes = Vec::new();
-                held.shrink(held.bytes());
-            }
-            return Ok(());
-        }
         let row = split(cells).0;
         let entry = match index {
             Some(index) => index.entry(&row)?,
@@ -231,10 +215,35 @@ pub(crate) fn fill_index(
             return Err(rules.violation(&index.columns, &row));
         }
         entry.map_or(Ok(()), |entry| changes.put_index(id, entry, key))
+    })
+}
+
+/// Puts the rows of a table into the blocks of a new word index over `column`, many at a time.
+fn fill_word_index(
+    rules: &Rules,
+    asked: &query::Asked,
+    (column, index): (usize, types::WordIndex),
+    changes: &mut ChangeSet,
+) -> Result<()> {
+    let given = rules.given;
+    let (mut notes, mut held) = (Vec::new(), given.quota.lease(0, "word index")?);
+    let passed = |bytes| given.gateway.breaker().passed(0, bytes);
+    rules.each(asked, changes, |changes, key, cells| {
+        let row = Row {
+            cells,
+            ..Default::default()
+        };
+        let note = words::text_and_context(changes, rules.table, column, &row, &mut held.split(0))?;
+        if let Some((text, context)) = note
+            && words::add_to_batch(&mut notes, (key, context, text), &mut held)?
+        {
+            words::write_blocks(changes, index, &notes, &passed, &mut held)?;
+            notes = Vec::new();
+            held.shrink(held.bytes());
+        }
+        Ok(())
     })?;
-    if let Some((_, index)) = over_words
-        && !notes.is_empty()
-    {
+    if !notes.is_empty() {
         words::write_blocks(changes, index, &notes, &passed, &mut held)?;
     }
     Ok(())
@@ -376,8 +385,7 @@ impl<'a> Rules<'a> {
     ) -> query::Asked<'b> {
         query::Asked {
             table: self.table,
-            keys: None,
-            path: None,
+            find_by: FindBy::Filter,
             filter,
             assigned,
             needed,
@@ -404,12 +412,14 @@ impl<'a> Rules<'a> {
         let mut held = self.given.quota.lease(0, "query_decode")?;
         // A word index knows only the newest row of a key, and a PURGE takes the earlier ones too.
         let parts = self.part(changes).is_some();
-        let path = match asked.keys {
-            None if !changes.erasing => query::path_by_words(asked, changes, parts, &mut held)?,
+        let path = match asked.find_by {
+            FindBy::Filter if !changes.erasing => {
+                query::path_by_words(asked, changes, parts, &mut held)?
+            }
             _ => None,
         };
-        let path = path.as_ref();
-        let asked = &query::Asked { path, ..*asked };
+        let find_by = path.as_ref().map_or(asked.find_by, FindBy::Path);
+        let asked = &query::Asked { find_by, ..*asked };
         if let Some(part) = self.part(changes) {
             let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let first = changes.first().counting(&read);
@@ -745,7 +755,7 @@ impl<'a> Rules<'a> {
         // A removed row's values are read only to find its index entries and its counts.
         let needed = self.removal_columns();
         let mut asked = self.asked(filter, given.params, &[], &needed);
-        asked.keys = keys.map(|(keys, _)| keys);
+        asked.find_by = keys.map_or(asked.find_by, |(keys, _)| FindBy::Keys(keys));
         let parent = keys.is_some_and(|(_, defer)| defer)
             && given.gateway.policy().children(table).next().is_some();
         let (mut count, mut deferred) = (0_i64, 0);

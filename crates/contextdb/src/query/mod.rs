@@ -51,7 +51,7 @@ pub(crate) use result::{row_bytes, row_overhead};
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible, admin};
 pub(crate) use rows_for_write::{
-    Asked, Found, batch_for_write, named_keys, path_by_words, walk_for_write,
+    Asked, FindBy, Found, batch_for_write, named_keys, path_by_words, walk_for_write,
 };
 pub(crate) use select::run;
 pub(crate) use show::{DISK_LIMIT_FIELDS, Push, disk_row};

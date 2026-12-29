@@ -2,14 +2,13 @@
 //! nearest rows of each vector and the best fits of the words, in lists four times as long until no
 //! other row belongs on the page. Every score it asks of [`Scales`].
 
-use super::best_match::{Clue, Scales, leads, missing_score, number, numbers_and_key};
+use super::best_match::{Clue, Scales, WaitingRow, leads, missing_score, number};
 use super::expression::{EvalContext, Scope, eval, sort_order};
 use super::expression_check::constant;
 use super::question::KeptQuestion;
 use super::select::Rows;
 use super::sort::{infallible, infallible_predicate};
 use super::spill;
-use super::table::Path;
 use super::vector_search::{Search, keep};
 use crate::memory::Lease;
 use crate::policy::search::{MOST_KEYS_BY_WORDS, VECTOR_CLUE_ROWS, WORD_CLUE_ROWS};
@@ -72,12 +71,39 @@ pub(super) struct Listing {
     /// For a longer page as many as it needs: by the doubled hundreds, so that pages close
     /// together are made from the same list, and one more to show whether it ends level.
     longer: Vec<Listed>,
-    /// How many rows this try lists of each clue on words.
-    most: usize,
-    /// The listed rows by their keys; `None` for every row that passes WHERE.
-    pub(super) path: Option<Path>,
-    /// Of each clue on words, the last row of its list when there can be more.
-    ends: Vec<Option<(Value, Key)>>,
+    to_read: RowsToRead,
+}
+
+/// Which rows a try reads of those that pass WHERE.
+enum RowsToRead {
+    /// Those nearest each vector, and for each clue on words the `most` that fit it best.
+    Listed {
+        most: usize,
+        /// One for each clue, empty for a clue on no words; none before the try has listed them.
+        fits: Vec<BestFits>,
+    },
+    EveryRow,
+}
+
+/// The rows that fit words best.
+#[derive(Default)]
+struct BestFits {
+    /// How well each fits, in the order of their keys.
+    rows: Vec<(f64, Key)>,
+    /// The one that fits least, when there can be more.
+    cutoff: Option<(f64, Key)>,
+}
+
+impl Listing {
+    /// How well a row fits the words of the clue at `clue`, when its list has the row.
+    pub(super) fn fit(&self, clue: usize, key: &Key) -> Option<f64> {
+        let RowsToRead::Listed { fits, .. } = &self.to_read else {
+            return None;
+        };
+        let rows = &fits.get(clue)?.rows;
+        let at = rows.binary_search_by(|(_, row)| row.cmp(key)).ok()?;
+        Some(rows[at].0)
+    }
 }
 
 /// How many rows with any of the words have to pass WHERE before the scales are known: those that
@@ -109,9 +135,10 @@ impl Shortlist<'_> {
         let listing = Listing {
             nearest: nearest(VECTOR_CLUE_ROWS)?,
             longer,
-            most: self.page.max(least).max(needed(clues)),
-            path: None,
-            ends: Vec::new(),
+            to_read: RowsToRead::Listed {
+                most: self.page.max(least).max(needed(clues)),
+                fits: Vec::new(),
+            },
         };
         // Every try has a copy of them.
         held.grow(held.bytes()).map(|()| listing)
@@ -124,30 +151,55 @@ impl Shortlist<'_> {
         listing: &mut Listing,
         held: &mut Lease,
     ) -> Result<()> {
-        let (Rows { table, path, .. }, most, many) =
-            (&self.rows, listing.most, listing.most as u64);
-        (listing.path, listing.ends) = (None, vec![None; clues.len()]);
-        // The tries before, each a quarter of the next, listed a third of this one.
-        if most > MOST_KEYS_BY_WORDS
-            || most / 3 >= WORD_CLUE_ROWS && table.entries(path, many + 1)? <= many
-        {
+        let (Rows { table, path }, RowsToRead::Listed { most, .. }) =
+            (&self.rows, &listing.to_read)
+        else {
             return Ok(());
-        }
-        let mut keys = Vec::new();
-        for (_, key) in listing.nearest.iter().chain(&listing.longer).flatten() {
-            held.grow((size_of::<Key>() + key.as_bytes().len()) as u64)?;
-            keys.push(key.clone());
-        }
-        for (clue, end) in clues.iter().zip(&mut listing.ends) {
-            if let Expr::Fit { text, words } = &clue.value {
-                let best = self.best_fits((&clue.value, text, words), most, held)?;
-                *end = best.last().filter(|_| best.len() == most).cloned();
-                keys.extend(best.into_iter().map(|(_, key)| key));
-            }
+        };
+        let (most, many) = (*most, *most as u64);
+        // The tries before, each a quarter of the next, listed a third of this one.
+        let every = most > MOST_KEYS_BY_WORDS
+            || most / 3 >= WORD_CLUE_ROWS && table.entries(path, many + 1)? <= many;
+        let best = |clue: &Clue| self.best_fits(&clue.value, most, held);
+        let fits = match every {
+            true => None,
+            false => clues.iter().map(best).collect::<Result<Option<_>>>()?,
+        };
+        listing.to_read = fits.map_or(RowsToRead::EveryRow, |fits| RowsToRead::Listed {
+            most,
+            fits,
+        });
+        Ok(())
+    }
+
+    /// Reads the rows of a try, those on a list in the order of their keys.
+    pub(super) fn read(
+        &self,
+        listing: &Listing,
+        lease: &mut Lease,
+        mut each: impl FnMut(Option<&Key>, Vec<Value>, u64, &mut Lease) -> Result<bool>,
+    ) -> Result<()> {
+        let RowsToRead::Listed { fits, .. } = &listing.to_read else {
+            return (self.rows).read(lease, |key, row, bytes, lease| {
+                each(Some(key), row, bytes, lease)
+            });
+        };
+        let near = listing.nearest.iter().chain(&listing.longer).flatten();
+        let fitting = fits.iter().flat_map(|fits| &fits.rows).map(|(_, key)| key);
+        let (mut keys, mut held) = (Vec::new(), lease.split(0));
+        for key in near.map(|(_, key)| key).chain(fitting) {
+            held.reserve(&mut keys)?;
+            keys.push(key);
         }
         keys.sort_unstable();
         keys.dedup();
-        listing.path = Some(path.by_keys(keys));
+        for key in keys {
+            if let Some((row, bytes)) = self.rows.table.row(key, lease)?
+                && !each(Some(key), row, bytes, lease)?
+            {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -156,13 +208,16 @@ impl Shortlist<'_> {
     pub(super) fn widen(
         &self,
         (clues, listing): (&[Clue], &mut Listing),
-        (scales, read, done): (&Scales, &spill::Rows, &Result<()>),
+        (scales, read, done): (&Scales, &spill::Rows<WaitingRow>, &Result<()>),
         lease: &mut Lease,
     ) -> Result<bool> {
+        let RowsToRead::Listed { most, fits } = &listing.to_read else {
+            return Ok(false);
+        };
         match done {
             // Where the lists do not fit in memory, reading every row can.
-            Err(Error::MemoryLimitExceeded { .. }) if listing.most < usize::MAX => {
-                listing.most = usize::MAX;
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                listing.to_read = RowsToRead::EveryRow;
                 return Ok(true);
             }
             Err(_) => return Ok(false),
@@ -179,60 +234,62 @@ impl Shortlist<'_> {
             list.len() > self.page
                 && nearness(&list[self.page - 1]) <= nearness(&list[list.len() - 1])
         };
-        if listing.path.is_some() && listing.longer.iter().enumerate().any(level) {
-            listing.most = usize::MAX;
+        if listing.longer.iter().enumerate().any(level) {
+            listing.to_read = RowsToRead::EveryRow;
             return Ok(true);
         }
-        if listing.ends.iter().all(Option::is_none) {
+        if fits.iter().all(|fits| fits.cutoff.is_none()) {
             return Ok(false);
         }
         // The rows that set the scales are among the listed ones.
-        let known = scales.first.iter().zip(&listing.ends).all(|(first, end)| {
+        let known = scales.first.iter().zip(fits).all(|(first, fits)| {
             let last = first.get(needed(clues) - 1);
-            end.as_ref().is_none_or(|(end, key)| {
-                last.is_some_and(|(by, row)| sort_order(by, end).then(row.cmp(key)).is_le())
+            fits.cutoff.as_ref().is_none_or(|(fit, key)| {
+                let fit = Value::Float64(*fit);
+                last.is_some_and(|(by, row)| sort_order(by, &fit).then(row.cmp(key)).is_le())
             })
         });
         // The most that a row on no list can have: nothing lifts it, and it is near no vector.
-        let ends = listing.ends.iter().map(|end| number(&end.as_ref()?.0));
-        let lacks = missing_score(&scales.scores(&Vec::from_iter(ends), None).0);
+        let cutoffs = fits.iter().map(|fits| Some(fits.cutoff.as_ref()?.0));
+        let lacks = missing_score(&scales.scores(&Vec::from_iter(cutoffs), None).0);
         let mut before = 0;
         read.scan(0, lease, &mut |row, _, _| {
-            let (numbers, key) = numbers_and_key(row, clues.len());
+            let (numbers, key) = row.numbers_and_key(clues.len());
             let row = missing_score(&scales.scores(&numbers, Some(&key)).0);
             before += usize::from(self.by_words_alone || row < lacks);
             Ok(true)
         })?;
-        listing.most *= 4;
+        let (most, fits) = (most * 4, Vec::new());
+        listing.to_read = RowsToRead::Listed { most, fits };
         Ok(!known || before < self.page)
     }
 
-    /// The `most` rows that fit words best, equal fits by their key.
-    fn best_fits(
-        &self,
-        (fit, text, words): (&Expr, &Expr, &Expr),
-        most: usize,
-        held: &mut Lease,
-    ) -> Result<Listed> {
-        let (table, mut best, mut opening) = (&self.rows.table, Vec::new(), held.split(0));
+    /// The `most` rows that fit the words of a clue best, equal fits by their key. `None` where
+    /// no word index serves the clue or the reader: only the rows tell.
+    fn best_fits(&self, clue: &Expr, most: usize, held: &mut Lease) -> Result<Option<BestFits>> {
+        let (table, mut rows, mut opening) = (&self.rows.table, Vec::new(), held.split(0));
         let (scope, ctx) = (&table.scope, table.ctx);
-        let words = constant(words, ctx.params);
-        let (WordSearch::Indexed(by), Some(Value::Text(words))) = (scope.word_search(text), words)
-        else {
-            return Ok(best);
+        let Expr::Fit { text, words } = clue else {
+            return Ok(Some(BestFits::default()));
+        };
+        let (by, words) = match (scope.word_search(text), constant(words, ctx.params)) {
+            (WordSearch::Indexed(by), Some(Value::Text(words))) => (by, words),
+            // No row fits NULL.
+            (_, Some(Value::Null)) => return Ok(Some(BestFits::default())),
+            _ => return Ok(None),
         };
         // The key of a row is read only when the row fits no worse than the last of a full list.
         let mut offer = |fit: f64, key: &dyn Fn() -> Result<Key>| {
-            let (fit, last) = (Value::Float64(fit), best.get(most - 1));
-            if last.is_some_and(|(last, _)| sort_order(&fit, last).is_gt()) {
+            if rows.get(most - 1).is_some_and(|(last, _)| fit > *last) {
                 return Ok(());
             }
-            keep(&mut best, (most, None), (fit, &key()?), held, sort_order)
+            let row = (fit, &key()?);
+            keep(&mut rows, (most, None), row, held, f64::total_cmp)
         };
-        table.with_word_index(by, &mut opening, |index, held| {
+        let served = table.with_word_index(by, &mut opening, |index, held| {
             for key in &index.pending {
                 if let Some((row, bytes)) = table.row(key, held)? {
-                    let fit = number(&*eval(fit, scope, &row, ctx)?);
+                    let fit = number(&*eval(clue, scope, &row, ctx)?);
                     fit.map_or(Ok(()), |fit| offer(fit, &|| Ok(key.clone())))?;
                     held.shrink(bytes);
                 }
@@ -247,6 +304,8 @@ impl Shortlist<'_> {
             let (index, passed) = (Some(by.index), |bytes| ctx.passed(bytes));
             (ctx.kept).with_question(words, by.language, index, &passed, in_blocks)?
         })?;
-        Ok(best)
+        let cutoff = rows.last().filter(|_| rows.len() == most).cloned();
+        rows.sort_unstable_by(|(_, one), (_, other)| one.cmp(other));
+        Ok(served.map(|()| BestFits { rows, cutoff }))
     }
 }

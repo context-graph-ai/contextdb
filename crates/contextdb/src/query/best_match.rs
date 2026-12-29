@@ -1,21 +1,53 @@
-//! One order out of several clues: it brings the numbers of every clue to one scale, adds the scores
-//! of a row and puts the best rows first. It never looks at a word or a vector.
+//! `best_match(..)` makes one order out of several clues: words, a vector, a nearness such as
+//! `created_at <-> NOW()`, and a fact, which is any condition.
+//!
+//! Each clue gives a row one raw number. How well it fits the words is a number below 0, a vector
+//! gives a distance, a nearness a difference (for times in seconds), a fact is TRUE or FALSE.
+//! These numbers are on unlike scales, so they cannot be added up.
+//!
+//! So each row waits ([`WaitingRow`]) until the best and the last number of each clue are known
+//! ([`Scales`]). For words the last is 0. For a vector it is that of the hundredth nearest row, or
+//! of the farthest when there are fewer. A nearness or a fact counts only for the rows among the
+//! 2,000 that fit the words best or the 100 nearest to a vector, and the best and the last of a
+//! nearness are those of these rows. Then each number becomes a score from 0 to 1: the best and
+//! TRUE give 1; the last, FALSE and no number give 0. Where the best is also the last, it gives 1.
+//! What a row lacks of 1 on every clue is its `missing_score`. Its best score on a vector, below 0
+//! past the last, is its `best_vector_score` ([`RowScore`]).
+//!
+//! | row | `body <@> 'refund'` | `v <=> $v` | `approved` | scores    | `missing_score` |
+//! |-----|---------------------|------------|------------|-----------|-----------------|
+//! | 1   | -0.93               | 1          | TRUE       | 1, 0.5, 1 | 0.5             |
+//! | 2   | none                | 0          | FALSE      | 0, 1, 0   | 2               |
+//! | 3   | none                | 2          | TRUE       | 0, 0, 1   | 2               |
+//! | 4   | none                | none       | TRUE       |           | not found       |
+//!
+//! The order is 1, 2, 3. The least `missing_score` comes first. Rows that lack the same stand by
+//! their `best_vector_score`, the greatest first: row 2 has 1 and row 3 has 0. Then the keys of
+//! ORDER BY after best_match decide, and last the stored key, or for the rows of a JOIN, a WITH or
+//! a graph pattern, which have none, the order they arrive in. `DESC` turns round the two scores
+//! and nothing else: 3, 2, 1.
+//!
+//! Row 4 has none of the words and none of the vectors. It is left out, with `DESC` too, when
+//! best_match is the first key of ORDER BY. Behind another key it stays in with NULL, which stands
+//! last, or first with `DESC`. It stays in with NULL too where only the select list has best_match.
 
-use super::expression::{EvalContext, Scalar, Scope, eval, scalar, sort_order};
+use super::expression::{Scalar, Scope, eval, scalar, sort_order};
 use super::expression_check::kind;
-use super::select::{Each, Given, Source};
-use super::shortlist::Shortlist;
-use super::sort::put_key;
+use super::select::Given;
+use super::shortlist::{Listing, Shortlist};
+use super::sort::{Sort, key_text};
 use super::spill;
 use super::vector_search::{Target, column_and_vector, keep};
 use crate::memory::Lease;
 use crate::policy::search::{VECTOR_CLUE_ROWS, WORD_CLUE_ROWS};
 use crate::schema::Table;
-use crate::sql::plan::{SelectPlan, SortKey};
+use crate::sql::plan::SelectPlan;
 use crate::sql::{Expr, holds};
 use crate::store::Key;
-use crate::types::{ColumnType, Error, Result, Value};
+use crate::types::{ColumnType, Error, Result, Value, heap_bytes};
 use crate::user_texts::NotAClue;
+
+use std::borrow::Cow;
 
 #[cfg(test)]
 mod tests;
@@ -164,7 +196,12 @@ impl Scales {
     }
 
     /// Fixes the scales after the first rows.
-    fn finish(&mut self, clues: &[Clue], rows: &spill::Rows, held: &mut Lease) -> Result<()> {
+    fn finish(
+        &mut self,
+        clues: &[Clue],
+        rows: &spill::Rows<WaitingRow>,
+        held: &mut Lease,
+    ) -> Result<()> {
         let at = |row: Option<&(Value, Key)>| row.and_then(|row| number(&row.0)).unwrap_or(0.0);
         for (clue, first) in clues.iter().zip(&self.first) {
             let (kind, best) = (clue.kind, at(first.first()));
@@ -180,7 +217,7 @@ impl Scales {
             return Ok(());
         }
         rows.scan(0, held, &mut |row, _, _| {
-            let (numbers, key) = numbers_and_key(row, clues.len());
+            let (numbers, key) = row.numbers_and_key(clues.len());
             if is_lifted(&self.first, &numbers, &key) {
                 for (scale, number) in self.scales.iter_mut().zip(numbers) {
                     if let (ClueKind::Nearness, Some(number)) = (scale.kind, number) {
@@ -245,101 +282,148 @@ pub(super) fn number(value: &Value) -> Option<f64> {
     }
 }
 
-/// What a held row ends with: its key and the number of each clue.
-pub(super) fn numbers_and_key(row: &[Value], clues: usize) -> (Vec<Option<f64>>, Key) {
-    let (row, numbers) = row.split_at(row.len() - clues);
-    let Some(Value::Text(key)) = row.last() else {
-        unreachable!("a row is held with its key")
-    };
-    let key: Vec<u8> = key.chars().map(|byte| byte as u8).collect();
-    (numbers.iter().map(number).collect(), Key::from_bytes(&key))
+/// A row's values, its key and the number of each clue, in this order, as they go to disk.
+pub(super) struct WaitingRow(Vec<Value>);
+
+impl WaitingRow {
+    pub(super) fn numbers_and_key(&self, clues: usize) -> (Vec<Option<f64>>, Key) {
+        let (row, numbers) = self.0.split_at(self.0.len() - clues);
+        let Some(Value::Text(key)) = row.last() else {
+            unreachable!("a row waits with its key")
+        };
+        let key: Vec<u8> = key.chars().map(|byte| byte as u8).collect();
+        (numbers.iter().map(number).collect(), Key::from_bytes(&key))
+    }
 }
 
-/// The rows of its input, whose columns are `scope`, for a [`Sort`] by `order` above. Behind its
-/// values each has its key, then its best_match, then the text that stands for it in ORDER BY.
-/// Holds every row until the scales are known.
-///
-/// [`Sort`]: super::sort::Sort
+impl spill::Form for WaitingRow {
+    fn form(&self) -> Cow<'_, [Value]> {
+        Cow::Borrowed(&self.0)
+    }
+}
+impl spill::Formed for WaitingRow {
+    fn formed(values: Vec<Value>) -> Self {
+        WaitingRow(values)
+    }
+}
+
+/// The best_match of a row that is found.
+pub(super) struct RowScore {
+    pub(super) missing_score: f64,
+    /// Below 0 past the hundredth nearest row, so that it still tells which row is nearer.
+    pub(super) best_vector_score: f64,
+}
+
+/// Works out the best_match of each row of a [`Sort`]. Holds every row until the scales are known.
 pub(super) struct Scored<'a> {
-    pub(super) input: Box<dyn Source + 'a>,
     /// What reads the rows instead where not every one has to be read.
     pub(super) shortlist: Option<Shortlist<'a>>,
-    pub(super) scope: Scope<'a>,
     pub(super) clues: Vec<Clue<'a>>,
-    pub(super) order: &'a [SortKey],
-    pub(super) ctx: &'a EvalContext<'a>,
 }
 
-impl Source for Scored<'_> {
-    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
-        let (clues, width) = (&self.clues, self.scope.columns().count());
-        // A row that has none of the words and none of the vectors is not found.
-        let found = |numbers: &[Option<f64>]| {
-            let mut each = clues.iter().zip(numbers);
-            each.any(|(clue, number)| clue.kind.most() > 0 && number.is_some())
+impl Scored<'_> {
+    /// Whether a row has any of the words or any of the vectors.
+    fn is_found(&self, numbers: &[Option<f64>]) -> bool {
+        let mut each = self.clues.iter().zip(numbers);
+        each.any(|(clue, number)| clue.kind.most() > 0 && number.is_some())
+    }
+
+    /// Hands on each row with its key and its best_match, `None` for a row that is not found.
+    pub(super) fn rows(
+        &self,
+        sort: &Sort,
+        lease: &mut Lease,
+        mut each: impl FnMut(&Key, Option<RowScore>, Vec<Value>, u64, &mut Lease) -> Result<bool>,
+    ) -> Result<()> {
+        let (clues, width) = (&self.clues, sort.scope.columns().count());
+        let mut lists = lease.split(0);
+        let mut listing = match &self.shortlist {
+            Some(shortlist) => Some((shortlist, shortlist.start(clues, &mut lists)?)),
+            None => None,
         };
-        let leads = (self.order.first()).is_some_and(|key| leads(clues, &key.expr));
-        let (mut lists, shortlist) = (lease.split(0), self.shortlist.as_ref());
-        let listing = shortlist.map(|shortlist| shortlist.start(clues, &mut lists));
-        let mut listing = listing.transpose()?;
         // Reads the rows of a longer list until none that is on no list belongs on the page.
         let (scales, held, done, _tried) = loop {
-            let (scales, mut first) = (Vec::new(), vec![Vec::new(); clues.len()]);
-            let (mut tried, mut listed) = (lists.split(0), Ok(()));
-            if let (Some(shortlist), Some(listing)) = (shortlist, &mut listing) {
-                listed = shortlist.list(clues, listing, &mut tried);
-                first.clone_from(&listing.nearest);
-            }
-            let (mut scales, mut arrived) = (Scales { scales, first }, 0_u64);
-            let mut held = spill::Rows::new(lease, self.ctx.disk, (&[], "sort"));
-            let take = &mut |mut row: Vec<Value>, mut bytes, lease: &mut Lease| {
-                // A row of a JOIN or a WITH has no key: its place of arrival tells it from the others.
-                if row.len() == width {
-                    bytes += put_key(&mut row, &arrived.to_be_bytes(), lease)?;
-                    arrived += 1;
-                }
-                let numbers = clues.iter().map(|clue| {
-                    let value = eval(&clue.value, &self.scope, &row, self.ctx)?;
-                    Ok(number(&value).map_or(Value::Null, Value::Float64))
-                });
-                let numbers = numbers.collect::<Result<Vec<_>>>()?;
-                // The best_match takes the place of a number.
-                let room = (clues.len() * size_of::<Value>()) as u64;
-                lease.grow(room)?;
-                row.extend(numbers);
-                let (numbers, key) = numbers_and_key(&row, clues.len());
-                if leads && !found(&numbers) {
-                    lease.shrink(bytes + room);
-                    return Ok(true);
-                }
-                scales.take((clues, shortlist.is_some()), &numbers, &key, &mut tried)?;
-                held.push(lease, row, bytes + room)?;
-                Ok(true)
-            };
-            let done = listed.and_then(|()| match (shortlist, &listing) {
-                (Some(list), Some(by)) => list.rows.read(by.path.as_ref(), lease, take),
-                _ => self.input.rows(lease, take),
-            });
-            let done = done.and_then(|()| held.flush());
-            let done = done.and_then(|()| scales.finish(clues, &held, lease));
-            if let (Some(shortlist), Some(listing)) = (shortlist, &mut listing)
+            let mut tried = lists.split(0);
+            let (scales, first) = (Vec::new(), vec![Vec::new(); clues.len()]);
+            let mut scales = Scales { scales, first };
+            let mut held = spill::Rows::new(lease, sort.ctx.disk, (&[], "sort"));
+            let read = (&mut scales, &mut held);
+            // What a try that fails has not handed to `held` goes back with this lease.
+            let mut reading = lease.split(0);
+            let done = self.read_one_try(sort, listing.as_mut(), read, &mut tried, &mut reading);
+            if let Some((shortlist, listing)) = &mut listing
                 && shortlist.widen((clues, listing), (&scales, &held, &done), lease)?
             {
                 continue;
             }
             break (scales, held, done, tried);
         };
-        held.drain(done, lease, &mut |mut row, mut bytes, lease| {
-            let (numbers, key) = numbers_and_key(&row, clues.len());
-            let (scores, nearest) = scales.scores(&numbers, Some(&key));
-            let lacks = found(&numbers).then(|| missing_score(&scores));
-            let lacks = lacks.map_or(Value::Null, Value::Float64);
-            row.truncate(width + 1);
-            row.push(lacks.clone());
-            // Rows with one sum stand by the clue on which they are nearest.
-            let place = Key::from_values(&[lacks, Value::Float64(-nearest)], &[])?;
-            bytes += put_key(&mut row, place.as_bytes(), lease)?;
-            each(row, bytes, lease)
+        held.drain(done, lease, &mut |waiting: WaitingRow, bytes, lease| {
+            let (numbers, key) = waiting.numbers_and_key(clues.len());
+            let mut row = waiting.0;
+            let (scores, best_vector_score) = scales.scores(&numbers, Some(&key));
+            let score = self.is_found(&numbers).then(|| RowScore {
+                missing_score: missing_score(&scores),
+                best_vector_score,
+            });
+            let behind = row.drain(width..);
+            let behind = behind.map(|value| size_of::<Value>() as u64 + heap_bytes(&value));
+            let behind = behind.sum::<u64>();
+            row.shrink_to_fit();
+            lease.shrink(behind);
+            each(&key, score, row, bytes - behind, lease)
         })
+    }
+
+    /// Reads the rows of one try, or with no `listing` every row, into `held` and works out their
+    /// scales. `tried` pays for the lists and the first rows of this try.
+    fn read_one_try(
+        &self,
+        sort: &Sort,
+        mut listing: Option<&mut (&Shortlist, Listing)>,
+        (scales, held): (&mut Scales, &mut spill::Rows<WaitingRow>),
+        tried: &mut Lease,
+        lease: &mut Lease,
+    ) -> Result<()> {
+        let (clues, ctx, mut arrived) = (&self.clues, sort.ctx, 0_u64);
+        if let Some((shortlist, listing)) = &mut listing {
+            shortlist.list(clues, listing, tried)?;
+            scales.first.clone_from(&listing.nearest);
+        }
+        let listing = listing.as_deref();
+        let leads = (sort.order.first()).is_some_and(|key| leads(clues, &key.expr));
+        let take = |key: Option<&Key>, mut row: Vec<Value>, bytes, lease: &mut Lease| {
+            // Where the rows have no key, the place of arrival tells one from the others.
+            let arrival = || Key::from_bytes(&arrived.to_be_bytes());
+            let key = &key.cloned().unwrap_or_else(arrival);
+            arrived += 1;
+            // What a list knows is not worked out again.
+            let known = |at| listing.and_then(|(_, listing)| listing.fit(at, key));
+            let numbers = clues.iter().enumerate().map(|(at, clue)| match known(at) {
+                Some(fit) => Ok(Some(fit)),
+                None => Ok(number(&*eval(&clue.value, &sort.scope, &row, ctx)?)),
+            });
+            let numbers = numbers.collect::<Result<Vec<_>>>()?;
+            if leads && !self.is_found(&numbers) {
+                lease.shrink(bytes);
+                return Ok(true);
+            }
+            scales.take((clues, listing.is_some()), &numbers, key, tried)?;
+            let key = key_text(key);
+            let behind = ((1 + clues.len()) * size_of::<Value>()) as u64 + heap_bytes(&key);
+            lease.grow(behind)?;
+            let numbers = numbers.into_iter();
+            let numbers = numbers.map(|number| number.map_or(Value::Null, Value::Float64));
+            row.reserve_exact(1 + clues.len());
+            row.extend(std::iter::once(key).chain(numbers));
+            held.push(lease, WaitingRow(row), bytes + behind)?;
+            Ok(true)
+        };
+        match listing {
+            Some((shortlist, listing)) => shortlist.read(listing, lease, take)?,
+            None => sort.input.rows(lease, take)?,
+        }
+        held.flush()?;
+        scales.finish(clues, held, lease)
     }
 }
