@@ -2252,15 +2252,15 @@ notes/
   lock       names the process that holds the store for writing, or held it last
   writer     short writer-startup admission marker
   writer.sock  optional request-channel socket on Linux, while registered
-  space      what maintenance must remember past a commit the disk limit refused
+  refused_maintenance  what maintenance must remember past a commit the disk limit refused
   jobs       the writer's latest job report for other sessions
-  room       one page: the bytes the store's files hold, and the disk limit in force
+  disk_usage  one page: the bytes the store's files hold, and the disk limit in force
   readers/   one small file per reader, while a statement of its runs
-  work/      one folder per statement holding rows larger than memory, while it or its cursor runs
+  spill/     one folder per statement holding rows larger than memory, while it or its cursor runs
 ```
 
 A statement that holds more rows than the session's memory limit leaves room for moves them to a
-store of its own in `work/` and removes the store when the last active holder drops (at the latest
+store of its own in `spill/` and removes the store when the last active holder drops (at the latest
 when the statement ends, whether it answered or failed). Overlapping parts of the statement share
 that one open store, each in its own table — a sort, a `GROUP BY`, a `DISTINCT` or `UNION`, the right side of a join no index
 serves, a `WITH` name read more than once, a long `IN (SELECT ...)` list, a graph walk, and the
@@ -2277,16 +2277,16 @@ leaves a commit room. A write that still finds no room takes the space of these 
 read that used one is refused with `ReadEndedForWrite`. A process killed in the middle of
 such a statement leaves its folder behind; the next writer to open the store removes it, and
 `PURGE` cuts the stores of statements and cursors that began before it, whose next read is then
-refused with `AuthoritativeErasure`. Leave `room` and `work/` alone while the store is open.
+refused with `AuthoritativeErasure`. Leave `disk_usage` and `spill/` alone while the store is open.
 
 A store folder must be on a local filesystem of one machine — a local disk, a pod's own volume,
-or `tmpfs` — never on NFS or SMB shared between machines: `room` is a page of memory every
+or `tmpfs` — never on NFS or SMB shared between machines: `disk_usage` is a page of memory every
 process that opens the store maps and changes atomically, and the locks on `lock` and in
 `readers/` and the socket `writer.sock` work only within one operating system. Machines share a
 store's data by sync or snapshots, never by mounting one folder.
 <!-- enforced by: rows_that_pass_through_a_statement_are_not_held_by_it, a_cursor_page_reads_its_own_rows, a_killed_reader_leaves_one_file_that_the_next_open_clears -->
 
-`space` is written only by the writer, replaced whole, and read by any process: it holds the
+`refused_maintenance` is written only by the writer, replaced whole, and read by any process: it holds the
 next move the tidy-up still has to make after a refused step, and the vector partitions whose seal or build
 step was refused for disk room, which `SHOW VECTOR_PARTITIONS` reports as `stalled` with the
 reason `disk_limit`, or `disk_full` when the disk itself had no room. Each entry is believed
@@ -2538,7 +2538,7 @@ the limit before it: on a file with no free page it makes the file a little long
 full at its limit cannot commit it until something is freed.
 
 `SHOW DISK_LIMIT`, and `SET DISK_LIMIT` in its place of `ok`, answer `limit | used | available`:
-the limit, the bytes of the folder (`data` and the stores of statements and cursors in `work/`), and how much the store can still grow, which is the smaller of the
+the limit, the bytes of the folder (`data` and the stores of statements and cursors in `spill/`), and how much the store can still grow, which is the smaller of the
 room under the limit and the free space on the disk the file is on (the disk's free space when
 there is no limit). A limit below the file's length is taken: the file is then over its limit,
 `used` is above `limit`, `available` is 0, and the file does not grow. The shell says so after the

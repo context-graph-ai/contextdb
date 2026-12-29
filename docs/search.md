@@ -108,14 +108,15 @@ the question as it was typed, and `$question` is its vector:
 SELECT body FROM notes ORDER BY best_match(body <@> $text, embedding <=> $question) LIMIT 5;
 ```
 
-A row that has the words and is near in meaning comes first. A row with only one of the two still comes, further down. You can also add
-what you prefer, here approved rows and newer ones:
+A row that has the words and is near in meaning comes first. A row with only one of the two still comes, further down. Of rows with the
+same `best_match` the one nearer to the vector comes first, then the next key of `ORDER BY` decides. You can also add what
+you prefer, here approved rows and newer ones:
 
 ```sql
 SELECT body FROM notes
 ORDER BY best_match(body <@> $text, embedding <=> $question, approved, created_at <-> NOW()) LIMIT 5;
 ```
-<!-- enforced by: best_match.sql, the_row_with_the_most_and_the_best_clues_comes_first -->
+<!-- enforced by: best_match.sql, the_row_with_the_most_and_the_best_clues_comes_first, past_the_hundredth_of_two_vectors_the_row_that_is_nearer_on_one_comes_first -->
 
 ## Relational filters
 
