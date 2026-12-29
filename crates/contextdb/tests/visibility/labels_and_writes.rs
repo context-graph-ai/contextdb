@@ -57,6 +57,33 @@ fn a_simple_label_is_checked_when_a_row_is_written_and_hides_no_row() {
     assert_eq!(seen(&db, "memos", "ORDER BY id"), [1, 2, 3, 7]);
 }
 
+/// A label this long is kept beside its row.
+#[test]
+fn a_long_label_decides_whether_a_saved_row_with_the_key_is_skipped_or_refused() {
+    let db = support::open(&support::folder("visibility-long-label"));
+    let long = "private".repeat(1500);
+    support::run(
+        &db,
+        &format!(
+            "CREATE TABLE briefs (id INTEGER PRIMARY KEY, label TEXT SCOPE_LABEL_READ ('{long}', \
+             'public') WRITE ('{long}', 'public'))"
+        ),
+    );
+    support::run(&db, &format!("INSERT INTO briefs VALUES (1, '{long}')"));
+    let insert = |label: &str| {
+        let sql = format!("INSERT INTO briefs VALUES (1, '{label}') ON CONFLICT DO NOTHING");
+        let answer = with_labels(&db, &[label]).execute(&sql, &params! {});
+        let answer = answer.map(|answer| answer.rows_affected());
+        answer.map_err(|error| error.name())
+    };
+    assert_eq!(insert(&long), Ok(0), "it holds the label, so it sees row 1");
+    assert_eq!(
+        insert("public"),
+        Err("UniqueViolation"),
+        "it does not hold the label, so it is not told of a row it skips"
+    );
+}
+
 #[test]
 fn a_label_with_a_read_side_hides_rows_and_is_checked_when_a_row_is_written() {
     let db = support::open(&support::folder("visibility-split-label"));

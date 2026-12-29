@@ -1129,6 +1129,36 @@ fn the_words_of_a_long_text_are_read_within_the_memory_limit() {
     );
 }
 
+/// A page by words that does not fit in memory is asked again with every row read. When that does
+/// not fit either, there is nothing left to try.
+#[test]
+fn a_page_by_words_that_cannot_fit_is_refused_for_its_memory() {
+    let db = support::open(&support::folder("memory-page-by-words"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    // 8 MiB: a session has 16, and the half of them is for pages of the file.
+    let values = params! { "body" => "refund, ".repeat(MIB) };
+    db.execute("INSERT INTO notes VALUES (1, $body)", &values)
+        .unwrap();
+    // Made after the row, the index has its words, and no question reads the text for them.
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    // A page that is asked again and again meets this limit instead.
+    let limits = ReadLimits {
+        work: Some(100),
+        ..ReadLimits::default()
+    };
+    let session = db.read_session(limits).unwrap();
+    let sql = "SELECT id FROM notes ORDER BY body <@> 'refund' LIMIT 1";
+    let refused = session.execute(sql, &params! {}).map(drop);
+    assert_eq!(
+        refused.map_err(|error| error.name()),
+        Err("MemoryLimitExceeded"),
+        "the text alone is larger than what the session has for a statement"
+    );
+}
+
 /// 5,000 rows have the word, and a ticket names 5 or 500 of them. The keys of all take 2 MB.
 #[test]
 fn what_a_word_index_finds_is_held_once_and_only_while_the_statement_runs() {

@@ -371,6 +371,10 @@ fn assert_an_index_changes_no_answer(ask: Ask<'_>, who: &str) {
         let none = asked.contains("nowhere");
         assert_eq!(rows == 0, none, "{who}: {asked} is put to the test");
     }
+    for order in ["id DESC", "ticket, id", "ticket DESC, id DESC"] {
+        let page = "SELECT id FROM {t} WHERE body @@ 'refund'";
+        both(&format!("{page} ORDER BY {order} LIMIT 20"));
+    }
 }
 
 /// A word index is a faster way to the same rows: whoever asks, for rows in blocks and rows saved

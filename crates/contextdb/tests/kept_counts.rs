@@ -493,6 +493,33 @@ fn create_index_on_a_table_that_keeps_all_prefixes_fills_the_new_count_from_its_
     }
 }
 
+#[test]
+fn each_count_stays_the_count_of_its_own_column_after_an_alter_table() {
+    let db = support::open(&support::folder("kept-counts-after-alter"));
+    db.run_all(&[
+        "CREATE TABLE notes (ctx INTEGER, id INTEGER, kind INTEGER, body TEXT, PRIMARY KEY (ctx, id))",
+        "CREATE INDEX notes_words ON notes USING words (body)",
+        "CREATE INDEX notes_kind ON notes (kind)",
+        "ALTER TABLE notes SET MAINTAIN COUNT (kind), (ctx)",
+        "INSERT INTO notes VALUES (1, 1, 2, 'a'), (1, 2, 2, 'b'), (1, 3, 2, 'c'), (2, 4, 1, 'd')",
+    ]);
+    for change in [
+        "ALTER TABLE notes ADD COLUMN told TEXT",
+        "INSERT INTO notes (ctx, id, kind) VALUES (2, 5, 2)",
+        "ALTER TABLE notes RENAME COLUMN told TO said",
+    ] {
+        support::run(&db, change);
+        for filter in ["kind = 1", "kind = 2", "ctx = 1", "ctx = 2"] {
+            let (count, _) = count_of_rows(&db, ("notes", filter), &params! {}, change);
+            assert_eq!(
+                count.rows_examined(),
+                0,
+                "{change}: {filter} is one kept number"
+            );
+        }
+    }
+}
+
 /// Asserts that every count of `marks` with its day and kind given is one kept number equal to
 /// the rows its filter returns, and that a count with only the day given, for which no count is
 /// kept, equals the rows of that day: the sum of its groups.

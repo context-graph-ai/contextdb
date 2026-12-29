@@ -1897,7 +1897,7 @@ fn a_page_by_words_beside_a_condition_that_can_fail_is_refused_for_a_row_that_fi
             2_999 => ("nobody".to_owned(), "NULL"),
             _ => (author.to_string(), "'all'"),
         };
-        format!("({id}, '{author}', {told}, 'refund{more}')")
+        format!("({id}, '{author}', {told}, 'refund all{more}')")
     });
     let author = format!("'{author}'::uuid");
     for (condition, refusal) in [
@@ -1917,6 +1917,23 @@ fn a_page_by_words_beside_a_condition_that_can_fail_is_refused_for_a_row_that_fi
         ),
         (
             "body BETWEEN COALESCE(told, RAISE('untold')) AND 's'".to_owned(),
+            "Raised",
+        ),
+        // The same of the two sides of AND, of OR and of `@@`.
+        (
+            "id > 0 AND COALESCE(told, RAISE('untold')) LIKE 'a%'".to_owned(),
+            "Raised",
+        ),
+        (
+            "COALESCE(told, RAISE('untold')) LIKE 'a%' OR id = 0".to_owned(),
+            "Raised",
+        ),
+        (
+            "body @@ COALESCE(told, RAISE('untold'))".to_owned(),
+            "Raised",
+        ),
+        (
+            "COALESCE(told, RAISE('untold')) @@ 'all'".to_owned(),
             "Raised",
         ),
     ] {

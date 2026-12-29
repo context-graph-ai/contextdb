@@ -154,6 +154,16 @@ id | gate_over_red | van_over_red | below_zero | none | no_word | unknown | *
 4 | NULL | NULL | NULL | NULL | NULL | NULL | x
 5 | NULL | NULL | NULL | NULL | NULL | NULL | x
 
+# Two SELECTs that read one column have its one word index, so how well a text fits is known behind
+# their UNION too. Text 1 has the rarer word, and text 3 none of the two.
+SELECT id FROM (SELECT id, body FROM sights WHERE id < 3 UNION ALL SELECT id, body FROM sights WHERE id > 2) every_text
+ORDER BY body <@> 'gate van', id;
+----
+*
+1
+2
+4
+
 # A column without an index has no language, as an index without one: over a UNION of both, words
 # are found as they are written.
 SELECT id FROM (SELECT id, body FROM sights UNION ALL SELECT id + 10 AS id, topic FROM notes) every_text
