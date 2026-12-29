@@ -16,6 +16,17 @@ id | lacks | *
 2 | 2.5 | x
 1 | 3.0 | x
 
+# Two questions of one column are two clues: each finds and scores its own rows.
+SELECT id, best_match(body <@> 'refund', body <@> 'hello') AS lacks, 'x' AS last
+FROM notes ORDER BY best_match(body <@> 'refund', body <@> 'hello') LIMIT 5;
+----
+id | lacks | *
+1 | 1.0 | x
+2 | 1.0 | x
+3 | 1.0 | x
+4 | 1.0 | x
+5 | 1.0 | x
+
 # In another order it is the same number, counted over all rows and not over those that LIMIT shows.
 SELECT id, best_match(v <=> [1.0, 0.0]) AS lacks, 'x' AS last
 FROM notes ORDER BY v <=> [1.0, 0.0] LIMIT 2;
@@ -134,3 +145,18 @@ SELECT name FROM keyless ORDER BY best_match(v <=> [1.0, 0.0]);
 one
 next
 last
+
+# The clues may lie in two tables. A sound without its picture is in no row, so it sets no scale, and
+# picture 1 stays in though it has no sound.
+CREATE TABLE pictures (id INTEGER PRIMARY KEY, moment INTEGER, v VECTOR(2));
+CREATE TABLE sounds (moment INTEGER PRIMARY KEY, v VECTOR(2));
+INSERT INTO pictures VALUES (1, 10, [1.0, 0.0]), (2, 20, [0.0, 1.0]), (3, 30, [-1.0, 0.0]);
+INSERT INTO sounds VALUES (20, [1.0, 0.0]), (30, [0.0, 1.0]), (40, [-1.0, 0.0]);
+SELECT p.id, best_match(p.v <=> [1.0, 0.0], s.v <=> [1.0, 0.0]) AS lacks
+FROM pictures p LEFT JOIN sounds s ON s.moment = p.moment
+ORDER BY best_match(p.v <=> [1.0, 0.0], s.v <=> [1.0, 0.0]) LIMIT 3;
+----
+id | *
+2 | 0.5
+1 | 1.0
+3 | 2.0

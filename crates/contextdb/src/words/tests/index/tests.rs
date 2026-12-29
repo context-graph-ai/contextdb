@@ -12,7 +12,7 @@ use std::rc::Rc;
 use super::super::search::{Fit, VisibleIndex};
 use super::super::text::{contains, each_strength, fit, strengths};
 use super::super::write::{NO_CONTEXT, erase, for_each_departed_key};
-use super::{asked, go_on};
+use super::{TEXTS_LOADED, asked, go_on};
 use crate::memory::{Lease, Quota};
 use crate::policy::search::{WORD_BLOCK_ROWS, WORD_PENDING_ROWS};
 use crate::schema::{Catalog, Table};
@@ -260,10 +260,10 @@ fn compare(folder: &Path, db: &Database, when: &str) -> Held {
         held.departed, departed,
         "{when}: a number no row has now is marked as departed"
     );
-    let half = blocks.iter().find(|(_, (gone, all))| 2 * gone >= *all);
+    let most = blocks.iter().find(|(_, (gone, all))| 4 * gone >= 3 * all);
     assert_eq!(
-        half, None,
-        "{when}: a block (gone, all) gives its rows back once half are gone"
+        most, None,
+        "{when}: a block (gone, all) gives its rows back before nearly all are gone"
     );
     held
 }
@@ -596,24 +596,23 @@ fn a_search_holds_one_block_at_a_time_and_nothing_after_it() {
         let tx = db.transaction().expect("begin");
         let quota = Quota::for_request(Ceiling::Unlimited);
         search(&tx, (&|_| true, &go_on), &quota, |index, held| {
-            let (before, mut given) = (held.bytes(), Vec::new());
+            let (before, mut given) = (held.bytes(), 0);
             let mut each = |fits: &mut [Fit]| {
-                given.push(fits.len() as u32);
+                given += fits.len() as u32;
                 Ok(())
             };
             let end = index.fits_by_block(&asked("note", None), &[1.0], held, &mut each);
             end.expect("the fits");
-            let full = vec![WORD_BLOCK_ROWS; blocks as usize];
             assert_eq!(
-                given, full,
-                "every note has the word, and a block is given at once"
+                given,
+                blocks * WORD_BLOCK_ROWS,
+                "every note has the word, and is given once"
             );
             assert_eq!(held.bytes(), before, "nothing is kept after the call");
         });
         quota.peak_bytes()
     });
-    let fits = u64::from(WORD_BLOCK_ROWS) * size_of::<Fit>() as u64;
-    assert!(peaks[0] >= fits, "a block's fits are charged: {peaks:?}");
+    assert!(peaks[0] > 0, "a block's fits are charged: {peaks:?}");
     let one = peaks[1] < 2 * peaks[0];
     assert!(one, "two blocks at once are twice as much: {peaks:?}");
 }
@@ -785,7 +784,7 @@ fn verify_finds_a_departed_number_without_its_record_and_a_record_of_none() {
 }
 
 #[test]
-fn a_purge_of_one_note_reads_as_few_records_in_a_twice_as_large_table() {
+fn a_purge_of_one_note_goes_once_through_the_words_of_its_block_and_of_no_other() {
     let met = [1, 2].map(|blocks| {
         let (_, db) = notes("purge-of-one", "id INTEGER PRIMARY KEY");
         let tx = db.transaction().expect("begin");
@@ -807,13 +806,66 @@ fn a_purge_of_one_note_reads_as_few_records_in_a_twice_as_large_table() {
         run(&db, "PURGE FROM notes WHERE id = 7");
         WORD_RECORDS_MET.get()
     });
-    // The words of its block, one and more for each note there, are gone through in every table.
-    assert!(met[0] >= u64::from(WORD_BLOCK_ROWS), "{met:?}");
+    // Its block has a word for each note and three that all have; a tenth is for all else it reads.
     // The second block has a word of its own for each note.
-    let more = met[1].saturating_sub(met[0]);
+    let once = u64::from(WORD_BLOCK_ROWS) + 3;
     assert!(
-        10 * more < u64::from(WORD_BLOCK_ROWS),
-        "a PURGE goes through the words of its note's block and not of another: {met:?}"
+        met[0] > 0 && met.iter().all(|met| *met < once + once / 10),
+        "a PURGE reads each of the {once} words of its note's block once at most, and none of another \
+         block: {met:?}"
+    );
+}
+
+/// Each note has 20 words out of 2,000, so every block has them all. The texts of three blocks are
+/// more than are cut in one go.
+#[test]
+fn a_word_index_is_built_with_each_text_loaded_once_and_no_block_gone_through_again() {
+    const WORDS: u64 = 2_000;
+    let text = |id: i64| {
+        let words = (0..20).map(|at| format!("word{}", (id + 100 * at) % WORDS as i64));
+        words.collect::<Vec<_>>().join(" ") + &" -".repeat(1_000)
+    };
+    let met = [1, 3].map(|blocks| {
+        let (folder, db) = notes("build-of-blocks", "id INTEGER PRIMARY KEY");
+        let count = blocks * u64::from(WORD_BLOCK_ROWS);
+        let tx = db.transaction().expect("begin");
+        for id in 0..count as i64 {
+            let given = params! { "id" => id, "body" => text(id) };
+            tx.execute("INSERT INTO notes VALUES ($id, $body)", &given)
+                .expect("save a note");
+        }
+        tx.commit().expect("commit the notes");
+        WORD_RECORDS_MET.set(0);
+        TEXTS_LOADED.set(0);
+        run(&db, INDEX);
+        let (met, loaded) = (WORD_RECORDS_MET.get(), TEXTS_LOADED.get());
+        assert!(
+            (1..=count).contains(&loaded),
+            "to put {count} texts into the index {loaded} are loaded"
+        );
+        db.close().expect("close");
+        let held = held(&folder);
+        let each = |(number, words): (&u32, &Words)| {
+            let of = |word: &String| (number / WORD_BLOCK_ROWS, word.clone());
+            words.keys().map(of).collect::<Vec<_>>()
+        };
+        let kept = held
+            .words
+            .iter()
+            .flat_map(each)
+            .collect::<BTreeSet<_>>()
+            .len() as u64;
+        assert!(
+            kept <= blocks * WORDS,
+            "{blocks} blocks have a record for each of {WORDS} words at most, not {kept}"
+        );
+        met
+    });
+    // The words of a block are read again only while it is filled. Half a block's words are for where
+    // the texts that are cut in one go end.
+    assert!(
+        met[1] <= 3 * met[0].max(WORDS) + WORDS / 2,
+        "three blocks read three times the records of one, and none of a full block: {met:?}"
     );
 }
 

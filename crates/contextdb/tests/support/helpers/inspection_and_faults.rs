@@ -54,14 +54,18 @@ pub fn the_partition(on: &impl Run) -> Shown {
 
 /// A storage door that adds up the bytes read from the data file.
 pub fn counting_bytes_read() -> (WrapStorage, Arc<AtomicU64>) {
-    let bytes = Arc::new(AtomicU64::new(0));
-    let door = storage({
-        let bytes = bytes.clone();
-        move |call| {
-            if let Call::Read(_, read) = call {
-                bytes.fetch_add(read.len() as u64, Ordering::SeqCst);
-            }
-        }
+    let (door, [read, _]) = counting_bytes();
+    (door, read)
+}
+
+/// A storage door that adds up the bytes read from the data file, and the bytes written to it.
+pub fn counting_bytes() -> (WrapStorage, [Arc<AtomicU64>; 2]) {
+    let bytes = [(); 2].map(|()| Arc::new(AtomicU64::new(0)));
+    let [read, written] = bytes.clone();
+    let door = storage(move |call| match call {
+        Call::Read(_, data) => _ = read.fetch_add(data.len() as u64, Ordering::SeqCst),
+        Call::Write(_, data) => _ = written.fetch_add(data.len() as u64, Ordering::SeqCst),
+        _ => {}
     });
     (door, bytes)
 }

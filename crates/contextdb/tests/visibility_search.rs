@@ -3,7 +3,7 @@
 
 mod support;
 
-use contextdb::{Error, Value, params};
+use contextdb::{Database, Error, ScopedDatabase, Value, params};
 
 use support::{
     GRANTS, Run, acl, agent, context, context_set, grant, ids, in_contexts, named, with_labels,
@@ -301,17 +301,140 @@ fn how_well_a_text_fits_never_moves_with_a_row_the_reader_may_not_see() {
     }
 }
 
+/// A table with a word index, long enough for the index to hold the words of most notes at once. A
+/// reader of `seen` sees 50 texts with the word, 150 without it and 40 rows that have no text; 100
+/// more texts have the word and are hidden from it. `back` falls as the key rises.
+fn printers(db: &Database, table: &str, rule: &str, [seen, hidden]: &[String; 2]) {
+    db.run_all(&[
+        &format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, body TEXT, back INTEGER, at {rule})"
+        ),
+        &format!("CREATE INDEX {table}_words ON {table} USING words (body)"),
+        &format!("CREATE INDEX {table}_back ON {table} (back)"),
+    ]);
+    let row = |id: i64| match id {
+        1..=50 => format!("({id}, 'printer', {}, '{seen}')", 341 - id),
+        51..=200 => format!("({id}, 'invoice', {}, '{seen}')", 341 - id),
+        201..=240 => format!("({id}, NULL, {}, '{seen}')", 341 - id),
+        _ => format!("({id}, 'printer', {}, '{hidden}')", 341 - id),
+    };
+    let rows = (1..=340).map(row).collect::<Vec<_>>().join(", ");
+    support::run(db, &format!("INSERT INTO {table} VALUES {rows}"));
+}
+
+/// Such a table for each rule that hides rows, and the reader of what is seen in it.
+fn printers_and_readers(db: &Database) -> [(&'static str, ScopedDatabase); 3] {
+    support::run(db, GRANTS);
+    grant(db, 1, "agent", "reader", context(1));
+    let ids = [1, 2].map(|n| context(n).to_string());
+    let labels = ["a", "b"].map(str::to_owned);
+    let granted = "UUID ACL REFERENCES acl_grants(acl_id)";
+    [
+        ("in_context", "UUID CONTEXT_ID", &ids, in_contexts(db, &[1])),
+        ("labelled", LABEL, &labels, with_labels(db, &["a"])),
+        ("granted", granted, &ids, named(db, agent("reader"))),
+    ]
+    .map(|(table, rule, values, reader)| {
+        printers(db, table, rule, values);
+        (table, reader)
+    })
+}
+
+const LABEL: &str = "TEXT SCOPE_LABEL_READ ('a', 'b') WRITE ('a', 'b')";
+
+#[test]
+fn a_reader_counts_a_word_in_the_texts_it_may_see_and_in_no_other() {
+    let db = support::open(&support::folder("visibility-word-counts"));
+    for (table, reader) in printers_and_readers(&db) {
+        let sql = format!("SELECT id, body <@> 'printer' FROM {table} WHERE id = 1");
+        support::assert_numbers(
+            &support::rows(&&reader, &sql),
+            &[(1, Some(support::word_fit(50.0, 200.0)))],
+            &format!("{table}: 50 of the 200 texts it may see have the word"),
+        );
+        let count = format!("SELECT COUNT(*) FROM {table} WHERE body @@ 'printer'");
+        assert_eq!(
+            support::int(&&reader, &count),
+            50,
+            "{table}: a count tells of no row that the reader may not see"
+        );
+    }
+}
+
+#[test]
+fn a_page_by_words_has_every_row_that_the_reader_may_see_and_equal_ones_by_their_keys() {
+    let db = support::open(&support::folder("visibility-word-pages"));
+    for (table, reader) in printers_and_readers(&db) {
+        let fit = support::word_fit(50.0, 200.0);
+        // By the words alone all fifty are alike; the fact lifts the last of them.
+        let by_words: Vec<_> = (1..=50).map(|id| (id, Some(fit))).collect();
+        let others = (1..50).map(|id| (id, Some(1.0)));
+        let by_clues: Vec<_> = [(50, Some(0.0))].into_iter().chain(others).collect();
+        for (first, wanted) in [
+            ("body <@> 'printer'", by_words),
+            ("best_match(body <@> 'printer', id = 50)", by_clues),
+        ] {
+            // By the index on `back` the last note arrives first.
+            for from in [table, &format!("{table} WHERE back > 0")] {
+                let sql = format!("SELECT id, {first} FROM {from} ORDER BY {first}");
+                let ask = |page: &str| support::rows(&&reader, &format!("{sql}{page}"));
+                let pages = (0..3).flat_map(|at| ask(&format!(" LIMIT 20 OFFSET {}", at * 20)));
+                for (rows, how) in [
+                    (ask(""), "in one"),
+                    (ask(" LIMIT 60"), "by a LIMIT above them"),
+                    (pages.collect(), "in three pages, none twice and none lost"),
+                ] {
+                    let what = format!("the notes with the word and no other, {how}: {sql}");
+                    support::assert_numbers(&rows, &wanted, &what);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_change_by_a_word_takes_every_row_that_the_reader_may_see_and_no_other() {
+    let db = support::open(&support::folder("visibility-word-writes"));
+    for (table, reader) in printers_and_readers(&db) {
+        let left = |filter: &str| {
+            let sql = format!("SELECT id FROM {table} {filter} ORDER BY id");
+            support::ids(&db, &sql)
+        };
+        let change = format!("UPDATE {table} SET back = 0 WHERE body @@ 'printer'");
+        assert_eq!(
+            support::run(&&reader, &change).rows_affected(),
+            50,
+            "{change}"
+        );
+        assert_eq!(
+            left("WHERE back = 0"),
+            (1..=50).collect::<Vec<_>>(),
+            "{table}: changed are the fifty it may see and no hidden one"
+        );
+        let delete = format!("DELETE FROM {table} WHERE body @@ 'printer'");
+        assert_eq!(
+            support::run(&&reader, &delete).rows_affected(),
+            50,
+            "{delete}"
+        );
+        assert_eq!(
+            left(""),
+            (51..=340).collect::<Vec<_>>(),
+            "{table}: deleted are the fifty it may see and no hidden one"
+        );
+    }
+}
+
 #[test]
 fn the_explanation_of_an_order_of_clues_tells_nothing_of_a_row_the_reader_may_not_see() {
     let db = support::open(&support::folder("explain-best-match-hidden"));
     let ids = [1, 2].map(|n| context(n).to_string());
     let labels = ["a", "b"].map(str::to_owned);
-    let label = "TEXT SCOPE_LABEL_READ ('a', 'b') WRITE ('a', 'b')";
     let likely = "rows: only those that can still come onto the page";
     let every = "rows: every row that passes WHERE (this reader is narrowed)";
     for (rule, reader, [seen, hidden], line) in [
         ("UUID CONTEXT_ID", in_contexts(&db, &[1]), ids, likely),
-        (label, with_labels(&db, &["a"]), labels, every),
+        (LABEL, with_labels(&db, &["a"]), labels, every),
     ] {
         let table = format!("CREATE TABLE notes (body TEXT, v VECTOR(2), at {rule})");
         let save = |at| format!("INSERT INTO notes VALUES ('refund', [1.0, 0.0], '{at}')");

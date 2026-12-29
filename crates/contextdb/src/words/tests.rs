@@ -10,6 +10,11 @@ use crate::types::{Ceiling, Error, Language, Result};
 #[path = "tests/index/tests.rs"]
 mod index;
 
+thread_local! {
+    /// Texts of rows that this thread has loaded to cut them into words.
+    pub(super) static TEXTS_LOADED: Cell<u64> = const { Cell::new(0) };
+}
+
 fn go_on(_: u64) -> Result<()> {
     Ok(())
 }

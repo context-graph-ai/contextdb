@@ -320,6 +320,8 @@ pub(crate) fn text_and_context(
     row: &Row,
     loaded: &mut Lease,
 ) -> Result<Option<(String, Option<ContextId>)>> {
+    #[cfg(test)]
+    super::tests::TEXTS_LOADED.with(|loaded| loaded.set(loaded.get() + 1));
     let Value::Text(text) = table.value(row, column, read, loaded)? else {
         return Ok(None);
     };

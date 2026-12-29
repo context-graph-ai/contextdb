@@ -369,6 +369,53 @@ fn rows_are_sorted_by_the_made_ids_they_show() {
     }
 }
 
+/// `body` is in English, where a word is found in its other forms; `name` and `title` have no
+/// language, and a word is rarer in the one than in the other.
+#[test]
+fn one_question_of_two_columns_is_answered_for_each_by_its_own_index() {
+    let db = support::open(&support::folder("values-two-word-indexes"));
+    db.run_all(&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, name TEXT, title TEXT)",
+        "CREATE INDEX notes_body ON notes USING words (body) WITH (language = 'english')",
+        "CREATE INDEX notes_name ON notes USING words (name)",
+        "CREATE INDEX notes_title ON notes USING words (title)",
+        "INSERT INTO notes VALUES (1, 'refund', 'refund', 'refund'), \
+         (2, 'refund', 'refunded', 'refund'), (3, 'gate', 'refunded', 'gate')",
+    ]);
+    // Whether each column holds 'refunded', in the notes 1 and 2.
+    let holds = |column| [column == "body", true].map(Value::Bool);
+    for [one, two] in [["body", "name"], ["name", "body"]] {
+        let sql = format!(
+            "SELECT {one} @@ 'refunded', {two} @@ 'refunded' FROM notes WHERE id < 3 ORDER BY id"
+        );
+        let (first, second) = (holds(one), holds(two));
+        let wanted = [0, 1].map(|at| [first[at].clone(), second[at].clone()]);
+        assert_eq!(
+            support::rows(&db, &sql),
+            wanted,
+            "'refund' is a form of 'refunded' in the English column alone: {sql}"
+        );
+    }
+    for (columns, wanted) in [
+        ("body <@> 'refund', name <@> 'refund'", [2.0, 1.0]),
+        ("name <@> 'refund', body <@> 'refund'", [1.0, 2.0]),
+        ("title <@> 'refund', name <@> 'refund'", [2.0, 1.0]),
+    ] {
+        let sql = format!("SELECT {columns} FROM notes WHERE id = 1");
+        let given = support::rows(&db, &sql);
+        let right = |given: &Value, with| {
+            let fit = support::word_fit(with, 3.0);
+            matches!(given, Value::Float64(given) if (given - fit).abs() < 1e-9)
+        };
+        assert!(
+            matches!(&given[..], [row] if matches!(&row[..], [one, two]
+                if right(one, wanted[0]) && right(two, wanted[1]))),
+            "so many of the three texts of each column have the word: {wanted:?}, not {given:?}: \
+             {sql}"
+        );
+    }
+}
+
 #[test]
 fn how_well_a_text_fits_is_one_number_whatever_the_statement_lets_through() {
     let folder = support::folder("values-word-fit");

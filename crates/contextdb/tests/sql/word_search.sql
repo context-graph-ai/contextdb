@@ -100,6 +100,13 @@ id | refunds | phrase | *
 5 | NULL | NULL | x
 6 | false | false | x
 
+# A page by how well they fit has the notes with another form of the word too, the shorter text first.
+SELECT id FROM notes ORDER BY body <@> 'refunds' LIMIT 3;
+----
+*
+1
+2
+
 WITH told AS (SELECT id, body FROM notes) SELECT id FROM told WHERE body @@ 'refund' ORDER BY id;
 ----
 *

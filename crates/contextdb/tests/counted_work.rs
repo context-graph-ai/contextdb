@@ -1419,6 +1419,120 @@ fn a_word_index_costs_a_fixed_count_of_bytes_a_note() {
     );
 }
 
+/// A text of 100 different words out of 2,000, each word in one note of twenty.
+fn a_hundred_words(id: i64) -> String {
+    let words = (0..100).map(|at| format!("word{}", (id + 20 * at) % 2_000));
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// The most that is written for the words of so many notes in blocks, of which so many are new: 3 bytes
+/// for a word of a note, and 18 for each of the 2,000 words a block names; for a new note its number
+/// and its key, each leading to the other in 27 bytes. A page of a tree is at least half full.
+fn most_bytes_of_words(notes: i64, new: i64) -> u64 {
+    let blocks = 1 + notes / 4_096;
+    2 * (notes * 100 * 3 + blocks * 2_000 * 18 + new * 2 * 27) as u64
+}
+
+/// What 500 saved notes, a commit each, write to the data file more than without the word index.
+#[test]
+fn a_saved_note_writes_its_wait_and_a_share_of_its_block_whatever_the_number_of_notes() {
+    let written = [0, 2].map(|blocks| {
+        // The last block is half full, as it is on average.
+        let first = blocks * 4_096 + 2_048;
+        let [without, with] = [false, true].map(|indexed| {
+            let (door, [_, written]) = support::counting_bytes();
+            let mut options = DatabaseOpenOptions::default();
+            options.storage = Some(door);
+            let folder = support::folder("bytes-of-a-saved-note");
+            let db = support::open_with(&folder, options).expect("open the store");
+            let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)";
+            support::run(&db, table);
+            insert_notes(&db, 1..=first, |id| {
+                format!("({id}, '{}')", a_hundred_words(id))
+            });
+            if indexed {
+                support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+            }
+            let save = |id| {
+                let before = written.load(Ordering::SeqCst);
+                insert_notes(&db, id..=id, |id| {
+                    format!("({id}, '{}')", a_hundred_words(id))
+                });
+                written.load(Ordering::SeqCst) - before
+            };
+            let mut saves: Vec<u64> = (first + 1..=first + 500).map(save).collect();
+            saves.sort_unstable();
+            [saves[250], saves.iter().sum()]
+        });
+        let [wait, all] = [0, 1].map(|at| with[at].saturating_sub(without[at]));
+        // A waiting note is one entry in a tree of its own: a leaf, the root, and one page to spare.
+        assert!(
+            wait <= 3 * 4_096,
+            "a note that waits writes {wait} bytes for it, {blocks} full blocks beside"
+        );
+        // Of 500 notes 250 at a time go into the last block, whose words are written whole.
+        let taken_in = all.saturating_sub(500 * wait);
+        let most = 2 * most_bytes_of_words(2_048 + 500, 250);
+        assert!(
+            taken_in <= most,
+            "to take 500 notes into a block {taken_in} bytes are written, of at most {most}, \
+             {blocks} full blocks beside"
+        );
+        all
+    });
+    // The words of a full block are not written again. A twentieth is for how the pages fall.
+    assert!(
+        written[1] <= written[0] + written[0] / 20,
+        "500 saved notes write as much beside two full blocks as beside none: {written:?}"
+    );
+}
+
+/// The larger table does not fit into the memory for pages, so a text read twice comes twice from
+/// the file.
+#[test]
+fn a_word_index_is_built_with_each_text_read_once_and_the_words_written_once() {
+    for notes in [1_024, 4_096] {
+        let folder = support::folder("work-of-a-word-index");
+        let db = support::open(&folder);
+        support::run(
+            &db,
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        );
+        insert_notes(&db, 1..=notes, |id| {
+            let mut fixed = support::Fixed::seeded(id);
+            let marks = (0..4_000).map(|_| char::from(b'(' + fixed.below(8) as u8));
+            format!(
+                "({id}, '{} {}')",
+                a_hundred_words(id),
+                marks.collect::<String>()
+            )
+        });
+        support::close(db);
+        let whole = std::fs::metadata(folder.join("data"))
+            .expect("the data file")
+            .len();
+        let (door, [read, written]) = support::counting_bytes();
+        let mut options = DatabaseOpenOptions::default();
+        options.storage = Some(door);
+        options.memory_limit = contextdb::MemoryLimit::Bytes(24 << 20);
+        let db = support::open_with(&folder, options).expect("open the store");
+        let before = [&read, &written].map(|bytes| bytes.load(Ordering::SeqCst));
+        support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+        let read = read.load(Ordering::SeqCst) - before[0];
+        let written = written.load(Ordering::SeqCst) - before[1];
+        let words = most_bytes_of_words(notes, notes);
+        // The file is the texts and little else. The words are read back where a block goes on.
+        assert!(
+            read <= whole + 2 * words,
+            "{notes} notes: {read} bytes read, the whole file has {whole} and the words {words}"
+        );
+        assert!(
+            written <= words,
+            "{notes} notes: {written} bytes written for words of at most {words}"
+        );
+    }
+}
+
 /// Stores these rows of `notes`, a thousand to a statement, each as `row` writes it.
 fn insert_notes(db: &Database, rows: std::ops::RangeInclusive<i64>, row: impl Fn(i64) -> String) {
     for some in rows.map(row).collect::<Vec<_>>().chunks(1000) {
@@ -1610,6 +1724,41 @@ fn a_count_by_a_word_reads_only_the_texts_that_are_not_in_a_block_yet() {
             );
         }
     }
+}
+
+/// A count out of the word index is of rows read, as one row by row is.
+#[test]
+fn a_count_by_a_word_is_refused_past_the_work_that_a_reader_allows() {
+    let db = support::open(&support::folder("work-of-a-count-by-words"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    insert_notes(&db, 1..=400, |id| {
+        format!("({id}, '{}')", if id <= 300 { "refund" } else { "gate" })
+    });
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    let count = |work| {
+        let limits = contextdb::ReadLimits {
+            work: Some(work),
+            ..Default::default()
+        };
+        let session = db.read_session(limits).unwrap();
+        let sql = "SELECT COUNT(*) FROM notes WHERE body @@ 'refund'";
+        session
+            .execute(sql, &params! {})
+            .map(|count| count.rows()[0][0].clone())
+    };
+    assert_eq!(
+        count(300).unwrap(),
+        contextdb::Value::Int64(300),
+        "300 rows are allowed"
+    );
+    let refused = count(299);
+    assert!(
+        matches!(refused, Err(contextdb::Error::ReadLimitExceeded { .. })),
+        "one row more than the reader allows: {refused:?}"
+    );
 }
 
 /// A few rows are read and asked for the word, and nothing of the word index, whether many rows or

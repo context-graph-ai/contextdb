@@ -314,6 +314,55 @@ fn a_purge_leaves_no_word_of_an_erased_note_and_every_word_of_the_others() {
     );
 }
 
+/// The hundred long notes have 100,000 words, more than are written or erased in one go. A hundred
+/// short ones keep the table long enough for a search to go by the index.
+#[test]
+fn of_long_texts_every_word_is_found_and_a_purge_leaves_none_of_them() {
+    let folder = folder("purge-long-texts");
+    let db = open(&folder);
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) \
+                 HISTORY CURRENT ONLY SYNC OFF";
+    run(&db, table);
+    let word = |id: i64, at: i64| {
+        let kind = if id <= 40 { "gone" } else { "kept" };
+        format!("{kind}{id:03}x{at:03}ofalongtext")
+    };
+    let text = |id: i64| match id {
+        ..=100 => (0..1_000)
+            .map(|at| word(id, at))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => "short".to_owned(),
+    };
+    let rows = (1..=200).map(|id| format!("({id}, '{}')", text(id)));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    run(&db, &format!("INSERT INTO notes VALUES {rows}"));
+    run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    // One word of every hundred and one, alone, so from every part of each long text; that the index
+    // has each of the others too is for `verify` to say, which cuts the texts again.
+    let look_up = |erased: i64| {
+        db.verify()
+            .expect("the index has every word of the notes and no other");
+        for nth in (0..100_000).step_by(101) {
+            let (id, word) = (1 + nth / 1_000, word(1 + nth / 1_000, nth % 1_000));
+            let sql = format!("SELECT id FROM notes WHERE body @@ '{word}'");
+            let wanted = if id <= erased { vec![] } else { vec![id] };
+            assert_eq!(
+                ids(&db, &sql),
+                wanted,
+                "{word}, notes to {erased} are erased"
+            );
+        }
+    };
+    look_up(0);
+    run(&db, "PURGE FROM notes WHERE id <= 40");
+    look_up(40);
+    close(db);
+    let records = word_records(&folder);
+    let left = records.keys().find(|key| has(key, b"gone"));
+    assert_eq!(left, None, "no word of an erased text is left in the store");
+}
+
 /// A note whose text is replaced twice and which is then deleted leaves its words in three blocks,
 /// under three numbers of its key.
 #[test]

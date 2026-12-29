@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use contextdb::serde_json::{self, json};
-use contextdb::{DatabaseOpenOptions, Error, MemoryLimit, ReadLimits, ReadSession, Value, params};
+use contextdb::{
+    Database, DatabaseOpenOptions, Error, MemoryLimit, ReadLimits, ReadSession, Value, params,
+};
 
 use support::Run;
 
@@ -1219,6 +1221,154 @@ fn what_a_word_index_finds_is_held_once_and_only_while_the_statement_runs() {
             "{sql}: its answer holds {} bytes, and {} without the word index",
             with.1,
             without.1
+        );
+    }
+}
+
+#[test]
+fn rows_that_wait_on_disk_for_their_order_keep_every_clue() {
+    let folder = support::folder("memory-best-match-disk");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let tx = db.transaction().unwrap();
+    for id in 1..=5_000_i64 {
+        let note = params! { "id" => id, "body" => format!("red {}", "x".repeat(1_900)) };
+        tx.execute("INSERT INTO notes VALUES ($id, $body)", &note)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    // All fit equally well, so the 2,000 lowest keys are lifted: 100 is the nearest of them and 2,000
+    // the farthest. The others have the whole fit and nothing of the nearness.
+    let far = |id: i64| match id {
+        ..=2_000 => (id - 100).abs() as f64 / 1_900.0,
+        _ => 1.0,
+    };
+    let mut wanted: Vec<_> = (1..=5_000).map(|id| (id, Some(far(id)))).collect();
+    wanted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    let reader = support::open_reader(&folder, Some(16 * MIB));
+    let clues = "best_match(body <@> 'red', id <-> 100)";
+    let sql = format!("SELECT id, {clues}, body FROM notes ORDER BY {clues}");
+    let mut cursor = reader.open_cursor(&sql, &params! {}).unwrap();
+    let mut rows = Vec::new();
+    loop {
+        let page = cursor.fetch(None).unwrap().rows().to_vec();
+        if page.is_empty() {
+            break;
+        }
+        if rows.is_empty() {
+            let kept = support::listing(&folder.join("spill"));
+            assert!(!kept.is_empty(), "10 MB of texts wait in `spill/`");
+        }
+        rows.extend(page.into_iter().map(|row| row[..2].to_vec()));
+    }
+    support::assert_numbers(&rows, &wanted, "by nearness, then by key");
+}
+
+/// 36 notes of 512 KB, so that a reader of 16 MiB cannot hold them all. The body of
+/// each has two words, and the last alone the word `blue`.
+fn notes_past_the_memory(name: &str) -> (std::path::PathBuf, Database) {
+    let folder = support::folder(name);
+    let db = support::open(&folder);
+    let table = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, page TEXT, v VECTOR(2))";
+    support::run(&db, table);
+    for id in 1..=36_i64 {
+        let colour = if id == 36 { "blue" } else { "grey" };
+        let note = params! { "id" => id, "body" => format!("red {colour}"), "page" => ".".repeat(512 << 10) };
+        db.execute(
+            "INSERT INTO notes VALUES ($id, $body, $page, [1.0, 0.0])",
+            &note,
+        )
+        .unwrap();
+    }
+    (folder, db)
+}
+
+#[test]
+fn rows_that_wait_on_disk_count_for_each_of_two_questions_of_one_text() {
+    let (folder, db) = notes_past_the_memory("memory-two-questions-disk");
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    let reader = support::open_reader(&folder, Some(16 * MIB));
+    let clues = "best_match(body <@> 'red', body <@> 'blue')";
+    let sql = format!("SELECT id, {clues}, page FROM notes ORDER BY {clues}");
+    let mut cursor = reader.open_cursor(&sql, &params! {}).unwrap();
+    let mut rows = Vec::new();
+    loop {
+        let page = cursor.fetch(None).unwrap().rows().to_vec();
+        if page.is_empty() {
+            break;
+        }
+        if rows.is_empty() {
+            let kept = support::listing(&folder.join("spill"));
+            assert!(!kept.is_empty(), "18 MB of pages wait in `spill/`");
+        }
+        rows.extend(page.into_iter().map(|row| row[..2].to_vec()));
+    }
+    // All fit `red` equally well, which is 0 off the best. The last is the best for `blue` too, and
+    // the others lack that word, which is a whole 1.
+    let mut wanted = vec![(36, Some(0.0))];
+    wanted.extend((1..=35).map(|id| (id, Some(1.0))));
+    support::assert_numbers(&rows, &wanted, "both words, then by key");
+}
+
+#[test]
+fn an_order_of_clues_that_the_disk_has_no_room_for_is_refused_for_the_disk_at_every_size() {
+    let (folder, db) = notes_past_the_memory("memory-best-match-no-disk");
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
+    let reader = support::open_reader(&folder, Some(16 * MIB));
+    let order = "ORDER BY best_match(v <=> [1.0, 0.0]), page";
+    let told: Vec<_> = (1..=36)
+        .map(|most| {
+            let sql = format!("SELECT id FROM notes WHERE id <= {most} {order}");
+            match reader.execute(&sql, &params! {}) {
+                Ok(found) if found.rows().len() == most => "answered".to_owned(),
+                Err(Error::DiskLimitExceeded { operation, .. }) => {
+                    format!("no disk to {operation}")
+                }
+                other => format!("{:?}", other.map(|found| found.rows().len())),
+            }
+        })
+        .collect();
+    let answered = told.iter().take_while(|told| *told == "answered").count();
+    assert!(
+        (1..36).contains(&answered)
+            && told[answered..]
+                .iter()
+                .all(|told| told == "no disk to sort"),
+        "a few notes are ordered in memory, and more are refused for the disk alone: {told:#?}"
+    );
+}
+
+#[test]
+fn an_answer_in_the_order_of_clues_is_counted_for_all_the_memory_it_keeps() {
+    let db = support::open(&support::folder("memory-answer-of-clues"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let rows: Vec<_> = (1..=512).map(|id| format!("({id}, 'red')")).collect();
+    support::run(
+        &db,
+        &format!("INSERT INTO notes VALUES {}", rows.join(", ")),
+    );
+    support::run(&db, "CREATE INDEX notes_words ON notes USING words (body)");
+    for clues in [1, 16] {
+        let asked = vec!["body <@> 'red'"; clues].join(", ");
+        let sql = format!("SELECT * FROM notes ORDER BY best_match({asked})");
+        // What the first run of a statement sets up for good is there before the measure.
+        drop(support::run(&db, &sql));
+        let before = support::used(&db);
+        let answer = support::run(&db, &sql);
+        let counted = support::used(&db) - before;
+        let slots: usize = answer.rows().iter().map(Vec::capacity).sum();
+        let kept = slots * size_of::<Value>();
+        assert!(
+            counted >= kept,
+            "an answer in the order of {clues} clues keeps {kept} bytes for the values of its rows, \
+             and {counted} are counted"
         );
     }
 }

@@ -47,7 +47,7 @@ mod event_checks;
 use event_checks::{EmptyView, empty_view, kept_event, scratch};
 
 thread_local! {
-    /// Records of word indexes that walks on this thread have met.
+    /// Records of word indexes that walks on this thread have met, and records it asked for by key.
     pub(crate) static WORD_RECORDS_MET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

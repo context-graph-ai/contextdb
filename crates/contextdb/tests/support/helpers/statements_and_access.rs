@@ -190,6 +190,29 @@ pub fn rows(on: &impl Run, sql: &str) -> Vec<Vec<Value>> {
     run(on, sql).rows().to_vec()
 }
 
+/// What `<@>` gives a text of one word that `with` of `texts` texts have: how rare the word is times
+/// how strongly the text holds it, kept as one of 255 steps.
+pub fn word_fit(with: f64, texts: f64) -> f64 {
+    let strength = (255.0_f64 / (1.0 + 1.2 * (0.25 + 0.75 / 120.0))).ceil() / 255.0;
+    -(1.0 + (texts - with + 0.5) / (with + 0.5)).ln() * strength
+}
+
+/// Asserts these ids, each with its number, or NULL.
+pub fn assert_numbers(rows: &[Vec<Value>], wanted: &[(i64, Option<f64>)], what: &str) {
+    let same = |(row, (id, number)): (&Vec<Value>, &(i64, Option<f64>))| {
+        let right = match (&row[1], number) {
+            (Value::Float64(given), Some(number)) => (given - number).abs() < 1e-9,
+            (given, None) => *given == Value::Null,
+            _ => false,
+        };
+        row.len() == 2 && row[0] == Value::Int64(*id) && right
+    };
+    assert!(
+        rows.len() == wanted.len() && rows.iter().zip(wanted).all(same),
+        "{what}: {wanted:?}, not {rows:?}"
+    );
+}
+
 /// The one integer a statement returns.
 pub fn int(on: &impl Run, sql: &str) -> i64 {
     match rows(on, sql).as_slice() {

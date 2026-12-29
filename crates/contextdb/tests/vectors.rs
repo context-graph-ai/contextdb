@@ -935,6 +935,8 @@ fn a_search_leaves_out_the_rows_in_an_excluded_state_that_it_does_not_name() {
     let asked = "\
 SELECT id FROM d WHERE body @@ 'login'
 1, 2
+SELECT COUNT(*) FROM d WHERE body @@ 'login'
+2
 SELECT id FROM d WHERE topic = 'login'
 1, 2, 3
 SELECT COUNT(*) FROM d WHERE v <=> $q < 0.3

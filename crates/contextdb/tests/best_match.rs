@@ -3,7 +3,7 @@
 
 mod support;
 
-use contextdb::{Database, Value};
+use contextdb::{Database, Value, params};
 use support::Run;
 
 /// Runs statements, in which `@0.3` stands for a vector at the distance 0.3 from [1, 0].
@@ -20,20 +20,24 @@ fn save(db: &Database, sql: &str) {
         .for_each(|one| drop(support::run(db, one)));
 }
 
-/// Asserts the rows in the order of `best_match`, and what each lacks of a full score.
+/// Asserts the rows in the order of `best_match`, and what each lacks of a full score: read whole, and
+/// as a page that has room for more.
 fn lacks(db: &Database, clues: &str, from: &str, wanted: impl Iterator<Item = (i64, f64)>) {
     let wanted: Vec<_> = wanted.collect();
-    let sql = format!("SELECT id, best_match({clues}) AS lacks FROM {from} ORDER BY lacks");
-    let rows = support::rows(db, &sql);
-    let same = |(row, (id, lacks)): (&Vec<Value>, &(i64, f64))| {
-        row[0] == Value::Int64(*id)
-            && matches!(row[1], Value::Float64(given) if (given - lacks).abs() < 1e-4)
-    };
-    assert!(
-        rows.len() == wanted.len() && rows.iter().zip(&wanted).all(same),
-        "a row lacks 1 for each clue less its scores, and none is taken out: {wanted:?}, not \
-         {rows:?}\n{sql}"
-    );
+    for page in ["", " LIMIT 5000"] {
+        let clues = format!("best_match({clues})");
+        let sql = format!("SELECT id, {clues} FROM {from} ORDER BY {clues}{page}");
+        let rows = support::rows(db, &sql);
+        let same = |(row, (id, lacks)): (&Vec<Value>, &(i64, f64))| {
+            row[0] == Value::Int64(*id)
+                && matches!(row[1], Value::Float64(given) if (given - lacks).abs() < 1e-4)
+        };
+        assert!(
+            rows.len() == wanted.len() && rows.iter().zip(&wanted).all(same),
+            "a row lacks 1 for each clue less its scores, and none is taken out: {wanted:?}, not \
+             {rows:?}\n{sql}"
+        );
+    }
 }
 
 #[test]
@@ -94,11 +98,92 @@ fn a_vector_scores_up_to_the_hundredth_row_and_orders_all_of_them() {
     save(&db, &format!("{table};\nINSERT INTO t VALUES {rows}"));
     let meant = |id: i64| ((far(51) - far(id)) / far(51)).max(0.0);
     let alone = (1..=150).rev().map(|id| (id, 1.0 - meant(id)));
-    lacks(&db, "v <=> [1.0, 0.0]", "t", alone.clone());
-    // A nearness lifts the hundred, and its scale ends at the farthest of them.
-    let near = |id: i64| (id - 51).max(0) as f64 / 99.0;
-    let lifted = alone.map(|(id, lacks)| (id, 1.0 + lacks - near(id)));
-    lacks(&db, "v <=> [1.0, 0.0], id <-> 150", "t", lifted);
+    lacks(&db, "v <=> [1.0, 0.0]", "t", alone);
+}
+
+#[test]
+fn a_nearness_scores_from_the_nearest_to_the_farthest_of_the_rows_it_lifts() {
+    let db = support::open(&support::folder("best-match-nearness"));
+    // The hundred with the lowest keys are the nearest by the vector and are lifted. Of those 50 is
+    // the nearest to 50 and 100 the farthest. The others have nothing of either clue.
+    let rows = (1..=150).map(|id| format!("({id}, @{:?})", id as f64 / 1000.0));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(2))";
+    save(&db, &format!("{table};\nINSERT INTO t VALUES {rows}"));
+    let score = |id: i64| match id {
+        ..=100 => (100 - id) as f64 / 99.0 + (50 - (id - 50).abs()) as f64 / 50.0,
+        _ => 0.0,
+    };
+    let mut wanted: Vec<_> = (1..=150).map(|id| (id, 2.0 - score(id))).collect();
+    wanted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    lacks(&db, "v <=> [1.0, 0.0], id <-> 50", "t", wanted.into_iter());
+}
+
+#[test]
+fn a_nearness_too_far_for_a_number_is_a_missing_clue() {
+    let db = support::open(&support::folder("best-match-too-far"));
+    let far = format!("1{}.0", "0".repeat(308));
+    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, n REAL, v VECTOR(2))";
+    let rows = format!("(1, -{far}, @0.0), (2, 0.0, @0.0), (3, {far}, @0.0)");
+    save(&db, &format!("{table};\nINSERT INTO t VALUES {rows}"));
+    // Row 1 is at 0, row 2 the farthest that a number tells, row 3 at twice that.
+    let wanted = [(1, 0.0), (2, 1.0), (3, 1.0)].into_iter();
+    lacks(&db, &format!("v <=> [1.0, 0.0], n <-> -{far}"), "t", wanted);
+}
+
+#[test]
+fn past_the_hundredth_of_two_vectors_the_row_that_is_nearer_on_one_comes_first() {
+    let db = support::open(&support::folder("best-match-two-vectors"));
+    // The rows to 100 are the hundred nearest on both: from 0.001 to 0.1 on the first and from 0.005
+    // to 0.5, five times as wide, on the second. Behind them each row gives nothing. Row 103 is 0.02
+    // past the hundredth on the second, 4 in 100 of its scale; row 102 is 0.01 past it on the first,
+    // 10 in 100 of that; row 104 is 30 in 100 past it, and row 101 61 in 100.
+    let rows =
+        (1..=100).map(|id| format!("({id}, @{:?}, @{:?})", id as f64 / 1e3, id as f64 / 2e2));
+    let past = [
+        "(101, @0.9, @0.8)",
+        "(102, @0.11, @0.9)",
+        "(103, @0.9, @0.52)",
+        "(104, @0.13, @0.9)",
+    ];
+    let rows = rows.chain(past.map(str::to_owned));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(2), w VECTOR(2))";
+    save(&db, &format!("{table};\nINSERT INTO t VALUES {rows}"));
+    let hundred = (1..=100).map(|id| (id, 2.0 * (id - 1) as f64 / 99.0));
+    let past = [103, 102, 104, 101].map(|id| (id, 2.0));
+    let clues = "v <=> [1.0, 0.0], w <=> [1.0, 0.0]";
+    lacks(&db, clues, "t", hundred.chain(past));
+}
+
+#[test]
+fn rows_in_a_replaced_state_set_no_scale_and_take_no_place_of_the_hundred() {
+    let db = support::open(&support::folder("best-match-replaced"));
+    let table = "\
+CREATE TABLE t (id INTEGER PRIMARY KEY, status TEXT NOT NULL, v VECTOR(2))
+  STATE MACHINE (status: active -> [replaced]) PROPAGATE ON STATE replaced EXCLUDE VECTOR";
+    let old = (1..=120).map(|id| format!("({id}, 'replaced', @0.0)"));
+    let new = [
+        "(201, 'active', @0.2)",
+        "(202, 'active', @0.3)",
+        "(203, 'active', @0.6)",
+    ];
+    let rows = old.chain(new.map(str::to_owned));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    save(&db, &format!("{table};\nINSERT INTO t VALUES {rows}"));
+    let clues = "v <=> [1.0, 0.0], id = 203";
+    lacks(
+        &db,
+        clues,
+        "t",
+        [(201, 1.0), (203, 1.0), (202, 1.25)].into_iter(),
+    );
+    let page = format!("SELECT id FROM t ORDER BY best_match({clues}) LIMIT 3");
+    assert_eq!(
+        support::ids(&db, &page),
+        [201, 203, 202],
+        "the replaced rows are nearer and are left out"
+    );
 }
 
 #[test]
@@ -119,14 +204,106 @@ CREATE INDEX t_words ON t USING words (body)";
         [1_998, 1_999, 2_000, 1, 2],
         "what is TRUE comes first among 2,000 equal fits, and the one after them is not lifted"
     );
-    // Rows of a WITH have no key, and 101 alike are still 101 rows.
-    let alike = "WITH alike AS (SELECT v, id > 0 AS yes FROM t WHERE id <= 101), \
+}
+
+#[test]
+fn rows_alike_out_of_a_with_are_lifted_one_by_one() {
+    let db = support::open(&support::folder("best-match-alike"));
+    let rows = (1..=300).map(|id| format!("({id}, @0.0)"));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(2))";
+    save(&db, &format!("{table};\nINSERT INTO t VALUES {rows}"));
+    // Rows of a WITH have no key, and 300 alike are still 300 rows.
+    let alike = "WITH alike AS (SELECT v, id > 0 AS yes FROM t), \
                  found AS (SELECT best_match(v <=> [1.0, 0.0], yes) AS lacks FROM alike) \
                  SELECT COUNT(*) FROM found GROUP BY lacks ORDER BY lacks";
     assert_eq!(
         support::ids(&db, alike),
-        [100, 1],
-        "a hundred are lifted, one is not"
+        [100, 200],
+        "a hundred are lifted, the others are not"
+    );
+    // The hundred that arrive first are lifted: 50 is one of them, and 257 is not.
+    let rest = (1..=300).filter(|id| *id != 50);
+    let rest = rest.map(|id| (id, if id <= 100 { 1.0 } else { 2.0 }));
+    let wanted = [(50, 0.0)].into_iter().chain(rest);
+    let from = "(SELECT id, v FROM t ORDER BY id) alike";
+    lacks(&db, "v <=> [1.0, 0.0], id = 50 OR id = 257", from, wanted);
+}
+
+/// Texts of one word each, so that a fit follows from how many texts have the word.
+fn colours(name: &str) -> Database {
+    let db = support::open(&support::folder(name));
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT)",
+        "INSERT INTO t VALUES (1, 'red'), (2, 'blue'), (3, 'green')",
+        "CREATE INDEX t_words ON t USING words (b)",
+    ]);
+    db
+}
+
+#[test]
+fn how_well_a_row_fits_goes_by_the_rows_as_the_transaction_has_them() {
+    let db = colours("best-match-transaction");
+    // The rows with the word, of so many texts, whichever way they are asked for.
+    let fits = |on: &dyn Run, when: &str, word: &str, ids: &[i64], texts: f64| {
+        let fit = support::word_fit(ids.len() as f64, texts);
+        for (first, number) in [
+            (format!("b <@> '{word}'"), fit),
+            (format!("best_match(b <@> '{word}')"), 0.0),
+        ] {
+            let wanted: Vec<_> = ids.iter().map(|id| (*id, Some(number))).collect();
+            for page in ["", " LIMIT 3"] {
+                let sql = format!("SELECT id, {first} FROM t ORDER BY {first}{page}");
+                support::assert_numbers(
+                    &support::rows(&on, &sql),
+                    &wanted,
+                    &format!("{when}: {sql}"),
+                );
+            }
+        }
+    };
+    fits(&db, "at first", "red", &[1], 3.0);
+    let tx = db.transaction().unwrap();
+    support::run(&tx, "UPDATE t SET b = 'pink' WHERE id = 1");
+    fits(&tx, "changed in the transaction", "pink", &[1], 3.0);
+    fits(&tx, "changed in the transaction", "red", &[], 3.0);
+    tx.rollback();
+    fits(&db, "rolled back", "red", &[1], 3.0);
+    fits(&db, "rolled back", "pink", &[], 3.0);
+    let tx = db.transaction().unwrap();
+    support::run(&tx, "INSERT INTO t VALUES (4, 'red')");
+    fits(&tx, "added in the transaction", "red", &[1, 4], 4.0);
+    tx.commit().unwrap();
+    fits(&db, "committed", "red", &[1, 4], 4.0);
+}
+
+#[test]
+fn a_question_bound_to_a_name_is_answered_as_in_quotes_and_null_finds_nothing() {
+    let db = colours("best-match-bound");
+    for first in ["b <@> $q", "best_match(b <@> $q)"] {
+        for page in ["", " LIMIT 1"] {
+            let sql = format!("SELECT id FROM t ORDER BY {first}{page}");
+            for (question, wanted) in [
+                (support::text("red"), &[[Value::Int64(1)]][..]),
+                (Value::Null, &[]),
+            ] {
+                let given = db.execute(&sql, &params! { "q" => question.clone() });
+                let given = given.unwrap_or_else(|error| panic!("{sql}, {question:?}: {error}"));
+                assert_eq!(given.rows(), wanted, "{sql}, asked for {question:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_score_stands_beside_an_id_that_is_made_for_the_row() {
+    let db = colours("best-match-made-id");
+    let score = "best_match(b <@> 'red')";
+    let sql = format!("SELECT uuidv7(), {score} FROM t ORDER BY {score}");
+    let rows = support::rows(&db, &sql);
+    assert!(
+        matches!(&rows[..], [row] if matches!(row[..], [Value::Uuid(_), Value::Float64(0.0)])),
+        "the one row with the word, an id of its own and its score, which lacks nothing: {rows:?}"
     );
 }
 
@@ -168,7 +345,6 @@ fn a_row_has_the_same_number_in_whatever_order_the_rows_are_asked_for() {
     );
 }
 
-/// Which a nearness is not: the nearest row has all of its clue, however far it is.
 #[test]
 fn a_function_that_is_true_or_false_counts_as_a_condition() {
     let db = notes("best-match-functions", "(2)");
@@ -290,15 +466,19 @@ fn a_page_is_right_where_the_first_lists_do_not_hold_its_rows() {
     // By $near alone the hundredth row is [100, 70]. Behind it 98 rows and 20 a little farther have
     // one score. A fact lifts the first 2,000 by the words, and row 2,600 is past them unless WHERE
     // picks it out.
+    // Rows of one fit come by their keys, also where every 25th waits outside the blocks.
+    // Nine rows are better than any that no list holds, and row 250 is the tenth.
     // Of the first 2,000 by 'refund' WHERE takes out one, and row 2,001 comes in before row 2,002.
     const CASES: &str = "\
 $both|WHERE id > 150 ORDER BY FIRST|0|151|150>'refund', NULL, [1.0, 0.0]|400>'refund for a van', NULL, [1.0, $slope]
 $both|ORDER BY FIRST|0|400|399>'refund for a van', NULL, [1.0, $slope]|400>'refund', NULL, [1.0, 0.0]
 best_match($fit, title <@> 'printer')|ORDER BY FIRST|0|241|120>'refund', NULL, NULL|240>NULL, 'printer', NULL|241>'refund van', 'printer van', NULL
+best_match($fit, title <@> 'printer')|ORDER BY FIRST|9|250|9>'refund refund', 'printer printer', NULL|129>'refund', NULL, NULL|249>NULL, 'printer', NULL|250>'refund van', 'printer van', NULL
 best_match($near)|ORDER BY FIRST|119|20|20>NULL, NULL, [27.0, 297.0]|119>NULL, NULL, [1.0, 0.0]|120>NULL, NULL, [100.0, 70.0]|218>NULL, NULL, [1.0, 11.0]
 best_match($fit)|ORDER BY FIRST, n|0|2600|2600>'refund', NULL, NULL
 best_match($fit)|ORDER BY FIRST, n DESC|2599|2600|2600>'refund', NULL, NULL
 $fit|ORDER BY FIRST, n|0|2600|2600>'refund', NULL, NULL
+$fit|ORDER BY FIRST|0|1|2600>'refund', NULL, NULL
 best_match($fit, n = -2600)|ORDER BY FIRST|2599|2600|2600>'refund', NULL, NULL
 best_match($fit, n = -2600)|WHERE id > 2500 ORDER BY FIRST|0|2600|2600>'refund', NULL, NULL
 best_match($fit, title <@> 'printer', n = -2001)|WHERE id > 1 ORDER BY FIRST|0|2001|20>'refund refund', NULL, NULL|2001>'refund', NULL, NULL|2002>'refund', 'printer', NULL|2003>NULL, 'printer printer', NULL";
@@ -357,8 +537,9 @@ fn a_row_the_vector_index_passed_over_is_found_by_its_words_and_counts_as_past_t
     let nearest =
         |mode| format!("SELECT id FROM notes ORDER BY {near} USE VECTOR {mode} LIMIT 100");
     let [found, every] = ["AUTO", "EXACT"].map(|mode| support::ids(&db, &nearest(mode)));
-    let id = every.into_iter().find(|id| !found.contains(id));
-    let id = id.expect("one list of the index does not hold the hundred nearest");
+    // Without a row passed over, the hundredth: it too gives nothing by its vector.
+    let id = every.iter().find(|id| !found.contains(id));
+    let id = *id.unwrap_or(&every[99]);
     let clues = format!("best_match(body <@> 'w{id}', {near})");
     let page = |rest: &str| {
         let sql = format!("SELECT id, {clues}, {near} FROM notes ORDER BY {clues} {rest}");
@@ -376,6 +557,9 @@ fn a_row_the_vector_index_passed_over_is_found_by_its_words_and_counts_as_past_t
     let tens = (0..10).flat_map(|at| page(&format!("LIMIT 10 OFFSET {at}0")));
     let tens: Vec<_> = tens.collect();
     support::assert_same_rows(&tens, &hundred, "ten pages follow on without a gap");
+    let long = page("LIMIT 50001");
+    let what = "a page with room for every row begins with the same hundred";
+    support::assert_same_rows(&long[..100], &hundred, what);
     let [exact, every] = ["USE VECTOR EXACT LIMIT 100", ""].map(page);
     support::assert_same_rows(&exact, &every[..100], "EXACT passes over no row");
 }

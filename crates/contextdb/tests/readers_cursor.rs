@@ -1,6 +1,7 @@
 mod support;
 use contextdb::{DatabaseOpenOptions, Error, Value, params};
 use std::{num::NonZeroUsize, sync::atomic::Ordering::SeqCst};
+use support::Run;
 #[test]
 fn a_cursor_page_reads_its_own_rows() {
     for file in [false, true] {
@@ -595,6 +596,37 @@ fn a_cursor_over_a_report_gives_the_rows_of_the_report() {
         );
         assert_eq!(paged(sql).1, whole, "a cursor gives what execute gives");
     }
+}
+
+#[test]
+fn each_page_of_a_cursor_answers_each_of_two_questions_of_one_column() {
+    let db = support::open(&support::folder("cursor-two-questions"));
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT)",
+        "INSERT INTO t VALUES (1, 'red'), (2, 'blue'), (3, 'green')",
+        "CREATE INDEX t_words ON t USING words (b)",
+    ]);
+    let mut limits = support::reader_options(None).limits;
+    limits.cursor_page_rows = 1;
+    let session = db.read_session(limits).unwrap();
+    // Each word is in one text of three. Both questions have the word of row 2.
+    let fit = Some(support::word_fit(1.0, 3.0));
+    let sql = "SELECT id, b <@> 'red blue', id, b <@> 'blue' FROM t";
+    let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
+    for (id, both, blue) in [(1, fit, None), (2, fit, fit), (3, None, None)] {
+        let page = cursor.fetch(None).unwrap().rows().to_vec();
+        let halves: Vec<_> = page
+            .iter()
+            .flat_map(|row| row.chunks(2))
+            .map(<[_]>::to_vec)
+            .collect();
+        let what = format!("the page of row {id}: how well it fits 'red blue', and 'blue'");
+        support::assert_numbers(&halves, &[(id, both), (id, blue)], &what);
+    }
+    assert!(
+        cursor.fetch(None).unwrap().rows().is_empty(),
+        "and no page more"
+    );
 }
 
 #[test]

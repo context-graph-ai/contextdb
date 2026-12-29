@@ -619,6 +619,8 @@ pub(crate) fn kept<T>(
     key: &Key,
     mut read: impl FnMut(&[u8]) -> T,
 ) -> Result<Option<T>> {
+    #[cfg(test)]
+    tests::WORD_RECORDS_MET.with(|met| met.set(met.get() + 1));
     let mut found = None;
     from.records(&key.0, &mut |first, value| {
         found = (first == key.0).then(|| read(value));
