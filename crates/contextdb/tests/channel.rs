@@ -464,8 +464,9 @@ fn each_way_a_request_fails_has_its_kind() {
     #[cfg(target_os = "linux")]
     {
         use std::io::{Read, Write};
-        writer.tell("used");
-        writer.line();
+        // Reopened, the writer holds nothing of the answers before: a caller can have its answer
+        // before the writer gives back the memory of it.
+        writer.ask("roomy", "ready");
         writer.tell("used");
         let idle: usize = writer.line().unwrap().parse().unwrap();
         let (_directory, address) = channel_support::socket_address(&folder);
@@ -544,16 +545,16 @@ fn each_way_a_request_fails_has_its_kind() {
     let mut writer = Child::start(TEST, "writer", &folder);
     writer.expect("serving");
     let mut deadline = Child::start(TEST, "deadline", &folder);
-    writer.expect("entered");
     deadline.expect("timed out");
+    deadline.end();
     assert_eq!(
         request(&folder, b"answer").unwrap(),
         vec![255; 64],
         "after a timeout"
     );
-    writer.ask("release", "released");
-    deadline.end();
-    writer.ask("drop", "closed");
+    writer.tell("drop");
+    // The handler has entered, unless the time ran out before the request was sent.
+    writer.until("closed");
     writer.end();
     // An unavailable optional channel is reported while ordinary writes still work.
     #[cfg(target_os = "linux")]
