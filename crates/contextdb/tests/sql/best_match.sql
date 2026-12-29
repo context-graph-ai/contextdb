@@ -137,6 +137,22 @@ a | -7 | x
 a | 300 | x
 ab | 1 | x
 
+SELECT code, n, 'x' AS last FROM ties WHERE tag > 'a'
+ORDER BY tag IS NULL, best_match(v <=> [1.0, 0.0]);
+----
+code | n | *
+a | -7 | x
+a | 300 | x
+ab | 1 | x
+
+# With no nearness and no words in the order they come as the index gives them.
+SELECT code, n, 'x' AS last FROM ties WHERE tag > 'a' ORDER BY v IS NULL;
+----
+code | n | *
+ab | 1 | x
+a | 300 | x
+a | -7 | x
+
 CREATE TABLE keyless (name TEXT, v VECTOR(2));
 INSERT INTO keyless VALUES ('one', [1.0, 0.0]), ('next', [1.0, 0.0]), ('last', [1.0, 0.0]);
 SELECT name FROM keyless ORDER BY best_match(v <=> [1.0, 0.0]);

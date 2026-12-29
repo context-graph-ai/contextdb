@@ -256,6 +256,54 @@ fn a_comparison_counts_every_value_it_works_out() {
     );
 }
 
+/// While a document is read its record is counted too. The last one has no `a`, so with the texts
+/// and without them the most is held while that one is read.
+#[test]
+fn rows_sorted_by_fields_count_the_texts_they_are_sorted_by() {
+    let db = support::open(&support::folder("peak-bytes-sorted-by-fields"));
+    support::run(&db, "CREATE TABLE docs (id INTEGER PRIMARY KEY, doc JSON)");
+    for id in 1..=65 {
+        let field = if id <= 64 { "a" } else { "b" };
+        let doc = contextdb::serde_json::json!({ field: "a".repeat(MIB / 64) });
+        let doc = params! { "id" => id, "doc" => contextdb::Value::Json(doc) };
+        db.execute("INSERT INTO docs VALUES ($id, $doc)", &doc)
+            .unwrap();
+    }
+    let peak = |field: &str| {
+        let sql = format!("SELECT id FROM docs ORDER BY doc->>'{field}'");
+        let sorted = support::run(&db, &sql);
+        sorted.peak_bytes().expect("a whole handle")
+    };
+    // No document has a `c`. Both statements are of one length, which is counted as well.
+    let (texts, without) = (peak("a"), peak("c"));
+    assert!(
+        texts >= without + MIB as u64,
+        "64 texts of 16 KiB are held beside the documents: {texts} bytes, and {without} without them"
+    );
+}
+
+#[test]
+fn a_page_of_rows_with_an_id_made_for_each_takes_no_more_memory_of_more_rows() {
+    let db = support::open(&support::folder("peak-bytes-page-of-made-ids"));
+    support::declare(&db);
+    let page = || {
+        let page = support::run(
+            &db,
+            "SELECT uuidv7() AS made, name FROM t ORDER BY name LIMIT 1",
+        );
+        page.peak_bytes().expect("a whole handle")
+    };
+    support::insert_together(&db, 1..=100);
+    let _ = page();
+    let few = page();
+    support::insert_together(&db, 101..=2_000);
+    let many = page();
+    assert!(
+        many <= few,
+        "one row is kept of 2,000 as of 100, and they take {many} bytes against {few}"
+    );
+}
+
 /// The report sorts a list with a pointer to each line, also where it then shows none of them.
 #[test]
 fn the_list_that_the_report_sorts_is_counted() {

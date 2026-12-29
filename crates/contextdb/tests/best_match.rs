@@ -290,6 +290,13 @@ fn a_question_bound_to_a_name_is_answered_as_in_quotes_and_null_finds_nothing() 
                 let given = db.execute(&sql, &params! { "q" => question.clone() });
                 let given = given.unwrap_or_else(|error| panic!("{sql}, {question:?}: {error}"));
                 assert_eq!(given.rows(), wanted, "{sql}, asked for {question:?}");
+                if question == Value::Null && !page.is_empty() {
+                    let read = given.rows_examined();
+                    assert_eq!(
+                        read, 0,
+                        "{sql}: no row fits NULL, so none can come onto the page"
+                    );
+                }
             }
         }
     }
@@ -305,6 +312,24 @@ fn a_score_stands_beside_an_id_that_is_made_for_the_row() {
         matches!(&rows[..], [row] if matches!(row[..], [Value::Uuid(_), Value::Float64(0.0)])),
         "the one row with the word, an id of its own and its score, which lacks nothing: {rows:?}"
     );
+}
+
+#[test]
+fn rows_ordered_by_the_second_id_that_is_made_for_them_come_in_that_order() {
+    let db = support::open(&support::folder("order-by-second-made-id"));
+    // `one` rises from row to row as they are saved, and `other` is the id that a row was given.
+    support::run(&db, "CREATE TABLE t (given UUID, id INTEGER PRIMARY KEY)");
+    let given = support::context;
+    for (id, at) in [(1, 2), (2, 4), (3, 1), (4, 3)] {
+        let row = params! { "id" => id, "given" => given(at) };
+        db.execute("INSERT INTO t VALUES ($given, $id)", &row)
+            .unwrap();
+    }
+    let sql = "SELECT uuidv7() AS one, COALESCE(given, uuidv7()) AS other FROM t ORDER BY other";
+    let rows = support::rows(&db, sql);
+    let other: Vec<_> = rows.iter().map(|row| row[1].clone()).collect();
+    let rising = [1, 2, 3, 4].map(|at| Value::Uuid(given(at)));
+    assert_eq!(other, rising, "the rows come in the order of `other`");
 }
 
 #[test]

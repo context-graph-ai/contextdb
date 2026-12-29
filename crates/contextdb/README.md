@@ -1498,9 +1498,11 @@ written.
   that lacks one of its words, unless the rest leaves fewer than 100 rows. A `COUNT(*)` by the `@@`
   alone reads only the texts that wait to be put into the index. A page by `<@>` or `best_match`
   reads only the rows that can still come onto it when the `SELECT` begins its `ORDER BY`
-  with it, has a `LIMIT` and reads one table, without `JOIN`, `UNION`, `GROUP BY`, `DISTINCT` or
-  `ROW_NUMBER()`, and no condition or sort key can fail; otherwise it reads every row that passes
-  `WHERE`. The index serves no reader whose rows a label or a grant decides on. `EXPLAIN` says which it is.
+  with it, ascending, has a `LIMIT` and reads one table, without `JOIN`, `UNION`, `GROUP BY`,
+  `DISTINCT` or `ROW_NUMBER()`, and no condition or sort key can fail; otherwise it reads every row
+  that passes `WHERE`. A long page reads them all too: one that ends past row 50,000, or as soon as
+  looking for the few would cost more, as where very many rows fit alike. The index serves no reader
+  whose rows a label or a grant decides on. `EXPLAIN` says which it is.
 
 ## Vector search
 
@@ -1939,9 +1941,12 @@ whole or not at all. A range the order asks for from its far end is walked from 
 (`IndexScan Backward`). A page of a cursor costs the rows it gives and at most one run of tied rows,
 never the answer built at the first page, and its charge goes back when the page is dropped.
 Rows an `ORDER BY` leaves tied, and the rows of a statement with no `ORDER BY`, come in the order
-of the walk: entries by index key and then row key, or the exact reverse from the far end. The same
-rows give the same order on every machine, but a statement that needs one order names it, and a
-`LIMIT` over tied rows can return any of them. A key or index that names at most one row, the
+of the walk: entries by index key and then row key, or the exact reverse from the far end. In a
+`SELECT` from one table, without `GROUP BY` or `ROW_NUMBER()`, that begins its `ORDER BY` with `<=>`,
+or orders by or shows `best_match`, or orders by `<@>`, tied rows come by their row key, so a page
+with `OFFSET` goes on where the page before it ended. The same rows give the same order on every
+machine, but a statement that needs one order names it, and a `LIMIT` over tied rows can return any
+of them. A key or index that names at most one row, the
 table's whole key or a UNIQUE rule every column of which is given one value by `=` or by a joined
 row's value, is read before any other, and of several the first in the table's order: the key,
 then UNIQUE columns in column order, then UNIQUE rules as declared. Then comes the whole key

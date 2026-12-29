@@ -1995,6 +1995,63 @@ the span, with the one picture of a visit at place 301||1 2 3|WITH found AS (SEL
 }
 
 #[test]
+fn a_page_of_50_000_by_words_reads_only_the_one_row_that_has_them() {
+    let db = support::open(&support::folder("counted-long-page-by-words"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let tx = db.transaction().unwrap();
+    tx.execute("INSERT INTO notes VALUES (0, 'refund')", &params! {})
+        .unwrap();
+    for id in 1..=50_000 {
+        tx.execute(
+            "INSERT INTO notes VALUES ($id, NULL)",
+            &params! { "id" => id },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    let sql = "SELECT id FROM notes ORDER BY body <@> 'refund' LIMIT 50000";
+    let page = support::run(&db, sql);
+    assert_eq!(page.rows(), [[contextdb::Value::Int64(0)]]);
+    assert_eq!(
+        page.rows_examined(),
+        1,
+        "of all rows only the one with the word can come onto the page"
+    );
+}
+
+/// Of 1,000 notes 50 are of the word alone and fit it best. A key is long, so the bytes tell whose
+/// keys were read.
+#[test]
+fn a_page_by_words_does_not_read_the_key_of_every_row_with_the_word() {
+    const KEY: usize = 1_000;
+    let folder = support::folder("bytes-of-a-page-by-words");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)");
+    insert_notes(&db, 0..=999, |n| {
+        let more = if n % 100 < 5 { "" } else { " of a late order" };
+        format!("('{n:0KEY$}', 'refund{more}')")
+    });
+    support::run(&db, "CREATE INDEX by_words ON notes USING words (body)");
+    support::close(db);
+    let (db, bytes) = open_counting(&folder);
+    let before = bytes.load(Ordering::SeqCst);
+    let sql = "SELECT id FROM notes ORDER BY body <@> 'refund' LIMIT 5";
+    let page = support::run(&db, sql);
+    let read = bytes.load(Ordering::SeqCst) - before;
+    let best = (0..5).map(|n| vec![contextdb::Value::Text(format!("{n:0KEY$}"))]);
+    assert_eq!(page.rows(), best.collect::<Vec<_>>());
+    let worse = 950 * KEY as u64;
+    assert!(
+        read < worse,
+        "the keys of the 950 rows that fit worse are {worse} bytes, so not each is among {read} read"
+    );
+}
+
+#[test]
 fn a_page_by_words_beside_a_condition_that_cannot_fail_does_not_read_every_row() {
     let db = support::open(&support::folder("counted-page-beside-a-condition"));
     db.run_all(&[
