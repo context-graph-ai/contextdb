@@ -865,17 +865,25 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, running: usize) -> Vec<Job> 
     found
 }
 
+/// What a start did with a job.
+pub(super) enum Started {
+    /// One run has the whole room, so the job waits for its place.
+    PutOff,
+    /// The job runs, and it had waited for memory.
+    AfterWaiting,
+    Other,
+}
+
 /// Stacks are leased before launch. The final share remains available to statements.
 pub(super) const STACK: u64 = 2 << 20;
 impl Jobs {
     /// The first stack fits in the opening allowance, even at the smallest limit.
-    pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> bool {
+    pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> Started {
         let stack = if alone { 0 } else { STACK };
         let mut list = ordered(&self.list);
         // A step that may take the whole room keeps it. Its run then ends and wakes the worker.
         if !alone && self.signal.notice.whole.load(SeqCst) {
-            self.put_off.store(true, SeqCst);
-            return false;
+            return Started::PutOff;
         }
         self.signal.notice.runs.fetch_add(1, SeqCst);
         let free = room(&list, open, false);
@@ -899,7 +907,7 @@ impl Jobs {
                 drop(list);
                 self.signal.notice.runs.fetch_sub(1, SeqCst);
                 self.stands(&job, e, self.signal.purges.load(SeqCst));
-                return false;
+                return Started::Other;
             }
         };
         entry.memory = Some(memory);
@@ -937,9 +945,13 @@ impl Jobs {
                 .into(),
                 self.signal.purges.load(SeqCst),
             );
-            return false;
+            return Started::Other;
         }
-        waited
+        if waited {
+            Started::AfterWaiting
+        } else {
+            Started::Other
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 //! The worker waits for changes and starts runs. It never takes a step or waits for code.
-use super::jobs::{Jobs, Now, jobs_with_work};
+use super::jobs::{Jobs, Now, Started, jobs_with_work};
 use crate::{
     commit::OpenStore,
     system::{self, Signal},
@@ -89,19 +89,27 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
         steps.select(jobs, &mut ready, alone);
         let idle = alone && ready.is_empty();
         let mut first = None;
-        jobs.put_off.store(false, SeqCst);
+        // Runs read the shared flag at any time, so it is written once, when this look knows whether
+        // a job was put off. A look that was cut short did not see every job and leaves it raised.
+        let (mut put_off, mut cut_short) = (false, false);
         for job in ready {
             let priority = job.priority();
             if signal.stopped() || first.is_some_and(|p| p < priority) {
+                cut_short = true;
                 break;
             }
-            if job.is_sink() && (jobs.put_off.load(SeqCst) || jobs.sinks_full()) {
-                jobs.put_off.store(true, SeqCst);
+            if job.is_sink() && (put_off || jobs.sinks_full()) {
+                put_off = true;
                 continue;
             }
-            if jobs.start(job, &open, std::mem::take(&mut alone)) {
-                first = Some(priority);
+            match jobs.start(job, &open, std::mem::take(&mut alone)) {
+                Started::PutOff => put_off = true,
+                Started::AfterWaiting => first = Some(priority),
+                Started::Other => {}
             }
+        }
+        if put_off || !cut_short {
+            jobs.put_off.store(put_off, SeqCst);
         }
         steps.finish(jobs, idle, seen);
         let delay = jobs.publish(&mut after, jobs.delay(now, interval));
