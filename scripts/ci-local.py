@@ -818,8 +818,6 @@ class LocalRun:
         jobs = self.doc['jobs']
         self.budget, budget_why = self.disk_budget()
         avail = int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text()).group(1)) * 1024
-        if not self.a.boxes:   # as many boxes as the host's memory holds at a typical 8G each, at most 8
-            self.a.boxes = max(1, min(8, (avail - 8 * 1024 ** 3) // STEP_HEADROOM))
         cap = self.a.host_memory or min(self.a.boxes * BOX_MEMORY, avail - 8 * 1024 ** 3)
         self.slice_cap = cap
         subprocess.run(['systemctl', '--user', 'set-property', '--runtime', SLICE, f'MemoryMax={cap}', 'MemorySwapMax=0'], check=True)
@@ -1056,7 +1054,7 @@ def main():
     p.add_argument('--tmp', default=os.environ.get('CI_LOCAL_TMP', str(here / 'target/ci-local/tmp')),
                    help='per-box RUNNER_TEMP and TMPDIR')
     p.add_argument('--out', help='report directory (default: <work>/<run>/report)')
-    p.add_argument('--boxes', type=int, help='job boxes running at once (default: what available memory holds, at most 8)')
+    p.add_argument('--boxes', type=int, default=1, help='job boxes running at once (default: 1, since jobs that share a drive slow each other until a test passes its time limit)')
     p.add_argument('--only', help='run only job instances whose name or job id matches this regex')
     p.add_argument('--base', help='pull-request base commit (default: where HEAD left dev, main or v2, whichever is nearest); HEAD compares the commit with itself')
     p.add_argument('--disk-budget', type=int, help='bytes a box may add after checkout (default: hosted figure)')
