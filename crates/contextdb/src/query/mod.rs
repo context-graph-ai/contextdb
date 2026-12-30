@@ -13,6 +13,7 @@ mod explain;
 mod expression;
 mod expression_check;
 mod filter;
+mod gateway;
 mod graph;
 mod join;
 mod maintained_count;
@@ -40,6 +41,7 @@ pub(crate) use cursor_rows::CursorRows;
 pub(crate) use explain::{check_function, explain};
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order, takes};
 pub(crate) use expression_check::check_route_condition;
+pub(crate) use gateway::{Gateway, Reader, admin};
 pub(crate) use join::split_into_terms;
 pub(crate) use read_limits::{
     Breaker, Connected, Measurements, Reports, Stop, Verify, Work, check_read_limit,
@@ -47,9 +49,9 @@ pub(crate) use read_limits::{
 pub use read_limits::{ReadLimits, ReadPhase, ReadProgress, ReadProgressObserver};
 pub use result::QueryResult;
 pub(crate) use result::{row_bytes, row_overhead};
+pub(crate) use row_visibility::Visible;
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
-pub(crate) use row_visibility::{Gateway, Reader, Visible, admin};
 pub(crate) use rows_for_write::{
     Asked, FindBy, Found, batch_for_write, named_keys, path_by_words, walk_for_write,
 };

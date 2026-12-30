@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::row_visibility::{self, Reader};
+use super::gateway::{self, Reader};
 use super::{QueryResult, Statements};
 use crate::memory::{Owned, Quota};
 use crate::schema::Catalog;
@@ -224,7 +224,7 @@ impl<'a> Work<'a> {
     }
     /// What the engine reads for itself, with no reader who asks.
     pub(crate) fn engine(stop: Stop<'a>) -> Self {
-        Self::unlimited(&row_visibility::ADMIN, stop)
+        Self::unlimited(&gateway::ADMIN, stop)
     }
     /// Counts the pages the reader's cache serves from here on.
     pub(crate) fn paged(mut self, pages: crate::store::PageCacheCounts) -> Self {

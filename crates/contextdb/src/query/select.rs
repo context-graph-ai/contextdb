@@ -11,9 +11,10 @@ use super::aggregate::{Grouped, Groups, spelled};
 use super::best_match::{self, Clue, Scored};
 use super::explain::explain;
 use super::expression::{EvalContext, Kept, Scope, eval, most_bytes, reads, unbound};
+use super::gateway::Gateway;
 use super::graph::Graph;
 use super::result::{columns_bytes, row_bytes, row_overhead};
-use super::row_visibility::{Gateway, Visible};
+use super::row_visibility::Visible;
 use super::shortlist::{Shortlist, why_every_row};
 use super::show::show;
 use super::sort::{

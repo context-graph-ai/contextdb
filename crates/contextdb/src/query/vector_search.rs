@@ -11,8 +11,9 @@ use super::expression::{
     EvalContext, Scope as Names, contains_raise, eval, numbers, scope as scope_of, sort_order,
 };
 use super::filter::{self, Columns, Fact, MOST_CASES};
+use super::gateway::Reader;
 use super::rank::Rank;
-use super::row_visibility::{Reader, Visible, sees_context};
+use super::row_visibility::{Visible, sees_context};
 use super::select::{self, Each, Given, Source};
 use super::table;
 use crate::memory::Lease;

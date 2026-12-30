@@ -10,9 +10,9 @@ use super::expression::{
 };
 use super::expression_check::{bind, kind};
 use super::filter::{self, Columns};
+use super::gateway::Reader;
 use super::maintained_count::{given_values, say_undeclared, say_unused, used};
 use super::row_overhead;
-use super::row_visibility::Reader;
 use super::select::{Each, Filter, Source, listed};
 use super::sort::Key;
 use super::spill::Keyed;
