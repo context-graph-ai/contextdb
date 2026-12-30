@@ -1,0 +1,232 @@
+name: CI
+
+# What a change must keep, and how each part is checked. Every job must pass.
+#
+#   Job                What is protected                     How
+#   -----------------  ------------------------------------  ------------------------------------------
+#   lint               the code follows its own rules        format, clippy, module order, scripts/
+#   test               the promises to a user:               crates/contextdb/tests/, on three systems
+#     behaviour          right answers, right refusals         behaviour/
+#     operation counts   an operation does no more work        operation_counts/: rows and bytes, no clock
+#     limits             memory and disk stay in bounds        limits/
+#     crash              nothing committed is lost             crash/: kills, failed writes, damaged files
+#   slow-tests         the same promises, with much data     the slow tests, on a pull request
+#   shell              the download works on each system     builds it optimized and runs it
+#   minimum-rust       it builds on the oldest Rust we name  cargo check with that Rust
+#   instruction-count  no statement gets dearer to run       Cachegrind, before and after: at most +2%
+on:
+  push:
+    branches: [dev, main, v2]
+  pull_request:
+    branches: [dev, main, v2]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MINUTES_A_JOB_MAY_TAKE: &limit 20 # every job below stops here; no page repeats the number
+
+# `shell: bash` also stops at a command that fails inside a pipe.
+defaults:
+  run:
+    shell: bash
+
+# `if: !cancelled()` lets a step run after an earlier one failed, so one run shows every failure.
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: *limit
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Format, lints and API pages
+      - name: The code is formatted
+        run: cargo fmt --all --check
+      - name: No lint is broken
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: It compiles for macOS too, tests and all
+        if: ${{ !cancelled() }}
+        run: ./scripts/check-macos.sh
+      - name: Shipped code does not call panic!
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --locked --release -- -D warnings -D clippy::panic
+      - name: The API pages build with no broken link
+        if: ${{ !cancelled() }}
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        if: ${{ !cancelled() }}
+        with:
+          tool: mdbook@0.5.2
+      - name: The docs for the website build
+        if: ${{ !cancelled() }}
+        run: mdbook build
+
+      # Structure
+      - name: Every module uses only the modules beneath it
+        if: ${{ !cancelled() }}
+        run: |
+          cargo install --git https://github.com/context-graph-ai/cargo-strata --rev 5f58f3f299bab43c3cb0c37310bde8affdf533f3 --locked --root "$RUNNER_TEMP/strata" cargo-strata
+          PATH="$RUNNER_TEMP/strata/bin:$PATH" cargo strata check --config .config/strata.toml
+      - name: Every public item the storage library adds has a caller in the store module
+        if: ${{ !cancelled() }}
+        run: ./scripts/fork-entry-points.sh
+      - name: No shipped file is longer than 1,500 lines
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh file-length
+
+      # What may stand in shipped code
+      - name: No sentence for a user stands outside user_texts.rs
+        if: ${{ !cancelled() }}
+        run: python3 scripts/user-texts.py
+      - name: Nothing in shipped code is made for a test
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh test-only-code
+      - name: Each match on the maintenance jobs names every job
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh every-job
+      - name: Only the lints that AGENTS.md names are switched off
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh lints-off
+      - name: Every page and workflow names the same versions
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh one-version
+      - name: The models and the code they describe name each other
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh model-links
+
+      # Printed for whoever reads the change; it refuses nothing.
+      - name: Lines of shipped code and of tests
+        if: ${{ !cancelled() }}
+        run: ./scripts/line-counts.sh
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: *limit
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-nextest@0.9.138
+      - name: Build the tests
+        run: cargo nextest run --workspace --locked --no-run
+
+      # The library's promises, one folder of crates/contextdb/tests/ for each kind
+      - name: Behaviour - right answers and right refusals
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --workspace --locked --no-fail-fast -E 'binary(=behaviour)'
+      - name: Operation counts - rows read, vectors compared, bytes read and written
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --workspace --locked --no-fail-fast -E 'binary(=operation_counts)'
+      - name: Limits - memory and disk stay within what is promised
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --workspace --locked --no-fail-fast -E 'binary(=limits)'
+      - name: Crash - a kill, a failed write or a damaged file loses nothing committed
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --workspace --locked --no-fail-fast -E 'binary(=crash)'
+
+      # Every other test, so that none is left out: the shell's, and the unit tests inside src/
+      - name: The shell, and the unit tests
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --workspace --locked --no-fail-fast -E 'not (binary(=behaviour) | binary(=operation_counts) | binary(=limits) | binary(=crash))'
+      # A host that turns on serde_json's preserve_order turns it on for the engine too, and JSON
+      # objects become IndexMaps: the engine's own tests hold under that map as well.
+      - name: The unit tests, in a program that turns on serde_json's preserve_order
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: cargo test --locked -p contextdb --lib --features serde_json/preserve_order
+
+      # The pages, and the list of tests itself
+      - name: The examples in the API pages run
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked --doc
+      - name: Every test and file that a page names exists
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: ./scripts/tests-named-in-docs.sh
+      - name: No test is ignored
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh ignored-tests
+
+  # The tests that take long, in an optimized build. .config/nextest.toml lists them. The two left out
+  # here work on a million rows and take longest: slow-tests.yml runs every one after the merge.
+  slow-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: *limit
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-nextest@0.9.138
+      - run: cargo nextest run --workspace --locked --cargo-profile release --no-fail-fast --ignore-default-filter -E 'not (default() | test(=counted_work::an_append_does_not_read_the_rows_stored_before_it_at_a_million_rows) | test(=vectors::find_at_scale::a_million_sightings_are_found_with_the_recorded_work_recall_and_length))'
+
+  # Each row is a machine of its own, so these builds run beside the tests. Both macOS builds share
+  # one, because a run often waits minutes for a macOS machine and never for a Linux one.
+  shell:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, targets: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: *limit
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The shell builds, opens a store and packs
+        run: for target in ${{ matrix.targets }}; do ./scripts/package-shell.sh "$target"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: contextdb-${{ matrix.os }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  minimum-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: *limit
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The library and the shell build on the oldest Rust that Cargo.toml names
+        run: ./scripts/minimum-rust.sh
+
+  # Cachegrind counts the processor instructions of each statement in
+  # crates/contextdb/benches/instruction_count/, before and after the change. The count barely moves
+  # from run to run, where a time on a hosted machine does.
+  instruction-count:
+    runs-on: ubuntu-latest
+    timeout-minutes: *limit
+    permissions:
+      contents: read
+      actions: read # the comparison asks which pushes passed
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y valgrind python3-yaml
+      - name: No statement takes over 2% more instructions than before the change
+        if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' # neither has a change to compare
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/statement-cost.sh
+
+      # The check itself can be trusted
+      - name: The comparison picks the right base and refuses a rise
+        if: ${{ !cancelled() }}
+        run: python3 scripts/test_statement_cost.py
+      - name: The measured writes commit each row and deliver each event
+        if: ${{ !cancelled() }}
+        run: python3 scripts/test_statement_cost_writes.py

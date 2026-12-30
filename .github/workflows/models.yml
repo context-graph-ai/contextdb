@@ -1,0 +1,30 @@
+name: Models
+# Checks the models of the parts that depend on the order in which threads run. models/README.md says
+# what each model answers and how to run it. A check goes through every order the model allows.
+on:
+  push:
+    branches: [dev, main, v2]
+  pull_request:
+    branches: [dev, main, v2]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: models-${{ github.workflow }}-${{ github.ref }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.quint
+          key: quint-${{ hashFiles('models/tools/package-lock.json') }}
+      - run: npm ci --prefix models/tools --ignore-scripts
+      - run: ./models/check.sh

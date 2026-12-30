@@ -878,6 +878,7 @@ pub(super) enum Started {
 pub(super) const STACK: u64 = 2 << 20;
 impl Jobs {
     /// The first stack fits in the opening allowance, even at the smallest limit.
+    // Model: models/memory_limit/background_jobs.qnt
     pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> Started {
         let stack = if alone { 0 } else { STACK };
         let mut list = ordered(&self.list);
@@ -1001,6 +1002,7 @@ fn run_callback_job<J: CallbackJob>(
         None => job.start_call(step),
     })
 }
+// Model: models/memory_limit/background_jobs.qnt
 fn steps(
     key: &Job,
     store: &Weak<OpenStore>,

@@ -3,7 +3,7 @@
 ## Promise
 
 - Promise, in the product's words: "The words take room in `data`". No figure promised for the size or the time
-- Counted test that guards it: `a_word_index_costs_a_fixed_count_of_bytes_a_note` (`crates/contextdb/tests/counted_work.rs`) holds the bytes kept for each note, and `a_word_index_over_long_texts_is_filled_and_verified_within_its_memory` (`crates/contextdb/tests/memory_ceiling.rs`) the memory of the build. None yet for the work of the build
+- Counted test that guards it: `a_word_index_costs_a_fixed_count_of_bytes_a_note` (`crates/contextdb/tests/operation_counts/counted_work.rs`) holds the bytes kept for each note, and `a_word_index_over_long_texts_is_filled_and_verified_within_its_memory` (`crates/contextdb/tests/limits/memory_ceiling.rs`) the memory of the build. None yet for the work of the build
 
 ## Measurement
 

@@ -1,0 +1,80 @@
+name: Development version
+
+# Puts the newest `dev` in reach of people who try it before a release. It starts when CI has
+# passed on a push to `dev`, and publishes nothing to crates.io.
+#
+#   downloads  the shells that this CI run built, on the page of the release `dev-latest`
+#   docs       tells the website to build its development pages from `dev`
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [dev]
+
+permissions:
+  contents: read
+
+# One at a time, so an older push never lands on top of a newer one.
+concurrency:
+  group: development-version
+  cancel-in-progress: false
+
+jobs:
+  newest:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      is: ${{ steps.newest.outputs.is }}
+    steps:
+      - name: Is the commit that passed still the newest of dev
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PASSED: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/commits/dev" --jq .sha)
+          if test "$newest" = "$PASSED"; then echo "is=true" >> "$GITHUB_OUTPUT"; else echo "a newer push is on its way: $newest"; fi
+
+  downloads:
+    needs: newest
+    if: needs.newest.outputs.is == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read # to fetch what the CI run built
+      contents: write # to change the release page
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: contextdb-*
+          merge-multiple: true
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Replace the downloads of the development version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PASSED: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          notes="The shell, built from the newest commit of dev that passed CI: $PASSED. It changes with each push and is not a release."
+          if gh release view dev-latest > /dev/null 2>&1; then
+            gh release edit dev-latest --prerelease --notes "$notes"
+            # The source code on the page is that of the tag, so the tag moves too.
+            gh api --silent -X PATCH "repos/$GH_REPO/git/refs/tags/dev-latest" -f sha="$PASSED" -F force=true
+          else
+            gh release create dev-latest --prerelease --target "$PASSED" --title "Development version" --notes "$notes"
+          fi
+          gh release upload dev-latest dist/* --clobber
+
+  docs:
+    needs: newest
+    if: needs.newest.outputs.is == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Tell the website that dev has changed
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_DEPLOY_TOKEN }}
+        run: gh api repos/context-graph-ai/contextdb-website/dispatches -f event_type=docs-update -f 'client_payload[ref]=refs/heads/dev'

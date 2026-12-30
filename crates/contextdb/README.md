@@ -1474,8 +1474,8 @@ written.
 
 ## Word search
 
-[Search](../../docs/search.md) shows every kind of search and which question it answers, and the
-[search skill](../../skills/search/SKILL.md) has the statement for each kind of question.
+[Search](https://github.com/context-graph-ai/contextdb/blob/HEAD/docs/search.md) shows every kind of search and which question it answers, and the
+[search skill](https://github.com/context-graph-ai/contextdb/blob/HEAD/skills/search/SKILL.md) has the statement for each kind of question.
 
 - **`body @@ 'words'`** is TRUE for a text that has all the words, whole, in any order and in upper
   or lower case; `plainto_tsquery('words')` behind `@@` is the same, and `phraseto_tsquery('words')`
@@ -2351,7 +2351,7 @@ recovery a crash leaves unfinished is done in steps by maintenance with the stor
 disk limit, while that recovery is unfinished, a write that finds the file within the room kept for
 recovery below the limit waits for it. Once recovery ends, a store stopped at
 its disk limit serves a write that fits in the pages earlier commits freed. The historical figures and their source revisions
-belong in the [performance results](../../docs/performance/README.md).
+belong in the [performance results](https://github.com/context-graph-ai/contextdb/blob/HEAD/docs/performance/README.md).
 <!-- enforced by: a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing, a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_whole_writing_open_reads_only_the_last_commit_pages, at_the_disk_limit_a_write_that_fits_is_not_refused, at_the_size_limit_a_write_takes_the_pages_earlier_commits_freed_once_it_releases_them -->
 
 ## Retention and checking a store
@@ -2514,7 +2514,7 @@ commands, the flags and the exit statuses.
 
 ## Numbers
 
-[Performance](../../docs/performance/README.md) lists each speed or size promise, its counted
+[Performance](https://github.com/context-graph-ai/contextdb/blob/HEAD/docs/performance/README.md) lists each speed or size promise, its counted
 guard and the last measured result. Each result names its machine, measurement date and source
 commit. A new figure is measured at landing; the earlier results remain dated historical evidence.
 `./scripts/numbers.sh` prints descriptive figures when run on a machine with the stated fixtures.

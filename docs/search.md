@@ -121,7 +121,7 @@ ORDER BY best_match(body <@> $text, embedding <=> $question, approved, created_a
 ## Relational filters
 
 Whatever must be true goes into `WHERE`, beside any search. You can also join tables, group rows and use `IN (SELECT ...)`.
-The [library README](../crates/contextdb/README.md#statements) lists all the SQL you can use.
+The [library README](https://github.com/context-graph-ai/contextdb/blob/HEAD/crates/contextdb/README.md#statements) lists all the SQL you can use.
 
 ```sql
 SELECT body FROM notes
@@ -179,11 +179,11 @@ ORDER BY best_match(n.body <@> 'retries', n.embedding <=> $question) LIMIT 5;
 
 Say in the table which column decides who may see a row, then open the store for one person, project or customer. Every search on this
 page then finds only the rows they may see, without an extra condition in the query.
-The [library README](../crates/contextdb/README.md#who-may-see-and-write-a-row) shows how to set this up.
+The [library README](https://github.com/context-graph-ai/contextdb/blob/HEAD/crates/contextdb/README.md#who-may-see-and-write-a-row) shows how to set this up.
 <!-- enforced by: how_well_a_text_fits_never_moves_with_a_row_the_reader_may_not_see -->
 
 You can also keep outdated rows out of the results. Mark them as replaced, and a search leaves them out until you ask for them.
-The search skill shows [how to make such a table](../skills/search/make-a-table-searchable.md).
+The search skill shows [how to make such a table](https://github.com/context-graph-ai/contextdb/blob/HEAD/skills/search/make-a-table-searchable.md).
 <!-- enforced by: a_search_leaves_out_the_rows_in_an_excluded_state_that_it_does_not_name -->
 
 ## Speed
@@ -196,7 +196,7 @@ Typical times over a million notes, on one desktop computer:
 | the ten best rows by words | 24 ms |
 | the ten best rows by words and vectors together | 44 ms |
 
-You can find more figures, and how we measured them, on the [performance page](performance/README.md).
+You can find more figures, and how we measured them, on the [performance page](https://github.com/context-graph-ai/contextdb/blob/HEAD/docs/performance/README.md).
 
 ## Compared with Postgres and SQLite
 
@@ -223,6 +223,6 @@ Pass only the words, without `'english'`, because the index already has the lang
 
 ## Read more
 
-- [The search skill](../skills/search/SKILL.md) has the statement for each kind of question. Give it to your agent.
-- The library README has the exact rules for [word search](../crates/contextdb/README.md#word-search) and
-  [vector search](../crates/contextdb/README.md#vector-search).
+- [The search skill](https://github.com/context-graph-ai/contextdb/blob/HEAD/skills/search/SKILL.md) has the statement for each kind of question. Give it to your agent.
+- The library README has the exact rules for [word search](https://github.com/context-graph-ai/contextdb/blob/HEAD/crates/contextdb/README.md#word-search) and
+  [vector search](https://github.com/context-graph-ai/contextdb/blob/HEAD/crates/contextdb/README.md#vector-search).

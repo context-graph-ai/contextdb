@@ -1,4 +1,4 @@
-//! Generated sightings for the find-at-scale tests and `examples/measure.rs`, one copy for both.
+//! Generated sightings for the find-at-scale tests and the programs in `benches/`, one copy for both.
 //! Nothing here reads a clock or a thread: a size gives the same vectors on every run.
 
 /// The index pilot's generator of numbers: a xorshift, and a number near a normal one made of

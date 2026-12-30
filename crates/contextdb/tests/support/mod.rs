@@ -112,9 +112,46 @@ pub fn reopen(db: Database, folder: &Path) -> Database {
     open(folder)
 }
 
+pub mod alter;
+pub mod background_jobs;
+pub mod channel_support;
+pub mod copy_beside_writes;
+pub mod counted_work;
 pub mod damage;
+pub mod definitions;
+pub mod event_retention;
+pub mod explain;
+pub mod graph;
+pub mod history;
+pub mod kept_counts;
+pub mod large_values;
+pub mod long_keys;
+pub mod memory_helpers;
 pub mod opening;
+pub mod performance_bars;
+pub mod propagation;
+pub mod purge_orders;
+pub mod query_work;
 pub mod raw;
+pub mod readers;
+pub mod readmem;
+pub mod rules;
+pub mod saved_events;
+pub mod schema_shared;
+pub mod show_events;
+pub mod sightings;
+pub mod sinks;
+pub mod table_source;
+pub mod updates;
+pub mod vecmaint;
+pub mod vecsearch;
+pub mod vectors;
+pub mod vectors_index;
+pub mod vectors_inspection;
+pub mod vectors_maintenance;
+pub mod vectors_partitions;
+pub mod vectors_reduced;
+pub mod vectors_statements;
 
 include!("helpers/statements_and_access.rs");
 

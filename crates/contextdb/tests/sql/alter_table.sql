@@ -1,4 +1,4 @@
-# ALTER TABLE changes live tables. tests/alter.rs checks persistence.
+# ALTER TABLE changes live tables. tests/behaviour/alter.rs checks persistence.
 
 CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
 INSERT INTO t (id, a, b) VALUES (1, 'one', 10), (2, 'two', 20);

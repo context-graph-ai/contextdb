@@ -1,0 +1,24 @@
+name: Rerun
+
+# Starts the jobs of a run again that never got a machine from GitHub, at most three times. A run in
+# which a job failed for a reason of its own is left as it is.
+on:
+  workflow_run:
+    workflows: [CI, Models, Slow tests, Release]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: write # to start the jobs again
+  checks: read # to see why a job ended
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: ./scripts/rerun-without-machine.sh ${{ github.event.workflow_run.id }}
+        env:
+          GH_TOKEN: ${{ github.token }}

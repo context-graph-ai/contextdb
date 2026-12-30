@@ -184,8 +184,8 @@ pub(crate) fn reader_page_cache_bytes(ceiling: Ceiling, share: Option<u64>) -> u
 mod tests;
 
 /// Bytes every quota sets aside for small fixed allocations. Data-sized work holds its own
-/// lease. Guesstimate (aggregate ceiling tests in `tests/memory_ceiling.rs` exercise it, rather
-/// than proving a measured minimum).
+/// lease. Guesstimate (aggregate ceiling tests in `tests/limits/memory_ceiling.rs` exercise it,
+/// rather than proving a measured minimum).
 const BASE_CUSHION_BYTES: u64 = MIB;
 
 /// Bounds and share for the prepared-statement plan cache: ~3% (`limit / 32`) of a byte limit,

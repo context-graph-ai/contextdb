@@ -58,6 +58,8 @@ impl Drop for BackgroundWorker {
     }
 }
 
+// Model: models/memory_limit/background_jobs.qnt
+// Model: models/event_delivery/sink_turns.qnt
 fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
     let signal: &Signal = &jobs.signal;
     signal.notice.enter(true);

@@ -1,0 +1,8 @@
+{
+  "name": "contextdb-models",
+  "private": true,
+  "description": "The version of Quint that the models are checked with",
+  "dependencies": {
+    "@informalsystems/quint": "0.35.1"
+  }
+}

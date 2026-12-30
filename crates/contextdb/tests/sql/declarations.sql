@@ -1,6 +1,6 @@
 # What a table and an index may declare, and what a declaration refuses. A refused declaration
 # declares nothing. What a rule then does to a write is the subject of the script named after
-# the rule; how a declaration is printed back is checked by `tests/declarations.rs`.
+# the rule; how a declaration is printed back is checked by `tests/behaviour/declarations.rs`.
 
 # What earlier versions read is still read, with its meaning. IF NOT EXISTS declares a free name
 # and leaves a taken one as it is, whatever the second declaration says.

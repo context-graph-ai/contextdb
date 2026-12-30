@@ -3,7 +3,7 @@
 ## Promise
 
 - Promise, in the product's words: "no row in the index is read that lacks one of its words, unless the rest leaves fewer than 100 rows. A `COUNT(*)` by the `@@` alone reads only the texts that wait." No figure promised for the time
-- Counted test that guards it: `past_50_000_rows_with_a_word_only_those_are_read_and_a_delete_takes_them_all`, `a_count_by_a_word_reads_only_the_texts_that_are_not_in_a_block_yet`, `a_statement_reads_the_rows_with_the_words_or_the_fewer_that_another_condition_names` and `a_word_beside_a_condition_that_names_a_few_rows_reads_nothing_of_the_word_index` (`crates/contextdb/tests/counted_work.rs`)
+- Counted test that guards it: `past_50_000_rows_with_a_word_only_those_are_read_and_a_delete_takes_them_all`, `a_count_by_a_word_reads_only_the_texts_that_are_not_in_a_block_yet`, `a_statement_reads_the_rows_with_the_words_or_the_fewer_that_another_condition_names` and `a_word_beside_a_condition_that_names_a_few_rows_reads_nothing_of_the_word_index` (`crates/contextdb/tests/operation_counts/counted_work.rs`)
 
 ## Measurement
 

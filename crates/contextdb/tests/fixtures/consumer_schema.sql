@@ -1,6 +1,6 @@
 -- The table and index declarations of a program built on this library, each as that program
 -- writes it. One statement to a line, ended by `;`. A table comes after the tables it
--- references. `tests/declarations.rs` declares every one and reads it back.
+-- references. `tests/behaviour/declarations.rs` declares every one and reads it back.
 
 CREATE TABLE cg_schema_version (id INTEGER PRIMARY KEY, version INTEGER NOT NULL, installed_at TXID NOT NULL) SYNC TWO WAY SYNC CONFLICT KEEP FIRST;
 CREATE TABLE contexts (id UUID PRIMARY KEY CONTEXT_ID, name TEXT NOT NULL UNIQUE, labels JSON, properties JSON, created_at TXID NOT NULL) SYNC TWO WAY SYNC CONFLICT KEEP FIRST;

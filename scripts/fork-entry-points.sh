@@ -4,8 +4,8 @@
 #
 #     ./scripts/fork-entry-points.sh
 #
-# Cargo fetches redb 5.0.0 as published and the contextdb-redb commit this workspace names. An
-# item counts as public when it is a `pub` method or associated constant, or a top-level `pub`
+# Cargo fetches redb as published, in the version that Cargo.lock says the fork is based on, and the
+# contextdb-redb this workspace names, from GitHub or from crates.io. It needs jq. An item counts as public when it is a `pub` method or associated constant, or a top-level `pub`
 # item that the crate root re-exports by name. Items named in fork-entry-points.allow beside this
 # script, one per line with the reason after the name, are skipped; the check fails when that file
 # names an item the fork no longer adds.
@@ -16,14 +16,15 @@ scratch=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$scratch"' EXIT
 store=crates/contextdb/src/store
 
+upstream=$(sed -n 's/^version = ".*+redb\.\(.*\)"/\1/p' Cargo.lock)
+
 mkdir -p "$scratch/upstream/src"
 : > "$scratch/upstream/src/lib.rs"
-printf '[package]\nname = "upstream"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nredb = "=5.0.0"\n' > "$scratch/upstream/Cargo.toml"
+printf '[package]\nname = "upstream"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nredb = "=%s"\n\n[workspace]\n' "$upstream" > "$scratch/upstream/Cargo.toml"
 base=$(cargo metadata --format-version 1 --manifest-path "$scratch/upstream/Cargo.toml" |
-    grep -o '"manifest_path":"[^"]*/redb-5\.0\.0/Cargo\.toml"' | head -n 1 | cut -d '"' -f 4)
-fork=$(cargo metadata --format-version 1 --locked |
-    grep -o '"manifest_path":"[^"]*/checkouts/redb-[^"]*/Cargo\.toml"' | head -n 1 | cut -d '"' -f 4)
-[ -n "$base" ] && [ -n "$fork" ] || { echo "cargo did not fetch redb 5.0.0 and contextdb-redb"; exit 1; }
+    grep -o "\"manifest_path\":\"[^\"]*/redb-$upstream/Cargo.toml\"" | head -n 1 | cut -d '"' -f 4)
+fork=$(cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.name == "contextdb-redb") | .manifest_path')
+[ -n "$base" ] && [ -n "$fork" ] || { echo "cargo did not fetch redb $upstream and contextdb-redb"; exit 1; }
 base=$(dirname "$base") fork=$(dirname "$fork")
 
 items() {
@@ -42,5 +43,5 @@ checked=$(printf '%s\n' "$added" | awk -v allowed=" ${allowed//$'\n'/ } " 'index
 unused=$(printf '%s\n' "$checked" | while read -r name file; do
     if [ -n "$name" ] && ! grep -rqw "$name" "$store"; then echo "  $name ($file)"; fi
 done)
-echo "public items contextdb-redb adds over redb 5.0.0: $(printf '%s\n' "$checked" | grep -c .) checked, $(printf '%s\n' "$allowed" | grep -c .) allowed; without a caller in $store: $(printf '%s\n' "$unused" | grep -c .)"
+echo "public items contextdb-redb adds over redb $upstream: $(printf '%s\n' "$checked" | grep -c .) checked, $(printf '%s\n' "$allowed" | grep -c .) allowed; without a caller in $store: $(printf '%s\n' "$unused" | grep -c .)"
 [ -z "$unused" ] || { printf '%s\n' "$unused"; exit 1; }

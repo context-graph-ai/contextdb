@@ -1,0 +1,83 @@
+name: Mutation
+# Would our tests notice a mistake? It puts deliberate mistakes into the lines that a push changed,
+# and fails when no test notices one. It can take hours, and nobody waits for it.
+on:
+  push:
+    branches: [dev, v2]
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Branch or commit since which the changed lines are mutated
+        default: v2
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.event_name }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Each part only tries its mistakes; `mutations` says what came of them.
+  mutate:
+    strategy:
+      fail-fast: false
+      max-parallel: 4 # leaves hosted machines free for the next push
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.138
+      - name: Mutate the lines this push changed
+        env:
+          BASE: ${{ inputs.base_ref || github.event.before }}
+          NEXTEST_PROFILE: mutants
+        run: |
+          mkdir -p "$RUNNER_TEMP/mutants"
+          ls -d crates/contextdb/src crates/contextdb-cli/src
+          git fetch origin "$BASE"
+          git diff FETCH_HEAD HEAD -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/mutants/pushed.diff"
+          if test ! -s "$RUNNER_TEMP/mutants/pushed.diff"; then echo "No source lines changed; nothing to mutate."; exit; fi
+          code=0
+          cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/mutants/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
+          # 2: no test noticed a mistake. 3: time ran out for one. Anything else is no result.
+          # Their list then has to name one.
+          case "$code" in 0) ;; 2) grep . "$RUNNER_TEMP/mutants/mutants.out/missed.txt" ;; 3) grep . "$RUNNER_TEMP/mutants/mutants.out/timeout.txt" ;; *) exit "$code" ;; esac
+      - name: Keep caught, missed and timed-out outcomes separately
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutation-results-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mutants
+          if-no-files-found: error
+
+  mutations:
+    needs: mutate
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutation-results-*
+          path: parts
+      - name: Every part finished, and a test noticed each mistake
+        env:
+          PARTS: ${{ needs.mutate.result }}
+        run: |
+          for list in missed timeout; do find parts -name "$list.txt" -exec cat {} + > "$list"; done
+          finished=$(find parts -name pushed.diff | wc -l)
+          {
+            printf '%s of 16 parts gave their lists; all of them ended well: %s\n' "$finished" "$PARTS"
+            printf '\nNo test noticed:\n\n'; sed 's/^/    /' missed
+            printf '\nTime ran out:\n\n'; sed 's/^/    /' timeout
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$PARTS" = success && test "$finished" -eq 16 && test ! -s missed

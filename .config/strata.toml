@@ -110,7 +110,7 @@ allow = ["crates/contextdb/src/*/**", "crates/contextdb/src/byte_reader.rs", "cr
 crates = ["contextdb"]
 
 # Each outside library is named only by the part that owns it, in the engine, its tests and its
-# examples. `dirs = ["."]` is the one setting that reaches tests/ and examples/. A `pub(crate)`
+# benches. `dirs = ["."]` is the one setting that reaches tests/ and benches/. A `pub(crate)`
 # item in store whose signature names a storage-library type is not caught here; that needs a
 # signature rule the checker does not have yet.
 [[forbid]]

@@ -3,7 +3,7 @@
 ## Promise
 
 - Promise, in the product's words: "As a store grows, a vector search stays within the time the product promises." and "Rows, relationships, vectors and the index state built from them commit together or not at all." No figure promised for either time
-- Counted test that guards it: `a_million_sightings_are_found_with_the_recorded_work_recall_and_length` (`crates/contextdb/tests/find_at_scale.rs`) and `a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing` (`crates/contextdb/tests/crash/main.rs`)
+- Counted test that guards it: `a_million_sightings_are_found_with_the_recorded_work_recall_and_length` (`crates/contextdb/tests/operation_counts/vectors/find_at_scale.rs`) and `a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing` (`crates/contextdb/tests/crash/main.rs`)
 
 ## Measurement
 
