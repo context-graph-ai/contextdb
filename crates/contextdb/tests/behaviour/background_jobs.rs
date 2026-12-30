@@ -1357,6 +1357,18 @@ fn every_sink_gets_its_turn() {
     }
 }
 
+/// Declares `sink`, whose function copies each row of `fed` into a table with a trigger `sink`.
+#[cfg(target_os = "linux")]
+fn copying_sink(db: &Database, sink: &str) {
+    db.run_all(&[
+        &format!("CREATE TABLE got_{sink} (id INT PRIMARY KEY)"),
+        &format!("CREATE TRIGGER {sink} ON got_{sink} WHEN INSERT"),
+        &format!("CREATE FUNCTION to_{sink} AS 'INSERT INTO got_{sink} VALUES ($fed.id)'"),
+        &format!("CREATE SINK {sink} FUNCTION to_{sink}"),
+        &format!("CREATE ROUTE to_{sink} EVENT added TO {sink}"),
+    ]);
+}
+
 /// There is memory for one run at a time, and every sink has several events for its function. A
 /// sink gives its place to those that wait for memory after each event, not after its last.
 #[cfg(target_os = "linux")]
@@ -1390,13 +1402,7 @@ fn turns_of_three_sinks(name: &str, extra_mib: usize) {
     let (_, db) = held(name, options);
     feed(&db, &[]);
     for sink in sinks {
-        db.run_all(&[
-            &format!("CREATE TABLE got_{sink} (id INT PRIMARY KEY)"),
-            &format!("CREATE TRIGGER {sink} ON got_{sink} WHEN INSERT"),
-            &format!("CREATE FUNCTION to_{sink} AS 'INSERT INTO got_{sink} VALUES ($fed.id)'"),
-            &format!("CREATE SINK {sink} FUNCTION to_{sink}"),
-            &format!("CREATE ROUTE to_{sink} EVENT added TO {sink}"),
-        ]);
+        copying_sink(&db, sink);
     }
     for id in 1..=5 {
         insert_row(&db, "fed", id);
@@ -1415,6 +1421,63 @@ fn turns_of_three_sinks(name: &str, extra_mib: usize) {
         begun.len(),
         3,
         "each sink has had an event before one has had its last: {order:?}"
+    );
+}
+
+/// A sink delivers five events with nobody beside it, before and after a time when three sinks
+/// had only two places. A job asks the program's clock for the time once more whenever it gives
+/// up its place, so a sink that goes on giving up its place for nobody asks more often.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sink_keeps_its_place_again_once_no_other_waits_for_one() {
+    let asked = Arc::new(AtomicU64::new(0));
+    let (asks, test) = (asked.clone(), std::thread::current().id());
+    // The worker is the first to ask beside the test. How often it looks is left to it.
+    let worker = std::sync::OnceLock::new();
+    let mut options = clock_options(Arc::new(Asked(move || {
+        let me = std::thread::current().id();
+        if me != test && *worker.get_or_init(|| me) != me {
+            asks.fetch_add(1, SeqCst);
+        }
+        1_000
+    })));
+    for sink in ["a", "b", "c"] {
+        options.trigger(sink, |_, _| {
+            all_others_wait(); // the worker has put off the sink that has no place
+            Ok(())
+        });
+    }
+    let (_, db) = held("keeps-its-place", options);
+    db.set_memory_limit((opening::open_floor() + (32 << 20)) as u64)
+        .unwrap();
+    feed(&db, &[]);
+    copying_sink(&db, "a");
+    let deliver = |rows: std::ops::RangeInclusive<i64>| {
+        finish(&db); // what the declarations left to do is done
+        asked.store(0, SeqCst);
+        for id in rows {
+            insert_row(&db, "fed", id);
+        }
+        finish(&db);
+        asked.load(SeqCst)
+    };
+    let before = deliver(1..=5);
+    for sink in ["b", "c"] {
+        copying_sink(&db, sink);
+    }
+    deliver(6..=10);
+    for sink in ["b", "c"] {
+        let count = int(&db, &format!("SELECT COUNT(*) FROM got_{sink}"));
+        assert_eq!(count, 5, "{sink} had events while a had its own");
+        run(&db, &format!("DROP ROUTE to_{sink}"));
+        run(&db, &format!("DROP SINK {sink}"));
+    }
+    let after = deliver(11..=15);
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM got_a"), 15);
+    assert_eq!(
+        after, before,
+        "alone again, the sink keeps its place from its first event to its last, as before the \
+         others came: it asks for the time as often"
     );
 }
 
