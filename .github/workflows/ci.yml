@@ -92,7 +92,7 @@ jobs:
       - name: Each match on the maintenance jobs names every job
         if: ${{ !cancelled() }}
         run: ./scripts/code-rules.sh every-job
-      - name: Only the lints that AGENTS.md names are switched off
+      - name: No lint is switched off beyond the thirteen places that need it
         if: ${{ !cancelled() }}
         run: ./scripts/code-rules.sh lints-off
       - name: Every page and workflow names the same versions
@@ -101,6 +101,9 @@ jobs:
       - name: The models and the code they describe name each other
         if: ${{ !cancelled() }}
         run: ./scripts/code-rules.sh model-links
+      - name: Each module of the library has a page
+        if: ${{ !cancelled() }}
+        run: ./scripts/code-rules.sh module-pages
 
       # Printed for whoever reads the change; it refuses nothing.
       - name: Lines of shipped code and of tests

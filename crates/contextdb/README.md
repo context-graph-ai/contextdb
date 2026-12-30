@@ -477,8 +477,9 @@ CREATE TABLE chunks (
   that order, and of the child's types. A reference with a NULL in it is not checked.
   There is no `ON DELETE`, `ON UPDATE` or `CHECK`; what a change in a parent does to its children
   is `PROPAGATE`.
-- **`IMMUTABLE`** on a table: rows are inserted once and never updated or deleted. On a column:
-  it is set when the row is inserted and never changed.
+- **`IMMUTABLE`** on a table: rows are inserted once and never updated or deleted; only a `VECTOR`
+  column may still be set by an `UPDATE`. On a column: it is set when the row is inserted and never
+  changed.
 - **`STATE MACHINE (column: from -> [to, ...])`**: an `UPDATE` may move the column only along a
   listed arrow. A state with no list is a state a row cannot leave. A new row may start in any
   state. A state machine over a column that is `IMMUTABLE` or part of the `PRIMARY KEY`, or on a

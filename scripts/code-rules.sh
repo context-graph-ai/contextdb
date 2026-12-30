@@ -7,9 +7,10 @@
 #   file-length     no shipped file is longer than 1,500 lines
 #   test-only-code  shipped code has no name or feature made for a test
 #   every-job       each match on the maintenance jobs names every job
-#   lints-off       only the lints that AGENTS.md names are switched off
+#   lints-off       no lint is switched off beyond the thirteen places that need it
 #   one-version     pages and workflows name the versions that Cargo.toml and nextest.toml name
 #   model-links     the models in models/ and the code they describe name each other
+#   module-pages    each module of the library has a page that a reader finds his way in
 #   ignored-tests   no test is ignored (needs cargo-nextest)
 #
 # .github/workflows/ci.yml runs each rule as a step of its own.
@@ -44,7 +45,7 @@ every-job() {
 lints-off() {
   found=$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' crates/contextdb crates/contextdb-cli)
   if test "$(wc -l <<< "$found")" -ne 13 || grep -qE '#!?\[ *expect *\(' <<< "$found"; then
-    printf '%s\n' "$found" "error: the lints switched off are not the thirteen that AGENTS.md names" "help: change the code so that the lint holds, or bring AGENTS.md and this script up to date"
+    printf '%s\n' "$found" "error: a lint is switched off in another place than the thirteen that need it" "help: change the code so that the lint holds"
     exit 1
   fi
 }
@@ -85,6 +86,20 @@ model-links() {
   return "$bad"
 }
 
+module-pages() {
+  # A page has the four headings in this order, and the page of the library links to it.
+  local want module page bad=0
+  want=$'## What it does\n## What it never does\n## Where a change goes\n## What must stay true'
+  for module in crates/contextdb/src/*/; do
+    module=$(basename "$module"); page=crates/contextdb/src/$module/AGENTS.md
+    test -f "crates/contextdb/src/$module/mod.rs" || continue
+    test -f "$page" || { echo "error: the module $module has no page"; echo "help: write $page, like the ones beside it"; bad=1; continue; }
+    test "$(grep '^## ' "$page")" = "$want" || { echo "error: $page has other headings than the pages beside it"; echo "help: give it these four, in this order:"; echo "$want"; bad=1; }
+    grep -qF "(src/$module/AGENTS.md)" crates/contextdb/AGENTS.md || { echo "error: crates/contextdb/AGENTS.md does not name $module"; echo "help: add it to the table of modules"; bad=1; }
+  done
+  return $bad
+}
+
 ignored-tests() {
   ignored=$(cargo nextest list --color never --workspace --locked --ignore-default-filter --run-ignored only -T oneline)
   test -z "$ignored" || { printf 'error: nothing runs these ignored tests:\n%s\nhelp: mend each, or delete it when its promise is gone\n' "$ignored"; exit 1; }
@@ -93,7 +108,7 @@ ignored-tests() {
 test "$#" -gt 0 || { sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; }
 for rule in "$@"; do
   case "$rule" in
-    file-length|test-only-code|every-job|lints-off|one-version|model-links|ignored-tests) "$rule" ;;
+    file-length|test-only-code|every-job|lints-off|one-version|model-links|module-pages|ignored-tests) "$rule" ;;
     *) echo "error: there is no rule named $rule"; exit 2 ;;
   esac
 done

@@ -38,7 +38,7 @@ cargo test --workspace --locked --doc
 
 The last line checks the oldest Rust that `Cargo.toml` names. The workflow prints the lines of shipped code and of tests. It refuses a shipped file longer
 than 1,500 lines, a test-only name in shipped code, an ignored test and an `allow` attribute
-beyond the thirteen `AGENTS.md` names. Each check runs whatever the ones before it gave.
+beyond the thirteen places that need one. Each check runs whatever the ones before it gave.
 `AGENTS.md` says how a change is made so that these hold.
 
 ## Hosted checks

@@ -17,11 +17,13 @@ cargo build --workspace --locked
 
 ## 2. Find where the change belongs
 
-[`AGENTS.md`](AGENTS.md) says what each part of the code does, which part owns which promise, and how a
-defect is fixed where it starts. Some folders have rules of their own:
+[`AGENTS.md`](AGENTS.md) says what holds everywhere, and how a defect is fixed where it starts. Then read the page of
+what you change:
 
 | You | Read |
 |---|---|
+| change the library | [`crates/contextdb/AGENTS.md`](crates/contextdb/AGENTS.md), which leads to the page of the module |
+| change the shell | [`crates/contextdb-cli/AGENTS.md`](crates/contextdb-cli/AGENTS.md) |
 | change what the library does, or write a test | [`crates/contextdb/tests/AGENTS.md`](crates/contextdb/tests/AGENTS.md) |
 | change code that a model describes, or anything that depends on the order of threads | [`models/AGENTS.md`](models/AGENTS.md) |
 | change a workflow or a script it runs, or make the checks longer | [`.github/AGENTS.md`](.github/AGENTS.md) |
