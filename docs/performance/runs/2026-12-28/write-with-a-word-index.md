@@ -3,7 +3,7 @@
 ## Promise
 
 - Promise, in the product's words: "The index is saved with the row, in one commit, so a search is current with the last commit ... the commit that finds 250 waiting puts their words into the index and takes longer for it. The words take room in `data`, and `PURGE` erases them with the row." No figure promised for the time
-- Counted test that guards it: `a_word_index_costs_a_fixed_count_of_bytes_a_note` (`crates/contextdb/tests/counted_work.rs`) holds the bytes one changed note reads at 4,096 and at 12,288 notes to within 256 KiB of each other. None yet for the bytes a saved note writes and for what a `PURGE` reads
+- Counted test that guards it: `a_word_index_costs_a_fixed_count_of_bytes_a_note` (`crates/contextdb/tests/operation_counts/counted_work.rs`) holds the bytes one changed note reads at 4,096 and at 12,288 notes to within 256 KiB of each other. None yet for the bytes a saved note writes and for what a `PURGE` reads
 
 ## Measurement
 

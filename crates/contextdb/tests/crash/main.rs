@@ -10,9 +10,23 @@
 //! syncs of its data file; before call number `stop_at` it announces `stopped` and waits there,
 //! and the parent kills it.
 
-mod purge;
 #[path = "../support/mod.rs"]
 mod support;
+
+mod background_jobs;
+mod copy_beside_writes;
+mod events {
+    mod retention;
+    mod saved;
+}
+mod kept_counts;
+mod purge;
+mod purge_orders;
+mod readers {
+    mod sessions;
+}
+mod schema_shared;
+mod store;
 
 use std::collections::BTreeSet;
 use std::fs;

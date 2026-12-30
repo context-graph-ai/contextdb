@@ -1,7 +1,7 @@
 //! What `schema` makes of a schema record that disagrees with itself, and of the numbers a
 //! vector column's index clauses give: no declaration writes such a record, so these tests write
 //! one through the store itself. What a declaration is stored as and printed back as is proved
-//! through the public calls in `tests/declarations.rs`.
+//! through the public calls in `tests/behaviour/declarations.rs`.
 //!
 //! Every table is declared through the public calls, in a store of its own, and then read as
 //! `schema` reads it: `Catalog::load` over the newest commit.

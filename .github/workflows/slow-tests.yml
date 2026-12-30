@@ -1,0 +1,36 @@
+name: Slow tests
+# The tests that take long: large sizes, and a kill at every step. They run in an optimized build, on
+# three systems, after a push and every night on dev. A pull request runs all but two of them, on
+# Linux, in ci.yml. The default filter in .config/nextest.toml is the one list of them.
+on:
+  push:
+    branches: [dev, v2]
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slow-tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  slow:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-nextest@0.9.138
+      - run: cargo nextest run --workspace --locked --cargo-profile release --no-fail-fast --ignore-default-filter -E 'not default()'

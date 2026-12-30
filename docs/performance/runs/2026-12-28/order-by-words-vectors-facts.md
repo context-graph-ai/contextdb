@@ -3,7 +3,7 @@
 ## Promise
 
 - Promise, in the product's words: "A page by `<@>` or `best_match` reads only the rows that can still come onto it when the `SELECT` begins its `ORDER BY` with it, has a `LIMIT` and reads one table". No figure promised for the time
-- Counted test that guards it: `an_order_by_clues_or_by_nearness_reads_the_rows_that_can_still_come_onto_the_page` (`crates/contextdb/tests/counted_work.rs`) and `an_order_of_clues_fits_a_reader_of_16_mb_however_many_rows_have_the_word` (`crates/contextdb/tests/memory.rs`)
+- Counted test that guards it: `an_order_by_clues_or_by_nearness_reads_the_rows_that_can_still_come_onto_the_page` (`crates/contextdb/tests/operation_counts/counted_work.rs`) and `an_order_of_clues_fits_a_reader_of_16_mb_however_many_rows_have_the_word` (`crates/contextdb/tests/limits/memory.rs`)
 
 ## Measurement
 

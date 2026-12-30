@@ -1,11 +1,11 @@
 [package]
 name = "contextdb"
 version = "2.0.0"
-edition = "2024"
-rust-version = "1.90"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "An embedded SQL database in one folder: typed tables, transactions, one writer with any number of readers in other processes, and a memory limit that holds"
-repository = "https://github.com/context-graph-ai/contextdb"
+repository.workspace = true
 readme = "README.md"
 
 [dependencies]
@@ -28,6 +28,68 @@ test-util = []
 
 [dev-dependencies]
 contextdb = { path = ".", features = ["test-util"] }
+
+# Each is a program of its own; none uses cargo's own bench runner. benches/README.md says what
+# each folder is for.
+[[bench]]
+name = "statement_cost"
+path = "benches/instruction_count/statement_cost.rs"
+harness = false
+
+[[bench]]
+name = "access_rights"
+path = "benches/speed/access_rights.rs"
+harness = false
+
+[[bench]]
+name = "commit"
+path = "benches/speed/commit.rs"
+harness = false
+
+[[bench]]
+name = "graph"
+path = "benches/speed/graph.rs"
+harness = false
+
+[[bench]]
+name = "import"
+path = "benches/speed/import.rs"
+harness = false
+
+[[bench]]
+name = "key_lookup"
+path = "benches/speed/key_lookup.rs"
+harness = false
+
+[[bench]]
+name = "large_sorts"
+path = "benches/speed/large_sorts.rs"
+harness = false
+
+[[bench]]
+name = "open_store"
+path = "benches/speed/open_store.rs"
+harness = false
+
+[[bench]]
+name = "sinks"
+path = "benches/speed/sinks.rs"
+harness = false
+
+[[bench]]
+name = "vector_search"
+path = "benches/speed/vector_search/main.rs"
+harness = false
+
+[[bench]]
+name = "word_search"
+path = "benches/speed/word_search.rs"
+harness = false
+
+[[bench]]
+name = "camera_day"
+path = "benches/soak/camera_day.rs"
+harness = false
 
 [lints]
 workspace = true

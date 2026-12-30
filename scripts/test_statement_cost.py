@@ -1,6 +1,7 @@
-"""Run with python3 scripts/test_statement_cost.py (requires PyYAML and Git).
+"""Does scripts/statement-cost.sh compare with the right commit, and refuse a rise over 2%?
+Run with python3 scripts/test_statement_cost.py (requires PyYAML, Git and jq).
 
-Run the hosted comparison in disposable repositories. Supply fixed Cachegrind
+Run the comparison in disposable repositories. Supply fixed Cachegrind
 summaries so even a change of one instruction has a predictable verdict.
 """
 
@@ -18,15 +19,16 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CI = runpy.run_path(str(ROOT / "scripts/ci-local.py"))
-WORKFLOW = yaml.load((ROOT / ".github/workflows/check.yml").read_text(), Loader=yaml.BaseLoader)
-RELEASE = WORKFLOW["jobs"]["release"]
-STEP = next(step for step in RELEASE["steps"] if "BASE_SHA" in step.get("env", {}))
-MEASURE = "crates/contextdb/examples/measure.rs"
+WORKFLOW = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+JOB = WORKFLOW["jobs"]["instruction-count"]
+STEP = next(step for step in JOB["steps"] if "BASE_SHA" in step.get("env", {}))
+SCRIPT = (ROOT / "scripts/statement-cost.sh").read_text()
+MEASURE = "crates/contextdb/benches/instruction_count/statement_cost.rs"
 
 GH = r"""#!/bin/bash
 test "$PASSED" != unavailable || exit 1
 [[ $1 == run && $2 == list ]] || exit 2
-for option in "--workflow check.yml" "--branch v2" "--status success" "--event push"; do
+for option in "--workflow ci.yml" "--branch v2" "--status success" "--event push"; do
     [[ " $* " == *" $option "* ]] || exit 2
 done
 test -z "$PASSED" || printf '%s\n' "$PASSED"
@@ -34,16 +36,19 @@ test -z "$PASSED" || printf '%s\n' "$PASSED"
 
 COUNTER = r"""
 cargo() {
-    mkdir -p "$CARGO_TARGET_DIR/release/examples"
-    cp /bin/true "$CARGO_TARGET_DIR/release/examples/measure"
+    local name=statement_cost
+    [[ " $* " != *" --example measure "* ]] || name=measure
+    printf '{"reason":"compiler-artifact","target":{"name":"%s"},"executable":"/bin/true"}\n' "$name"
 }
 valgrind() {
     local output=${3#*=} cost=10000 extra=0
-    if [[ $4 == */measure-head && $6 == "$WORKLOAD" ]]; then
+    local count=${!#} which=$5
+    [[ $5 != statements ]] || which=$6
+    if [[ $4 == */measure-head && $which == "$WORKLOAD" ]]; then
         cost=$HEAD_COST
-        if [[ $8 == 200 ]]; then extra=$EXTRA; fi
+        if [[ $count == 200 ]]; then extra=$EXTRA; fi
     fi
-    printf 'summary: %d\n' "$((3000 + cost * $8 + extra))" > "$output"
+    printf 'summary: %d\n' "$((3000 + cost * count + extra))" > "$output"
 }
 """
 
@@ -74,7 +79,7 @@ class StatementCost(unittest.TestCase):
         self.dev = self.commit("dev advanced")
         self.git("update-ref", "refs/remotes/origin/dev", self.dev)
         self.git("checkout", "-qb", "v2", self.fork)
-        self.green = self.commit("passed Check")
+        self.green = self.commit("passed CI")
         self.before = self.commit("previous push")
         self.commit("current push")
 
@@ -90,7 +95,7 @@ class StatementCost(unittest.TestCase):
                    GITHUB_REF_NAME="v2", PASSED="\n".join(passed), WORKLOAD=workload,
                    HEAD_COST=str(cost), EXTRA=str(extra), **{k: CI["to_str"](v) for k, v in inputs.items()})
         env["PATH"] = str(self.repo.parent) + os.pathsep + env["PATH"]
-        result = subprocess.run(["bash", "--norc", "-eo", "pipefail", "-c", COUNTER + STEP["run"]],
+        result = subprocess.run(["bash", "--norc", "-eo", "pipefail", "-c", COUNTER + SCRIPT],
                                 env=env, cwd=self.repo, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode, expected, result.stdout)
@@ -109,11 +114,11 @@ class StatementCost(unittest.TestCase):
         temp = self.repo.parent
         args = SimpleNamespace(tree=self.repo, work=temp, tmp=temp, out=None, base="HEAD",
                                launcher=None, only=None, path_prepend=[],
-                               workflow=ROOT / ".github/workflows/check.yml")
+                               workflow=ROOT / ".github/workflows/ci.yml")
         run = CI["LocalRun"](args)
         run.cpu_shim = ""
         box = SimpleNamespace(path=[], runner_temp=temp / "runner", tmp=temp, ws=self.repo,
-                              jobid="release", ctx={"github": {"event": {}}})
+                              jobid="instruction-count", ctx={"github": {"event": {}}})
         log = self.compare(base=run.base, local=run.base_env(box), cost=10000, expected=0)
         self.assertIn("kept_count: 10000 instructions per statement against 10000", log)
 
@@ -144,6 +149,16 @@ class StatementCost(unittest.TestCase):
         log = self.compare(before=self.older_program(None), expected=0)
         self.assertIn("base has no measurement program", log)
         self.assertRegex(log, r"kept_count: .*no base figure")
+
+    def test_a_base_from_before_the_move_to_benches_is_still_compared(self):
+        old, new = self.repo / "crates/contextdb/examples/measure.rs", self.repo / MEASURE
+        old.parent.mkdir(parents=True)
+        self.git("mv", MEASURE, str(old))
+        base = self.commit("the program under its old name")
+        new.parent.mkdir(parents=True, exist_ok=True)
+        self.git("mv", str(old), MEASURE)
+        self.commit("the program under its new name")
+        self.assertIn("kept_count: 10300 instructions per statement against 10000", self.compare(before=base))
 
     def test_pushes_of_one_commit_to_two_branches_run_separately(self):
         def group(branch, sha):

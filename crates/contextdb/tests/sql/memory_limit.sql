@@ -2,7 +2,7 @@
 # what is in use. The cells written * depend on the build and on the machine.
 
 # A store opened with no limit declared is under the default, a quarter of the machine's memory
-# (tests/memory.rs checks the figure); 64 MiB is settable under it.
+# (tests/limits/memory.rs checks the figure); 64 MiB is settable under it.
 SHOW MEMORY_LIMIT;
 ----
 limit | used | available  (read 0, compared 0)

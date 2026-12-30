@@ -6,9 +6,9 @@ use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, OnceLock};
 
 // ---- a second process: the parent's side ----
 
@@ -20,6 +20,28 @@ pub struct Child {
     lines: Option<Receiver<String>>,
     announced: Vec<String>,
     status: Option<ExitStatus>,
+}
+
+/// The name this program lists `test` under, with the modules it is in.
+fn path_of(test: &str) -> String {
+    static LISTED: OnceLock<String> = OnceLock::new();
+    let listed = LISTED.get_or_init(|| {
+        let exe = std::env::current_exe().expect("the path of this test program");
+        let list = Command::new(exe)
+            .args(["--list", "--format=terse"])
+            .output();
+        String::from_utf8(list.expect("list the tests of this program").stdout).unwrap()
+    });
+    let mut paths = listed.lines().filter_map(|line| {
+        let path = line.strip_suffix(": test")?;
+        let modules = path.strip_suffix(test)?;
+        (modules.is_empty() || modules.ends_with("::")).then_some(path)
+    });
+    let path = paths
+        .next()
+        .unwrap_or_else(|| panic!("no test is named {test}"));
+    assert_eq!(paths.next(), None, "one test is named {test}");
+    path.to_owned()
 }
 
 impl Child {
@@ -49,7 +71,7 @@ impl Child {
                 .arg(&exe);
         }
         let process = command
-            .args(["--exact", test, "--nocapture"])
+            .args(["--exact", &path_of(test), "--nocapture"])
             .env_remove("RUST_TEST_THREADS")
             .env("CONTEXTDB_TEST_ROLE", role)
             .env("CONTEXTDB_TEST_FOLDER", folder)

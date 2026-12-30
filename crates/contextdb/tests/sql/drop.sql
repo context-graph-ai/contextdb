@@ -1,6 +1,6 @@
 # DROP INDEX and DROP TABLE, and what a drop is refused for. A refused drop changes nothing.
 # That a drop leaves none of the dropped thing's bytes in the store is checked by
-# `tests/alter.rs`.
+# `tests/behaviour/alter.rs`.
 
 CREATE TABLE notes (id INTEGER PRIMARY KEY, tag TEXT, body TEXT);
 CREATE TABLE tags (id INTEGER PRIMARY KEY, tag TEXT);

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# ./scripts/box.sh ordinary|home <example> <arguments ...>
+# ./scripts/box.sh ordinary|home <bench> <arguments ...>
 #
-# Runs one example of the contextdb crate in one of the two machines the engine's bars are
-# stated for, and prints that machine after every line the example prints:
+# Runs one bench of the contextdb crate in one of the two machines the engine's bars are
+# stated for, and prints that machine after every line the bench prints:
 #   ordinary  4 cores at 4.0 GHz with 16 GB        home  4 cores at 2.3 GHz with 4 GB
 # Memory is the scope's MemoryMax, with no swap. The four cores are pinned with taskset, since
 # the user's systemd does not delegate cpuset (ordinary 4-7, home 8-11; BOX_CPUS replaces them).
@@ -21,12 +21,12 @@ case "$1" in
   home) mhz=2300 memory=4G cpus=${BOX_CPUS:-8-11} ;;
   *) usage ;;
 esac
-box=$1 example=$2
+box=$1 bench=$2
 shift 2
 program=$(cargo build --quiet --release --locked -p contextdb \
-  --example "$example" --message-format=json | grep -o "\"executable\":\"[^\"]*/$example\"" \
+  --bench "$bench" --message-format=json | grep -o "\"executable\":\"[^\"]*/$bench-[^\"]*\"" \
   | tail -n 1 | cut -d '"' -f 4)
-[ -n "$program" ] || { echo "scripts/box.sh: no example $example" >&2; exit 2; }
+[ -n "$program" ] || { echo "scripts/box.sh: no bench $bench" >&2; exit 2; }
 first=${cpus%%[-,]*}
 khz=$(cat "/sys/devices/system/cpu/cpu$first/cpufreq/cpuinfo_max_freq")
 export BOX_HOST_KHZ=$khz

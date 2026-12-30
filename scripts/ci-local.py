@@ -5,9 +5,9 @@
                                 [--boxes N] [--only REGEX] [--base SHA] [--path-prepend DIR ...]
 
 The jobs, matrices, `if:` conditions, `env:` blocks and `run:` steps are read from the workflow
-(.github/workflows/check.yml) at run time and executed the way a GitHub-hosted runner executes them
-for a pull_request event, so a push runs less than this does: the tests that need release mode run
-in the check of a pull request, and after a push in nightly-perf.yml. The base that costs are
+(.github/workflows/ci.yml) at run time and executed the way a GitHub-hosted runner executes them
+for a pull_request event. The slow tests are another workflow: --workflow
+.github/workflows/slow-tests.yml. The base that costs are
 compared with is where this work left dev, main or v2, whichever is nearest, unless --base says it.
 A workflow construct this script does not model (an unknown action, expression function or context)
 stops the run with exit 3 instead of silently running less than GitHub does.
@@ -442,6 +442,9 @@ class Box:
                     self.run.note(self, name, f'the workflow uses {tool}, here is {here.splitlines()[:1]}')
             self.run.note(self, name, f'tools missing from PATH: {missing}' if missing else 'tools taken from PATH')
             return not missing
+        if action == 'actions/upload-artifact':
+            self.run.note(self, name, 'nothing is uploaded here')
+            return True
         raise Drift(f'unsupported action {uses!r}')
 
     # -- run: steps
@@ -1046,7 +1049,7 @@ def main():
         box_main(sys.argv[2:])
     here = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    p.add_argument('--workflow', default='.github/workflows/check.yml', help='workflow file, relative to the tree')
+    p.add_argument('--workflow', default='.github/workflows/ci.yml', help='workflow file, relative to the tree')
     p.add_argument('--tree', default=str(here), help='checkout to run (default: this repository)')
     p.add_argument('--work', default=os.environ.get('CI_LOCAL_WORK', str(here / 'target/ci-local/work')),
                    help='per-run box checkouts and targets')

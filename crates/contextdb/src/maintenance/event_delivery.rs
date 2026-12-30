@@ -107,6 +107,7 @@ struct Seen {
 
 // The place and declaration must still be the ones read. The caller reads again what a
 // commit that left the log alone can have changed: a grant, or a value of a live row.
+// Model: models/event_delivery/event_delivery.qnt
 fn current(
     open: &OpenStore,
     changes: &ChangeSet,
@@ -293,6 +294,7 @@ impl ProgramSink {
     }
 
     /// Recheck the position and the connection under the commit lock before saving either change.
+    // Model: models/event_delivery/event_delivery.qnt
     fn save(
         &self,
         step: &mut StepContext<'_>,

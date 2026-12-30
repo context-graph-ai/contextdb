@@ -3,6 +3,7 @@ use super::*;
 use crate::types::{Damage, excerpt};
 use std::time::Duration;
 impl EngineJob for SqlSink {
+    // Model: models/event_delivery/event_delivery.qnt
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
         let name = &self.name;
