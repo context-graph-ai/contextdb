@@ -36,6 +36,8 @@ If the fix changes more than two modules, stop. Say in the pull request why one 
 
 - Never add a second way to do something. [The library's page](crates/contextdb/AGENTS.md#one-place-for-each-thing) lists
   the one place for each thing.
+- Never invent. No new type, flag, file or way of doing something where one that is there can be extended. If you believe
+  that none fits, stop and ask before you build it.
 - Never change a test so that your change passes. A test changes only when its promise does.
 - Never put code for tests into shipped code.
 - Never switch off a lint.
