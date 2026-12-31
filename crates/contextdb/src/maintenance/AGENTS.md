@@ -14,8 +14,8 @@ event to a sink. `verify` and `export` are here too, and run when they are calle
 | It is about | It goes in |
 |---|---|
 | a new kind of background work | here: a job in the list of `jobs.rs` |
-| when a job starts, waits or makes way, for every kind of job | here: `background_worker.rs` and `jobs.rs` |
-| a number or a rule that decides it: how many at once, how much memory, which first | `src/policy.rs`; this folder asks it |
+| the rule for when a job starts, waits or makes way: how many at once, how much memory, which first | not here: `background` in `src/policy.rs` |
+| who waits, who is at work and what each needs | here: `jobs.rs` knows it, asks the rule and does what it answers |
 | the work that one step does | the module that owns the data; the job here only calls it |
 | something the user may set | [`settings.rs`](../settings.rs) for the store, or a clause that `sql` reads and `schema` keeps |
 
@@ -38,9 +38,10 @@ event to a sink. `verify` and `export` are here too, and run when they are calle
 | You change | File | Test in `crates/contextdb/tests/` |
 |---|---|---|
 | a new kind of background work | the list `Job` in `jobs.rs`, and a file for its step. It does not compile until every `match` names the new job | `behaviour/background_jobs.rs` |
-| how many jobs of one kind run at once | the number in `background` of `src/policy.rs`, as `SINK_RUNS` for sinks; `jobs.rs` counts and `background_worker.rs` holds back | `limits/background_jobs.rs`, and the models |
+| how many jobs of one kind run at once | the number in `background` of `src/policy.rs`, as `SINK_RUNS` for sinks | `limits/background_jobs.rs`, and the models |
 | which job goes first | `Priority` in `src/policy.rs`, and `Job::priority` in `jobs.rs` | `behaviour/background_jobs.rs`, `limits/background_jobs.rs`, and the models |
-| when the worker looks, and which job makes way | `background_worker.rs` | the same, and the models |
+| which job waits, runs alone or makes way for another | `background` in `src/policy.rs` | the same, and the models |
+| what wakes the worker | `background_worker.rs`, which starts what `jobs.rs` gives it and decides nothing | `behaviour/background_jobs.rs` |
 | deleting expired rows | `expired_rows.rs` | `behaviour/clock.rs` |
 | freeing what dropped tables and columns leave | `remove.rs` | `behaviour/alter.rs`, `behaviour/background_jobs.rs` |
 | making the file smaller | `compaction.rs`; free pages after a crash: `free_page_recovery.rs` | `behaviour/vectors/maintenance/compaction_and_limits.rs`, `limits/vectors/maintenance.rs` |

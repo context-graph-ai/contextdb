@@ -24,7 +24,7 @@ what both do alike, and `query/best_match.rs` is the one place where a distance 
 | how a partition is searched | `search.rs` | `behaviour/vectors/search.rs`, `behaviour/vectors/index/`; the work it takes: `operation_counts/vectors/index.rs` |
 | when an index is used, or when a partition is grouped again | `search` in `src/policy.rs`, not here | `behaviour/vectors/index/modes.rs`, `behaviour/vectors/maintenance/ivf_builds.rs` |
 | a step of a build | the file of that step in `ivf/`; the table of steps opens `ivf/build.rs` | `behaviour/vectors/maintenance/ivf_builds.rs`; a kill inside it: `crash/main.rs` |
-| what a build measures | `ivf/measure_search.rs`, and in the same change `search.rs`, which uses it | both of the rows above |
+| how much of an index a search has to read | `gap_needed()` and `kept_by_width()` in `search.rs`; a build asks them in `ivf/measure_search.rs` | both of the rows above |
 | what a commit does to the vectors | `write.rs` | `behaviour/vectors/search.rs`, `crash/main.rs` |
 | how waiting vectors get into blocks | `ungrouped_blocks.rs` | `operation_counts/vectors/maintenance.rs` |
 | what a `PURGE` takes out | `purge.rs` | `crash/purge.rs` |

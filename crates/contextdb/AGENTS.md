@@ -36,6 +36,10 @@ A module uses another only through what that one's `mod.rs` makes visible, and `
 Before you write something that finds, checks, counts or says anything, look here. If it is in the list, extend that
 place. A second one is always wrong, also when it is shorter.
 
+**A decision is a thing too, and is made in one function, also when all who need it are in one module.** The others
+collect the facts and ask it. They never decide beside it, and never leave the answer in a flag for another to read. If
+the code and these pages differ, the code is wrong.
+
 | Thing | Its one place |
 |---|---|
 | reaching a row for a statement | `query/gateway.rs` |
@@ -50,7 +54,8 @@ place. A second one is always wrong, also when it is shorter.
 | the time, a thread, a random id | `system` |
 | a text for a user | `user_texts.rs` |
 | a setting | `settings.rs` |
-| a rule or number that two modules need | `policy.rs`. One that a single module needs stays in that module |
+| who gives way, who goes first, how much, how many, which way a search takes | a table in `policy.rs`, which is given kinds and numbers and answers |
+| any other rule | one function, in the module that owns what it is about |
 
 ## A change that goes through several modules
 

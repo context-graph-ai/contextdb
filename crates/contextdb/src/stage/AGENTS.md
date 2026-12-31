@@ -19,7 +19,7 @@ declare. It keeps the index entries and the counts, and moves the rows that foll
 |---|---|---|
 | a rule that one row alone can break | `rules.rs`; column types, `NOT NULL`, keys and `UNIQUE`: `mod.rs` | `behaviour/rules.rs` |
 | a rule that only the whole transaction can answer, such as a reference | `commit.rs` | `behaviour/transactions.rs` |
-| a rule about a key, a `UNIQUE` value or a cycle | **both** `mod.rs` or `rules.rs`, and `commit.rs`: another commit may have come in between | `behaviour/rules.rs`, `behaviour/transactions.rs` |
+| a rule that another commit can break, such as a `UNIQUE` value or a cycle | one function: `taken()` in `mod.rs`, `acyclic()` in `rules.rs`. The statement asks it, and `commit.rs` asks the same function again when another commit came in between | `behaviour/rules.rs`, `behaviour/transactions.rs` |
 | rows that follow another row | `propagate.rs` | `behaviour/propagation.rs` |
 | a kept count | `maintained_count.rs` | `behaviour/kept_counts.rs`, `operation_counts/kept_counts.rs` |
 
